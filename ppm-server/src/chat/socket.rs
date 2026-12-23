@@ -6217,11 +6217,11 @@ impl Turn {
             .filter(|e| crate::assistant::persona::EFFORT_LEVELS.contains(e))
             .map(str::to_owned);
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
-        let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
+        let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else { mode };
         // The mode the CLI's hooks read on every call: it can change while the CLI runs (`live_mode.rs`). A PPM Assistant
         // chat's and an extension-bound chat's mode is their policy's, never switched.
         let switchable = !restricted && policy.is_none();
-        let live = super::live_mode::LiveMode::new(selected_mode, mode, switchable, design);
+        let live = super::live_mode::LiveMode::new(selected_mode, mode, switchable);
         // The design policy as of each call: it follows the mode.
         let design_capable = switchable && design;
         self.state.lock().unwrap()["turnStop"]=Value::Null;
@@ -7626,7 +7626,7 @@ impl Turn {
                             }
                             let mut limit_hits = None;
                             if limit_hook {
-                                if tool_name.is_empty() || tool_name == "AskUserQuestion" || !live.is_bypass() || !super::smart::limits_in_bypass(&self.server) {
+                                if tool_name.is_empty() || tool_name == "AskUserQuestion" || !live.is_bypass() || !super::smart::limits_in_bypass(&self.server, design) {
                                     conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                     continue;
                                 }
@@ -8745,7 +8745,7 @@ impl Turn {
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         {let mut p=self.preview.lock().unwrap();p.live_mode=Some(live_mode_of(&self.project,active_mode));p.pending_live_mode=None;}
         // Bypass brings its commands to PPM for the hard limits only while the switch is on when the thread starts.
-        let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server);
+        let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server, design);
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };

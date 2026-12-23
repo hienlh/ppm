@@ -18,23 +18,17 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) const BYPASS: &str = "bypassPermissions";
 
-/// The mode a design chat's CLI runs in for the chat's mode: Bypass is Smart there (`socket.rs`, the turn's mode).
-pub(crate) fn cli_mode_of(chat_mode: &str, design: bool) -> String {
-    if design && chat_mode == BYPASS { "acceptEdits".into() } else { chat_mode.to_owned() }
-}
-
 /// The mode one running Claude CLI is in, read by its hooks on every call (`LivePermissionMode`).
 pub(crate) struct LiveMode {
     /// The chat's mode (what a message carries) and the CLI's (what its hooks act on).
     modes: Mutex<(String, String)>,
     pub(crate) switchable: bool,
-    design: bool,
 }
 
 impl LiveMode {
     /// `cli_mode` is the mode the CLI was started in, which for a policy session is its policy's.
-    pub(crate) fn new(chat_mode: &str, cli_mode: &str, switchable: bool, design: bool) -> Arc<Self> {
-        Arc::new(Self { modes: Mutex::new((chat_mode.to_owned(), cli_mode.to_owned())), switchable, design })
+    pub(crate) fn new(chat_mode: &str, cli_mode: &str, switchable: bool) -> Arc<Self> {
+        Arc::new(Self { modes: Mutex::new((chat_mode.to_owned(), cli_mode.to_owned())), switchable })
     }
     pub(crate) fn chat(&self) -> String {
         self.modes.lock().unwrap().0.clone()
@@ -45,13 +39,9 @@ impl LiveMode {
     pub(crate) fn is_bypass(&self) -> bool {
         self.modes.lock().unwrap().1 == BYPASS
     }
-    /// The CLI mode the chat's mode `chat_mode` runs in.
-    pub(crate) fn cli_for(&self, chat_mode: &str) -> String {
-        cli_mode_of(chat_mode, self.design)
-    }
-    /// Records a mode the CLI accepted.
+    /// Records a mode the CLI accepted: a switchable CLI runs in the chat's own mode.
     pub(crate) fn set(&self, chat_mode: &str) {
-        *self.modes.lock().unwrap() = (chat_mode.to_owned(), cli_mode_of(chat_mode, self.design));
+        *self.modes.lock().unwrap() = (chat_mode.to_owned(), chat_mode.to_owned());
     }
 }
 
@@ -100,9 +90,8 @@ pub(crate) async fn switch_claude(live: &LiveMode, control: &crate::claude::Cont
     if !live.switchable {
         return LiveSwitch::Refused("the session's mode is its policy's".into());
     }
-    let cli = live.cli_for(chat_mode);
-    if live.cli() != cli {
-        let ask = control.request(set_mode_request(&cli), false);
+    if live.cli() != chat_mode {
+        let ask = control.request(set_mode_request(chat_mode), false);
         match tokio::time::timeout(std::time::Duration::from_secs(30), ask).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return LiveSwitch::Refused(e.to_string()),
@@ -199,16 +188,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_live_mode_maps_a_design_chat_s_bypass_and_follows_each_change() {
-        let live = LiveMode::new("default", "default", true, true);
+    fn a_live_mode_follows_each_change() {
+        let live = LiveMode::new("default", "default", true);
         assert!(!live.is_bypass());
         live.set(BYPASS);
-        assert_eq!((live.chat(), live.cli()), (BYPASS.to_owned(), "acceptEdits".to_owned()), "Bypass is Smart in a design chat");
-        let plain = LiveMode::new("default", "default", true, false);
-        plain.set(BYPASS);
-        assert!(plain.is_bypass());
-        plain.set("plan");
-        assert_eq!(plain.cli(), "plan");
+        assert_eq!((live.chat(), live.cli()), (BYPASS.to_owned(), BYPASS.to_owned()));
+        assert!(live.is_bypass());
+        live.set("plan");
+        assert_eq!(live.cli(), "plan");
     }
 
     #[test]

@@ -476,3 +476,95 @@ async fn bypass_with_the_switch_off_has_its_hard_limit_hook_stand_aside() {
     assert_eq!(run.answers["r-rm"], json!({}), "with the switch off, the hook asks for nothing");
     assert!(run.cards.is_empty());
 }
+
+// ppm/288, thẻ 9a62b3e2: a Design chat in Bypass is real Bypass, and its hard limits ask whatever the switch says.
+
+pub(super) fn make_design(server: &Server, proj: &std::path::Path, sid: &str) {
+    std::fs::create_dir_all(proj.join("designs/sample")).unwrap();
+    std::fs::write(proj.join("designs/sample/index.html"), "<h1>Hi</h1>").unwrap();
+    std::fs::write(proj.join("designs/sample/design.json"), r#"{"title":"Sample","entry":"index.html"}"#).unwrap();
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?1,'sample')", [sid]).unwrap();
+}
+
+#[tokio::test]
+async fn a_design_chat_in_bypass_asks_only_about_hard_limits_even_with_the_switch_off() {
+    let (tmp, server, proj) = setup();
+    let sid = uuid::Uuid::new_v4().to_string();
+    make_design(&server, &proj, &sid);
+    let p = proj.to_string_lossy().into_owned();
+    let steps = json!([
+        {"id":"r-touch-limit","callback":"hard-limit","tool":"Bash","input":{"command":"touch note.txt"}},
+        {"id":"r-touch","tool":"Bash","input":{"command":"touch note.txt"}},
+        {"id":"r-cut","canUseTool":true,"tool":"Bash","input":{"command":"touch note.txt"}},
+        {"id":"r-rm","callback":"hard-limit","tool":"Bash","input":{"command":"rm -rf /"}},
+        {"id":"r-env","callback":"hard-limit","tool":"Read","input":{"file_path":format!("{p}/.env")}},
+    ]);
+    let run = run_turn(&server, &proj, &tmp.path().join("design"), &sid, "bypassPermissions", steps, &["r-rm"], json!({})).await;
+    let pre = run.init["request"]["hooks"]["PreToolUse"].as_array().unwrap().clone();
+    assert!(pre.iter().any(|h| h["hookCallbackIds"][0] == "hard-limit"), "{pre:?}");
+    let ids: Vec<&str> = run.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+    assert_eq!(ids, vec!["r-rm", "r-env"], "{:?}", run.cards);
+    assert!(run.cards.iter().all(|c| c["hardLimits"].as_array().is_some_and(|l| !l.is_empty())), "{:?}", run.cards);
+    assert_eq!(run.answers["r-touch-limit"], json!({}));
+    assert_eq!(run.answers["r-touch"], json!({}));
+    assert_eq!(run.responses["r-cut"]["behavior"], "allow");
+    assert_eq!(run.answers["r-rm"], "deny");
+    assert_eq!(run.answers["r-env"], "allow");
+}
+
+#[tokio::test]
+async fn a_design_chat_in_bypass_refuses_a_hard_limit_in_a_turn_nobody_is_in() {
+    let (tmp, server, proj) = setup();
+    let sid = uuid::Uuid::new_v4().to_string();
+    make_design(&server, &proj, &sid);
+    let steps = json!([{"id":"r-rm","callback":"hard-limit","tool":"Bash","input":{"command":"rm -rf /"}}]);
+    let flags = json!({"_watchTurn": true, "_fromUserSocket": false});
+    let run = run_turn(&server, &proj, &tmp.path().join("design-away"), &sid, "bypassPermissions", steps, &[], flags).await;
+    assert!(run.cards.is_empty(), "{:?}", run.cards);
+    assert_eq!(run.answers["r-rm"], "deny");
+}
+
+#[tokio::test]
+async fn a_design_chat_in_bypass_working_for_a_night_stays_inside_its_fence() {
+    use crate::overnight::{settings::Autonomy, store};
+    let (tmp, server, proj) = setup();
+    let sid = uuid::Uuid::new_v4().to_string();
+    make_design(&server, &proj, &sid);
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let night = store::insert_night(&db, "demo", "2026-12-15", Autonomy::NoLimits, 10, 20, 1).unwrap();
+        let new = store::NewItem { slug: "fix".into(), kind: "fix".into(), title: "Fix".into(), why: "w".into(), brief: "b".into(), task_id: None };
+        let mut item = store::replace_items(&db, &night.id, &[new]).unwrap().remove(0);
+        item.session_id = Some(sid.clone());
+        item.worktree = Some(proj.to_string_lossy().into_owned());
+        store::update_item(&db, &item).unwrap();
+        assert!(store::move_night(&db, &night.id, &["planning"], "running").unwrap());
+    }
+    let steps = json!([{"id":"r-push","tool":"Bash","input":{"command":"git push origin main"}}]);
+    let run = run_turn(&server, &proj, &tmp.path().join("design-night"), &sid, "bypassPermissions", steps, &[], json!({})).await;
+    assert!(run.cards.is_empty(), "{:?}", run.cards);
+    assert_eq!(run.answers["r-push"], "deny", "{:?}", run.responses);
+}
+
+/// The same decision answers Codex, which hands PPM every untrusted call in Bypass.
+#[test]
+fn smart_asks_about_a_design_chats_hard_limits_in_bypass_with_the_switch_off() {
+    let (_tmp, server, proj) = setup();
+    let path = proj.to_string_lossy().into_owned();
+    for provider in ["claude", "codex"] {
+        let mut chat = super::super::smart::SmartChat {
+            provider,
+            project_path: &path,
+            project_name: "demo",
+            mode: Some("bypassPermissions"),
+            design: true,
+            bound_by_extension: false,
+        };
+        let input = json!({"command":"rm -rf /"});
+        let decided = super::super::smart::smart_decision_for(&server, &chat, "Bash", &input);
+        assert!(matches!(&decided, Some(crate::smart_approval::decision::SmartDecision::Ask { hard_limits, .. }) if !hard_limits.is_empty()), "{provider}: {decided:?}");
+        chat.design = false;
+        assert_eq!(super::super::smart::smart_decision_for(&server, &chat, "Bash", &input), None, "{provider}");
+    }
+}
