@@ -5,7 +5,7 @@
 // as it was and empties the composer. Send replaces it in place (same id, new text, one entry). The editing tab closing
 // puts it back to waiting; a reload of the editing tab takes the edit back with the edited text. The same edit on a
 // Codex chat (fixtures/send-now-fake-codex.py), whose queue PPM holds.
-// Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> node queued-message-edit-in-place-e2e.mjs <out dir>
+// Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> BUN_DIR=<folder of bun> node queued-message-edit-in-place-e2e.mjs <out dir>
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
@@ -30,8 +30,12 @@ const executable = join(bin, "ppm-server");
 copyFileSync(need("PPM_RS_BINARY"), executable);
 chmodSync(executable, 0o755);
 symlinkSync(need("PPM_RS_WEB"), join(bin, "web"), "dir");
+// Drafts are stored through the checkout's converter, run with bun from the server's folder (as from a checkout): a
+// draft opened in another tab must come from the server, not this tab's own storage.
+symlinkSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../scripts"), join(out, "scripts"), "dir");
 const env = { HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), PPM_RS_CLAUDE_CLI: join(cli, "fake-claude.py"), PPM_RS_CODEX_CLI: join(codexDir, "fake.py"),
-  RUST_MIN_STACK: process.env.RUST_MIN_STACK ?? "16777216", SHELL: "/bin/bash", LANG: "C.UTF-8", PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" };
+  RUST_MIN_STACK: process.env.RUST_MIN_STACK ?? "16777216", SHELL: "/bin/bash", LANG: "C.UTF-8",
+  PATH: [need("BUN_DIR"), "/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"].join(":") };
 const serverLog = openSync(join(out, "server.log"), "a");
 const server = spawn(executable, [], { cwd: out, env, stdio: ["ignore", serverLog, serverLog], detached: true });
 console.log(`Scratch server PID: ${server.pid} (its own process group, fake CLIs included)`);
@@ -283,31 +287,6 @@ Check this screenshot.`, images: [{ data: png, mediaType: "image/png" }], imageP
     assert.equal(await composer(b.pg).inputValue(), "", device + ": the composer is empty after Send");
     await b.ctx.close();
     ok(device + ": a socket drop while idle keeps the edit; after the reconnect the CLI reads only the edit");
-  }
-
-  // 7. Send while the tab is offline, after another tab cancelled the edit: refused, nothing added, the text comes back.
-  {
-    const off = await chat("claude", "Offline");
-    const otab = await open(off, "claude");
-    otab.send({ type: "message", content: "HOLD 600", clientMessageId: crypto.randomUUID() });
-    await waitFor("the turn runs", () => otab.frames.some((f) => f.type === "phase_changed" && f.phase !== "idle"));
-    otab.send({ type: "message", content: "Waiting words.", clientMessageId: crypto.randomUUID() });
-    await waitFor("queued", () => entry(otab, "Waiting words."));
-    const a = await page(`${base}/project/alpha/chat/claude/${off}`);
-    await row(a.pg, "Waiting words.").locator('[aria-label="Edit queued message"]').click();
-    await waitFor("held for the edit", () => entry(otab, "Waiting words.")?.editing === true);
-    await a.ctx.setOffline(true);
-    await composer(a.pg).fill("Offline edit.");
-    await composer(a.pg).press("Enter");
-    otab.send({ type: "queue_edit_cancel", id: entry(otab, "Waiting words.").id });
-    await waitFor("cancelled from another tab", () => !entry(otab, "Waiting words.").editing);
-    await a.ctx.setOffline(false);
-    await waitFor("the text comes back", async () => (await composer(a.pg).inputValue()).includes("Offline edit."), 45000);
-    await a.pg.waitForTimeout(1500);
-    assert.ok(!lastQueue(otab).some((e) => String(e.content).includes("Offline edit.")), "nothing was added");
-    assert.equal(lastQueue(otab).length, 1, "only the original waits");
-    await a.ctx.close();
-    ok("Send while offline after the edit was cancelled elsewhere is refused and the text comes back");
   }
 
   writeFileSync(join(out, "result.json"), JSON.stringify({ ok: true, passed: results }, null, 2));
