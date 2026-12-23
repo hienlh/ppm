@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { FolderGit2, Loader2 } from "@/lib/icons";
 import { api } from "@/lib/api-client";
+import { folderName } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { BrowseButton } from "@/components/ui/browse-button";
 
@@ -125,7 +126,7 @@ export function DirSuggest({ value, onChange, onSelect, placeholder, autoFocus }
           mode="folder"
           onSelect={(path) => {
             onChange(path);
-            onSelect?.({ path, name: path.split("/").pop() ?? path });
+            onSelect?.({ path, name: folderName(path) || path });
           }}
         />
       </div>
