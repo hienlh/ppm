@@ -13,6 +13,7 @@ import { diffRows, isDiffLang, fenceInfo, languageLabel, type DiffRow } from "@/
 import { moreLinesLabel } from "@/lib/tool-row";
 import { watchSize } from "@/lib/watch-size";
 import { readableColor } from "@/theme/adapters/shiki-adapter";
+import { holdReadingLine } from "./code-block-keep-line";
 import { CodeBlockRunOutput, useCodeBlockRun } from "./code-block-run-output";
 import { ChatTabIdContext, useMdContext } from "./markdown-context";
 import { useShikiHtml } from "./use-shiki-html";
@@ -89,7 +90,17 @@ export function CodeBlock({ code, info, streaming, canRun, canSend }: {
     if (pre) pre.scrollTop = streaming ? pre.scrollHeight : 0;
   }, [shown, streaming, long, expanded]);
 
-  const toggleWrap = () => setChoice((c) => ({ ...c, wrap: !c.wrap }));
+  // The line being read is found before the lines re-flow, and put back before the frame is painted.
+  const putLineBack = useRef<(() => void) | null>(null);
+  const toggleWrap = () => {
+    putLineBack.current = rootRef.current ? holdReadingLine(rootRef.current) : null;
+    setChoice((c) => ({ ...c, wrap: !c.wrap }));
+  };
+  useLayoutEffect(() => {
+    const put = putLineBack.current;
+    putLineBack.current = null;
+    put?.();
+  }, [wrap]);
   const toggleExpanded = () => {
     if (expanded && (rootRef.current?.getBoundingClientRect().top ?? 0) < 0) rootRef.current?.scrollIntoView?.({ block: "start" });
     setChoice((c) => ({ ...c, expanded: !c.expanded }));

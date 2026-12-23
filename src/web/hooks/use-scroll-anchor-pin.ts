@@ -159,6 +159,15 @@ export class ScrollAnchorPin {
     this.readingWasOn = false;
   }
 
+  /** The caller just moved the offset to keep the reader's place: that is the place kept from now on. */
+  keepHere(): void {
+    this.unpin();
+    this.ownWriteAt = performance.now();
+    this.ownWriteTop = this.el.scrollTop;
+    this.reading = null;
+    this.rememberReading();
+  }
+
   /** Measure the row again now — after a change the caller made and knows about. */
   apply(): void {
     const target = this.target;
@@ -328,6 +337,8 @@ export interface AnchorPinHandle {
   pinned(): HTMLElement | null;
   /** About to follow the bottom on the reader's behalf: let the kept place go (see `ScrollAnchorPin.follow`). */
   follow(): void;
+  /** See `ScrollAnchorPin.keepHere`. */
+  keepHere(): void;
 }
 
 /**
@@ -370,5 +381,6 @@ export function useScrollAnchorPin(scrollEl: HTMLElement | null, onUnpin?: () =>
     apply: () => pinRef.current?.apply(),
     pinned: () => pinRef.current?.pinned ?? null,
     follow: () => pinRef.current?.follow(),
+    keepHere: () => pinRef.current?.keepHere(),
   }), []);
 }

@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils";
 import { MessageRows } from "./message-rows";
 import { PendingApprovalCard } from "./message-approval-cards";
 import { READER_EXPANDS_EVENT } from "./approval-card-long-content";
+import { READER_HELD_EVENT } from "@/components/shared/code-block-keep-line";
 import { HistoryWindowPendingPrompts } from "./history-window-pending-prompts";
 import { lastLocalSendId, pendingAsyncQuestion } from "@/lib/history-window-live-signals";
 import { ChatHistoryWindow, type HistoryWindowHandle, type MergeAnchor } from "./chat-history-window";
@@ -442,6 +443,20 @@ export function MessageList({
     el.addEventListener(READER_EXPANDS_EVENT, onExpand);
     return () => el.removeEventListener(READER_EXPANDS_EVENT, onExpand);
   }, [scrollEl, stopScroll]);
+
+  // A code block re-flowed and put the reader's line back. Still at the bottom they were following:
+  // keep following. Anywhere else, that line is the place to keep.
+  useEffect(() => {
+    const el = scrollEl;
+    if (!el) return;
+    const onHeld = () => {
+      if (stickState.isAtBottom && el.scrollHeight - el.scrollTop - el.clientHeight < 1) return;
+      stopScroll();
+      livePinRef.current?.keepHere();
+    };
+    el.addEventListener(READER_HELD_EVENT, onHeld);
+    return () => el.removeEventListener(READER_HELD_EVENT, onHeld);
+  }, [scrollEl, stickState, stopScroll]);
 
   const handleReply = useCallback((message: ChatMessage) => {
     if (!sessionId || !providerId) return;
