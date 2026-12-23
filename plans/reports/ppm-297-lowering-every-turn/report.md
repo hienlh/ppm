@@ -12,6 +12,10 @@ The plan and the gate's six conditions: `plan.md` beside this file.
   error; a raise is then taken back, a lowering stays for the open chat.
 - Antigravity: PPM judges each call by the stricter of the turn's and the chat's mode. Only where `agy` itself must change (to Plan, or out of
   Accept edits) the turn is cancelled between two tool calls and the chat goes on in the new mode.
+  A call PPM allowed counts as running until `agy` says it has ended, reported or not. A message for the running turn (`next`, Send now) that
+  comes while the turn stops opens the turn after it.
+- To know: a raise picked inside an Antigravity turn waits for the next turn. Smart picked inside a Bypass one asks about file edits too, until
+  that turn ends, because `agy` still runs in the mode it started in.
 
 ## Messages that bring no stamp from a tab (condition 4)
 | Message | What it gets |

@@ -10541,6 +10541,8 @@ impl Turn {
         let mut pending_perms: HashMap<String, PendingAgyApproval> = HashMap::new();
         // The tool call each card is about: it has not started (`live_mode::at_safe_point`).
         let mut perm_calls: HashMap<String, String> = HashMap::new();
+        // The calls PPM allowed: each may run before `agy` reports it, so it counts as running until it has ended.
+        let mut allowed_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
         // A new mode `agy` itself has to run in, waiting for a safe point, and whether the turn was cancelled for it; how long
         // `agy` has to end the turn then; and whether it did, so the chat goes on in the new mode.
         let mut mode_stop = None::<(String, bool)>;
@@ -10550,7 +10552,8 @@ impl Turn {
         macro_rules! stop_at_safe_point {() => {
             if let Some((stop_mode, false)) = mode_stop.clone() {
                 let waiting: std::collections::HashSet<String> = pending_perms.keys().filter_map(|k| perm_calls.get(k).cloned()).collect();
-                if super::live_mode::at_safe_point(tools.started.difference(&tools.finished), &waiting) {
+                let running = tools.started.union(&allowed_calls).filter(|id| !tools.finished.contains(*id));
+                if super::live_mode::at_safe_point(running, &waiting) {
                     log_info!("chat", "session={} safe point reached: stopping the turn for mode {stop_mode}", self.id);
                     mode_stop = Some((stop_mode, true));
                     stop_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(CANCEL_GRACE_MS));
@@ -10661,7 +10664,9 @@ impl Turn {
                             // The turn's mode or the chat's, whichever is stricter: a lowering holds from the moment it is picked.
                             let chat_mode = self.state.lock().unwrap()["permissionMode"].as_str().filter(|_| !is_assistant).map(str::to_owned);
                             let judged = super::permission_mode::stricter(live.permission_mode.as_deref(), chat_mode.as_deref());
+                            let call = params["toolCall"]["toolCallId"].as_str().map(str::to_owned);
                             if judged == Some("bypassPermissions") {
+                                allowed_calls.extend(call);
                                 if live.client.rpc.respond(req_id, permission_outcome(&options, true)).await.is_err() {
                                     keep_alive = false;
                                 }
@@ -10676,8 +10681,8 @@ impl Turn {
                                 continue;
                             }
                             let key = uuid::Uuid::new_v4().to_string();
-                            if let Some(call) = params["toolCall"]["toolCallId"].as_str() {
-                                perm_calls.insert(key.clone(), call.to_owned());
+                            if let Some(call) = &call {
+                                perm_calls.insert(key.clone(), call.clone());
                             }
                             if !is_assistant && tool != "AskUserQuestion" {
                                 if let Some(matched) = super::remembered_approvals::rule_for(
@@ -10690,6 +10695,7 @@ impl Turn {
                                 )
                                 .await
                                 {
+                                    allowed_calls.extend(call);
                                     if live
                                         .client
                                         .rpc
@@ -10918,7 +10924,12 @@ impl Turn {
                                 )
                                 .await
                                 {
-                                    Ok(AcpDispatch::Sent(_entry, handed, _dispatch)) => self.finish_handed_off(handed).await,
+                                    Ok(AcpDispatch::Sent(_entry, handed, _dispatch)) => {
+                                        if approved {
+                                            allowed_calls.extend(perm_calls.get(req_id).cloned());
+                                        }
+                                        self.finish_handed_off(handed).await
+                                    }
                                     Ok(AcpDispatch::Cancelled(ack)) => {
                                         let _ = send_ack(ack, ApprovalAck::Failed);
                                     }
@@ -10998,6 +11009,7 @@ impl Turn {
                             let reply = if is_assistant {
                                 json!({"refused": "a PPM Assistant chat runs under its own policy"})
                             } else if sent {
+                                self.preview.lock().unwrap().pending_live_mode = Some(new_mode.clone());
                                 mode_stop = Some((new_mode, true));
                                 json!({"took": "safe_point"})
                             } else if super::permission_mode::is_mode_raise(live.permission_mode.as_deref(), &new_mode) {
@@ -11032,6 +11044,10 @@ impl Turn {
                                 if !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next)) {
                                     continue;
                                 }
+                            }
+                            // The turn stops for a new mode: what comes now opens the turn after it, in that mode.
+                            if mode_stop.is_some() {
+                                continue;
                             }
                             if self.unpaused_at(0).is_some_and(|(m, _)| MessagePriority::of_message(m) != Some(MessagePriority::Later)) {
                                 // Send now hands over everything that can go together (TS `sendQueuedNow`), not one message.

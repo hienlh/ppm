@@ -11,7 +11,8 @@ const FAKE_CODEX: &str = include_str!("../../../tests/e2e/fixtures/mode-switch-f
 /// Antigravity (ACP): a prompt holding `ASK` asks `session/request_permission` for `make build` and ends its turn once
 /// answered (or on `session/cancel`), one holding `HOLD` too first waits for the file `go`; every message PPM sends is
 /// written to `requests.jsonl`. `STAND-BY` stays open until it is cancelled; `TOOL-9` runs a tool call until the file `go` is
-/// there (and leaves the file `cut` when it was cancelled meanwhile), then stands by; `DEAF-9` never ends its turn.
+/// there (and leaves the file `cut` when it was cancelled meanwhile), then stands by; `GRANT-9` runs one likewise once it was
+/// allowed, and reports it only when it has ended; `DEAF-9` never ends its turn.
 const FAKE_AGY_PERMISSION: &str = r#"#!/usr/bin/python3
 import json, os, queue, sys, threading, time, uuid
 here = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +20,7 @@ def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 held = None
 deaf = False
+grant = False
 inbox = queue.Queue()
 def reader():
     for line in sys.stdin:
@@ -27,11 +29,20 @@ def reader():
         inbox.put(json.loads(line))
     inbox.put(None)
 threading.Thread(target=reader, daemon=True).start()
+def run(call):
+    while not os.path.exists(os.path.join(here, "go")):
+        time.sleep(0.02)
+    if any(x and x.get("method") == "session/cancel" for x in list(inbox.queue)):
+        open(os.path.join(here, "cut"), "w").close()
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed"}}})
 while True:
     m = inbox.get()
     if m is None:
         break
     rid, method, p = m.get("id"), m.get("method"), m.get("params") or {}
+    if method is None and rid == "perm-1" and grant:
+        run("t-1")
+        continue
     if method is None and rid == "perm-1":
         if held is not None:
             send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "end_turn"}}); held = None
@@ -48,21 +59,18 @@ while True:
         sid = p.get("sessionId") or str(uuid.uuid4())
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "models": {"currentModelId": "fake", "availableModels": [{"modelId": "fake", "name": "Fake"}]}, "modes": {"currentModeId": "default"}}})
     elif method == "session/prompt":
+        session = p.get("sessionId")
         text = "\n".join(b.get("text", "") for b in (p.get("prompt") or []) if b.get("type") == "text")
         while "HOLD" in text and not os.path.exists(os.path.join(here, "go")):
             time.sleep(0.02)
         if "TOOL-9" in text:
             call = {"toolCallId": "t-9", "title": "make test", "kind": "execute", "rawInput": {"command": "make test"}}
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p.get("sessionId"), "update": dict(call, sessionUpdate="tool_call", status="in_progress")}})
-            while not os.path.exists(os.path.join(here, "go")):
-                time.sleep(0.02)
-            if any(x and x.get("method") == "session/cancel" for x in list(inbox.queue)):
-                open(os.path.join(here, "cut"), "w").close()
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p.get("sessionId"), "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t-9", "status": "completed"}}})
+            run("t-9")
         if "TOOL-9" in text or "STAND-BY" in text or "DEAF-9" in text:
             held, deaf = rid, "DEAF-9" in text
-        elif "ASK" in text:
-            held = rid
+        elif "ASK" in text or "GRANT-9" in text:
+            held, grant = rid, "GRANT-9" in text
             send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {"sessionId": p.get("sessionId"),
                 "toolCall": {"toolCallId": "t-1", "title": "make build", "kind": "execute", "rawInput": {"command": "make build"}},
                 "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}})
@@ -1506,6 +1514,66 @@ mod mode_picks {
         f.idle().await;
         assert!(!f.cli_dir.join("cut").exists(), "the turn was stopped with its call running");
         assert_eq!((f.requests("session/cancel").len(), f.requests("session/prompt").len()), (1, 2));
+    }
+
+    /// Allowed and not reported yet: it may be running, so the stop waits for it, whoever allowed it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_allowed_antigravity_call_that_agy_has_not_reported_ends_first() {
+        for from in [BYPASS, "acceptEdits"] {
+            let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+            f.send("GRANT-9", from, "c-1");
+            if from != BYPASS {
+                let card = f.until("the card", |e| e["type"] == "approval_request").await;
+                approve(&f, &card).await;
+            }
+            f.until_lines("requests.jsonl", "the answer", 1, |r| r["id"] == "perm-1" && r.get("method").is_none()).await;
+            f.change_mode("plan").await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(f.requests("session/cancel").len(), 0, "{from}: stopped with its call running");
+            f.file("go");
+            f.prompts(2).await;
+            f.idle().await;
+            assert!(!f.cli_dir.join("cut").exists(), "{from}");
+            assert_eq!((f.requests("session/cancel").len(), f.modes()), (1, both("plan")), "{from}");
+        }
+    }
+
+    /// A message for the running turn (`next`, Send now) comes while that turn stops for a mode: it opens the turn after, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_message_that_comes_while_an_antigravity_turn_stops_for_a_mode_runs_after_it() {
+        for (turn, send_now) in [("TOOL-9", false), ("TOOL-9", true), ("DEAF-9", false), ("DEAF-9", true)] {
+            let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+            f.send(turn, BYPASS, "c-1");
+            f.prompts(1).await;
+            if turn == "TOOL-9" {
+                f.until("the call", |e| e["type"] == "tool_use").await;
+            }
+            f.change_mode("plan").await;
+            // DEAF-9 is cancelled at once, TOOL-9 waits for its call.
+            if turn == "DEAF-9" {
+                f.until_lines("requests.jsonl", "the cancel", 1, |r| r["method"] == "session/cancel").await;
+            } else {
+                assert_eq!(f.requests("session/cancel").len(), 0);
+            }
+            let priority = if send_now { "later" } else { "next" };
+            f.chat.submit(json!({"type":"message","content":"the late one","clientMessageId":"c-2","priority":priority})).unwrap();
+            if send_now {
+                f.chat.submit(json!({"type":"queue_send_now","_fromUserSocket":true})).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            f.file("go");
+            f.prompts(2).await;
+            f.idle().await;
+            let sent: Vec<(String, String)> = f
+                .lines("requests.jsonl")
+                .iter()
+                .filter(|r| r["method"] == "session/prompt" || r["method"] == "session/set_mode")
+                .map(|r| (r["method"].as_str().unwrap().to_owned(), r["params"].to_string()))
+                .collect();
+            let late: Vec<usize> = (0..sent.len()).filter(|i| sent[*i].1.contains("the late one")).collect();
+            assert_eq!((late.len(), f.requests("session/prompt").len()), (1, 2), "{turn} {send_now}: {sent:?}");
+            assert!(sent[late[0] - 1].0 == "session/set_mode" && sent[late[0] - 1].1.contains("plan"), "{turn} {send_now}: {sent:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
