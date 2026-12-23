@@ -45,8 +45,10 @@ bun add -g @hienlh/ppm
 npm install -g @hienlh/ppm
 ```
 
-**On Linux arm64, never install `@hienlh/ppm` without a version.** It would pick 0.28 and leave you with no binary to
-run. Use `@hienlh/ppm@0.27.4`, or let the install script do it.
+**On Linux arm64, never install `@hienlh/ppm` without a version.** It would pick 0.28, which has no binary there. Use
+`@hienlh/ppm@0.27.4`, or let the install script do it. If it happens anyway, `ppm start` installs 0.27.4 by itself on a
+machine that already ran 0.27 (your data is not touched), and on a new machine prints the command to install 0.27.4
+and stops. See docs/upgrade-from-0.27.md, "No 0.28 build for this machine".
 
 The scripts read these environment variables, and `--dry-run` (`-DryRun` on Windows) prints what they would run and
 changes nothing:
