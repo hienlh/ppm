@@ -7,6 +7,8 @@
  * reply quotes is loaded — is worked out here from the list it is given.
  */
 import { Fragment, useMemo, type ReactNode } from "react";
+import { lateResults, liveMessageIds } from "@/lib/chat-run";
+import { LateResultsContext } from "./late-results-context";
 import type { ReplyReference } from "../../../shared/chat-reply";
 import { decodeMessageBlocks } from "../../../shared/chat-message-blocks";
 import { isRealPromptMessage, promptTextOf } from "../../../shared/user-prompt-kind";
@@ -212,8 +214,14 @@ export function MessageRows({
     return map.size ? map : undefined;
   }, [sessionTurns]);
   const bookmarkPlan = turnBookmarkPlan(rows, { sessionId, knownPromptsByTurnId });
+  // One map until a new late result arrives, so a streamed flush redraws no other message.
+  const found = lateResults(rows);
+  const lateKey = [...found.keys()].join();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const late = useMemo(() => found, [lateKey]);
+  const live = liveMessageIds(rows, isStreaming);
   return (
-    <>
+    <LateResultsContext.Provider value={late}>
       {rows.map((msg, globalIdx) => {
         const extras = before?.get(globalIdx);
         const extrasNode = extras?.length ? extras : null;
@@ -279,6 +287,7 @@ export function MessageRows({
                 onJumpToReply={onJumpToReply}
                 replyAvailable={replyAvailable}
                 isStreaming={isStreaming && msg.id.startsWith("streaming-")}
+                turnRunning={live.has(msg.id)}
                 voiceAnswer={opensVoiceAnswer(rows, globalIdx)}
                 isLastAssistantInTurn={isLastAssistantInTurn}
                 turnCopyText={turnCopyText}
@@ -309,6 +318,6 @@ export function MessageRows({
         // Always the same keyed fragment, so an item arriving above a row never remounts the row.
         return <Fragment key={msg.id}>{extrasNode}{row}</Fragment>;
       })}
-    </>
+    </LateResultsContext.Provider>
   );
 }

@@ -653,7 +653,7 @@ export function useChat(
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       if (last?.role !== "assistant") return prev;
-      return [...prev.slice(0, -1), { ...last, id: finalizedId, content: finalContent || last.content, events: finalEvents.length > 0 ? finalEvents : last.events }];
+      return [...prev.slice(0, -1), { ...last, id: finalizedId, content: finalContent || last.content, events: finalEvents.length > 0 ? finalEvents : last.events, splitMidTurn: true }];
     });
     streamingContentRef.current = "";
     streamingEventsRef.current = [];

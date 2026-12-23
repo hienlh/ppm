@@ -642,6 +642,11 @@ export interface ChatMessage {
    */
   clientId?: string;
   /**
+   * Browser only: a message joined the turn here, so the reply goes on in a later message and a
+   * call in this one may still be running.
+   */
+  splitMidTurn?: boolean;
+  /**
    * A copy of earlier history a Codex compaction wrote back into the thread, not something
    * anyone said at that point. Never a turn, never numbered.
    */
