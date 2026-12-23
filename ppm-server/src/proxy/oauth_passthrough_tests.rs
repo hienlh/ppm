@@ -187,6 +187,29 @@ async fn a_subscription_tool_request_goes_straight_upstream_and_runs_nothing_her
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_hangs_up_mid_stream_gives_its_place_back() {
+    let (_tmp, s) = setup();
+    let up = fake_upstream(200, SSE, &[("content-type", "text/event-stream")]).await;
+    let resp = post(&s, &up.base, claude_code_headers(), TOOL_REQUEST).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 1);
+    drop(resp);
+    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 0, "the stream dropped, its place with it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_history_with_only_a_tool_result_also_goes_straight_upstream() {
+    let (_tmp, s) = setup();
+    let up = fake_upstream(200, SSE, &[("content-type", "text/event-stream")]).await;
+    let history = r#"{"model":"claude-sonnet-4-5","max_tokens":64,"stream":true,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a.txt"}]}]}"#;
+    let resp = post(&s, &up.base, claude_code_headers(), history).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = body_of(resp).await;
+    assert_eq!(up.seen.lock().unwrap()[0].body, history.as_bytes());
+    assert!(!workspace(&s).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_proxy_key_never_reaches_upstream_and_the_callers_client_headers_do() {
     let (_tmp, s) = setup();
     let up = fake_upstream(200, SSE, &[("content-type", "text/event-stream")]).await;

@@ -329,10 +329,17 @@ pub(super) async fn forward_direct(
     // status, type and request id. Anything that is not Anthropic's JSON error shape goes back as it came.
     if let (Some(note), false) = (error_note, (200..300).contains(&status_code)) {
         let mut raw = Vec::new();
-        let _ = (&mut reader)
+        let read = (&mut reader)
             .take(MAX_ERROR_BODY_BYTES as u64 + 1)
             .read_to_end(&mut raw)
             .await;
+        if let Err(e) = read {
+            // A cut-off error body is not passed on as if whole; curl is stopped and the place given back now.
+            let _ = child.kill().await;
+            drop(body_file);
+            drop(slot);
+            return anthropic_error(StatusCode::BAD_GATEWAY, format!("upstream error body could not be read: {e}"));
+        }
         if raw.len() <= MAX_ERROR_BODY_BYTES {
             let _ = child.wait().await;
             drop(body_file);
