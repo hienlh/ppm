@@ -306,6 +306,8 @@ pub(crate) fn flagged(record: &Value) -> bool {
     on("isMeta") || on("isSidechain") || on("isCompactSummary") || on("isVisibleInTranscriptOnly") || on("queueTranscriptOnly")
         || record["turnOrigin"] == "task_notification"
         || record["origin"]["kind"] == "task-notification"
+        // Another session or a subagent wrote it (`SendMessage`), even where the meta flag was not kept.
+        || super::peer_message::is_peer(record)
 }
 
 /// The one-line label of a prompt record, as the index stores it on the turn.
@@ -717,6 +719,12 @@ fn turn_markdown(turn: &Turn, n: usize, status: &str, records: &[Value], scan: &
         }
         if record["type"] == "user" {
             let Some(text) = record_text(&record["message"]) else { continue };
+            if let Some(said) = super::peer_message::peer_of(record, &text).as_ref().and_then(super::peer_message::labelled) {
+                parts.push("**Another session**".into());
+                parts.push(said);
+                speaker = Who::User;
+                continue;
+            }
             let Some(prompt) = prompt_text_of(&text) else { continue };
             let shown = js_trim(&prompt).to_string();
             parts.push("**You**".into());

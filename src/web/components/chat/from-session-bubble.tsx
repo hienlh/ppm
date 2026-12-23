@@ -4,13 +4,17 @@
  * offers only Copy and Copy turn link: there is nothing of the person's to edit or fork.
  *
  * Drawn from the message's own block: no request, and the same size on every render. The header
- * opens the sending session at the turn the message was sent from.
+ * opens the sending session at the turn the message was sent from. {@link PeerBubble} is the same
+ * frame for a message Claude Code itself carried, which names no chat to open.
  */
+import type { ReactNode } from "react";
 import { MessageSquare } from "@/lib/icons";
+import { cn } from "@/lib/utils";
 import type { ChatMessage } from "../../../types/chat";
 import type { FromSessionReference } from "../../../shared/chat-from-session";
 import type { AssistantProvenance } from "../../../shared/assistant-provenance";
 import type { TurnReference } from "../../../shared/chat-turn-ref";
+import { normalizeFromSessionTitle } from "../../../shared/chat-from-session";
 import { openLinkedSession, providerLabel } from "@/lib/session-collab-client";
 import { MarkdownContent } from "./message-markdown";
 import { CollapsibleMessageBody } from "./collapsible-message-body";
@@ -59,30 +63,92 @@ export function FromSessionBubble({ from, provenance, text, plainContent, turnRe
   });
 
   return (
-    <div className="flex flex-col items-start gap-1" data-from-session={from.sessionId}>
+    <SenderFrame
+      marker={{ "data-from-session": from.sessionId }}
+      text={text}
+      projectName={projectName}
+      timestamp={timestamp}
+      copyText={plainContent}
+      actions={turn && projectName && sessionId && (providerId === "claude" || providerId === "codex") && (
+        <CopyTurnLinkButton message={turn} projectName={projectName} sessionId={sessionId} providerId={providerId} />
+      )}
+      header={(
+        <>
+          <button
+            type="button"
+            onClick={openSender}
+            title={from.kind === "assistant" ? "Open the PPM Assistant" : from.turnId ? `Open "${from.title}" at the turn that sent this` : `Open "${from.title}"`}
+            className={cn(HEADER, "transition-colors can-hover:hover:bg-info/10")}
+          >
+            <SenderName name={sender} providerId={from.providerId} provider={provider} />
+          </button>
+          {provenance && (
+            <p className="-mt-1 mb-1 text-xs text-text-subtle" data-provenance={provenance.startedBy}>
+              {provenanceLine(provenance, assistantName)}
+            </p>
+          )}
+          {turnRefs && turnRefs.length > 0 && <TurnRefChipRow refs={turnRefs} currentProject={projectName} />}
+        </>
+      )}
+    />
+  );
+}
+
+/**
+ * A message another Claude Code session sent with its own `SendMessage`, outside PPM's session tools: PPM cannot tell
+ * which chat that is, so the header opens nothing, and it says how the message came.
+ */
+export function PeerBubble({ peer, timestamp, projectName }: { peer: NonNullable<ChatMessage["peer"]>; timestamp: string; projectName?: string }) {
+  return (
+    <SenderFrame
+      marker={{ "data-peer-message": "" }}
+      text={peer.text}
+      projectName={projectName}
+      timestamp={timestamp}
+      copyText={peer.text}
+      header={(
+        <div className={HEADER}>
+          {/* No provider word: the label says it, and a phone has no room for both beside the name. */}
+          <SenderName name={normalizeFromSessionTitle(peer.name)} providerId="claude" />
+          <span className="shrink-0 opacity-80">via Claude Code</span>
+        </div>
+      )}
+    />
+  );
+}
+
+const HEADER = "-mx-1 flex min-h-11 w-[calc(100%+0.5rem)] min-w-0 items-center gap-1.5 rounded-md px-1 text-left text-xs text-info md:min-h-8";
+
+function SenderName({ name, providerId, provider }: { name: string; providerId: string; provider?: string }) {
+  return (
+    <>
+      <MessageSquare className="size-3.5 shrink-0" />
+      <span className="shrink-0">From:</span>
+      <span className="min-w-0 truncate font-semibold">{name}</span>
+      <span className="shrink-0 opacity-70">·</span>
+      <ProviderBadge providerId={providerId} />
+      {provider && <span className="shrink-0 opacity-80">{provider}</span>}
+    </>
+  );
+}
+
+/** The frame both kinds of sender share: their colours, on the left, a header, the folding body and Copy. */
+function SenderFrame({ marker, header, text, projectName, timestamp, copyText, actions }: {
+  marker: Record<`data-${string}`, string>;
+  header: ReactNode;
+  text: string;
+  projectName?: string;
+  timestamp: string;
+  copyText: string;
+  actions?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col items-start gap-1" {...marker}>
       <div
         style={{ borderRadius: "var(--rad) var(--rad) var(--rad) 4px" }}
         className="max-w-[85%] min-w-0 border border-info/30 bg-info/10 px-3 pb-2 text-sm text-text shadow-sm"
       >
-        <button
-          type="button"
-          onClick={openSender}
-          title={from.kind === "assistant" ? "Open the PPM Assistant" : from.turnId ? `Open "${from.title}" at the turn that sent this` : `Open "${from.title}"`}
-          className="-mx-1 flex min-h-11 w-[calc(100%+0.5rem)] min-w-0 items-center gap-1.5 rounded-md px-1 text-left text-xs text-info transition-colors can-hover:hover:bg-info/10 md:min-h-8"
-        >
-          <MessageSquare className="size-3.5 shrink-0" />
-          <span className="shrink-0">From:</span>
-          <span className="min-w-0 truncate font-semibold">{sender}</span>
-          <span className="shrink-0 opacity-70">·</span>
-          <ProviderBadge providerId={from.providerId} />
-          <span className="shrink-0 opacity-80">{provider}</span>
-        </button>
-        {provenance && (
-          <p className="-mt-1 mb-1 text-xs text-text-subtle" data-provenance={provenance.startedBy}>
-            {provenanceLine(provenance, assistantName)}
-          </p>
-        )}
-        {turnRefs && turnRefs.length > 0 && <TurnRefChipRow refs={turnRefs} currentProject={projectName} />}
+        {header}
         {/* Folds like the person's own bubble; the header above stays visible. Raw HTML off:
             the text was written by another session's AI. */}
         {text && (
@@ -95,10 +161,8 @@ export function FromSessionBubble({ from, provenance, text, plainContent, turnRe
           </CollapsibleMessageBody>
         )}
       </div>
-      <MessageActionBar timestamp={timestamp} content={plainContent}>
-        {turn && projectName && sessionId && (providerId === "claude" || providerId === "codex") && (
-          <CopyTurnLinkButton message={turn} projectName={projectName} sessionId={sessionId} providerId={providerId} />
-        )}
+      <MessageActionBar timestamp={timestamp} content={copyText}>
+        {actions}
       </MessageActionBar>
     </div>
   );

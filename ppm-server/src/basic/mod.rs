@@ -19,6 +19,7 @@ pub mod file_changes;
 pub mod json_error;
 pub mod mcp_auth;
 pub mod jsonl_parse;
+pub(crate) mod peer_message;
 mod process_details_darwin;
 pub mod projects;
 pub mod schema;
