@@ -1,5 +1,6 @@
 //! Tiny fail-closed bash lexer for the Assistant's read-only command check.
-//! Exact port of `services/assistant/readonly-shell/bash-command-lexer.ts` (pin `b22b8718`).
+//! Port of `services/assistant/readonly-shell/bash-command-lexer.ts` (pin `b22b8718`), which also
+//! refuses every backslash in double quotes and every unquoted `*` (see `docs/deviations.md`).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BashOp {
@@ -9,9 +10,18 @@ pub(crate) enum BashOp {
     Semi,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BashWord {
+    pub value: String,
+    pub quoted: bool,
+    /// Holds an unquoted `*`: bash may pass any number of file names in its place, or none. The
+    /// caller must refuse the word unless every expansion is as harmless as `value`.
+    pub globbed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BashToken {
-    Word { value: String, quoted: bool },
+    Word(BashWord),
     Op(BashOp),
     Redirect(&'static str),
 }
@@ -31,8 +41,16 @@ fn is_bare(b: u8) -> bool {
         || matches!(b, b'_' | b'.' | b'/' | b':' | b'=' | b'@' | b',' | b'+' | b'%' | b'-')
 }
 
-fn is_double_quote_special(b: u8) -> bool {
-    matches!(b, b'$' | b'`' | b'\\' | b'!')
+/// Whether bash passes the text between two double quotes on unchanged. A backslash is an ordinary
+/// character there (`"D:\Projects"`) unless `$`, a backtick, `"`, another backslash or a newline
+/// follows it. A final backslash is refused: it escapes what looked like the closing quote.
+fn is_literal_in_double_quotes(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    bytes.iter().enumerate().all(|(i, b)| match b {
+        b'$' | b'`' | b'!' => false,
+        b'\\' => bytes.get(i + 1).is_some_and(|next| *next != b'\\'),
+        _ => true,
+    })
 }
 
 fn has_control(input: &str) -> bool {
@@ -68,8 +86,8 @@ pub(crate) fn lex_bash(input: &str) -> Option<Vec<BashToken>> {
             }
             OpScan::None => {}
         }
-        let (value, quoted, end) = read_word(input, i)?;
-        tokens.push(BashToken::Word { value, quoted });
+        let (word, end) = read_word(input, i)?;
+        tokens.push(BashToken::Word(word));
         i = end;
     }
     segments_well_formed(&tokens).then_some(tokens)
@@ -102,10 +120,9 @@ fn operator_at(bytes: &[u8], i: usize) -> OpScan {
     }
 }
 
-fn read_word(input: &str, start: usize) -> Option<(String, bool, usize)> {
+fn read_word(input: &str, start: usize) -> Option<(BashWord, usize)> {
     let bytes = input.as_bytes();
-    let mut value = String::new();
-    let mut quoted = false;
+    let BashWord { mut value, mut quoted, mut globbed } = BashWord::default();
     let mut i = start;
     while !ends_token(bytes.get(i).copied()) {
         let c = bytes[i];
@@ -113,7 +130,7 @@ fn read_word(input: &str, start: usize) -> Option<(String, bool, usize)> {
             let rel_close = bytes[i + 1..].iter().position(|&b| b == c)?;
             let close = i + 1 + rel_close;
             let content = &input[i + 1..close];
-            if c == b'"' && content.bytes().any(is_double_quote_special) {
+            if c == b'"' && !is_literal_in_double_quotes(content) {
                 return None;
             }
             value.push_str(content);
@@ -129,7 +146,9 @@ fn read_word(input: &str, start: usize) -> Option<(String, bool, usize)> {
             i += 1;
             continue;
         }
-        if !is_bare(c) {
+        if c == b'*' {
+            globbed = true;
+        } else if !is_bare(c) {
             return None;
         }
         value.push(c as char);
@@ -138,7 +157,7 @@ fn read_word(input: &str, start: usize) -> Option<(String, bool, usize)> {
     if value.starts_with('~') && bytes[start] != b'~' {
         return None;
     }
-    Some((value, quoted, i))
+    Some((BashWord { value, quoted, globbed }, i))
 }
 
 fn tilde_is_literal_or_home(bytes: &[u8], word_start: usize, i: usize) -> bool {
@@ -159,7 +178,7 @@ fn segments_well_formed(tokens: &[BashToken]) -> bool {
                 }
                 words = 0;
             }
-            BashToken::Word { .. } => words += 1,
+            BashToken::Word(_) => words += 1,
             BashToken::Redirect(_) => {}
         }
     }

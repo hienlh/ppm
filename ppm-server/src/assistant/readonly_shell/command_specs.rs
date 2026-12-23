@@ -1,5 +1,6 @@
 //! Native command specs for the Assistant's read-only shell classifier.
-//! Exact port of `services/assistant/readonly-shell/readonly-command-specs.ts` (pin `b22b8718`).
+//! Port of `services/assistant/readonly-shell/readonly-command-specs.ts` (pin `b22b8718`), plus
+//! `grep`'s unquoted name filters (see `docs/deviations.md`).
 use super::{
     argv::{flag_values, has_flag, parse_argv, FlagSpec, ParsedArgv, ValueKind},
     git_spec::judge_git_argv_with_policy,
@@ -569,6 +570,26 @@ pub(crate) fn judge_native_argv_with_policy(
     }
 }
 
+/// Whether bash can only turn the unquoted glob `args[index]` of a `grep` into more filters on the
+/// names it searches (`--include=*.md`). Every name the glob matches keeps the literal
+/// `--include=` it starts with, so it stays that option, whatever the working directory holds
+/// (under `nocaseglob` it may come back in capitals, which `grep` refuses).
+/// That needs `grep` to be reading options at that word: not after `--`, where the names would be
+/// files to read, and not as the value of the option before it, which would take the next word
+/// instead if the glob expanded to nothing.
+pub(crate) fn is_grep_name_filter(args: &[String], index: usize, ctx: &PolicyContext) -> bool {
+    let (before, word) = (&args[..index], &args[index]);
+    ["--include=", "--exclude=", "--exclude-dir="].iter().any(|option| word.starts_with(option))
+        && before.iter().all(|arg| arg != "--")
+        && simple_spec("grep")
+            .is_some_and(|grep| parse_argv(before, &grep.spec, getopt_permutes("grep", ctx)).is_ok())
+}
+
+/// Whether the program reads options that come after its first file name (BSD's getopt does not).
+fn getopt_permutes(name: &str, ctx: &PolicyContext) -> bool {
+    name == "rg" || ctx.effective_platform() != "darwin"
+}
+
 fn judge_simple(name: &str, spec: &SimpleSpec, args: &[String], ctx: &PolicyContext) -> ShellVerdict {
     if let Some(&set_var) = spec
         .forbidden_env
@@ -579,8 +600,7 @@ fn judge_simple(name: &str, spec: &SimpleSpec, args: &[String], ctx: &PolicyCont
             "{name} runs with {set_var} set, which can add options PPM does not see"
         ));
     }
-    let permute = name == "rg" || ctx.effective_platform() != "darwin";
-    let parsed = match parse_argv(args, &spec.spec, permute) {
+    let parsed = match parse_argv(args, &spec.spec, getopt_permutes(name, ctx)) {
         Ok(p) => p,
         Err(reason) => return ShellVerdict::ask(format!("{name}: {reason}")),
     };
