@@ -35,3 +35,11 @@ export function splitQueuedEditLink(stored: string): { content: string; link: Qu
   } catch { /* An unreadable link is dropped; the text stays. */ }
   return { content, link: null };
 }
+
+/** Why Edit does nothing while the composer holds text: the edit would mix two messages into one. */
+export const QUEUED_EDIT_BLOCKED = "Send or clear what you are typing first";
+
+/** Edit begins only in an empty composer. */
+export function queuedEditBlocked(composerText: string): boolean {
+  return composerText.trim().length > 0;
+}

@@ -130,22 +130,32 @@ try {
     ok(device + ": Edit marks it on both tabs; Cancel leaves it as it was");
   }
 
-  // 2. Send replaces it in place.
+  // 2. Edit only into an empty composer; then Send replaces it in place, with exactly the text typed, even typed at
+  // once after pressing Edit, and leaves the composer empty.
   {
     const a = await page(url);
+    await composer(a.pg).fill("half a thought");
     await row(a.pg, "phone layout").locator('[aria-label="Edit queued message"]').click();
-    await waitFor("held for the edit", () => entry(tab, "phone layout")?.editing === true);
+    await waitFor("told why", async () => (await a.pg.getByText("Send or clear what you are typing first").count()) > 0);
+    await a.pg.waitForTimeout(500);
+    assert.ok(!entry(tab, "phone layout").editing, "no edit began");
+    assert.equal(await composer(a.pg).inputValue(), "half a thought", "the typed text is untouched");
+    await composer(a.pg).fill("");
+    await a.pg.waitForTimeout(300);
+    await row(a.pg, "phone layout").locator('[aria-label="Edit queued message"]').click();
     await composer(a.pg).fill("Please also check the phone layout at 390px.");
     await composer(a.pg).press("Enter");
     await waitFor("replaced", () => entry(tab, "at 390px"));
     const q = lastQueue(tab);
     assert.equal(q.length, 2, "one entry for it, not two: " + JSON.stringify(q));
     assert.equal(entry(tab, "at 390px").id, first, "the same message, in its place");
-    assert.ok(!q.some((e) => e.content === "Please also check the phone layout."), "the old text is gone");
+    assert.equal(entry(tab, "at 390px").content, "Please also check the phone layout at 390px.", "exactly the typed text");
     assert.ok(!entry(tab, "at 390px").editing);
     await waitFor("the banner is gone", async () => (await banner(a.pg).count()) === 0);
+    await a.pg.waitForTimeout(2000);
+    assert.equal(await composer(a.pg).inputValue(), "", "nothing comes back into the composer after Send");
     await a.ctx.close();
-    ok("Send replaces the queued message in one step");
+    ok("Edit waits for an empty composer; Send replaces with exactly the typed text and leaves the composer empty");
   }
 
   // 2b. A message with an image: the image stays with the edit (the composer gets only its marker line), once.

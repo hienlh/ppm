@@ -241,8 +241,8 @@ interface UseChatReturn {
   queuedMessages: QueuedMessage[];
   takeBackQueued: (id: string, discard?: boolean) => void;
   /**
-   * Edit the person's own queued message in place: it stays queued, held, and its text comes back as `takenBack`.
-   * `reclaim`: take back an edit this composer already holds the text of (after a reload or reconnect), so no text comes.
+   * Edit the person's own queued message in place: it stays queued, held for the edit. The caller puts its text in the
+   * composer. `reclaim`: take back an edit this composer already holds (after a reload or reconnect): a refusal is quiet.
    */
   startQueuedEdit: (id: string, reclaim?: boolean) => void;
   /** Give the edit up: the message goes back to waiting as it was. */
@@ -1361,9 +1361,10 @@ export function useChat(
     }
     if ((data as any).type === "queue_edit_started") {
       const { id, content, error } = data as unknown as { id: string; content?: string; error?: string };
+      // No text from here: the composer put it in when Edit was pressed (`chat-tab`), so an answer arriving after the
+      // person typed or sent cannot join or follow the edit.
       const reclaim = reclaimIdsRef.current.delete(id);
-      if (typeof content === "string") { if (!reclaim) setTakenBack({ id, content }); }
-      else if (error) { if (!reclaim) toast.info(error); setQueuedEditRefused({ id }); }
+      if (typeof content !== "string" && error) { if (!reclaim) toast.info(error); setQueuedEditRefused({ id }); }
       return;
     }
     if ((data as any).type === "queue_taken_back") {

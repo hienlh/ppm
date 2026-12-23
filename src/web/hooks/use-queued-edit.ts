@@ -11,9 +11,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { queuedEditStatus, type QueuedEditStatus, type QueuedMessage } from "../../shared/chat-queue";
 import { QUEUED_EDIT_LIMIT_MS, type QueuedEditLink } from "@/lib/queued-edit-draft";
 
+/**
+ * What the banner says: where the edit stands, or `reading` when the server refused it because the AI had already
+ * started reading the message (the person's changed text stays, and Send adds it as a new message).
+ */
+export type QueuedEditView = QueuedEditStatus | "reading";
+
 export interface QueuedEdit {
   link: QueuedEditLink | null;
-  status: QueuedEditStatus | null;
+  status: QueuedEditView | null;
   /** Edit: the message's text comes back to the composer (`takenBack`). */
   begin: (id: string) => void;
   /** Give the edit up: the message waits as it was. True when there was an edit to give up. */
@@ -56,12 +62,16 @@ export function useQueuedEdit({ queue, isConnected, draftReady, draftLink, refus
     if (draftLink && !linkRef.current) setLink(draftLink);
   }, [draftReady, draftLink]);
 
-  // A new edit refused leaves nothing behind; a taken-back one refused leaves the banner saying what Send does.
+  // A refused edit keeps its link: the composer takes untouched text out again (and dismisses), and changed text stays
+  // with a banner saying the original is already being read. A taken-back edit refused just stops waiting.
   const reclaiming = useRef(false);
+  const [refusedEdit, setRefusedEdit] = useState(false);
+  const refusedRef = useRef(refusedEdit);
+  refusedRef.current = refusedEdit;
   useEffect(() => {
     if (!refused || linkRef.current?.id !== refused.id) return;
     setPending(false);
-    if (!reclaiming.current) setLink(null);
+    if (!reclaiming.current) setRefusedEdit(true);
   }, [refused]);
 
   // Taken back once per connection: after a reload, a reconnect, or opening the draft on another device.
@@ -79,6 +89,7 @@ export function useQueuedEdit({ queue, isConnected, draftReady, draftLink, refus
   const begin = useCallback((id: string) => {
     tried.current.add(id);
     reclaiming.current = false;
+    setRefusedEdit(false);
     setLink({ id, since: Date.now() });
     setPending(true);
     start(id);
@@ -86,12 +97,13 @@ export function useQueuedEdit({ queue, isConnected, draftReady, draftLink, refus
   const cancel = useCallback(() => {
     const current = linkRef.current;
     if (!current) return false;
-    if (statusRef.current !== "sent") stop(current.id);
+    if (statusRef.current !== "sent" && !refusedRef.current) stop(current.id);
     setLink(null);
     setPending(false);
+    setRefusedEdit(false);
     return true;
   }, [stop]);
-  const dismiss = useCallback(() => setLink(null), []);
+  const dismiss = useCallback(() => { setLink(null); setRefusedEdit(false); }, []);
   const editAgain = useCallback(() => {
     const current = linkRef.current;
     if (!current) return;
@@ -104,7 +116,10 @@ export function useQueuedEdit({ queue, isConnected, draftReady, draftLink, refus
     const current = linkRef.current;
     if (!current) return undefined;
     setLink(null);
-    return statusRef.current === "editing" ? current.id : undefined;
+    const refusedNow = refusedRef.current;
+    setRefusedEdit(false);
+    return statusRef.current === "editing" && !refusedNow ? current.id : undefined;
   }, []);
-  return { link, status: pending && status === "returned" ? "editing" : status, begin, cancel, dismiss, editAgain, consumeForSend };
+  const view: QueuedEditView | null = link && refusedEdit ? "reading" : pending && status === "returned" ? "editing" : status;
+  return { link, status: view, begin, cancel, dismiss, editAgain, consumeForSend };
 }

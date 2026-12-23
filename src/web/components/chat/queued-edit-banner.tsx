@@ -6,13 +6,14 @@
  */
 import { Pencil, X } from "@/lib/icons";
 import { ICON_CONTROL_SIZE, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
-import type { QueuedEditStatus } from "../../../shared/chat-queue";
+import type { QueuedEditView } from "@/hooks/use-queued-edit";
 
 const TEXT = {
   editing: "Editing a queued message",
   sent: "The original was already sent; Send adds this as a new message.",
   returned: "The original went back to the queue as it was; Send adds this as a new message.",
-} satisfies Record<QueuedEditStatus, string>;
+  reading: "The original is already being read; Send adds this as a new message.",
+} satisfies Record<QueuedEditView, string>;
 
 const TEXT_ACTION =
   `inline-flex ${TEXT_CONTROL_HEIGHT} shrink-0 items-center rounded-full px-2.5 text-[11.5px] font-medium text-text-2 ` +
@@ -24,7 +25,7 @@ export function imagesKeptText(n: number): string {
 }
 
 export function QueuedEditBanner({ status, imagesKept = 0, onCancel, onDismiss, onEditAgain }: {
-  status: QueuedEditStatus | null;
+  status: QueuedEditView | null;
   /** The images of the message being edited, which stay with it while their marker lines stay in the text. */
   imagesKept?: number;
   onCancel: () => void;

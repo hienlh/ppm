@@ -11,7 +11,7 @@ import { click, installDom, mount, uninstallDom, type Mounted } from "./helpers/
 installDom();
 afterAll(uninstallDom);
 const { queuedEditStatus, queueEditStartFrame, queueEditCancelFrame } = await import("../../src/shared/chat-queue");
-const { splitQueuedEditLink, withQueuedEditLink, QUEUED_EDIT_LIMIT_MS } = await import("../../src/web/lib/queued-edit-draft");
+const { splitQueuedEditLink, withQueuedEditLink, QUEUED_EDIT_LIMIT_MS, queuedEditBlocked, QUEUED_EDIT_BLOCKED } = await import("../../src/web/lib/queued-edit-draft");
 const { QueuedMessagesStack } = await import("../../src/web/components/chat/queued-messages-stack");
 const { QueuedEditBanner } = await import("../../src/web/components/chat/queued-edit-banner");
 const { useQueuedEdit } = await import("../../src/web/hooks/use-queued-edit");
@@ -122,7 +122,7 @@ it("takes an edit back after a reload within the time limit, never past it", asy
   expect(out.current!.status).toBe("returned");
 });
 
-it("an edit the server refused leaves no link behind", async () => {
+it("an edit the server refused keeps its link, reads as already being read, and never replaces", async () => {
   const out = { current: null as QueuedEdit | null };
   const props = (refused: { id: string } | null) => ({ queue: [q("a", "x")], isConnected: true, draftReady: true, draftLink: null, refused,
     start: () => {}, stop: () => {}, out });
@@ -130,8 +130,26 @@ it("an edit the server refused leaves no link behind", async () => {
   const { act } = await import("react");
   await act(async () => out.current!.begin("a"));
   await view.rerender(<Probe {...props({ id: "a" })} />);
-  expect(out.current!.link).toBeNull();
+  // The composer takes untouched text out and dismisses; changed text stays, and Send must not replace.
+  expect(out.current!.link?.id).toBe("a");
+  expect(out.current!.status).toBe("reading");
+  let replaces: string | undefined = "x";
+  await act(async () => { replaces = out.current!.consumeForSend(); });
+  expect(replaces).toBeUndefined();
   expect(out.current!.status).toBeNull();
+});
+
+it("says a refused edit's original is already being read", async () => {
+  view = await mount(<QueuedEditBanner status="reading" onCancel={() => {}} onDismiss={() => {}} onEditAgain={() => {}} />);
+  expect(view.container.textContent).toContain("The original is already being read; Send adds this as a new message.");
+  expect([...view.container.querySelectorAll("button")].some((b) => b.textContent === "Cancel edit")).toBe(false);
+});
+
+it("Edit begins only in an empty composer", () => {
+  expect(queuedEditBlocked("")).toBe(false);
+  expect(queuedEditBlocked("  	 ")).toBe(false);
+  expect(queuedEditBlocked("half a thought")).toBe(true);
+  expect(QUEUED_EDIT_BLOCKED).toBe("Send or clear what you are typing first");
 });
 
 it("says how many images stay with the message being edited", async () => {
