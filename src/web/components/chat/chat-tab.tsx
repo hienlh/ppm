@@ -668,7 +668,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     sendSuggestionFeedback,
   } = useChat(sessionId, providerId, projectName, handleSessionMigrated, observeAttempt, replyTransportOptions);
   const queuedEdit = useQueuedEdit({
-    queue: queuedMessages, isConnected, draftReady: !draftLoading, draftLink: draft?.queuedEdit,
+    queue: queuedMessages, draftReady: !draftLoading, draftLink: draft?.queuedEdit,
     refused: queuedEditRefused, start: startQueuedEdit, stop: cancelQueuedEdit,
   });
   queuedEditLinkRef.current = queuedEdit.link;

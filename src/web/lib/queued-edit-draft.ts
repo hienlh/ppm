@@ -14,9 +14,6 @@ export interface QueuedEditLink {
   since: number;
 }
 
-/** How long an edit stays open without Send before the server puts the message back to waiting; as the server's. */
-export const QUEUED_EDIT_LIMIT_MS = 15 * 60 * 1000;
-
 const START = "<ppm-queued-edit-v1>";
 const END = "</ppm-queued-edit-v1>\n";
 
