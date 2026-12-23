@@ -887,6 +887,8 @@ pub(crate) async fn record_claude_problem(s: Server, id: String, failure: retry:
         retry::Failure::Transient | retry::Failure::Overloaded => {
             let _ = retry::rate_limited(s, id).await;
         }
+        // Not the account's limit: it stays usable, only off 1M for a while.
+        retry::Failure::LongContext => retry::mark_no_long_context(&id),
     }
 }
 

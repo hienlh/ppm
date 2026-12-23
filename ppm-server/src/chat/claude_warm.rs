@@ -192,15 +192,17 @@ fn picks(args: &[String]) -> Vec<String> {
 /// on its own picks. Everything else (the session flag, the MCP config paths) stays this turn's, as the fingerprint
 /// already compares it.
 ///
-/// Not across the "1M context" switch: the CLI's window comes from its `--model` and the environment that name gives it
-/// (`claude_spawn::cli_model`, `claude_spawn::context_env`), so a kept CLI started with another window would run the
-/// turn in it. None then, and the turn starts a CLI of its own.
+/// Not across the "1M context" switch: a `[1m]` name is a 1M window (`claude_spawn::cli_model`), so a kept CLI whose
+/// name has the suffix where this line's has none, or the reverse, would run the turn in the other window. None then,
+/// and the turn starts a CLI of its own. The switch's environment (`claude_spawn::context_env`) is in the fingerprint's
+/// facts, so a flip of the switch already tells the two apart for models that take no suffix.
 pub(crate) fn with_kept_picks(new: &[String], old: &[String]) -> Option<Vec<String>> {
     let kept = picks(old);
     let at = new.iter().position(|a| a == "--model")?;
     let kept_model = kept.iter().position(|a| a == "--model").and_then(|i| kept.get(i + 1))?;
     let new_model = new.get(at + 1)?;
-    if super::claude_spawn::context_env(kept_model) != super::claude_spawn::context_env(new_model) {
+    let one_m = |m: &str| super::claude_spawn::strip_1m(m).len() != m.len();
+    if one_m(kept_model) != one_m(new_model) {
         return None;
     }
     let mut out = Vec::with_capacity(new.len());
@@ -384,11 +386,13 @@ mod tests {
         // Same window, another model: the kept CLI still takes it on its own picks, as before.
         let other_1m = v(&["-p", "--resume", "s", "--model", "claude-opus-5-5[1m]", "--effort", "high"]);
         assert_eq!(with_kept_picks(&other_1m, &kept_1m), Some(turn_1m.clone()));
-        // A Haiku CLI (no window said) never takes an Opus turn held to 200K, nor the reverse.
+        // Two names without the suffix are the same window under the same switch (its environment is in the
+        // fingerprint's facts): a kept Haiku CLI takes a bare Opus turn on its own picks, as TS pushes into it.
         let kept_haiku = v(&["-p", "--session-id", "s", "--model", "claude-haiku-5-5", "--effort", "high"]);
-        assert_eq!(with_kept_picks(&turn_200k, &kept_haiku), None);
+        assert!(with_kept_picks(&turn_200k, &kept_haiku).is_some());
+        // A 1M CLI never takes a Haiku turn, nor the reverse.
         let turn_haiku = v(&["-p", "--resume", "s", "--model", "claude-haiku-5-5", "--effort", "high"]);
-        assert_eq!(with_kept_picks(&turn_haiku, &kept_200k), None);
+        assert_eq!(with_kept_picks(&turn_haiku, &kept_1m), None);
         // And the fingerprint itself tells the two windows apart, so neither a kept nor a spare CLI matches.
         let print = |args: &[String]| {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();

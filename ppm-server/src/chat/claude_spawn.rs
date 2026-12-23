@@ -97,24 +97,33 @@ pub(crate) struct Inputs<'a> {
 }
 
 /// The model name a chat's CLI is started with (`--model`, the SDK host's `model`). The CLI gives a model its 1M-token
-/// context window only when the name carries the `[1m]` suffix, so "1M context" (the turn's own `oneMContext`, else the
+/// context window when the name carries the `[1m]` suffix, so "1M context" (the turn's own `oneMContext`, else the
 /// provider's `context_1m` switch) is carried by the name, on the argv path as on the SDK host's: before this the argv
-/// named the model bare and the switch never reached the CLI (ppm/441). Only Opus and Sonnet take the suffix; Haiku has
-/// no 1M window. A chat's own pick that already names `[1m]` keeps it, unless the turn turned 1M off. The name differs
-/// with the switch, so a warm or spare CLI started under the other setting is never reused for the turn (its
-/// fingerprint holds the argv).
+/// named the model bare and the switch never reached the CLI (ppm/441). PPM adds the suffix only to the models known to
+/// take it (`takes_1m`) and never behind a gateway (`via_gateway`), whose model ids and betas it cannot vouch for. A
+/// chat's own pick that already names `[1m]` keeps it, unless the turn turned 1M off. The name differs with the switch,
+/// so a warm or spare CLI started under the other setting is never reused for the turn (its fingerprint holds the argv).
 pub(crate) fn cli_model(model: &str, one_m: Option<bool>, provider: &Value) -> String {
     let bare = strip_1m(model);
     let picked_1m = bare.len() != model.len();
-    let on = match one_m {
-        Some(on) => on,
-        None => picked_1m || one_m_switch(provider),
-    };
-    if on && (picked_1m || takes_1m(bare)) {
+    let on = one_m.unwrap_or_else(|| picked_1m || one_m_switch(provider));
+    if on && (picked_1m || (takes_1m(bare) && !via_gateway(provider))) {
         format!("{bare}[1m]")
     } else {
         bare.to_owned()
     }
+}
+
+/// Whether 1M is on for a CLI: the turn's own `oneMContext`, else the provider's switch.
+pub(crate) fn window_on(one_m: Option<bool>, provider: &Value) -> bool {
+    one_m.unwrap_or_else(|| one_m_switch(provider))
+}
+
+/// Claude goes through a gateway rather than Anthropic's API: a base URL in the provider's settings, or one in the
+/// server's own environment other than PPM's own proxy (which forwards to Anthropic, as `claude_env::build` treats it).
+fn via_gateway(provider: &Value) -> bool {
+    let set = provider["base_url"].as_str().is_some_and(|u| !u.trim().is_empty());
+    set || std::env::var("ANTHROPIC_BASE_URL").is_ok_and(|u| !u.trim().is_empty() && !u.contains("/proxy"))
 }
 
 /// The provider's "1M context" switch: on unless someone switched it off. PPM writes `context_1m` only when the switch
@@ -133,28 +142,48 @@ pub(crate) fn strip_1m(model: &str) -> &str {
     if lower.ends_with("[1m]") { &model[..model.len() - 4] } else { model }
 }
 
-/// Whether a model has a 1M-token window to ask for: the Opus and Sonnet families, by id or alias.
+/// The models PPM adds `[1m]` to: the ones whose 1M window CLI 2.1.357 names (its changelog: Opus 5.6 and Sonnet 5.6
+/// "1M context"; Opus 5.5 and Sonnet 5.5 measured at 1,000,000 with `[1m]`), and the `opus` / `sonnet` aliases, which
+/// the CLI resolves to one of them and accepts as `opus[1m]` / `sonnet[1m]`. Anything else (Haiku, Fable, an older or a
+/// gateway's id) keeps its bare name: a substring match sent `[1m]` to every `claude-opus-4-*` a client named.
+const TAKES_1M: &[&str] = &["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "opus", "sonnet"];
+
+/// Whether PPM may add `[1m]` to `model`: one of `TAKES_1M`, by id (a dated id such as `claude-opus-5-6-20261201`
+/// counts) or alias, in any case.
 fn takes_1m(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    m.contains("opus") || m.contains("sonnet")
+    let undated = match m.rsplit_once('-') {
+        Some((head, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => m.as_str(),
+    };
+    TAKES_1M.contains(&undated)
 }
 
-/// The CLI's auto-compaction window, in tokens, for a model started with `[1m]`.
-const ONE_M_WINDOW: &str = "1000000";
+/// Where a 1M chat auto-compacts. `true`: near 1M (`CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000`), so a long chat keeps all of
+/// its window. `false`: wherever the CLI puts it by itself (near 400K for a 1M model from 2.1.334), which sends fewer
+/// tokens on each late turn and leaves a user's own `autoCompactWindow` or `/autocompact` in force. The user chose the
+/// CLI's own point ("Để claude tự nén", 23/12/2026); this is the one line to change for the other.
+const COMPACT_AT_1M: bool = false;
 
-/// What the CLI's environment says about the context window of `cli_model` (the name `cli_model` gave it). The name
-/// alone does not decide it on a current CLI: Opus 5.6 and Sonnet 5.6 have a 1M window under their bare names, and from
-/// 2.1.334 the CLI auto-compacts a 1M model near 400K. So the switch is said twice. On (`[1m]`): compact at 1M
-/// (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), not 400K. Off (a bare Opus or Sonnet): hold the chat to 200K
-/// (`CLAUDE_CODE_DISABLE_1M_CONTEXT`, which compacts any model with a native 1M window at 200K). Other models (Haiku,
-/// Fable) get neither, as before. The entries are part of the CLI's fingerprint, so a CLI started under the other
-/// setting is never reused.
-pub(crate) fn context_env(cli_model: &str) -> Vec<(&'static str, String)> {
-    let bare = strip_1m(cli_model);
-    if bare.len() != cli_model.len() {
-        vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ONE_M_WINDOW.to_owned())]
-    } else if takes_1m(bare) {
-        vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned())]
+/// The CLI's auto-compaction window, in tokens: a 1M chat's (`COMPACT_AT_1M`), and the 200K a chat with 1M off is held to.
+const ONE_M_WINDOW: &str = "1000000";
+const OFF_WINDOW: &str = "200000";
+
+/// What the CLI's environment says about the context window, for a CLI started with `cli_model` (the name `cli_model`
+/// gave it) and 1M `on` or off (`window_on`). The name alone does not decide it on a current CLI: Opus 5.6 and Sonnet 5.6
+/// have a 1M window under their bare names, and from 2.1.334 the CLI auto-compacts a 1M model near 400K.
+/// - `[1m]`: compact at 1M when `COMPACT_AT_1M`, else nothing (the CLI's own threshold).
+/// - Off: `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000`, whatever the model, so the
+///   chat and any subagent on a natively-1M model are held to 200K: the CLI says the first alone does not hold a model
+///   whose own window is above 200K ("To enforce it, set CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000").
+/// - On with a model that takes no `[1m]` (Haiku, Fable, a gateway's): nothing, as before.
+///
+/// The entries are part of the CLI's fingerprint, so a CLI started under the other setting is never reused.
+pub(crate) fn context_env(cli_model: &str, on: bool) -> Vec<(&'static str, String)> {
+    if strip_1m(cli_model).len() != cli_model.len() {
+        if COMPACT_AT_1M { vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ONE_M_WINDOW.to_owned())] } else { Vec::new() }
+    } else if !on {
+        vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned()), ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", OFF_WINDOW.to_owned())]
     } else {
         Vec::new()
     }
@@ -322,7 +351,7 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let session_instructions = assistant_instructions.clone().or_else(|| design_access.as_ref().map(|a| a.instructions.clone()));
     let extension_instructions = binding["instructions"].as_str().map(str::to_owned);
     let args = args.into_iter().map(str::to_owned).collect();
-    let context_env = context_env(&model);
+    let context_env = context_env(&model, window_on(one_m, provider));
     Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool,
         allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree, context_env })
 }
@@ -444,7 +473,8 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
     let model = i.model.filter(|m| !m.is_empty()).map(|m| cli_model(m, i.one_m, p));
     let use_1m = model.as_deref().is_some_and(|m| m.to_ascii_lowercase().ends_with("[1m]"));
     let mut env = i.env.clone();
-    env.extend(model.as_deref().map(context_env).unwrap_or_default().into_iter().map(|(k, v)| (k.to_owned(), v)));
+    let window = context_env(model.as_deref().unwrap_or(""), window_on(i.one_m, p));
+    env.extend(window.into_iter().map(|(k, v)| (k.to_owned(), v)));
     let thinking = thinking_config(p);
     let mut o = serde_json::Map::new();
     let cli = i.cli.to_string_lossy();
@@ -600,12 +630,14 @@ pub(crate) fn open_turn_host(
 
 /// The options of a CLI started again (a crash retry, a new account or token): `buildQueryEnv` for the token it now
 /// uses, the `betas` that depend on it, and `resume` once the conversation exists (TS `rebuildQuery`).
-pub(crate) fn respawn_options(options: &Value, mut env: std::collections::HashMap<String, String>, provider: &Value, resume: bool) -> Value {
+pub(crate) fn respawn_options(options: &Value, mut env: std::collections::HashMap<String, String>, _provider: &Value, resume: bool) -> Value {
     let mut o = options.clone();
     let api_key = env.get("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty());
-    // The window the CLI was opened with (`context_env` of its model) holds for the CLI started again.
-    if let Some(model) = o["model"].as_str() {
-        env.extend(context_env(model).into_iter().map(|(k, v)| (k.to_owned(), v)));
+    // The window the CLI was opened with (`context_env`) holds for the CLI started again: its entries are carried over.
+    for key in WINDOW_KEYS {
+        if let Some(v) = options["env"][key].as_str() {
+            env.insert(key.to_owned(), v.to_owned());
+        }
     }
     o["env"] = json!(env);
     if let Some(map) = o.as_object_mut() {
@@ -616,12 +648,41 @@ pub(crate) fn respawn_options(options: &Value, mut env: std::collections::HashMa
             }
         }
     }
-    // A turn that turned 1M off (`oneMContext: false`) named its model without the suffix; keep it off.
-    let turned_off = o["model"].as_str().is_some_and(|m| !m.to_ascii_lowercase().ends_with("[1m]"));
-    if one_m_switch(provider) && api_key && !turned_off {
+    // The beta follows the model's own name, as on the first open (`host_options`): `[1m]` and an API key.
+    let one_m = o["model"].as_str().is_some_and(|m| m.to_ascii_lowercase().ends_with("[1m]"));
+    if one_m && api_key {
         o["betas"] = json!(["context-1m-2025-08-07"]);
     }
     o
+}
+
+/// The environment entries `context_env` can set.
+const WINDOW_KEYS: [&str; 2] = ["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_DISABLE_1M_CONTEXT"];
+
+/// A command line's `--model` without `[1m]`: the turn goes without 1M (an account with no long-context access).
+pub(crate) fn args_without_1m(args: &mut [String]) {
+    if let Some(at) = args.iter().position(|a| a == "--model").map(|i| i + 1).filter(|i| *i < args.len()) {
+        args[at] = strip_1m(&args[at]).to_owned();
+    }
+}
+
+/// An SDK host's options without 1M: the bare model, the window held to 200K (`context_env` off) and no `context-1m` beta.
+pub(crate) fn host_options_without_1m(options: &mut Value) {
+    let Some(o) = options.as_object_mut() else { return };
+    let model = o.get("model").and_then(Value::as_str).map(|m| strip_1m(m).to_owned());
+    if let Some(model) = model {
+        o.insert("model".into(), json!(model));
+    }
+    o.remove("betas");
+    let env = o.entry("env").or_insert_with(|| json!({}));
+    if let Some(env) = env.as_object_mut() {
+        for key in WINDOW_KEYS {
+            env.remove(key);
+        }
+        for (k, v) in context_env("", false) {
+            env.insert(k.to_owned(), json!(v));
+        }
+    }
 }
 
 fn truthy(v: &Value) -> bool {
@@ -706,42 +767,77 @@ mod cli_model_tests {
 
     #[test]
     fn the_switch_names_the_window_in_the_cli_s_environment_too() {
-        use super::context_env;
+        use super::{context_env, window_on};
         let on = json!({"context_1m": true});
         let off = json!({"context_1m": false});
-        let window = |model: &str, provider: &serde_json::Value| context_env(&cli_model(model, None, provider));
+        let window = |model: &str, provider: &serde_json::Value| context_env(&cli_model(model, None, provider), window_on(None, provider));
+        let held_to_200k = vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned()), ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000".to_owned())];
         for model in ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "opus", "sonnet"] {
-            // On: compact at 1M, not near 400K as the CLI does by itself from 2.1.334.
-            assert_eq!(window(model, &on), vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000".to_owned())], "{model} on");
-            // Off: held to 200K, though a 5.6 model has a 1M window under its bare name.
-            assert_eq!(window(model, &off), vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned())], "{model} off");
+            // On: the `[1m]` name alone; the CLI picks its own compaction point (`COMPACT_AT_1M` is off).
+            assert!(window(model, &on).is_empty(), "{model} on");
+            // Off: held to 200K by both entries; the first alone does not hold a model whose own window is above 200K.
+            assert_eq!(window(model, &off), held_to_200k, "{model} off");
         }
         for model in ["claude-haiku-5-5", "haiku", "claude-fable-5-2"] {
-            assert!(window(model, &on).is_empty() && window(model, &off).is_empty(), "{model}: no window said");
+            assert!(window(model, &on).is_empty(), "{model} on: no window said");
+            // Off holds the chat's subagents too, which may run on a natively-1M model.
+            assert_eq!(window(model, &off), held_to_200k, "{model} off");
+        }
+        // A turn that turned 1M off is held to 200K whatever the switch says.
+        assert_eq!(context_env("claude-opus-5-6", window_on(Some(false), &on)), held_to_200k);
+    }
+
+    /// `[1m]` goes only to the models known to take it: a substring match gave it to every `claude-opus-4-*` a client named.
+    #[test]
+    fn only_the_known_1m_models_get_the_suffix() {
+        let on = json!({"context_1m": true});
+        for model in ["claude-opus-5-6", "CLAUDE-OPUS-5-6", "claude-opus-5-6-20261201", "claude-sonnet-5-5", "Opus", "sonnet"] {
+            assert!(cli_model(model, None, &on).ends_with("[1m]"), "{model}");
+        }
+        for model in ["claude-opus-4-1", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "opusplan", "claude-sonnet-5-6-latest",
+            "anthropic/claude-opus-5-6", "us.anthropic.claude-opus-5-6-v1:0", "claude-haiku-5-5", "claude-fable-5-2"] {
+            assert_eq!(cli_model(model, None, &on), model, "{model}");
         }
     }
 
+    /// Behind a gateway (`base_url` set) PPM adds no `[1m]`: the gateway's model ids and betas are its own. A chat's own
+    /// `[1m]` pick is still the user's.
     #[test]
-    fn an_sdk_host_cli_opened_again_keeps_the_1m_beta_when_the_switch_was_never_saved() {
+    fn a_gateway_gets_no_1m_suffix() {
+        let gateway = json!({"context_1m": true, "base_url": "https://gw.example"});
+        assert_eq!(cli_model("claude-opus-5-6", None, &gateway), "claude-opus-5-6");
+        assert_eq!(cli_model("claude-opus-5-6[1m]", None, &gateway), "claude-opus-5-6[1m]");
+        assert_eq!(cli_model("claude-opus-5-6", None, &json!({"base_url": "  "})), "claude-opus-5-6[1m]", "a blank URL is no gateway");
+    }
+
+    /// The `context-1m` beta of an SDK host CLI opened again follows its model's own name, as the first open's does.
+    #[test]
+    fn an_sdk_host_cli_opened_again_keeps_the_1m_beta_of_its_model() {
         use super::respawn_options;
         let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         let key = || env(&[("ANTHROPIC_API_KEY", "k")]);
         let never_saved = respawn_options(&json!({"model": "claude-opus-5-6[1m]"}), key(), &json!({}), false);
         assert_eq!(never_saved["betas"], json!(["context-1m-2025-08-07"]));
+        let own_pick_switch_off = respawn_options(&json!({"model": "claude-opus-5-6[1m]"}), key(), &json!({"context_1m": false}), false);
+        assert_eq!(own_pick_switch_off["betas"], json!(["context-1m-2025-08-07"]));
         let chose_off = respawn_options(&json!({"model": "claude-opus-5-6"}), key(), &json!({"context_1m": false}), false);
         assert!(chose_off.get("betas").is_none());
+        let no_key = respawn_options(&json!({"model": "claude-opus-5-6[1m]"}), env(&[]), &json!({}), false);
+        assert!(no_key.get("betas").is_none(), "a subscription login sends no beta header");
     }
 
     #[test]
     fn a_cli_opened_again_on_the_sdk_host_keeps_its_window() {
         use super::respawn_options;
         let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        let on = respawn_options(&json!({"model": "claude-opus-5-6[1m]", "sessionId": "s"}), env(&[("PATH", "/bin")]), &json!({"context_1m": true}), true);
+        let opened_on = json!({"model": "claude-opus-5-6[1m]", "sessionId": "s", "env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"}});
+        let on = respawn_options(&opened_on, env(&[("PATH", "/bin")]), &json!({}), true);
         assert_eq!(on["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000");
         assert_eq!(on["resume"], "s");
-        let off = respawn_options(&json!({"model": "claude-opus-5-6"}), env(&[]), &json!({}), false);
+        let opened_off = json!({"model": "claude-opus-5-6", "env": {"CLAUDE_CODE_DISABLE_1M_CONTEXT": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000"}});
+        let off = respawn_options(&opened_off, env(&[]), &json!({}), false);
         assert_eq!(off["env"]["CLAUDE_CODE_DISABLE_1M_CONTEXT"], "1");
-        assert!(off["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
+        assert_eq!(off["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "200000");
     }
 }
 

@@ -368,7 +368,9 @@ assert.deepEqual(await greetingPicks(pk.ids), { ts: ["claude-sonnet-5-5", "max"]
 for (const s of sides) pk.chats[s.name].send("picked turn");
 await both((s) => pk.chats[s.name].done(1));
 const pickedRun = await both(async (s) => { const r = lastSpawn(pk.ids[s.name]); return [r?.model, r?.effort]; });
-assert.deepEqual(pickedRun, { ts: ["claude-sonnet-5-5", "max"], rs: ["claude-sonnet-5-5", "max"] }, `CLI picks: ${JSON.stringify(pickedRun)}`);
+// deviation (docs/deviations.md, "1M context on by default"): with no `context_1m` saved, Rust starts Sonnet 5.5 with
+// the 1M window (`[1m]`), TS (`config.context_1m ?? false`) bare. Each side's own value; the picks are the same.
+assert.deepEqual(pickedRun, { ts: ["claude-sonnet-5-5", "max"], rs: ["claude-sonnet-5-5[1m]", "max"] }, `CLI picks: ${JSON.stringify(pickedRun)}`);
 // The same picks run the next turn too, on the CLI kept from the first.
 for (const s of sides) pk.chats[s.name].send("picked again");
 await both((s) => pk.chats[s.name].done(2));
