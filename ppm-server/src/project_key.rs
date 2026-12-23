@@ -95,6 +95,21 @@ pub(crate) fn rekey(tx: &Transaction<'_>, windows: bool, join: bool) -> R<Report
     Ok(report)
 }
 
+/// [`rekey`] for a project just added or moved, inside the change's own transaction. An error leaves the rows as they were
+/// and the change stands: rows of some other project must not keep this one from being saved, and the next start repairs.
+pub(crate) fn rekey_after_change(tx: &Transaction<'_>, windows: bool) -> R<()> {
+    if !windows {
+        return Ok(());
+    }
+    tx.execute_batch("SAVEPOINT project_keys")?;
+    if let Err(e) = rekey(tx, windows, false) {
+        tx.execute_batch("ROLLBACK TO project_keys")?;
+        log_warn!("projects", "Project keys from an older PPM could not be moved now; tried again at the next start: {}", e.1);
+    }
+    tx.execute_batch("RELEASE project_keys")?;
+    Ok(())
+}
+
 /// `(old key, the project's key)` of every key in `tables` that only another spelling of a project's folder explains.
 fn moves(tx: &Transaction<'_>, tables: &[rows::Keyed], projects: &[String], key_of: impl Fn(&str) -> String, notes: &mut Vec<String>) -> R<Vec<(String, String)>> {
     let mut held = BTreeSet::new();

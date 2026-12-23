@@ -298,6 +298,31 @@ async fn the_rules_file_follows_the_rules_that_stayed() {
     assert_eq!(text(&db, "SELECT rules_accepted||rules_proposed FROM manager_chats"), format!("{USER_RULES}- Ship on Mondays\n"), "the change that waited still waits");
 }
 
+/// Somebody edits the file after the upgrade and starts the fixed PPM before the manager's next turn reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_the_rules_file_ppm_never_read_is_kept_in_the_history() {
+    for (edit, rows) in [("- The template\n- Typed by hand\n", 1), (TEMPLATE, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Work/MyApp");
+        std::fs::create_dir_all(folder.join(".ppm")).unwrap();
+        std::fs::write(folder.join(".ppm/manager.md"), edit).unwrap();
+        let new = folder.to_str().unwrap();
+        let server = crate::test_server(dir.path());
+        let db = database(dir.path(), new);
+        used(&db, &new.to_lowercase());
+        used_since(&db, new, "mgr-new");
+        let projects = start(&db);
+        let before = one::<i64>(&db, "SELECT count(*) FROM org_rules_history");
+        for project in projects {
+            crate::org::write_joined_rules(&server, project).await;
+        }
+        assert_eq!(std::fs::read_to_string(folder.join(".ppm/manager.md")).unwrap(), USER_RULES);
+        assert_eq!(one::<i64>(&db, "SELECT count(*) FROM org_rules_history") - before, rows, "{edit}");
+        assert!(one::<i64>(&db, &format!("SELECT count(*) FROM org_rules_history WHERE text='{edit}'")) >= 1, "{edit}");
+        assert_eq!(text(&db, "SELECT rules_accepted||rules_proposed FROM manager_chats"), format!("{USER_RULES}- Ship on Mondays\n"));
+    }
+}
+
 #[test]
 fn older_tasks_keep_their_numbers_and_the_newer_get_free_ones() {
     let (_dir, db) = upgraded('a');
@@ -413,6 +438,34 @@ fn a_change_without_a_snapshot_moves_but_never_joins() {
     assert_eq!(rekey(&tx, true, false).unwrap().moved, 1, "the project's rows; its remembered approvals stay lower-cased");
     tx.commit().unwrap();
     assert_eq!(text(&db, "SELECT project_key FROM manager_chats"), NEW);
+}
+
+/// The case of a project's folder is changed by hand: its rows follow in the same transaction.
+#[test]
+fn a_project_moved_to_another_spelling_takes_its_rows_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = database(dir.path(), NEW);
+    used(&db, NEW);
+    let tx = db.transaction().unwrap();
+    tx.execute("UPDATE projects SET path=?", [r"D:\WORK\MyApp"]).unwrap();
+    rekey_after_change(&tx, true).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(text(&db, "SELECT project_key||(SELECT project_key FROM task_projects) FROM manager_chats"), r"D:\WORK\MyAppD:\WORK\MyApp");
+}
+
+#[test]
+fn rows_that_cannot_move_do_not_keep_a_project_from_being_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = database(dir.path(), NEW);
+    used(&db, OLD);
+    db.execute_batch("CREATE TRIGGER refuse BEFORE DELETE ON approval_pattern_tallies BEGIN SELECT RAISE(ABORT,'no'); END").unwrap();
+    let before = cells(&db, |v| v.contains(OLD));
+    let tx = db.transaction().unwrap();
+    tx.execute("INSERT INTO projects(name,path,sort_order) VALUES('Other','E:\\Other',1)", []).unwrap();
+    rekey_after_change(&tx, true).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(one::<i64>(&db, "SELECT count(*) FROM projects"), 2);
+    assert_eq!(cells(&db, |v| v.contains(OLD)), before, "nothing half moved");
 }
 
 #[test]
