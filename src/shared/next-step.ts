@@ -7,6 +7,9 @@
 
 export const NEXT_STEP_TOOL = "next_step";
 
+/** How the tool's answer opens when a box is refused because the turn has no answer yet (`ANSWER_FIRST`, `next_step/service.rs`). */
+export const NEXT_STEP_NO_ANSWER = "Not shown: your turn has no answer text after its last tool call";
+
 export const NEXT_STEP_LIMITS = {
   recap: 300,
   ask: 100,

@@ -444,6 +444,14 @@ async fn a_box_is_refused_when_the_turn_wrote_nothing_after_its_last_tool_call()
     run(&h, &[started(), text("Em đọc lại 2 thread và ticket trước khi soạn tin."), tool("Bash"), tool("mcp__slack__conversations_replies"), thinking("soạn nháp…")]).await;
     let err = h.svc.accept(SID, boxed()).unwrap_err();
     assert!(err.contains("Write your full answer now as normal text"), "{err}");
+    // ppm/280: the AI must not call it a PPM failure or point the person at a draft they never saw.
+    for part in ["This is not a PPM error", "The user has not seen your answer", "before a compaction", "exact text", "never write \"above\"", "call next_step again"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    // The web draws this one refusal as a gray line, finding it by how it opens (`tab_tools/next_step.rs` adds "Not shown: ").
+    let marker = "Not shown: your turn has no answer text after its last tool call";
+    assert!(format!("Not shown: {err}.").starts_with(marker), "{err}");
+    assert!(include_str!("../../../src/shared/next-step.ts").contains(&format!("\"{marker}\"")), "the web looks for other words");
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
     assert!(h.published().is_empty(), "a refused box is never shown");
     assert!(h.svc.current(SID).is_none());

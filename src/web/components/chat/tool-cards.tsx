@@ -443,6 +443,24 @@ export function ToolCard({
     );
   }
 
+  // One gray line for a call the AI has to make again (`quiet`), opening to what it sent and what it was told.
+  if (ppmSummary?.quiet) {
+    return (
+      <div data-tool-ref={toolUseId} data-ppm-tool-card={toolName} data-ppm-tool-quiet="" className="text-xs text-text-3">
+        <button onClick={() => setExpanded(!expanded)} aria-expanded={expanded} className="flex items-center gap-1 py-1 text-left hover:text-text-subtle">
+          <span data-ppm-tool-summary="">{ppmSummary.label} · {ppmSummary.detail}</span>
+          {expanded ? <ChevronDown className="size-3 shrink-0" /> : <ChevronRight className="size-3 shrink-0" />}
+        </button>
+        {expanded && (
+          <div className="space-y-1.5 select-text">
+            <ToolDetails name={toolName} input={input} projectName={projectName} toolUseId={toolUseId} />
+            {hasResult && <ToolResultView toolName={toolName} output={(result as any).output} />}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const headerButton = (
       <button
         onClick={() => setExpanded(!expanded)}

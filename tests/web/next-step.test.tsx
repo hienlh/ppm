@@ -70,6 +70,42 @@ describe("the tool's card", () => {
     expect(h.text).not.toContain("undefined");
   });
 
+  // ppm/280: the answer gate's refusal is the AI's to fix, so the person gets a gray line, not a red card.
+  const OLD_REFUSAL = "Not shown: your turn has no answer text after its last tool call, and the box's question points at that answer. Write your full answer now as normal text, including any draft, message or command the question refers to (thinking is not shown to the user), then call next_step again.";
+  const NEW_REFUSAL = "Not shown: your turn has no answer text after its last tool call. This is not a PPM error: do not tell the user the box is broken.";
+
+  for (const [name, tool, input, output, isError] of [
+    ["the old words under Claude's name", "mcp__ppm-tabs__next_step", ARGS, blocks(OLD_REFUSAL), true],
+    ["the new words under Claude's name", "mcp__ppm-tabs__next_step", ARGS, blocks(NEW_REFUSAL), true],
+    ["Codex's name and plain text", "ppm_tabs:next_step", { server: "ppm_tabs", tool: "next_step", arguments: ARGS }, NEW_REFUSAL, true],
+    ["a Codex call not marked as failed", "ppm_tabs:next_step", { server: "ppm_tabs", tool: "next_step", arguments: ARGS }, NEW_REFUSAL, false],
+  ] as const) {
+    it(`a box refused for want of an answer is one gray line, opening to the call and the reason: `, async () => {
+      const h = await header(tool, input, { output, isError });
+      const c = view!.container;
+      expect(h.text).toBe("Next step · not shown, the answer comes first");
+      expect(c.innerHTML).not.toContain("error");
+      expect(c.innerHTML).not.toContain("text-success");
+      const line = c.querySelector("button")!;
+      expect(line.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => { line.click(); });
+      expect(line.getAttribute("aria-expanded")).toBe("true");
+      expect(c.textContent).toContain("Not shown: your turn has no answer text");
+      expect(c.textContent).toContain("Commit the fix?");
+      expect(c.innerHTML).not.toContain("text-error");
+    });
+  }
+
+  it("any other refusal stays a red card, also one that only quotes the words", async () => {
+    for (const output of ["Not shown: ask needs one to three replies that answer it.", "Tool is off. Not shown: your turn has no answer text after its last tool call"]) {
+      const h = await header("mcp__ppm-tabs__next_step", ARGS, { output: blocks(output), isError: true });
+      expect(h.summary).toBe("Next step Commit the fix? · Commit · Not yet");
+      expect(view!.container.querySelector("[data-ppm-tool-error]")?.textContent).toBe(output);
+      expect(view!.container.querySelector(".text-error")).not.toBeNull();
+      await view!.unmount();
+    }
+  });
+
   it("is a tab tool, off until its feature introduction is answered, with a line of its own", () => {
     expect(TAB_TOOLS as readonly string[]).toContain("next_step");
     expect(ppmToolOn({}, "next_step")).toBe(false);

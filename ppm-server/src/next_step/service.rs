@@ -23,8 +23,9 @@ use tokio::sync::{broadcast, watch};
 
 pub(crate) const ONE_SHOT_TIMEOUT_MS: u64 = 20_000;
 
-/// What the AI is told when it asks for a box before writing its answer.
-const ANSWER_FIRST: &str = "your turn has no answer text after its last tool call, and the box's question points at that answer. Write your full answer now as normal text, including any draft, message or command the question refers to (thinking is not shown to the user), then call next_step again";
+/// What the AI is told when it asks for a box before writing its answer. The web finds this refusal by how it opens
+/// (`NEXT_STEP_NO_ANSWER`, `src/shared/next-step.ts`), and so do chats saved before the rest was reworded.
+const ANSWER_FIRST: &str = "your turn has no answer text after its last tool call. This is not a PPM error: do not tell the user the box is broken. The user has not seen your answer, and may never have seen a draft you remember: what was only in your thinking, or from before a compaction, may not have been shown. Write your full answer now as normal text, with the exact text of any draft, message or command your question refers to (never write \"above\" in its place), then call next_step again";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shown {
