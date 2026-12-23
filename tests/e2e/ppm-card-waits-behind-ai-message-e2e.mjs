@@ -135,7 +135,9 @@ try {
   // session_status shows the card W stands on and that one message from S waits behind it (never the text).
   const view = resultJson(lastCall("session_status"));
   const waitingCard = view.sessions?.[0]?.waitingCard;
-  assert.ok(waitingCard && waitingCard.title === "A database change" && waitingCard.messagesWaiting === 1 && waitingCard.from?.[0] === "Worker S", "session_status: " + JSON.stringify(view).slice(0, 600));
+  assert.ok(waitingCard && waitingCard.title === "A database change" && waitingCard.messagesWaiting === 1 && waitingCard.from?.length === 1
+    // A chat created over the API has no stored title, so PPM names it "Session <first 8 of its id>".
+    && [`Session ${s.slice(0, 8)}`, "Worker S"].includes(waitingCard.from[0]), "session_status: " + JSON.stringify(view).slice(0, 600));
   assert.ok(!JSON.stringify(view).includes("Status of the payroll fix?"), "status never shows a message's text");
   ok("2. another chat's message waits behind the card and the sender is told");
 
