@@ -7,6 +7,7 @@ mod classifier;
 pub(crate) mod findings;
 pub(crate) mod live;
 mod normalizer;
+pub(crate) use normalizer::strip_ansi;
 mod reader;
 mod runner;
 mod teller;
