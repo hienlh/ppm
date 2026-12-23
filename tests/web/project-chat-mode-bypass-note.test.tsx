@@ -13,7 +13,12 @@ const { ProjectChatModeDialog } = await import("../../src/web/components/project
 
 afterAll(uninstallDom);
 let view: Mounted | null = null;
-afterEach(async () => { await view?.unmount(); view = null; });
+afterEach(async () => {
+  await view?.unmount();
+  view = null;
+  // The closing dialog moves focus back on a timer; let it fire while there is still a DOM to fire in.
+  await new Promise((r) => setTimeout(r, 0));
+});
 
 const envelope = (data: unknown) =>
   new Response(JSON.stringify({ ok: true, data }), { headers: { "Content-Type": "application/json" } });
