@@ -1,6 +1,6 @@
 /**
- * ppm/178: "Show more" then "Show less" on a tool's output left no button to open it again. The terminal block
- * and the compact row both showed their toggle only while `lines > limit`, and the limit follows the window
+ * ppm/178: "Show more" then "Show less" on a tool's output left no button to open it again. A shell block and a
+ * tool's row both showed their toggle only while `lines > limit`, and the limit follows the window
  * (a phone's is smaller). So a block opened in a narrow window and then seen in a wide one — a window dragged
  * across 768px, a split-screen — still showed everything but lost the one control that folds it, and a block
  * whose output sits just over a limit has the button in one width and not in the other. The button must follow
@@ -14,7 +14,7 @@ installDom();
 afterAll(() => uninstallDom());
 
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
-const { useSettingsStore } = await import("../../src/web/stores/settings-store");
+const { forgetToolChoices } = await import("../../src/web/lib/tool-choices");
 const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
 
 const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n");
@@ -25,8 +25,6 @@ const answer = (id: string, output: string) => ({ type: "tool_result", toolUseId
 // Stores and the window are process-wide under `bun test tests/web`: every value this file changes goes back to what
 // it found, or the files that run after it (verbose mode opens every block) fail with nothing pointing here.
 const realWidth = window.innerWidth;
-const realCompactRows = useSettingsStore.getState().compactToolRows;
-const realShellStyle = useSettingsStore.getState().shellCommandStyle;
 const realViewMode = useChatViewMode.getState().mode;
 const setWidth = async (w: number) => {
   Object.defineProperty(window, "innerWidth", { value: w, configurable: true });
@@ -35,7 +33,6 @@ const setWidth = async (w: number) => {
 
 let view: Mounted | null = null;
 beforeEach(() => {
-  useSettingsStore.setState({ compactToolRows: true, shellCommandStyle: "terminal" });
   useChatViewMode.setState({ mode: "normal" });
   Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
 });
@@ -43,17 +40,22 @@ afterEach(async () => {
   await view?.unmount();
   view = null;
   Object.defineProperty(window, "innerWidth", { value: realWidth, configurable: true });
-  useSettingsStore.setState({ compactToolRows: realCompactRows, shellCommandStyle: realShellStyle });
+  forgetToolChoices();
   useChatViewMode.setState({ mode: realViewMode });
 });
 
+const show = async (call: never, output: never) => {
+  view = await mount(<ToolCard tool={call} result={output} completed />);
+  // Verbose mode has the line open already.
+  if (!document.querySelector("[data-tool-output]")) await click(document.querySelector("[data-tool-row] .tl-row")!);
+};
 const toggle = () => document.querySelector("[data-tool-output] button[aria-expanded]") as HTMLButtonElement | null;
 const label = () => toggle()?.textContent?.trim() ?? null;
 const shownLines = () => document.querySelector("[data-tool-output] pre")!.textContent!.split("\n").length;
 
-describe("the terminal block's toggle", () => {
+describe("a command's toggle", () => {
   it("is still there after every Show more / Show less", async () => {
-    view = await mount(<ToolCard tool={bash} result={answer("b1", lines(20))} completed />);
+    await show(bash, answer("b1", lines(20)));
     for (let i = 0; i < 4; i++) {
       expect(label()).toBe("12 more lines");
       await click(toggle());
@@ -65,7 +67,7 @@ describe("the terminal block's toggle", () => {
   });
 
   it("follows the limit at its edge: 8 lines fit on a desktop, 6 on a phone", async () => {
-    view = await mount(<ToolCard tool={bash} result={answer("b1", lines(8))} completed />);
+    await show(bash, answer("b1", lines(8)));
     expect(toggle()).toBeNull();
     await view.rerender(<ToolCard tool={bash} result={answer("b1", lines(9))} completed />);
     expect(label()).toBe("1 more line");
@@ -78,7 +80,7 @@ describe("the terminal block's toggle", () => {
 
   it("keeps Show less when the window grows while the block is open", async () => {
     await setWidth(390);
-    view = await mount(<ToolCard tool={bash} result={answer("b1", lines(7))} completed />);
+    await show(bash, answer("b1", lines(7)));
     await click(toggle());
     expect(shownLines()).toBe(7);
     await setWidth(1280); // a desktop shows 8 lines folded: nothing is hidden any more, but the block is open
@@ -89,7 +91,7 @@ describe("the terminal block's toggle", () => {
   });
 
   it("keeps the toggle when the same output arrives again as a new string", async () => {
-    view = await mount(<ToolCard tool={bash} result={answer("b1", lines(20))} completed />);
+    await show(bash, answer("b1", lines(20)));
     await click(toggle());
     await view.rerender(<ToolCard tool={bash} result={answer("b1", lines(20))} completed />);
     expect(label()).toBe("Show less");
@@ -99,23 +101,23 @@ describe("the terminal block's toggle", () => {
   });
 });
 
-describe("the compact row's toggle", () => {
+describe("an MCP line's toggle", () => {
   it("keeps Show less when the window grows while the row is open", async () => {
     await setWidth(390);
-    view = await mount(<ToolCard tool={mcp} result={answer("m1", lines(4))} completed />);
+    await show(mcp, answer("m1", lines(7)));
     expect(label()).toBe("1 more line");
     await click(toggle());
-    await setWidth(1280); // four lines fit the desktop preview
+    await setWidth(1280); // seven lines fit the desktop preview
     expect(label()).toBe("Show less");
     await click(toggle());
-    expect(shownLines()).toBe(4);
+    expect(shownLines()).toBe(7);
     expect(toggle()).toBeNull();
   });
 
   it("is still there after every Show more / Show less", async () => {
-    view = await mount(<ToolCard tool={mcp} result={answer("m1", lines(30))} completed />);
+    await show(mcp, answer("m1", lines(30)));
     for (let i = 0; i < 3; i++) {
-      expect(label()).toBe("26 more lines");
+      expect(label()).toBe("22 more lines");
       await click(toggle());
       expect(label()).toBe("Show less");
       await click(toggle());
@@ -126,9 +128,10 @@ describe("the compact row's toggle", () => {
 describe("verbose mode opens every block, and a short output still has nothing to fold", () => {
   beforeEach(() => useChatViewMode.setState({ mode: "verbose" }));
 
-  it("the terminal block shows 1-2 lines with no toggle", async () => {
+  it("a command shows 1-2 lines with no toggle", async () => {
     for (const n of [1, 2]) {
-      view = await mount(<ToolCard tool={bash} result={answer("b1", lines(n))} completed />);
+      await show(bash, answer("b1", lines(n)));
+      forgetToolChoices();
       expect(shownLines()).toBe(n);
       expect(toggle()).toBeNull();
       await view.unmount();
@@ -136,9 +139,10 @@ describe("verbose mode opens every block, and a short output still has nothing t
     }
   });
 
-  it("the compact row shows 1-2 lines with no toggle", async () => {
+  it("an MCP answer shows 1-2 lines with no toggle", async () => {
     for (const n of [1, 2]) {
-      view = await mount(<ToolCard tool={mcp} result={answer("m1", lines(n))} completed />);
+      await show(mcp, answer("m1", lines(n)));
+      forgetToolChoices();
       expect(shownLines()).toBe(n);
       expect(toggle()).toBeNull();
       await view.unmount();
@@ -147,10 +151,10 @@ describe("verbose mode opens every block, and a short output still has nothing t
   });
 
   it("an output a phone would fold keeps its Show less when opened", async () => {
-    view = await mount(<ToolCard tool={bash} result={answer("b1", lines(7))} completed />);
+    await show(bash, answer("b1", lines(7)));
     expect(label()).toBe("Show less");
-    await view.unmount();
-    view = await mount(<ToolCard tool={mcp} result={answer("m1", lines(4))} completed />);
+    await view!.unmount();
+    await show(mcp, answer("m1", lines(7)));
     expect(label()).toBe("Show less");
   });
 });

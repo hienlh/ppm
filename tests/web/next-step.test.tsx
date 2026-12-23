@@ -9,6 +9,7 @@ import { installDom, mount, uninstallDom, type Mounted } from "./helpers/react-d
 
 installDom();
 afterAll(uninstallDom);
+const { forgetToolChoices } = await import("../../src/web/lib/tool-choices");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
 const { ppmToolHasOwnLine, ppmToolSummary } = await import("../../src/web/lib/ppm-tool-call");
 const { TAB_TOOLS, ppmToolOn } = await import("../../src/shared/ppm-tools");
@@ -21,6 +22,7 @@ const { api } = await import("../../src/web/lib/api-client");
 
 let view: Mounted | null = null;
 const spies: Array<{ mockRestore(): void }> = [];
+afterEach(() => forgetToolChoices());
 afterEach(async () => {
   await view?.unmount();
   view = null;
@@ -101,7 +103,7 @@ describe("the tool's card", () => {
       const h = await header("mcp__ppm-tabs__next_step", ARGS, { output: blocks(output), isError: true });
       expect(h.summary).toBe("Next step Commit the fix? · Commit · Not yet");
       expect(view!.container.querySelector("[data-ppm-tool-error]")?.textContent).toBe(output);
-      expect(view!.container.querySelector(".text-error")).not.toBeNull();
+      expect(view!.container.querySelector('[data-tool-status="error"]')).not.toBeNull();
       await view!.unmount();
     }
   });

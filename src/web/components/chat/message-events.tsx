@@ -71,13 +71,10 @@ export function InterleavedEvents({ events, isStreaming, turnRunning = isStreami
           const input = group.tool.input as { questions: ChatQuestion[] };
           return <AsyncQuestionCard key={group.tool.toolUseId} itemId={group.tool.toolUseId!} questions={input.questions} />;
         }
-        const card = <ToolCard key={`tool-${i}`} tool={group.tool} result={group.result} completed={group.impliedDone || !turnRunning} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
         // By the call's own id first (kept across reloads and devices), else the live event's guess.
         const toolUseId = group.tool.type === "tool_use" ? group.tool.toolUseId : undefined;
         const mark = (toolUseId ? aiApprovedMarks.get(toolUseId) : undefined) ?? group.aiApproved;
-        return mark
-          ? <div key={`tool-${i}`}>{card}<AiApprovedMark event={mark} /></div>
-          : card;
+        return <ToolCard key={`tool-${i}`} tool={group.tool} result={group.result} completed={!turnRunning} impliedDone={group.impliedDone} mark={mark ? <AiApprovedMark event={mark} /> : undefined} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
       })}
     </>
   );

@@ -1,6 +1,6 @@
 /**
  * A shell call's title (ppm/188): the AI's description as bright as body text, and a name made from the command
- * when there is none. Compact rows keep the tool's name quiet and its argument bright the same way.
+ * when there is none. Other tools keep their name quiet and their argument bright the same way.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { installDom, uninstallDom, mount, type Mounted } from "./helpers/react-dom";
@@ -10,9 +10,6 @@ afterAll(() => uninstallDom());
 
 const { commandTitle } = await import("../../src/web/lib/command-title");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
-const { useSettingsStore } = await import("../../src/web/stores/settings-store");
-const realCompactRows = useSettingsStore.getState().compactToolRows;
-const realShellStyle = useSettingsStore.getState().shellCommandStyle;
 
 describe("commandTitle", () => {
   const cases: [string, string | undefined][] = [
@@ -168,22 +165,20 @@ describe("commandTitle", () => {
   });
 });
 
-describe("the title on the card", () => {
+describe("the title on the line", () => {
   let view: Mounted | null = null;
-  beforeEach(() => useSettingsStore.setState({ compactToolRows: true, shellCommandStyle: "terminal" }));
-  afterEach(async () => { await view?.unmount(); view = null; useSettingsStore.setState({ compactToolRows: realCompactRows, shellCommandStyle: realShellStyle }); });
+  afterEach(async () => { await view?.unmount(); view = null; });
   const call = (tool: string, input: Record<string, unknown>) => <ToolCard tool={{ type: "tool_use", tool, toolUseId: "t1", input } as never} completed />;
   const title = () => document.querySelector("[data-bash-title]");
+  const what = () => document.querySelector(".tl-what")!.textContent;
 
-  it("is the AI's description, bright and the size of the tool's name", async () => {
+  it("is the AI's description, after the tool's name", async () => {
     view = await mount(call("Bash", { command: "git status", description: "Count the open questions" }));
     expect(title()!.textContent).toBe("Count the open questions");
     expect(title()!.getAttribute("data-bash-title")).toBe("description");
-    expect(title()!.getAttribute("title")).toBeNull();
-    expect([...title()!.classList]).toEqual(expect.arrayContaining(["font-medium", "text-text"]));
-    const line = title()!.parentElement!;
-    expect(line.textContent).toBe("Bash Count the open questions");
-    expect([...line.classList]).toEqual(expect.arrayContaining(["text-[12px]", "text-text-2", "line-clamp-3"]));
+    // One line holds it, so the whole of a long one is a hover away.
+    expect(title()!.getAttribute("title")).toBe("Count the open questions");
+    expect(what()).toBe("Bash Count the open questions");
   });
 
   it("is named from the command without one, and says so", async () => {
@@ -198,16 +193,14 @@ describe("the title on the card", () => {
     expect(title()!.textContent).toBe("Read files");
   });
 
-  it("is absent when the command names nothing", async () => {
+  it("is the command itself when it names nothing", async () => {
     view = await mount(call("Bash", { command: "cd src" }));
     expect(title()).toBeNull();
-    expect(document.querySelector("[data-bash-block]")!.textContent).toBe("Bash$cd src");
+    expect(what()).toBe("Bash cd src");
   });
 
-  it("keeps a compact row's argument bright", async () => {
+  it("keeps another tool's argument in the bright part", async () => {
     view = await mount(call("WebSearch", { query: "rust axum sse" }));
-    const line = document.querySelector("[data-tool-row] .truncate > span")!;
-    expect(line.className).toContain("[&>span]:text-text-primary");
-    expect(line.querySelector(":scope > span")!.textContent).toBe("rust axum sse");
+    expect(document.querySelector(".tl-what > span")!.textContent).toBe("rust axum sse");
   });
 });
