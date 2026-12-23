@@ -15,6 +15,8 @@ pub const PPM_ONLY_REASON: &str = "Answer it in the chat in PPM: it needs a pass
 /// The `approval_resolved` reason of a card nobody answered before its deadline.
 pub const EXPIRED_REASON: &str = "expired";
 pub const EXPIRED_NOTE: &str = "Expired: nobody answered in time, so nothing was done";
+/// A card of PPM's own withdrawn because the user wrote to its chat (`chat::card_withdrawal`): nobody denied it.
+pub const WITHDRAWN_NOTE: &str = "Withdrawn: the user wrote to the chat while it waited, so nothing was done";
 pub const UNTITLED_CHAT: &str = "Untitled chat";
 
 /// Where a chat's waiting card goes: its manager's card, or the chat's own.
@@ -401,6 +403,13 @@ pub(crate) mod tests {
         resolved("s1", "r4", false, "answered", Some("telegram"), 9, &store);
         assert_eq!(store.cards.lock().unwrap()[3]["answer"]["note"], "Answered on Telegram");
         assert_eq!(store.cards.lock().unwrap()[3]["answer"]["channel"], "telegram");
+        // A database change withdrawn when the user wrote to the chat: PPM ended it, nobody denied it.
+        store.create(mirror_card_input(&owner(false), &bash("r5"), "s1", &store, Map::new()));
+        resolved("s1", "r5", false, "withdrawn", None, 10, &store);
+        assert_eq!(
+            store.cards.lock().unwrap()[4]["answer"],
+            json!({"by": "ppm", "channel": "chat", "at": 10, "note": "Withdrawn: the user wrote to the chat while it waited, so nothing was done"})
+        );
     }
 
     #[test]

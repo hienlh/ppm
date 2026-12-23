@@ -335,3 +335,73 @@ pub(super) async fn open_tab(
     }
     Ok(text_result(&format!("Opened a Query tab on {target} on the user's device, holding the SQL. Nothing ran: the user runs it from the tab."),false))
 }
+
+#[cfg(test)]
+mod card_end_tests {
+    use super::*;
+    use crate::chat::card_withdrawal::{resolved_for_test, By};
+
+    async fn pending(s: &Server, session: &str) -> String {
+        for _ in 0..500 {
+            if let Some((id, _)) = s.db_approvals.pending_cards(session).into_iter().next() {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no database card appeared for {session}");
+    }
+
+    /// Real case (QL Nxsys, 23/12 10:48 UK): a database change card withdrawn by a message was recorded as the user's
+    /// Deny ("Answered in the manager chat", denied). Only the user's answer is recorded as an answer; a card that ends
+    /// otherwise is recorded as what happened. Another chat's message never withdraws it.
+    #[tokio::test]
+    async fn a_database_change_card_ends_as_what_happened_never_as_the_users_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let target = "dddddddd-0000-4000-8000-000000000444";
+        let path = proj.to_string_lossy().into_owned();
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj',?1,0)", [&path])?;
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Chat','2026-12-23T10:48:00Z')", [target])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let _handle = s.chats.insert_test_handle(&s, "proj", proj.clone(), target, "thinking");
+        // A PPM window has the chat open: the card can be shown.
+        let chat = crate::chat::socket::open_for_delivery(s.clone(), "proj".into(), target.into()).await.unwrap();
+        let _events = chat.events();
+        let conn = json!({"id": 1, "name": "scratch", "type": "sqlite", "group_name": null, "color": null, "readonly": 0});
+        let ask_once = |sql: &'static str| {
+            let (s2, c2) = (s.clone(), conn.clone());
+            tokio::spawn(async move { ask(&s2, "proj", target, &c2, sql, "tidy up", None, &json!({})).await })
+        };
+
+        // 1. Another chat's message waits behind the card; the user's own words withdraw it: recorded as withdrawn.
+        let task = ask_once("DELETE FROM a");
+        let id = pending(&s, target).await;
+        let kept = s.card_withdrawals.withdraw_for_message(&s, &[target], By::Session, false, 0);
+        assert!(kept.withdrawn.is_empty(), "{kept:?}");
+        assert!(s.db_approvals.has(&id), "an AI's message leaves the card waiting");
+        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &[target], By::User, false, 0).withdrawn, vec![id.clone()]);
+        let why = task.await.unwrap().unwrap_err().1;
+        assert!(why.starts_with("Interrupted: The user wrote to this chat"), "{why}");
+        assert_eq!(resolved_for_test(&id), vec![("withdrawn", false)], "a withdrawn card is never the user's Deny");
+
+        // 2. The user denies it: that one is an answer.
+        let task = ask_once("DELETE FROM b");
+        let id = pending(&s, target).await;
+        assert!(answer_write(&s, &id, br#"{"approved":false}"#).await.is_ok());
+        assert!(task.await.unwrap().unwrap_err().1.contains("declined"));
+        assert_eq!(resolved_for_test(&id), vec![("answered", false)]);
+
+        // 3. The call goes away before anyone answers (its chat stopped): no longer waiting, not denied.
+        let task = ask_once("DELETE FROM c");
+        let id = pending(&s, target).await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(resolved_for_test(&id), vec![("request_ended", false)]);
+    }
+}

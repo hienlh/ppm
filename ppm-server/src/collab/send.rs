@@ -700,10 +700,11 @@ mod card_withdrawal_tests {
         panic!("no card appeared for {session}");
     }
 
-    /// TS `withdrawPpmCardsForMessage` at `deliverToSession`: another chat's message withdraws the PPM card the target
-    /// waits on; the third time the same request is withdrawn within ten minutes the card stays and the sender hears why.
+    /// Another chat's message never withdraws the PPM card the target waits on: it queues behind it, every time, and the
+    /// sender is told the user must answer the card. Real case (QL Nxsys, 23/12 11:28 and 11:29 UK): two database change
+    /// cards withdrawn by "a message from Session".
     #[tokio::test]
-    async fn a_message_from_another_chat_withdraws_the_targets_ppm_card_until_the_loop_guard_keeps_it() {
+    async fn a_message_from_another_chat_waits_behind_the_targets_ppm_card_and_never_withdraws_it() {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");
         std::fs::create_dir_all(&proj).unwrap();
@@ -740,33 +741,32 @@ mod card_withdrawal_tests {
         assert!(plain.get("waitingBehindCard").is_none(), "{plain}");
         assert!(commands.try_recv().is_ok(), "the message reached the chat");
 
-        for round in 1..=2 {
-            let task = ask();
-            let card = pending(&s, target).await;
-            let out = send("look at this").await;
-            assert!(out.get("waitingBehindCard").is_none(), "round {round}: {out}");
-            assert_eq!(out["delivered"], "inserted", "round {round}: queued only behind the card just withdrawn");
-            assert!(commands.try_recv().is_ok());
-            assert!(!s.collab_approvals.has(&card), "round {round}: the card is withdrawn");
-            match task.await.unwrap() {
-                super::super::approvals::Outcome::Refused { reason, message } => {
-                    assert_eq!(reason, "withdrawn");
-                    assert!(message.starts_with("Interrupted: Another chat sent this chat a message"), "{message}");
-                }
-                other => panic!("round {round}: {other:?}"),
-            }
-        }
-
-        // Third time within ten minutes: the card stays and the sender is told the message waits behind it.
+        // A session tool's card: three messages in a row queue behind it, each sender told why; the card stays.
         let task = ask();
         let card = pending(&s, target).await;
-        let out = send("again").await;
-        let why = out["waitingBehindCard"].as_str().expect("the sender hears why");
-        assert!(why.contains("already withdrawn 2 times"), "{why}");
-        assert!(s.collab_approvals.has(&card), "the kept card still waits");
-        assert!(!task.is_finished());
-        assert!(s.collab_approvals.settle_test(&card, "deny"));
-        let _ = task.await;
+        for round in 1..=3 {
+            let out = send("look at this").await;
+            assert!(commands.try_recv().is_ok(), "round {round}: the message reached the chat's queue");
+            assert_eq!(out["delivered"], "queued", "round {round}: {out}");
+            let why = out["waitingBehindCard"].as_str().expect("the sender hears why");
+            assert!(why.contains("ppm:session_collab") && why.contains("never withdraws"), "round {round}: {why}");
+            assert!(s.collab_approvals.has(&card), "round {round}: the card still waits");
+            assert!(!task.is_finished(), "round {round}");
+        }
+        // The user answers the card: the call goes on with that answer, and the queued messages are read after it.
+        assert!(s.collab_approvals.settle_test(&card, "allow_once"));
+        assert_eq!(task.await.unwrap(), super::super::approvals::Outcome::Allowed("allow_once".into()));
+
+        // Two database change cards in turn, each with another chat's message behind it: neither is withdrawn.
+        for (n, sql) in [(1, "UPDATE a SET x=1"), (2, "UPDATE b SET x=2")] {
+            let id = format!("db-1128-{n}");
+            let mut rx = s.db_approvals.register_for_test(&id, target, json!({"sql": sql}));
+            let out = send("status?").await;
+            assert!(commands.try_recv().is_ok());
+            assert!(s.db_approvals.has(&id) && rx.try_recv().is_err(), "card {n} still waits: {out}");
+            assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
+            assert!(s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::User, false, 0).withdrawn == vec![id]);
+        }
     }
 
     /// TS `deliverToSession`: a message queued behind the provider's own card (nothing withdraws it) tells the sender
@@ -811,13 +811,16 @@ mod card_withdrawal_tests {
         assert!(!out.to_string().contains("rm -rf"));
         assert_eq!(state.lock().unwrap()["pendingApproval"]["requestId"], "bash-1", "a provider's card is never withdrawn");
 
-        // A PPM card is withdrawn beside it: still queued behind the provider's card, which the sender is told about.
+        // A PPM card beside it is not withdrawn either: still queued, and the sender is told about the PPM card the user
+        // must answer.
         let mut db_rx = s.db_approvals.register_for_test("db-1", target, json!({"sql": "DELETE FROM t"}));
         let out = send("second").await;
         assert!(commands.try_recv().is_ok());
-        assert!(db_rx.try_recv().is_ok(), "the PPM card was withdrawn");
+        assert!(db_rx.try_recv().is_err(), "the PPM card still waits");
         assert_eq!(out["delivered"], "queued", "{out}");
-        assert_eq!(out["waitingBehindCard"], reason.as_str(), "{out}");
+        assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
+        assert!(!out.to_string().contains("DELETE FROM"));
+        assert!(s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::User, false, 0).withdrawn == vec!["db-1".to_owned()]);
 
         // The provider's card answered: a busy chat with no card queues the message and says nothing about cards.
         state.lock().unwrap()["pendingApproval"] = Value::Null;
