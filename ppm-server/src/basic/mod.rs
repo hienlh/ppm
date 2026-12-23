@@ -98,8 +98,9 @@ pub(crate) fn resolve(p: &str) -> PathBuf {
             Component::ParentDir => {
                 out.pop();
             }
-            Component::Normal(x) => out.push(x),
-            _ => (),
+            Component::CurDir => (),
+            // A drive or share stays: without it `C:\App` became `/App`.
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(part),
         }
     }
     out
