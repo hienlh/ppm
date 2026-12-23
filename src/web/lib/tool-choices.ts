@@ -2,7 +2,7 @@
  * What the reader opened or closed on a tool's line, kept outside it: the message is drawn again
  * under another id when its turn ends and when history is read back, which mounts its lines anew.
  */
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 const choices = new Map<string, boolean>();
 const MAX_CHOICES = 200;
@@ -26,5 +26,14 @@ export function useToolChoice(key: string | undefined, fallback: boolean) {
     choices.set(key, value);
     if (choices.size > MAX_CHOICES) choices.delete(choices.keys().next().value!);
   }, [key]);
+  // A key made from text that is still arriving grows with it: the choice follows.
+  const last = useRef(key);
+  useEffect(() => {
+    const before = last.current;
+    last.current = key;
+    if (before === key || own === undefined) return;
+    if (before) choices.delete(before);
+    choose(own);
+  }, [key, own, choose]);
   return [own ?? fallback, choose, own !== undefined] as const;
 }

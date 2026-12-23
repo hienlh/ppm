@@ -20,10 +20,6 @@ describe("tool-row helpers", () => {
     expect(lib.mcpToolName("Read")).toBeNull();
     expect(lib.mcpLabel({ server: "example-mcp", tool: "conversations_history" })).toEqual({ server: "Example-mcp", tool: "conversations history" });
   });
-  it("draws rows for MCP, web and Grep only", () => {
-    for (const t of ["WebFetch", "WebSearch", "Grep", "mcp__x__y"]) expect(lib.usesToolRow(t)).toBe(true);
-    for (const t of ["Bash", "PowerShell", "Read", "Edit", "Write", "Glob", "Agent", "TodoWrite"]) expect(lib.usesToolRow(t)).toBe(false);
-  });
   it("previews the first lines and counts the rest", () => {
     expect(lib.previewLines("\n\na\nb\nc\nd\ne\nf\n", 4)).toEqual({ shown: "a\nb\nc\nd", more: 2, total: 6 });
     expect(lib.previewLines("one", 4)).toEqual({ shown: "one", more: 0, total: 1 });
@@ -81,6 +77,9 @@ describe("<ToolCard> as a line", () => {
     expect(line().getAttribute("data-tool-status")).toBe("error");
     expect(line().querySelector(".tl-err")!.textContent).toBe("boom");
     expect(line().querySelector(".tl-meta")!.textContent).toBe("Failed");
+    // Opened, the whole answer is there: the first line is not said twice.
+    await open();
+    expect(line().querySelector(".tl-err")).toBeNull();
     await view.rerender(<ToolCard tool={mcpTool} completed />);
     expect(line().getAttribute("data-tool-status")).toBe("stopped");
     expect(line().querySelector(".tl-meta")!.textContent).toBe("Stopped");

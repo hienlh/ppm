@@ -55,7 +55,7 @@ import { openSettings } from "@/components/settings/open-settings";
 import { isSessionMissingStop } from "../../../shared/turn-stop";
 import { SessionChangesContext, useSessionChangesValue } from "./session-changes-context";
 import { AiApprovedMarksContext } from "./ai-approved-marks-context";
-import { ShellBackgroundContext } from "./bash-block";
+import { ShellBackgroundContext } from "./shell-command";
 import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";

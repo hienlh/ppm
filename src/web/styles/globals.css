@@ -39,6 +39,7 @@
    */
   --color-warning-ink: color-mix(in srgb, var(--warning) 50%, var(--text));
   --color-error-ink: color-mix(in srgb, var(--error) 60%, var(--text));
+  --color-success-ink: color-mix(in srgb, var(--success) 55%, var(--text));
   /* Row hover and meter tracks. `bg-surface-hover` was written against a token
      that only ever existed in the webview panels, so Tailwind emitted NO rule
      for it and every use was a silent no-op — 21 of them in the System Monitor
@@ -1214,3 +1215,41 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
   .tool-line .tl-err { margin-top: -9px; font-size: 13px; }
   .tool-line .tl-foot { height: 45px; padding: 0 2px; }
 }
+
+/* Lines that follow one another read as one frame, within a message and from one message's end to
+   the next one's start. Only what is drawn decides: text, a card or an action bar between two ends it. */
+.tool-line:has(+ .tool-line),
+[data-msg-id]:has(+ [data-msg-id] > .msg-events:first-child > .tool-line:first-child) > .msg-events:last-child > .tool-line:last-child {
+  margin-bottom: 0;
+  border-bottom: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.tool-line + .tool-line,
+[data-msg-id]:has(> .msg-events:last-child > .tool-line:last-child) + [data-msg-id] > .msg-events:first-child > .tool-line:first-child {
+  border-top-color: var(--border-soft);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+/* The message's own gap between its parts. */
+.msg-events > .tool-line + .tool-line { margin-top: -8px; }
+[data-msg-id]:has(> .msg-events:last-child > .tool-line:last-child) + [data-msg-id]:has(> .msg-events:first-child > .tool-line:first-child) { padding-top: 0; }
+
+/* A jump lands on a line inside the frame: an outer glow would be painted over by the next one. */
+.tool-line[data-flash] {
+  outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
+.tool-line[data-tool-status="error"] > .tl-body { background: var(--panel-2); }
+/* What a line opens to was drawn for a lighter card: its quiet and status colours are read here on the frame's ground. */
+.tool-line .tl-body :is(.text-text-subtle, .text-text-3) { color: var(--text-2); }
+.tool-line .tl-body .text-success { color: var(--color-success-ink); }
+.tool-line .tl-body .text-warning { color: var(--color-warning-ink); }
+.tool-line .tl-body .text-error { color: var(--color-error-ink); }
+@media (max-width: 767px), (pointer: coarse) {
+  .tool-line .tl-body button { min-height: 44px; }
+}
+.tool-line .tl-thought { max-height: 240px; overflow: auto; padding: 6px 12px 10px; font-size: 13px; line-height: 20px; }
+.tool-line .tl-thought .markdown-content { color: var(--text-2); font-size: inherit; line-height: inherit; }

@@ -11,19 +11,15 @@ afterAll(() => uninstallDom());
 
 const { tokenizeShell } = await import("../../src/web/lib/shell-highlight");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
-const { ChatBehaviorSettings } = await import("../../src/web/components/settings/chat-behavior-settings");
-const { useSettingsStore } = await import("../../src/web/stores/settings-store");
 const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
 // The stores are process-wide under `bun test tests/web`: put back every pref the tests below touch.
-const realShellStyle = useSettingsStore.getState().shellCommandStyle;
 const realViewMode = useChatViewMode.getState().mode;
 afterEach(() => {
-  useSettingsStore.setState({ shellCommandStyle: realShellStyle });
   useChatViewMode.setState({ mode: realViewMode });
 });
 const { forgetToolChoices } = await import("../../src/web/lib/tool-choices");
 const { useTabStore } = await import("../../src/web/stores/tab-store");
-const { ShellBackgroundContext } = await import("../../src/web/components/chat/bash-block");
+const { ShellBackgroundContext } = await import("../../src/web/components/chat/shell-command");
 
 describe("tokenizeShell", () => {
   const kinds = (src: string, kind: string) => tokenizeShell(src).filter((t) => t.kind === kind).map((t) => t.text);
@@ -59,42 +55,6 @@ const bash = (input: Record<string, unknown>) => ({ type: "tool_use", tool: "Bas
 const block = () => document.querySelector("[data-bash-block]")!;
 const open = () => click(block().querySelector(".tl-row")!);
 const answer = (output: string, extra: Record<string, unknown> = {}) => ({ type: "tool_result", toolUseId: "b1", output, ...extra }) as never;
-
-describe("ChatBehaviorSettings shell command style", () => {
-  let view: Mounted | null = null;
-  let savedStorage: string | null = null;
-  beforeEach(() => {
-    savedStorage = localStorage.getItem("ppm-settings");
-    localStorage.removeItem("ppm-settings");
-    useSettingsStore.setState({ shellCommandStyle: "card" });
-  });
-  afterEach(async () => {
-    await view?.unmount();
-    view = null;
-    if (savedStorage === null) localStorage.removeItem("ppm-settings");
-    else localStorage.setItem("ppm-settings", savedStorage);
-  });
-
-  it("switches between Card (default) and Terminal block and persists to localStorage", async () => {
-    view = await mount(<ChatBehaviorSettings />);
-    const group = document.querySelector('[role="radiogroup"][aria-label="Shell commands in chat"]')!;
-    const cardBtn = [...group.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent === "Card")!;
-    const termBtn = [...group.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent === "Terminal block")!;
-    expect(cardBtn.getAttribute("aria-checked")).toBe("true");
-    expect(termBtn.getAttribute("aria-checked")).toBe("false");
-
-    await click(termBtn);
-    expect(useSettingsStore.getState().shellCommandStyle).toBe("terminal");
-    expect(termBtn.getAttribute("aria-checked")).toBe("true");
-    expect(cardBtn.getAttribute("aria-checked")).toBe("false");
-    expect(JSON.parse(localStorage.getItem("ppm-settings")!).shellCommandStyle).toBe("terminal");
-
-    await click(cardBtn);
-    expect(useSettingsStore.getState().shellCommandStyle).toBe("card");
-    expect(cardBtn.getAttribute("aria-checked")).toBe("true");
-    expect(JSON.parse(localStorage.getItem("ppm-settings")!).shellCommandStyle).toBe("card");
-  });
-});
 
 describe("<ToolCard> for a shell command", () => {
   let view: Mounted | null = null;

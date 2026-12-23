@@ -149,7 +149,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
 
   // Assistant message — render events in order (text interleaved with tool calls)
   return (
-    <div className="flex flex-col gap-2">
+    <div className="msg-events flex flex-col gap-2">
       {message.events && message.events.length > 0
         ? <InterleavedEvents events={message.events} isStreaming={isStreaming} turnRunning={turnRunning} projectName={projectName} bashPartialOutput={bashPartialOutput} voiceAnswer={voiceAnswer} />
         : message.content && (

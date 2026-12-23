@@ -9,8 +9,24 @@ import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
 import { useToolChoice } from "@/lib/tool-choices";
-import { PREVIEW_CHARS, TERMINAL_PREVIEW_LINES, moreLinesLabel, previewLines, tailLines, textBlocksOf } from "@/lib/tool-row";
-import { openOutputInTab } from "./tool-row";
+import { PREVIEW_CHARS, TERMINAL_PREVIEW_LINES, moreLinesLabel, previewLines, tailLines, openInTabContent, textBlocksOf } from "@/lib/tool-row";
+import { useTabStore } from "@/stores/tab-store";
+
+/** A tool's whole output in a read-only editor tab (JSON highlighted as JSON), cut at a megabyte. */
+export function openOutputInTab(title: string, text: string, projectName?: string): void {
+  const trimmed = text.trimStart();
+  useTabStore.getState().openTab({
+    type: "editor",
+    title,
+    projectId: null,
+    closable: true,
+    metadata: {
+      inlineContent: openInTabContent(text),
+      inlineLanguage: trimmed.startsWith("{") || trimmed.startsWith("[") ? "json" : "plaintext",
+      ...(projectName ? { projectName } : {}),
+    },
+  });
+}
 
 export function ToolOutput({ output, live, error, title, projectName, choiceKey }: {
   output?: string;

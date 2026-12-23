@@ -264,6 +264,10 @@ export function MessageRows({
         const turnBookmarkText = msg.role === "user"
           ? bookmarkPlan.steeredUserPrompt.get(globalIdx)
           : assistantBookmark?.prompt;
+        // A part that only brought results back draws nothing: an empty row would break the frame of the calls around it.
+        const silent = msg.role === "assistant" && !isLastAssistantInTurn && !msg.compaction && !starts[globalIdx]
+          && !!msg.events?.length && msg.events.every((e) => e.type === "tool_result");
+        if (silent) return extrasNode ? <Fragment key={msg.id}>{extrasNode}</Fragment> : null;
         const row = (
           <div
             key={msg.id}
