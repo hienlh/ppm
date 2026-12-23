@@ -413,7 +413,8 @@ mod card_withdrawal_tests {
         let card_answer = |ok: bool, choice: Option<(&str, &str)>, choices: Vec<(&str, &str)>| {
             let mut w = words(target, &path, false);
             w.text = "OK".into();
-            w.user_words.card_id = Some("unrelated-card".into());
+            // An unrelated decision card's id (a card id is a UUID, or the forward refuses the words).
+            w.user_words.card_id = Some("a1b2c3d4-0000-4000-8000-000000000444".into());
             w.user_words.ok = ok;
             w.user_words.choice = choice.map(|(a, b)| (a.to_owned(), b.to_owned()));
             w.user_words.choices = choices.into_iter().map(|(a, b)| (a.to_owned(), b.to_owned())).collect();
