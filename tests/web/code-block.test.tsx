@@ -115,6 +115,40 @@ describe("long, wide and diff blocks", () => {
     expect(again.container.querySelector(".code-block-more")!.textContent).toBe("Show less");
   });
 
+  it("hides the button on desktop for a block only a phone folds", async () => {
+    const { container } = await show(fence("ts", Array.from({ length: 16 }, (_, i) => `a${i}`).join("\n")));
+    const more = container.querySelector(".code-block-more")!;
+    // `.code-block-more { display: flex }` is unlayered CSS, which beats a plain Tailwind utility.
+    expect(more.className).toContain("md:!hidden");
+    expect(more.textContent).toContain("Show 2 more lines");
+  });
+
+  it("a block still being written stores no choice of its own, pushing no other block's out", async () => {
+    const lines = (name: string, n: number) => Array.from({ length: n }, (_, i) => `${name}${i}`).join("\n");
+    const kept = fence("ts", lines("kept", 30));
+    const first = await show(kept);
+    await click(first.container.querySelector(".code-block-more"));
+
+    const writing = (n: number) => `\`\`\`ts\n${lines("live", n)}`;
+    const live = await show(writing(30), { isStreaming: true });
+    await click(live.container.querySelector(".code-block-more"));
+    for (let n = 31; n <= 140; n++) {
+      await live.rerender(<MarkdownRenderer content={writing(n)} projectName="ppm" codeActions isStreaming />);
+    }
+    const again = await show(kept);
+    expect(blocks(again.container)[0]!.hasAttribute("data-expanded")).toBe(true);
+
+    // Its own choice is stored once it is written.
+    await live.rerender(<MarkdownRenderer content={`${writing(140)}\n\`\`\``} projectName="ppm" codeActions />);
+    const done = await show(fence("ts", lines("live", 140)));
+    expect(blocks(done.container)[0]!.hasAttribute("data-expanded")).toBe(true);
+  });
+
+  it("names no file from a removed line that looks like a header", () => {
+    expect(fenceInfo("diff", " select 1\n--- old note about v1.2\n+-- new note").file).toBeUndefined();
+    expect(fenceInfo("diff", "--- a/gone.ts\n+++ /dev/null").file).toBe("gone.ts");
+  });
+
   it("a short block has nothing to fold", async () => {
     const { container } = await show(fence("ts", "a\nb"));
     expect(container.querySelector(".code-block-more")).toBeNull();
