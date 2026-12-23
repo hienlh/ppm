@@ -33,9 +33,19 @@ and `continue_message` serve the Antigravity stop as they serve Codex's. The one
 ## Not verified
 - A signed-in `agy`: the tests use a stand-in that speaks its protocol. What ships if it does not end a cancelled turn is the fallback: after the
   grace time PPM starts it again and goes on in the new mode (`a_stop_after_the_mode_stop_…`).
+- Whether the real `agy` names a call alike in `request_permission` and `tool_call_update`, and always reports its end. If not, the turn reaches no
+  safe point and `agy` itself takes the new mode with the next turn. PPM still judges every request by the stricter mode, so this is late, not looser.
 
 ## Red first
 The new tests on the old code (the trial merge without this change, with the same test holds put at the same places): 13 red, 3 green. Red for each
-cause of the plan: 1 (a waiting message, all three providers), 2 (a turn's row over the pick's; a pick lost while its row is written), 3 (a pick that
-equals the last turn's mode), 4 (a running Antigravity turn). The three green ones guard what already worked: a pick while Codex starts, two
+cause of the plan: 1 (a waiting message, all three providers), 2 (a turn's row over the pick's, seen on Antigravity; the Codex half of that test was
+green before and only guards), 3 (a pick that equals the last turn's mode), 4 (a running Antigravity turn). The three green ones guard what already worked: a pick while Codex starts, two
 waiting messages each in their own mode, an Antigravity turn back in its own mode.
+
+The two tests of the review's findings, on the code before their fix: a call PPM had allowed was cancelled while it ran (case Bypass), and a message
+for the running turn went into the turn that was about to stop (case `next`, waiting for a tool call). Each test stops at its first red case, so the
+others (a card allowed by hand; Send now; a turn cancelled already) were not seen red on their own.
+
+## Merging
+After the real merges in the order 285, 292, 304, 297, `git diff <result> 5d1c110a -- ppm-server` must be empty. Then the full suite and the twelve
+contract suites run on 5d1c110a hold for the result; with anything else in `ppm-server`, run them again.
