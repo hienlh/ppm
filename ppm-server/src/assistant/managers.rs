@@ -515,6 +515,69 @@ fn retire_row(db: &Connection, key: &str) -> rusqlite::Result<bool> {
     Ok(db.execute("DELETE FROM manager_chats WHERE project_key=?", [key])? > 0)
 }
 
+/// Moves the project's manager and its kept settings from the key `old` to `new` (`project_key::rekey`). Of two managers the
+/// one set last stays; the other chat is not touched, it only stops being the manager. Its right to manage specs is not
+/// handed on, and the quieter of two Telegram or digest choices wins: nothing goes out that the user had turned off.
+/// The rules are not decided here (`org::rekey_project_rules`).
+pub(crate) fn rekey_project(tx: &Connection, old: &str, new: &str, notes: &mut Vec<String>) -> Result<(), Failure> {
+    const APPROVES_OFF: &str = "The manager chat's right to manage specs is off now; it can be turned on again in Settings → PPM Assistant → Manager chats.";
+    // (digest, titles only on Telegram, may manage specs)
+    type Choices = (bool, bool, bool);
+    let choices = |table: &str, key: &str| -> rusqlite::Result<Option<Choices>> {
+        tx.query_row(&format!("SELECT digest,telegram_detail='title',approves FROM {table} WHERE project_key=?"), [key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
+    };
+    let quieter = |table: &str, (digest, title, _): Choices| {
+        tx.execute(
+            &format!("UPDATE {table} SET digest=min(digest,?2),telegram_detail=CASE WHEN ?3 THEN 'title' ELSE telegram_detail END WHERE project_key=?1"),
+            params![new, digest, title],
+        )
+    };
+    let manager = |key: &str| {
+        tx.query_row("SELECT session_id,assigned_at FROM manager_chats WHERE project_key=?", [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()
+    };
+    let (was, is) = (manager(old)?, manager(new)?);
+    let mut lost = false;
+    if let (Some((old_id, old_at)), Some((id, at))) = (&was, &is) {
+        let (kept, gone, gone_key) = if old_at > at { (old_id, id, new) } else { (id, old_id, old) };
+        let left = choices("manager_chats", gone_key)?;
+        tx.execute("DELETE FROM manager_chats WHERE project_key=?", [gone_key])?;
+        tx.execute("UPDATE manager_chats SET project_key=?2,project_path=?2 WHERE project_key=?1", [old, new])?;
+        if let Some(left) = left {
+            quieter("manager_chats", left)?;
+            lost = left.2;
+        }
+        notes.push(format!("{new} had two manager chats: {kept}, set last, stays the manager; {gone} is an ordinary chat again"));
+    } else {
+        tx.execute("UPDATE manager_chats SET project_key=?2,project_path=?2 WHERE project_key=?1", [old, new])?;
+    }
+    // Settings kept under one key while the manager is under the other: it never took them over.
+    let missed = match (&was, &is) {
+        (None, Some(_)) => Some(old),
+        (Some(_), None) => Some(new),
+        _ => None,
+    };
+    if let Some(key) = missed {
+        if let Some(kept) = choices("manager_project_settings", key)? {
+            quieter("manager_chats", kept)?;
+            lost = kept.2;
+            tx.execute("DELETE FROM manager_project_settings WHERE project_key=?", [key])?;
+        }
+    }
+    if lost && choices("manager_chats", new)?.is_some_and(|c| !c.2) {
+        notes.push(format!("{new}: {APPROVES_OFF}"));
+    }
+    match (choices("manager_project_settings", old)?, choices("manager_project_settings", new)?) {
+        (Some(kept), Some(_)) => {
+            quieter("manager_project_settings", kept)?;
+            tx.execute("DELETE FROM manager_project_settings WHERE project_key=?", [old])?;
+        }
+        _ => {
+            tx.execute("UPDATE manager_project_settings SET project_key=?2 WHERE project_key=?1", [old, new])?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn forget_session_in_db(db: &Connection, ids: &[String]) -> Result<Vec<String>, Failure> {
     let mut touched = Vec::new();
     for id in ids {

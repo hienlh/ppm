@@ -296,7 +296,8 @@ fn sign_in_sweep_deps(s: &Server, cards: Arc<LiveCards>) -> super::mcp_sign_in_s
 /// recorded) the project the card was filed under, else the project of that name. None once PPM lists none of them: a
 /// project that was removed configures nothing.
 fn project_path_of(s: &Server, chat: &Value, card: &Value) -> Option<String> {
-    use crate::chat::remembered_approvals::project_key as key;
+    // A card may spell the folder as TypeScript PPM did.
+    let key = |path: &str| crate::project_key::fold(&crate::chat::remembered_approvals::project_key(path), cfg!(windows));
     let db = open(s).ok()?;
     let mut q = db.prepare("SELECT name,path FROM projects").ok()?;
     let projects: Vec<(String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();

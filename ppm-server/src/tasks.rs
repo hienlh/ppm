@@ -11,11 +11,13 @@ mod mcp_format;
 mod member_name;
 mod mcp_scope;
 pub(crate) mod mcp_tools;
+mod rekey;
 pub(crate) mod store;
 pub(crate) mod unattended_card;
 pub(crate) mod wake;
 pub(crate) mod wake_budget;
 pub(crate) mod write;
+pub(crate) use rekey::rekey_project;
 use crate::{api, Server};
 use axum::{
     extract::{Path, State},

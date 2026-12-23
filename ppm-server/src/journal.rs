@@ -1,6 +1,8 @@
+mod rekey;
 pub(crate) mod sections;
 mod summary;
 pub(crate) mod write;
+pub(crate) use rekey::rekey_project;
 use crate::{api, Server};
 use axum::{
     body::Bytes,

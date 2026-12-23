@@ -99,6 +99,7 @@ async fn update(State(s): State<Server>, Path(name): Path<String>, body: Bytes) 
             // The reference keys the saved layout by name and leaves it behind: the renamed project opens with none.
             tx.execute("DELETE FROM workspace WHERE project=?1", [&new_name])?;
         }
+        crate::project_key::rekey(&tx, cfg!(windows), false)?;
         let updated = project_json(&tx, &new_name)?.ok_or_else(|| bad("Project vanished"))?;
         tx.commit()?;
         Ok(ok(updated))
