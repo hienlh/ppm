@@ -292,7 +292,10 @@ pub(crate) async fn status(
                     let phase=s.chats.collab_status(&owner,&orig);
                     let provider=if codex{"codex"}else{crate::basic::sessions::row_provider(db,&orig)};
                     let picks=crate::chat::model_change::view(db,&crate::chat::prepare::config(db)?,&orig,provider,&phase)?;
-                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":provider,"model":phase["model"],"picks":picks,"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]}));
+                    let mut entry=json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":provider,"model":phase["model"],"picks":picks,"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]});
+                    // A chat standing on a card: which card, and how many AI messages wait behind it and from whom.
+                    if let Some(card)=s.card_withdrawals.behind.status(&s,&[&orig,&id]) {entry["waitingCard"]=card;}
+                    sessions.push(entry);
                     continue
                 }
             };

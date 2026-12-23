@@ -70,13 +70,13 @@ try {
 
   assert.equal((await call("POST", "/api/projects", { path: alphaDir, name: "alpha" }))[0], 201);
   for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending ?? []) await call("POST", "/api/feature-intros/" + encodeURIComponent(intro.id) + "/answer", { answer: "off" });
-  // Answering the intros "off" also turned off the session tools they introduce: S needs send_to_session.
+  // Answering the intros "off" also turned off the session tools they introduce: S needs send_to_session and session_status.
   {
     const c = new DatabaseSync(join(rsHome, "ppm-rs.db"));
     try {
       c.exec("PRAGMA busy_timeout=5000");
       c.exec("INSERT OR IGNORE INTO settings(key,value) VALUES('ai','{}')");
-      c.exec("UPDATE settings SET value=json_set(value,'$.ppm_tools.send_to_session',json('true')) WHERE key='ai'");
+      c.exec("UPDATE settings SET value=json_set(value,'$.ppm_tools.send_to_session',json('true'),'$.ppm_tools.session_status',json('true')) WHERE key='ai'");
     } finally { c.close(); }
   }
   const [connStatus] = await call("POST", "/api/db/connections", { name: "scratch", type: "sqlite", connectionConfig: { path: scratchDb }, aiAccess: true, readonly: false });
@@ -121,7 +121,8 @@ try {
   ok("1. the database card holds W's call");
 
   // 2. Another chat's message: queued behind the card, the sender told why; the card stays.
-  await sayS(CALL("ppm-sessions", "send_to_session", { session_id: w, message: "Status of the payroll fix?" }));
+  await sayS(CALL("ppm-sessions", "send_to_session", { session_id: w, message: "Status of the payroll fix?" }) + "
+" + CALL("ppm-sessions", "session_status", { session_ids: [w] }));
   const sent = resultJson(lastCall("send_to_session"));
   assert.equal(sent.delivered, "queued", JSON.stringify(sent));
   assert.ok(String(sent.waitingBehindCard ?? "").includes("ppm:db_execute"), "the sender hears which card: " + JSON.stringify(sent));
@@ -129,6 +130,11 @@ try {
   await sleep(2000);
   assert.ok(await stillWaiting(), "an AI's message never withdraws the card");
   assert.ok(!frames.some((f) => f.type === "approval_resolved" && f.requestId === request), "no end announced for the card");
+  // session_status shows the card W stands on and that one message from S waits behind it (never the text).
+  const view = resultJson(lastCall("session_status"));
+  const waitingCard = view.sessions?.[0]?.waitingCard;
+  assert.ok(waitingCard && waitingCard.title === "A database change" && waitingCard.messagesWaiting === 1 && waitingCard.from?.[0] === "Worker S", "session_status: " + JSON.stringify(view).slice(0, 600));
+  assert.ok(!JSON.stringify(view).includes("Status of the payroll fix?"), "status never shows a message's text");
   ok("2. another chat's message waits behind the card and the sender is told");
 
   // 3. The user presses OK on W's decision card (a different card): the OK is forwarded into W and queues.
@@ -145,12 +151,20 @@ try {
   await waitFor("the change ran", () => { const c = new DatabaseSync(scratchDb, { readOnly: true }); try { return c.prepare("SELECT label FROM items WHERE id=1").get().label === "done"; } finally { c.close(); } });
   const executed = await waitFor("W's call returns", () => lastCall("db_execute"));
   assert.ok(!executed.result.isError && !/Interrupted|withdrawn/.test(JSON.stringify(executed.result)), "the call was answered, not withdrawn: " + JSON.stringify(executed.result).slice(0, 300));
+  const fromS = "Status of the payroll fix?", theOk = "It is the user's OK on that card.";
+  const count = (text, part) => text.split(part).length - 1;
   const read = await waitFor("W reads both queued messages", () => {
     const after = inputsOf(w).slice(readBefore).join("\n");
-    return after.includes("Status of the payroll fix?") && /Ship the payroll fix tonight\?|OK/.test(after) ? after : null;
+    return count(after, fromS) >= 1 && count(after, theOk) >= 1 ? after : null;
   }, 60000);
+  // A moment more, so a second delivery of either would show.
+  await sleep(3000);
+  const all = inputsOf(w).slice(readBefore).join("\n");
+  assert.equal(count(all, fromS), 1, "S's message is read exactly once");
+  assert.equal(count(all, theOk), 1, "the user's OK is read exactly once");
+  assert.ok(all.indexOf(fromS) < all.indexOf(theOk), "in the order they were sent: S's message, then the OK");
   assert.ok(read.includes("ppm-from-session-v1"), "S's message came with its from-session block");
-  ok("4. after the user's Allow the change runs and W reads both messages");
+  ok("4. after the user's Allow the change runs and W reads S's message, then the OK, each once");
   console.log(`ALL PASS (${results.length})`);
 } finally {
   try { process.kill(server.pid, "SIGTERM"); } catch { /* gone */ }

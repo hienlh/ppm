@@ -120,6 +120,8 @@ struct Card {
     session: String,
     id: String,
     answer: Option<String>,
+    /// How it ended when nobody answered it (withdrawn, expired), recorded on its mirror.
+    end: crate::chat::card_withdrawal::CardEnd,
 }
 impl Drop for Card {
     fn drop(&mut self) {
@@ -129,11 +131,12 @@ impl Drop for Card {
             .lock()
             .unwrap()
             .remove(&self.id);
-        self.server.chats.clear_card(
+        self.server.chats.clear_card_as(
             &self.project,
             &self.session,
             &self.id,
             self.answer.as_deref(),
+            self.end,
         );
     }
 }
@@ -268,6 +271,7 @@ pub(crate) async fn request(
         session: session.into(),
         id: id.clone(),
         answer: None,
+        end: crate::chat::card_withdrawal::CardEnd::Ended,
     };
     let mut event = json!({"type":"approval_request","requestId":id,"tool":"ppm:session_collab","input":input,"origin":"ppm"});
     if let Some(rem) = remember {
@@ -279,14 +283,17 @@ pub(crate) async fn request(
             message: "This chat is not open in PPM, so the user cannot be asked. Nothing was done.".into(),
         };
     }
+    use crate::chat::card_withdrawal::CardEnd;
     let answer = match tokio::time::timeout(wait, rx).await {
         Err(_) if caller_deadline => {
+            card.end = CardEnd::Expired;
             return Outcome::Refused {
                 reason: "timeout",
                 message: CALLER_DEADLINE_CARD_EXPIRED.into(),
             }
         }
         Err(_) => {
+            card.end = CardEnd::Expired;
             return Outcome::Refused {
                 reason: "timeout",
                 message: "The user did not answer within 60 minutes, so nothing was done.".into(),
@@ -299,6 +306,7 @@ pub(crate) async fn request(
             }
         }
         Ok(Ok(Err(withdrawn))) => {
+            card.end = CardEnd::Withdrawn;
             return Outcome::Refused {
                 reason: "withdrawn",
                 message: withdrawn,
@@ -443,6 +451,8 @@ mod tests {
         );
         assert!(!s.collab_approvals.has(&id), "the card is withdrawn");
         assert!(!s.collab_approvals.settle_test(&id, "allow_once"), "a late answer finds nothing");
+        // Nobody answered it in time: recorded as expired, never as "No longer waiting" or a Deny.
+        assert_eq!(crate::chat::card_withdrawal::resolved_for_test(&id), vec![("expired", false)]);
 
         // 2. No time left: refused at once, and no card is ever shown.
         let outcome = super::super::ANSWER_BY
@@ -477,11 +487,13 @@ mod tests {
         let by = crate::chat::card_withdrawal::By::User;
         assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &["chat-9"], by, false).withdrawn, vec![id.clone()]);
         assert!(matches!(task.await.unwrap(), Outcome::Refused { reason: "withdrawn", .. }));
+        // The user's words withdrew it: recorded as withdrawn, as a database or vault card is.
+        assert_eq!(crate::chat::card_withdrawal::resolved_for_test(&id), vec![("withdrawn", false)]);
         let press = || Bytes::from_static(br#"{"answer":"allow_once"}"#);
         let late = answer(State(s.clone()), Path(id.clone()), press()).await;
         assert_eq!(late.status(), StatusCode::CONFLICT);
         let body: Value = serde_json::from_slice(&axum::body::to_bytes(late.into_body(), 1 << 16).await.unwrap()).unwrap();
-        assert!(body["error"].as_str().unwrap().starts_with("This card was withdrawn"), "{body}");
+        assert!(body["error"].as_str().unwrap().starts_with("This card was withdrawn when the user wrote to the chat"), "{body}");
         assert!(body.get("replacedBy").is_none());
         let unknown = answer(State(s.clone()), Path("not-a-card".into()), press()).await;
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);

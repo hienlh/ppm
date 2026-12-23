@@ -811,6 +811,8 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     if let Some(scans) = found.into_inner().unwrap().filter(|_| queued) {
         tell_managers_after_restart(s.clone(), start.restart.clone(), scans);
     }
+    // AI messages the last planned stop dropped while they waited behind a card: each sender is told once.
+    tokio::spawn(crate::chat::messages_behind_cards::tell_senders_after_restart(s.clone()));
 
     // Order of the reference: watch, restart news, wake queue, digest.
     watch.start(lifecycle.subscribe());
@@ -1007,6 +1009,9 @@ pub fn stop() {
 /// stops the Telegram bridge, and tears down the Assistant wake services.
 pub(crate) async fn shutdown(s: &Server, trigger: &str) {
     record_clean_stop(s, trigger);
+    // Before any chat goes: the AI messages still waiting behind a card are lost with this run, so their senders are told
+    // at the next start.
+    crate::chat::messages_behind_cards::record_on_shutdown(s);
     s.terminals.kill_all().await;
     crate::schedules::stop(s).await;
     super::telegram::bridge::stop().await;

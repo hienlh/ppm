@@ -6,6 +6,20 @@ pub const DB_APPROVAL_WAIT_MS: u64 = 30 * 60_000;
 pub const DB_APPROVAL_REMINDER_BEFORE_MS: u64 = 5 * 60_000;
 pub const DB_LOGIN_NOTICE_WINDOW_MS: i64 = 30 * 60_000;
 
+/// A test's shorter wait for one chat's card, so its timeout can be driven without waiting half an hour.
+#[cfg(test)]
+pub(crate) static TEST_WAIT_MS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> = std::sync::LazyLock::new(Default::default);
+
+/// How long a card of `session` waits for the user.
+fn wait_ms(session: &str) -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = TEST_WAIT_MS.lock().unwrap().get(session) {
+        return *ms;
+    }
+    let _ = session;
+    DB_APPROVAL_WAIT_MS
+}
+
 /// Moments when a chat's database tool waits on the user (`db-attention-events.ts`).
 #[derive(Clone, Debug)]
 pub(crate) enum DbAttentionEvent {
@@ -192,14 +206,15 @@ pub(super) async fn ask(
     ) {
         return Err(bad("This chat is not open in PPM's web UI, so the user cannot be asked to approve the change. Nothing ran; give the user the SQL to run themselves."));
     }
-    let expires_at = crate::notifications::now_ms() + DB_APPROVAL_WAIT_MS as i64;
+    let wait = wait_ms(session);
+    let expires_at = crate::notifications::now_ms() + wait as i64;
     s.db_approvals.emit_attention(DbAttentionEvent::ApprovalShown {
         session_id: session.to_owned(),
         request_id: id.clone(),
         input: input.clone(),
         expires_at,
     });
-    if DB_APPROVAL_WAIT_MS > DB_APPROVAL_REMINDER_BEFORE_MS {
+    if wait > DB_APPROVAL_REMINDER_BEFORE_MS {
         let s_rem = s.clone();
         let sess_rem = session.to_owned();
         let req_rem = id.clone();
@@ -207,7 +222,7 @@ pub(super) async fn ask(
         guard.reminder = Some(
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(
-                    DB_APPROVAL_WAIT_MS - DB_APPROVAL_REMINDER_BEFORE_MS,
+                    wait - DB_APPROVAL_REMINDER_BEFORE_MS,
                 ))
                 .await;
                 if s_rem.db_approvals.has(&req_rem) {
@@ -225,7 +240,7 @@ pub(super) async fn ask(
         );
     }
     use crate::chat::card_withdrawal::CardEnd;
-    let message: String = match tokio::time::timeout(Duration::from_millis(DB_APPROVAL_WAIT_MS), recv).await {
+    let message: String = match tokio::time::timeout(Duration::from_millis(wait), recv).await {
         Ok(Ok(Decision::Approved)) => {
             guard.end = CardEnd::Answered { approved: true };
             return Ok(());
@@ -414,5 +429,15 @@ mod card_end_tests {
         task.abort();
         let _ = task.await;
         assert_eq!(resolved_for_test(&id), vec![("request_ended", false)]);
+
+        // 4. Nobody answers within the card's wait (shortened for this chat): expired, never the user's Deny.
+        TEST_WAIT_MS.lock().unwrap().insert(target.to_owned(), 300);
+        let task = ask_once("DELETE FROM d");
+        let id = pending(&s, target).await;
+        let why = task.await.unwrap().unwrap_err().1;
+        TEST_WAIT_MS.lock().unwrap().remove(target);
+        assert!(why.contains("did not answer"), "{why}");
+        assert!(!s.db_approvals.has(&id));
+        assert_eq!(resolved_for_test(&id), vec![("expired", false)]);
     }
 }

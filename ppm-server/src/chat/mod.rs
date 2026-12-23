@@ -1,6 +1,7 @@
 pub(crate) mod allowed_tools;
 pub(crate) mod approval_overdue;
 pub(crate) mod card_withdrawal;
+pub(crate) mod messages_behind_cards;
 mod approval_queue;
 pub(crate) mod approval_rules;
 pub(crate) mod remembered_approvals;

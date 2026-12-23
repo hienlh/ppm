@@ -27,6 +27,20 @@ pub struct VaultCardShown {
 
 pub const VAULT_CARD_APPROVAL: &str = "ppm:vault";
 pub const VAULT_CARD_WAIT_MS: u64 = 10 * 60_000;
+
+/// A test's shorter wait for one chat's card, so its timeout can be driven without waiting ten minutes.
+#[cfg(test)]
+pub(crate) static TEST_WAIT_MS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> = std::sync::LazyLock::new(Default::default);
+
+/// How long a card of `session_id` waits for the user.
+fn card_wait_ms(session_id: &str) -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = TEST_WAIT_MS.lock().unwrap().get(session_id) {
+        return *ms;
+    }
+    let _ = session_id;
+    VAULT_CARD_WAIT_MS
+}
 const HOUR_MS: i64 = 3_600_000;
 
 fn cards_per_hour(tier: LockedTier) -> usize {
@@ -358,7 +372,7 @@ impl VaultUnlockBroker {
         if let Some(t) = rate_tier {
             self.record_shown(session_id, t);
         }
-        match tokio::time::timeout(Duration::from_millis(VAULT_CARD_WAIT_MS), rx).await {
+        match tokio::time::timeout(Duration::from_millis(card_wait_ms(session_id)), rx).await {
             Ok(Ok(outcome)) => {
                 use crate::chat::card_withdrawal::CardEnd;
                 guard.end = match outcome {
@@ -1487,5 +1501,14 @@ mod card_end_tests {
         assert!(s.vault.broker.cancel_session(session, "The chat was deleted."));
         let _ = task.await.unwrap();
         assert_eq!(resolved_for_test(&id), vec![("request_ended", false)]);
+
+        // 3. Nobody answers within the card's wait (shortened for this chat): expired, never the user's Deny.
+        TEST_WAIT_MS.lock().unwrap().insert(session.to_owned(), 300);
+        let task = propose();
+        let id = pending(&s, session).await;
+        let outcome = task.await.unwrap();
+        TEST_WAIT_MS.lock().unwrap().remove(session);
+        assert!(matches!(outcome, CardOutcome::TimedOut(_)), "{outcome:?}");
+        assert_eq!(resolved_for_test(&id), vec![("expired", false)]);
     }
 }
