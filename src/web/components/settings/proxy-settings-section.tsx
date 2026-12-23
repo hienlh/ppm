@@ -3,7 +3,8 @@ import { Copy } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { getProxySettings, updateProxySettings, getAISettings, type ProxySettings } from "@/lib/api-settings";
+import { getProxySettings, updateProxySettings, setProxyOauthToolPassthrough, getAISettings, type ProxySettings } from "@/lib/api-settings";
+import { ProxyOauthToolPassthroughRow } from "./proxy-oauth-tool-passthrough-row";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { ProxyTestButton } from "./proxy-test-section";
@@ -50,6 +51,19 @@ export function ProxySettingsSection() {
     try {
       const updated = await updateProxySettings(params, revealedRef.current || !!params.generateKey);
       setSettings(updated);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const setToolPassthrough = async (on: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      const { oauthToolPassthrough } = await setProxyOauthToolPassthrough(on);
+      setSettings((s) => (s ? { ...s, oauthToolPassthrough } : s));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -133,6 +147,12 @@ export function ProxySettingsSection() {
           disabled={saving}
         />
       </div>
+
+      <ProxyOauthToolPassthroughRow
+        checked={!!settings.oauthToolPassthrough}
+        disabled={saving}
+        onChange={(checked) => void setToolPassthrough(checked)}
+      />
 
       <ProxyAuthKeyRow
         authKey={settings.authKey}

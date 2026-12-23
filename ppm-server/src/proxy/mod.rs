@@ -285,6 +285,21 @@ async fn post_messages(State(s): State<Server>, headers: HeaderMap, body: Bytes)
         // A client that runs its own tools (Claude Code with ANTHROPIC_BASE_URL on this proxy) gets its request
         // passed straight to Anthropic. The plan-mode bridge would drop its tools, and nothing may run here for it.
         if oauth_passthrough::is_tool_request(&parsed) {
+            let on = api::db(s.clone(), |db| Ok(oauth_passthrough::tool_passthrough_on(db))).await.unwrap_or(false);
+            if !on {
+                insert_proxy_request(
+                    &s,
+                    "/v1/messages",
+                    parsed["model"].as_str().map(str::to_string),
+                    Some(account.id.clone()),
+                    Some(account.label().to_string()),
+                    &caller,
+                    "error",
+                    Some(start.elapsed().as_millis() as i64),
+                )
+                .await;
+                return oauth_passthrough::tool_passthrough_off();
+            }
             let slot = match oauth_passthrough::acquire_passthrough_slot(&s) {
                 Ok(slot) => slot,
                 Err(msg) => {

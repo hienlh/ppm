@@ -1859,6 +1859,37 @@ mod router_fallback_tests {
         database::ppm_password::reset_for_tests();
     }
 
+    /// The tool pass-through switch: off by default, flipped by its own route, which takes a boolean only and never
+    /// answers the proxy key.
+    #[tokio::test]
+    async fn proxy_tool_passthrough_switch_is_off_by_default_and_flips_on_its_own_route() {
+        let (_dir, _server, app) = fixture_app();
+        let auth = ("authorization", "Bearer test-token");
+        let (st, _, body) = send(&app, Method::GET, "/api/settings/proxy", &[auth]).await;
+        assert_eq!(st, StatusCode::OK);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["data"]["oauthToolPassthrough"], false);
+        let put = |body: &'static str| {
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings/proxy/oauth-tool-passthrough")
+                .header(auth.0, auth.1)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let resp = app.clone().oneshot(put(r#"{"enabled":true}"#)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+        let answered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answered["data"], serde_json::json!({"oauthToolPassthrough": true}), "the switch only, never the key");
+        let (_, _, body) = send(&app, Method::GET, "/api/settings/proxy", &[auth]).await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["data"]["oauthToolPassthrough"], true);
+        assert_eq!(app.clone().oneshot(put(r#"{"enabled":"yes"}"#)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(app.clone().oneshot(put(r#"{"enabled":false}"#)).await.unwrap().status(), StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn proxy_settings_and_logs_environment_reflect_live_tunnel_url() {
         let (_dir, server, app) = fixture_app();

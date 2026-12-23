@@ -5,8 +5,36 @@
 //! block) runs its tools itself, so its request goes upstream as sent, with the account's OAuth credential, and the
 //! stream comes back untouched. Nothing runs on this machine for it: no CLI, no SDK host, no proxy workspace.
 use super::agent::{acquire_slot_in, TurnSlot};
+use super::format::json_response;
 use crate::Server;
-use serde_json::Value;
+use axum::{http::StatusCode, response::Response};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+/// The `config` row of the switch (`"true"` / `"false"`, as `proxy_enabled`). Off unless the user switched it on:
+/// passing tool requests through gives whoever holds the proxy key raw use of a subscription account.
+pub const TOOL_PASSTHROUGH_CONFIG_KEY: &str = "proxy_oauth_tool_passthrough";
+/// The Settings route that flips only this switch, for the API Proxy pane and the Assistant's settings tools.
+pub const TOOL_PASSTHROUGH_ROUTE: &str = "/api/settings/proxy/oauth-tool-passthrough";
+
+/// Whether the user switched tool pass-through on.
+pub fn tool_passthrough_on(db: &Connection) -> bool {
+    db.query_row("SELECT value FROM config WHERE key=?1", [TOOL_PASSTHROUGH_CONFIG_KEY], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true")
+}
+
+/// The answer to a subscription tool request while the switch is off: a refusal that names the switch, never the
+/// plan-mode bridge (which would drop the tools without a word).
+pub(super) fn tool_passthrough_off() -> Response {
+    json_response(
+        StatusCode::FORBIDDEN,
+        json!({ "type": "error", "error": { "type": "permission_error", "message": "PPM proxy: this request carries tools, and the Claude account it would use is a subscription account. Passing such requests straight to Anthropic is off on this PPM. Its owner can switch it on in Settings → API Proxy → \"Pass tool requests through on subscription accounts\" (setting proxy.oauth_tool_passthrough). PPM does not answer tool requests through its plan-mode bridge." } }),
+    )
+}
 
 const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
 

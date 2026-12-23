@@ -51,17 +51,46 @@ async fn fake_upstream(status: u16, body: &'static str, headers: &'static [(&'st
     Upstream { base, seen }
 }
 
-/// A server with the proxy on, a proxy key, and one subscription account.
+/// A server with the proxy on, a proxy key, one subscription account, and tool pass-through switched on.
 fn setup() -> (tempfile::TempDir, Server) {
+    setup_with_passthrough(true)
+}
+
+fn setup_with_passthrough(on: bool) -> (tempfile::TempDir, Server) {
     let tmp = tempfile::tempdir().unwrap();
     let s = crate::test_server(tmp.path().join("home"));
     {
         let db = s._db_anchor.lock().unwrap();
         db.execute("INSERT OR REPLACE INTO config(key, value) VALUES('proxy_enabled', 'true')", []).unwrap();
         db.execute("INSERT OR REPLACE INTO config(key, value) VALUES('proxy_auth_key', ?1)", [PROXY_KEY]).unwrap();
+        if on {
+            db.execute("INSERT OR REPLACE INTO config(key, value) VALUES(?1, 'true')", [TOOL_PASSTHROUGH_CONFIG_KEY]).unwrap();
+        }
     }
     crate::accounts::seed_claude_account(&s, "acct-sub", SUB_TOKEN);
     (tmp, s)
+}
+
+/// Off (the default): a subscription tool request is refused with the switch named, and goes nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_switch_off_a_subscription_tool_request_is_refused_by_name() {
+    let (_tmp, s) = setup_with_passthrough(false);
+    let up = fake_upstream(200, SSE, &[("content-type", "text/event-stream")]).await;
+    let resp = post(&s, &up.base, claude_code_headers(), TOOL_REQUEST).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let v: Value = serde_json::from_slice(&body_of(resp).await).unwrap();
+    assert_eq!(v["error"]["type"], "permission_error");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("proxy.oauth_tool_passthrough") && msg.contains("Settings → API Proxy"), "{msg}");
+    assert!(up.seen.lock().unwrap().is_empty(), "nothing went upstream");
+    assert!(!workspace(&s).exists(), "and no silent fallback to the plan-mode bridge");
+    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 0);
+    // Switched on, the same request passes.
+    s._db_anchor.lock().unwrap().execute("INSERT OR REPLACE INTO config(key, value) VALUES(?1, 'true')", [TOOL_PASSTHROUGH_CONFIG_KEY]).unwrap();
+    let resp = post(&s, &up.base, claude_code_headers(), TOOL_REQUEST).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_of(resp).await, SSE.as_bytes());
+    assert_eq!(up.seen.lock().unwrap().len(), 1);
 }
 
 /// What Claude Code sends with ANTHROPIC_BASE_URL on the proxy and the proxy key as its credential.

@@ -777,6 +777,7 @@ JSON responses are wrapped: `{ "ok": true, "data": … }` or `{ "ok": false, "er
 - `PUT    /api/settings/config-key`
 - `GET    /api/settings/proxy`
 - `PUT    /api/settings/proxy`
+- `PUT    /api/settings/proxy/oauth-tool-passthrough`
 
 ## /api/settings/design
 

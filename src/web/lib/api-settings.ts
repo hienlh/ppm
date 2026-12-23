@@ -309,6 +309,8 @@ export function updateAISettings(settings: Partial<AISettings>): Promise<AISetti
 
 export interface ProxySettings {
   enabled: boolean;
+  /** Tool requests on a subscription account are passed straight to Anthropic (off unless switched on). */
+  oauthToolPassthrough?: boolean;
   /** Only its first characters unless asked for with `reveal` (`authKeyRevealed` then true). */
   authKey: string | null;
   authKeyRevealed?: boolean;
@@ -330,6 +332,11 @@ export function updateProxySettings(
   reveal = false,
 ): Promise<ProxySettings> {
   return api.put<ProxySettings>(`/api/settings/proxy${reveal ? "?reveal=1" : ""}`, params);
+}
+
+/** Switches only the tool pass-through on subscription accounts; answers the switch as stored. */
+export function setProxyOauthToolPassthrough(enabled: boolean): Promise<{ oauthToolPassthrough: boolean }> {
+  return api.put<{ oauthToolPassthrough: boolean }>("/api/settings/proxy/oauth-tool-passthrough", { enabled });
 }
 
 export interface QueryAuditSettings {
