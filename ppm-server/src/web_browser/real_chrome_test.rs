@@ -167,6 +167,9 @@ async fn serve_hanging() -> (u16, tokio::task::JoinHandle<()>) {
                 let mut req = vec![0u8; 8192];
                 let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut req)).await.ok().and_then(Result::ok).unwrap_or(0);
                 let path = String::from_utf8_lossy(&req[..n]).split_whitespace().nth(1).unwrap_or("/").to_owned();
+                if path.starts_with("/later") {
+                    tokio::time::sleep(Duration::from_secs(9)).await;
+                }
                 if path.starts_with("/slow") {
                     tokio::time::sleep(Duration::from_secs(120)).await;
                     return;
@@ -174,6 +177,8 @@ async fn serve_hanging() -> (u16, tokio::task::JoinHandle<()>) {
                 let body = match path.as_str() {
                     "/busy" => "<p>busy</p><script>setTimeout(() => { for (;;) {} }, 0)</script>",
                     "/alert" => "<script>alert('hi')</script>after",
+                    "/links" => "<a href=/later>go</a> <a href=/busy>hang</a><form action=/later><input name=q value=x><button>send</button></form>",
+                    p if p.starts_with("/later") => "<h1>arrived</h1>",
                     _ => "<h1>fine</h1>",
                 };
                 let html = format!("<!doctype html><title>{path}</title>{body}");
@@ -256,6 +261,105 @@ async fn real_chrome_goes_on_after_pages_that_hang() {
         let (out, took) = open("/ok").await;
         assert!(out.as_ref().is_err_and(|t| t.contains("dialog")) && took < Duration::from_secs(5), "{out:?} after {took:?}");
         assert_eq!(s.web_browser.newest_ai_tab().map(|t| t.info.id), tab, "the tab with the dialog was closed");
+    })
+    .await;
+
+    s.web_browser.stop().await;
+    server.abort();
+    if let Err(e) = body {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The ref a snapshot gives the element of that name.
+async fn ref_of(s: &crate::Server, name: &str) -> String {
+    let snapshot = s.web_browser.ai_snapshot().await.map_err(|e| e.message()).unwrap();
+    let line = snapshot.lines().find(|l| l.contains(&format!("\"{name}\""))).unwrap_or_else(|| panic!("no {name}: {snapshot}"));
+    line.split("[ref=").nth(1).and_then(|r| r.split(']').next()).unwrap().to_owned()
+}
+
+/// ppm/271: a click or a form that goes to a slow server keeps its tab and arrives; a page a click hung is closed by
+/// a later call, also while a viewer watches another tab.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_chrome_keeps_the_tab_for_a_slow_click_and_drops_a_hung_one() {
+    if !wanted() {
+        eprintln!("skipped: set PPM_TEST_REAL_CHROME=1 to run against a real Chrome or Edge");
+        return;
+    }
+    let root = std::env::temp_dir().join("ppm-real-chrome-click-test");
+    let home = root.join("ppm-home");
+    super::cdp::kill_orphan_chrome(&home).await;
+    let _ = std::fs::remove_dir_all(&root);
+    let s = crate::test_server(&home);
+    let settings = json!({ "enabled": true, "allowLocalhost": true });
+    let stored = settings.to_string();
+    crate::api::db(s.clone(), move |db| {
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES('web_browser',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [stored],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.1)
+    .unwrap();
+    let (port, server) = serve_hanging().await;
+    assert!(s.web_browser.ai_begin("real-chrome-click", None));
+
+    let body_s = s.clone();
+    let body_home = home.clone();
+    let body = tokio::spawn(async move {
+        let s = body_s;
+        if let Err(e) = s.web_browser.ensure_started(&s).await {
+            panic!("the browser did not start ({}): {}", e.code, e.message);
+        }
+        let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        let tab = || s.web_browser.newest_ai_tab().map(|t| t.info.id);
+        for name in ["go", "send"] {
+            s.web_browser.ai_open(&at("/links")).await.map_err(|e| e.message()).unwrap();
+            let before = tab();
+            let element = ref_of(&s, name).await;
+            let started = Instant::now();
+            let out = s.web_browser.ai_click(&element).await.map_err(|e| e.message());
+            eprintln!("click {name} in {:?}: {out:?}", started.elapsed());
+            assert!(out.as_ref().is_ok_and(|t| t.contains("not finished loading")), "{out:?}");
+            let arrived = loop {
+                let snapshot = s.web_browser.ai_snapshot().await.map_err(|e| e.message()).unwrap();
+                if snapshot.contains("arrived") || started.elapsed() > Duration::from_secs(20) {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            };
+            assert!(arrived.contains("arrived"), "{name}: {arrived}");
+            assert_eq!(tab(), before, "{name} cost the AI its tab");
+        }
+
+        // A viewer watches another tab while the AI's own is hung by a click.
+        let (ctrl_tx, _ctrl) = tokio::sync::mpsc::unbounded_channel();
+        let (frame_tx, _frames) = tokio::sync::mpsc::channel(super::host::MAX_QUEUED_FRAMES);
+        let viewer = super::host::ViewerHandle { id: "watcher".into(), is_public: false, ctrl_tx, frame_tx };
+        s.web_browser.add_viewer(viewer.clone(), &super::settings::parse_settings(&settings));
+        let send = |msg| s.web_browser.on_client_message(&body_home, &viewer, msg);
+        send(super::protocol::ClientMessage::Visibility { visible: true }).await;
+        s.web_browser.ai_open(&at("/links")).await.map_err(|e| e.message()).unwrap();
+        let hung = tab();
+        let element = ref_of(&s, "hang").await;
+        let out = s.web_browser.ai_click(&element).await.map_err(|e| e.message());
+        eprintln!("click hang: {out:?}");
+        assert!(out.is_ok(), "{out:?}");
+        send(super::protocol::ClientMessage::TabOpen { url: None }).await;
+
+        let by = tokio::time::Instant::now() + Duration::from_secs(10);
+        let started = Instant::now();
+        let err = super::cdp::AI_DEADLINE.scope(by, s.web_browser.ai_snapshot()).await.expect_err("a hung tab was read");
+        eprintln!("snapshot of the hung tab after {:?}: {err:?}", started.elapsed());
+        assert!(matches!(err, super::ai_control::AiActionError::TimedOut(_)), "{err:?}");
+        let stuck = s.web_browser.ai_unstick().await;
+        assert_eq!(stuck, Some(super::ai_control::Stuck::Closed));
+        assert_ne!(tab(), hung);
+        let out = s.web_browser.ai_open(&at("/ok")).await.map_err(|e| e.message());
+        assert!(out.as_ref().is_ok_and(|t| t.starts_with("Opened ")), "{out:?}");
     })
     .await;
 

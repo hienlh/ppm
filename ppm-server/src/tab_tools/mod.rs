@@ -340,7 +340,7 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
     }
     let token = bearer_token(&req);
     // agy ends the call after 3 minutes: a card it is shown must give up before that.
-    let answer_by = token.as_deref().is_some_and(|t| s.tab_tokens.is_antigravity(t)).then(|| tokio::time::Instant::now() + crate::collab::AGY_ANSWER_WITHIN);
+    let answer_by = token.as_deref().is_some_and(|t| s.tab_tokens.is_antigravity(t)).then(|| tokio::time::Instant::now() + crate::collab::AGY_ANSWER_WITHIN - browser::AGY_WORK_AFTER_CARD);
     let Some(session) = token.and_then(|t| s.tab_tokens.resolve(&t)) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "A chat session token is required"}))).into_response();
     };
@@ -703,7 +703,7 @@ mod tests {
             .as_str().unwrap().trim_start_matches("Bearer ").to_owned();
         let claude_token = s.tab_tokens.mint("claude-1");
 
-        for (session, token, at_most_ms) in [("agy-1", &agy_token, 170_000), ("claude-1", &claude_token, 3_600_000)] {
+        for (session, token, at_most_ms) in [("agy-1", &agy_token, 145_000), ("claude-1", &claude_token, 3_600_000)] {
             let task = tokio::spawn(handle(State(s.clone()), open_a_page(token)));
             let id = pending_card(&s, session).await;
             let left = s.collab_approvals.expires_at(&id).unwrap() - crate::assistant::startup::now_ms();

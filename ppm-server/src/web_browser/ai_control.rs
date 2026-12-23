@@ -426,12 +426,22 @@ pub enum AiActionError {
     User(String),
     /// Unexpected/CDP error — prefixed with `"The browser could not do that: "`.
     Other(String),
+    /// The call or one of its commands ran out of time: the AI's tab has to be looked at (`ai_unstick`).
+    TimedOut(String),
 }
 
 impl AiActionError {
+    fn from_cdp(error: String) -> Self {
+        if super::cdp::timed_out(&error) {
+            Self::TimedOut(format!("The browser could not do that: {error}"))
+        } else {
+            Self::Other(error)
+        }
+    }
+
     pub fn message(self) -> String {
         match self {
-            Self::User(m) => m,
+            Self::User(m) | Self::TimedOut(m) => m,
             Self::Other(m) => format!("The browser could not do that: {m}"),
         }
     }
@@ -444,6 +454,8 @@ pub(crate) enum Stuck {
     Dialog,
     /// The page still runs scripts: it is slow, not stuck.
     Answers,
+    /// It answered once its load was stopped.
+    Stopped,
     /// It no longer ran scripts and was closed.
     Closed,
     /// It no longer runs scripts and was not closed: the user holds the browser, or Chrome kept the tab.
@@ -455,6 +467,7 @@ impl Stuck {
         match self {
             Self::Dialog => "The page is showing a dialog that waits for the user's answer, so the tab is left open.",
             Self::Answers => "",
+            Self::Stopped => "The page had not finished loading, so PPM stopped the load; the tab is still open.",
             Self::Closed => "The page stopped responding, so PPM closed the AI's tab; the next browser_open starts a new one.",
             Self::Left => "The page stopped responding and its tab is still open; ask the user to close it.",
         }
@@ -535,7 +548,7 @@ impl WebBrowserState {
         let done = match super::cdp::AI_DEADLINE.try_with(|by| *by) {
             Ok(by) => tokio::time::timeout_at(by, task)
                 .await
-                .map_err(|_| AiActionError::User("The AI's tab was not ready in the call's time.".into()))?,
+                .map_err(|_| AiActionError::TimedOut("The AI's tab was not ready in the call's time.".into()))?,
             Err(_) => task.await,
         };
         let (tab_id, session_id) = done.map_err(|e| AiActionError::Other(e.to_string()))??;
@@ -556,13 +569,15 @@ impl WebBrowserState {
         // Not `ai_cdp`: a user who holds the browser still has to be told what the tab is.
         let cdp = self.cdp_connection()?;
         // A few seconds of its own: the call's time may already be up.
-        let by = tokio::time::Instant::now() + Duration::from_secs(8);
+        let by = tokio::time::Instant::now() + Duration::from_secs(12);
         super::cdp::AI_DEADLINE
             .scope(by, async {
-                let probe = cdp
-                    .send_timeout("Runtime.evaluate", json!({"expression": "1"}), Some(&tab.session_id), Duration::from_secs(2))
-                    .await;
-                if probe.is_ok() {
+                let answers = || async {
+                    cdp.send_timeout("Runtime.evaluate", json!({"expression": "1"}), Some(&tab.session_id), Duration::from_secs(2))
+                        .await
+                        .is_ok()
+                };
+                if answers().await {
                     return Some(Stuck::Answers);
                 }
                 if self.has_dialog(&tab.session_id) {
@@ -570,6 +585,11 @@ impl WebBrowserState {
                 }
                 if self.ai_is_held_by_user() {
                     return Some(Stuck::Left);
+                }
+                // Chrome holds a tab's evaluations while its navigation waits for the server.
+                self.ai_stop_load(&cdp, &tab.session_id).await;
+                if answers().await {
+                    return Some(Stuck::Stopped);
                 }
                 let _ = cdp
                     .send_timeout("Target.closeTarget", json!({"targetId": tab.info.id}), None, Duration::from_secs(3))
@@ -585,12 +605,17 @@ impl WebBrowserState {
             .await
     }
 
-    /// After a click or a key whose page did not finish loading: a note for the answer, or the failure.
-    async fn ai_after_load(&self) -> Result<String, AiActionError> {
-        match self.ai_unstick().await {
-            Some(Stuck::Dialog) => Ok(" The page is now showing a dialog that waits for the user's answer.".into()),
-            Some(Stuck::Answers) | None => Ok(String::new()),
-            Some(stuck) => Err(AiActionError::User(stuck.message().into())),
+    async fn ai_stop_load(&self, cdp: &Arc<CdpConnection>, session_id: &str) {
+        let _ = cdp.send_timeout("Page.stopLoading", json!({}), Some(session_id), Duration::from_secs(2)).await;
+    }
+
+    /// What a click, a key or Back says of a page that had not finished loading. Nothing is stopped or closed here:
+    /// Chrome holds a tab's evaluations while a navigation waits for its server, and a form may be on its way.
+    fn still_loading(&self, session_id: &str) -> &'static str {
+        if self.has_dialog(session_id) {
+            " The page is now showing a dialog that waits for the user's answer."
+        } else {
+            " The page has not finished loading."
         }
     }
 
@@ -677,7 +702,10 @@ impl WebBrowserState {
                 Some(session_id),
             )
             .await
-            .map_err(|_| {
+            .map_err(|e| {
+                if super::cdp::timed_out(&e) {
+                    return AiActionError::from_cdp(e);
+                }
                 AiActionError::User(format!(
                     "Element {ref_name} is gone or hidden; take a new snapshot."
                 ))
@@ -719,14 +747,15 @@ impl WebBrowserState {
         let (tab_id, session_id) = self.ai_tab(None).await?;
         let cdp = self.ai_cdp()?;
         match cdp.send("Page.navigate", json!({"url": resolved}), Some(&session_id)).await {
-            Err(e) if e.contains("timed out") => {
-                // Stopped before the tab is looked at: Chrome holds a tab's evaluations while its navigation waits
-                // for the server, which would read as a page that stopped responding.
-                let by = tokio::time::Instant::now() + Duration::from_secs(3);
-                let stop = cdp.send("Page.stopLoading", json!({}), Some(&session_id));
-                let _ = super::cdp::AI_DEADLINE.scope(by, stop).await;
+            Err(e) if super::cdp::timed_out(&e) => {
+                let stopped = "The server has not answered, so the load was stopped.";
                 let why = match self.ai_unstick().await {
-                    Some(Stuck::Answers) => "The server has not answered, so the load was stopped.",
+                    Some(Stuck::Answers) => {
+                        // The AI is told the page was not opened, so it must not arrive later.
+                        self.ai_stop_load(&cdp, &session_id).await;
+                        stopped
+                    }
+                    Some(Stuck::Stopped) => stopped,
                     Some(stuck) => stuck.message(),
                     None => "The browser did not answer.",
                 };
@@ -735,6 +764,11 @@ impl WebBrowserState {
             Err(e) => return Err(AiActionError::Other(e)),
             Ok(sent) => {
                 if let Some(why) = sent["errorText"].as_str().filter(|w| !w.is_empty()) {
+                    if why == "net::ERR_ABORTED" {
+                        return Err(AiActionError::User(format!(
+                            "{resolved} did not open a page: the load was aborted ({why}). It may be a file download or an empty answer."
+                        )));
+                    }
                     return Err(AiActionError::User(format!("{resolved} was not opened: {why}.")));
                 }
             }
@@ -746,6 +780,7 @@ impl WebBrowserState {
             match self.ai_unstick().await {
                 Some(Stuck::Dialog) => " The page is showing a dialog that waits for the user's answer.",
                 Some(Stuck::Answers) | None => " It was still loading; take a snapshot to read what is there.",
+                Some(Stuck::Stopped) => " It was still loading, so PPM stopped the load; take a snapshot to read what is there.",
                 Some(stuck) => return Err(AiActionError::User(format!("{resolved}: {}", stuck.message()))),
             }
         };
@@ -768,7 +803,7 @@ impl WebBrowserState {
         let res = cdp
             .send("Accessibility.getFullAXTree", json!({}), Some(&session_id))
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         let nodes: Vec<AxNode> = res["nodes"]
             .as_array()
             .map(|arr| arr.iter().filter_map(AxNode::from_cdp).collect())
@@ -791,7 +826,7 @@ impl WebBrowserState {
                 Some(&session_id),
             )
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         let data = shot["data"].as_str().unwrap_or_default().to_owned();
         Ok(data)
     }
@@ -814,9 +849,9 @@ impl WebBrowserState {
                 Some(&session_id),
             )
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         }
-        let note = if self.ai_wait_for_load(&tab_id, 5_000).await? { String::new() } else { self.ai_after_load().await? };
+        let note = if self.ai_wait_for_load(&tab_id, 5_000).await? { "" } else { self.still_loading(&session_id) };
         Ok(format!("Clicked {ref_name}.{note}"))
     }
 
@@ -830,9 +865,9 @@ impl WebBrowserState {
             let cdp = self.ai_cdp()?;
             cdp.send("Input.dispatchKeyEvent", params, Some(session_id))
                 .await
-                .map_err(AiActionError::Other)?;
+                .map_err(AiActionError::from_cdp)?;
         }
-        let note = if self.ai_wait_for_load(tab_id, 5_000).await? { String::new() } else { self.ai_after_load().await? };
+        let note = if self.ai_wait_for_load(tab_id, 5_000).await? { "" } else { self.still_loading(session_id) };
         Ok(format!("Pressed {key}.{note}"))
     }
 
@@ -852,7 +887,10 @@ impl WebBrowserState {
                 Some(&session_id),
             )
             .await
-            .map_err(|_| {
+            .map_err(|e| {
+                if super::cdp::timed_out(&e) {
+                    return AiActionError::from_cdp(e);
+                }
                 AiActionError::User(format!(
                     "Element {ref_name} could not be focused; take a new snapshot."
                 ))
@@ -865,7 +903,7 @@ impl WebBrowserState {
             Some(&session_id),
         )
         .await
-        .map_err(AiActionError::Other)?;
+        .map_err(AiActionError::from_cdp)?;
         if submit {
             self.ai_press_on_tab(&tab_id, &session_id, "Enter").await?;
         }
@@ -895,7 +933,7 @@ impl WebBrowserState {
             Some(&session_id),
         )
         .await
-        .map_err(AiActionError::Other)?;
+        .map_err(AiActionError::from_cdp)?;
         let dir = if dy > 0.0 { "down" } else { "up" };
         Ok(format!("Scrolled {dir} {} px.", fmt_js_number(dy.abs())))
     }
@@ -906,7 +944,7 @@ impl WebBrowserState {
         let h = cdp
             .send("Page.getNavigationHistory", json!({}), Some(&session_id))
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         let idx = h["currentIndex"].as_i64().unwrap_or(0);
         let entry_id = if idx > 0 {
             h["entries"]
@@ -926,9 +964,9 @@ impl WebBrowserState {
             Some(&session_id),
         )
         .await
-        .map_err(AiActionError::Other)?;
+        .map_err(AiActionError::from_cdp)?;
         self.clear_ai_refs(&tab_id);
-        let note = if self.ai_wait_for_load(&tab_id, 15_000).await? { String::new() } else { self.ai_after_load().await? };
+        let note = if self.ai_wait_for_load(&tab_id, 15_000).await? { "" } else { self.still_loading(&session_id) };
         Ok(format!("Went back.{note}"))
     }
 
@@ -953,7 +991,7 @@ impl WebBrowserState {
                 Some(&session_id),
             )
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         let ctx_id = world["executionContextId"].as_i64();
         let timeout_ms = ms.clamp(0.0, 15_000.0) as u64;
         let end = within_the_call(Instant::now() + Duration::from_millis(timeout_ms));

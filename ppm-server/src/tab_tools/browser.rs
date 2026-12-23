@@ -170,6 +170,9 @@ async fn session_info(s: &Server, session: &str) -> Result<(String, String, Opti
 
 /// What a `browser_*` call may take once it is allowed to run (ppm/271).
 pub(super) const BROWSER_TOOL_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+/// What an agy chat's call keeps for its work after its card has given up. Its deadline then is `AGY_ANSWER_WITHIN`,
+/// which leaves the look at a stuck tab (12 s at most) inside agy's 3 minutes.
+pub(super) const AGY_WORK_AFTER_CARD: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub(super) async fn call(
     s: &Server,
@@ -240,7 +243,7 @@ async fn call_within(
     // Everything from here has one budget. agy's call ends at 3 minutes however long its card waited.
     let mut deadline = tokio::time::Instant::now() + budget;
     if let Some(by) = crate::collab::answer_by() {
-        deadline = deadline.min(by + std::time::Duration::from_secs(10));
+        deadline = deadline.min(by + AGY_WORK_AFTER_CARD);
     }
     // Starting Chrome runs in a task of its own: giving up the wait must not leave it half started.
     let server = s.clone();
@@ -358,9 +361,10 @@ async fn call_within(
         Ok(val) => Ok(val),
         Err(err) => {
             let late = tokio::time::Instant::now() >= deadline;
+            // A call that ran out of time leaves the question of the tab it ran on.
+            let ran_out = matches!(err, crate::web_browser::ai_control::AiActionError::TimedOut(_));
             let mut text = err.message();
-            // A command that timed out leaves the question of the tab it ran on.
-            if text.contains("timed out") {
+            if ran_out {
                 if let Some(stuck) = s.web_browser.ai_unstick().await {
                     if stuck != crate::web_browser::ai_control::Stuck::Answers {
                         text = format!("{text}. {}", stuck.message());
