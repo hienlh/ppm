@@ -224,6 +224,10 @@ fn rank(db: &Connection, key: &str, urgency: &str, importance: &str, id: &str) -
     let top:f64=db.query_row("SELECT coalesce(max(rank),0) FROM tasks WHERE project_key=? AND urgency=? AND importance=? AND id<>? AND deleted_at IS NULL",params![key,urgency,importance,id],|r|r.get(0))?;
     Ok(top.floor() + 1.)
 }
+/// Takes the project's next task number.
+pub(super) fn next_number(db: &Connection, key: &str) -> R<i64> {
+    Ok(db.query_row("UPDATE task_projects SET next_number=next_number+1 WHERE project_key=? RETURNING next_number-1", [key], |r| r.get(0))?)
+}
 pub(super) fn record_with(
     db: &Connection,
     id: &str,
@@ -271,7 +275,7 @@ pub(crate) fn create_row_with(
     config::seed(db, key)?;
     let (status,closed)=db.query_row("SELECT id,base_group='closed' FROM task_statuses WHERE project_key=? AND CASE WHEN ?2 IS NULL THEN base_group='not_started' ELSE id=?2 END ORDER BY position,name LIMIT 1",params![key,b["statusId"].as_str()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?.ok_or_else(||api::bad("The project has no not-started status"))?;
     let id = uuid::Uuid::new_v4().to_string();
-    let number:i64=db.query_row("UPDATE task_projects SET next_number=next_number+1 WHERE project_key=? RETURNING next_number-1",[key],|r|r.get(0))?;
+    let number=next_number(db,key)?;
     db.execute("INSERT INTO tasks(id,project_key,number,title,type,status_id,urgency,importance,rank,created_at,updated_at,closed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![id,key,number,title,kind,status,urgency,importance,rank(db,key,urgency,importance,&id)?,now,now,closed.then_some(now)])?;
     let mut snapshot = vec![
         ("title".into(), json!(title)),

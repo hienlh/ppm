@@ -655,7 +655,8 @@ fn mcp_tool_part(tool: &str) -> String {
     tool.rsplit('.').next().unwrap_or(tool).to_owned()
 }
 
-/// Lexical `path.resolve(projectPath)` matching `src/services/project-key.ts`.
+/// Lexical `path.resolve(projectPath)`: the folder as `projects.path` spells it. TypeScript's key is lower-cased on Windows;
+/// those rows are moved to this spelling (`crate::project_key`).
 pub(crate) fn project_key(project_path: &str) -> String {
     let raw = Path::new(project_path);
     let abs = if raw.is_absolute() {
@@ -677,8 +678,7 @@ pub(crate) fn project_key(project_path: &str) -> String {
             Component::Normal(seg) => out.push(seg),
         }
     }
-    let s = out.to_string_lossy().into_owned();
-    if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    crate::project_key::resolve(&out.to_string_lossy(), cfg!(windows))
 }
 
 // ---- SQLite store & service (exact port of remembered-approvals-db.ts + .service.ts) ----

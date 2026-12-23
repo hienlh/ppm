@@ -52,6 +52,7 @@ mod import_ext;
 mod storage;
 mod live_home_guard;
 mod protected;
+mod project_key;
 mod design_comments;
 mod design_crud;
 mod design_edit;
@@ -391,6 +392,12 @@ async fn run() -> storage::Result<()> {
     }
     chat::prepare::repair_default_provider(&db).map_err(|f| f.1)?;
     plog::apply_config_level(notifications::read(&db, "log_level").as_ref().and_then(|v| v.as_str()));
+    // Before anything reads a project's rows: an install TypeScript PPM keyed another way is put right (ppm/284).
+    let new_rules = project_key::repair_at_start(&db, cfg!(windows), || {
+        let path = storage::db_path(&home).map_err(|e| e.to_string())?;
+        database::backup::backup_db_sync(database::backup::BackupReason::Premigrate, database::backup::BackupOptions::for_path(&path)).map(|b| b.path)
+    });
+    memory::fold_dirs::at_start(&home);
     chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
     chat::sdk_host::start_if_on();
     let listener = bound.expect("bound above unless the token door, which returned");
@@ -615,6 +622,9 @@ async fn run() -> storage::Result<()> {
     // ppm/196: the day's "Lessons today" card is kept on its own clock (hourly, and just after midnight).
     learn::daily::start((*root).clone());
     let shutdown_signals = ShutdownSignals::install(&root.home);
+    for project in new_rules {
+        org::write_joined_rules(&root, project).await;
+    }
     assistant::startup::start((*root).clone());
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.
     collab::deferred_live::start(&root);

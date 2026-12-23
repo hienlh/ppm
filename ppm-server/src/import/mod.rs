@@ -996,6 +996,8 @@ pub(crate) fn build_db(
     connections_mcp::run(&ctx, report)?;
     crate::import_ext::run(&ctx, report)?;
     import_usage_history(&ctx, report)?;
+    // TypeScript PPM's keys are lower-cased on Windows; this database's are `projects.path` (ppm/284).
+    report.warnings.extend(crate::project_key::rekey(&tx, cfg!(windows), true).map_err(|e| e.1)?.notes);
 
     let fk_errors: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
     if fk_errors > 0 {

@@ -3,6 +3,7 @@ pub(crate) mod guard;
 pub(crate) mod learned;
 pub(crate) mod own_rules;
 pub(crate) mod propose;
+pub(crate) mod rekey;
 pub(crate) mod review;
 pub(super) mod write;
 mod managed_file;

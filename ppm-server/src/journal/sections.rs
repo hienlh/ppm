@@ -1,5 +1,11 @@
 use std::ops::Range;
 
+fn is_heading(line: &str) -> bool {
+    line.strip_prefix("##")
+        .or_else(|| line.strip_prefix('#'))
+        .is_some_and(|s| s.starts_with(char::is_whitespace))
+}
+
 /// Only headings outside fenced examples delimit a journal section.
 fn span(lines: &[&str], heading: &str) -> Option<Range<usize>> {
     let mut start = None;
@@ -21,11 +27,7 @@ fn span(lines: &[&str], heading: &str) -> Option<Range<usize>> {
             continue;
         }
         if let Some(start) = start {
-            if line
-                .strip_prefix("##")
-                .or_else(|| line.strip_prefix('#'))
-                .is_some_and(|s| s.starts_with(char::is_whitespace))
-            {
+            if is_heading(line) {
                 return Some(start..i);
             }
         } else if line.trim_end() == heading {
@@ -119,6 +121,36 @@ pub(crate) fn append_to_section(body: &str, heading: &str, line: &str) -> String
             join_blocks(&[&all[..range.start], &block, &all[range.end..]])
         }
     }
+}
+
+/// Two pages of one day as one: `first`, with each section of `second` added under the same heading, or at the end when
+/// `first` has none. Text the two share is kept once.
+pub(super) fn join_pages(first: &str, second: &str) -> String {
+    let text = page_lines(second);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let next = |from: usize| (from..lines.len()).find(|&i| is_heading(lines[i]) && span(&lines[from..], lines[i].trim_end()).is_some_and(|r| r.start == i - from));
+    let mut at = next(0).unwrap_or(lines.len());
+    let own = page_lines(first);
+    let own: Vec<&str> = own.split('\n').collect();
+    // The notes above the first heading.
+    let top = (0..own.len()).find(|&i| is_heading(own[i]) && span(&own, own[i].trim_end()).is_some_and(|r| r.start == i)).unwrap_or(own.len());
+    let above: &[&str] = if block(&own[..top]) == block(&lines[..at]) { &[] } else { &lines[..at] };
+    let mut page = join_blocks(&[&own[..top], above, &own[top..]]);
+    while at < lines.len() {
+        let heading = lines[at].trim_end();
+        let end = at + span(&lines[at..], heading).map_or(1, |r| r.end);
+        let more = block(&lines[at + 1..end]);
+        let content = match section_content(&page, heading) {
+            Some(have) if have == more || more.is_empty() => have,
+            Some(have) if have.is_empty() => more,
+            // The log is one list of lines; any other section is text.
+            Some(have) => format!("{have}{}{more}", if heading == "## Log" { "\n" } else { "\n\n" }),
+            None => more,
+        };
+        page = upsert_section(&page, heading, &content, false);
+        at = end;
+    }
+    page
 }
 
 #[cfg(test)]
