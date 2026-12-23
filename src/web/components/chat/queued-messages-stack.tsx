@@ -9,6 +9,7 @@
  */
 import { memo } from "react";
 import { Clock, FileText, Image, Pencil, Send, X } from "@/lib/icons";
+import { PHONE_ICON_CONTROL_SIZE, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { GALLERY_ROOT_ATTR } from "@/lib/image-gallery";
 import { basename } from "@/lib/utils";
 import { parseUserMessage, typedText } from "../../../shared/user-message-parse";
@@ -24,9 +25,10 @@ interface QueuedMessagesStackProps {
   onRemove: (id: string) => void;
 }
 
+// The design rule's sizes (control-size.ts): a row's icon buttons are 22px on a phone, "Send now" 26px.
 const ROW_BUTTON =
   "inline-flex shrink-0 items-center justify-center rounded-md text-text-3 transition-colors " +
-  "can-hover:hover:bg-surface-hover can-hover:hover:text-text size-11 md:size-7 [&_svg]:size-3.5";
+  `can-hover:hover:bg-surface-hover can-hover:hover:text-text size-7 ${PHONE_ICON_CONTROL_SIZE} [&_svg]:size-3.5`;
 
 const imagesLabel = (n: number) => (n === 1 ? "1 image" : `${n} images`);
 
@@ -48,7 +50,7 @@ export const QueuedMessagesStack = memo(function QueuedMessagesStack({ messages,
         <button
           type="button"
           onClick={onSendNow}
-          className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-md px-2.5 font-medium text-text-2 transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text md:min-h-7 [&_svg]:size-3.5"
+          className={`inline-flex ${TEXT_CONTROL_HEIGHT} shrink-0 items-center gap-1.5 rounded-md px-2.5 font-medium text-text-2 transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text [&_svg]:size-3.5`}
           title="Have the AI read the queue now (Ctrl+Enter)"
         >
           <Send />

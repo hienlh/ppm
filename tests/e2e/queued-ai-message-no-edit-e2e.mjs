@@ -127,6 +127,10 @@ try {
     assert.equal(await row("the build is green").locator('[aria-label="Edit queued message"]').count(), 0, device + ": no Edit on the AI's message");
     assert.equal(await stack.locator('[aria-label="Remove queued message"]').count(), 2, device + ": X on both");
     const sizes = await stack.locator("li button").evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().height)));
+    const sendNowHeight = await stack.getByRole("button", { name: "Send now" }).evaluate((b) => Math.round(b.getBoundingClientRect().height));
+    // The design rule's sizes: row icon buttons 28px on desktop and 22px on a phone, Send now 28 / 26px.
+    assert.ok(sizes.every((h) => h === (device === "desktop" ? 28 : 22)), device + ": row button heights " + JSON.stringify(sizes));
+    assert.equal(sendNowHeight, device === "desktop" ? 28 : 26, device + ": Send now height");
     assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1), false, device + ": no sideways scroll");
     await stack.scrollIntoViewIfNeeded();
     await pg.screenshot({ path: join(out, `queue-${device}.png`) });
