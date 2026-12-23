@@ -155,3 +155,114 @@ async fn real_chrome_opens_reads_and_stops_a_loopback_page() {
     assert!(gone, "Chrome {chrome_pid} still running after stop");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Pages that hang, by path: `/busy` never yields, `/alert` waits on a dialog, `/slow` is never answered.
+async fn serve_hanging() -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut req = vec![0u8; 8192];
+                let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut req)).await.ok().and_then(Result::ok).unwrap_or(0);
+                let path = String::from_utf8_lossy(&req[..n]).split_whitespace().nth(1).unwrap_or("/").to_owned();
+                if path.starts_with("/slow") {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    return;
+                }
+                let body = match path.as_str() {
+                    "/busy" => "<p>busy</p><script>setTimeout(() => { for (;;) {} }, 0)</script>",
+                    "/alert" => "<script>alert('hi')</script>after",
+                    _ => "<h1>fine</h1>",
+                };
+                let html = format!("<!doctype html><title>{path}</title>{body}");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (port, task)
+}
+
+/// ppm/271: a page that hangs costs the call that opened it, not the AI's tab: the next call works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_chrome_goes_on_after_pages_that_hang() {
+    if !wanted() {
+        eprintln!("skipped: set PPM_TEST_REAL_CHROME=1 to run against a real Chrome or Edge");
+        return;
+    }
+    let root = std::env::temp_dir().join("ppm-real-chrome-hang-test");
+    let home = root.join("ppm-home");
+    super::cdp::kill_orphan_chrome(&home).await;
+    let _ = std::fs::remove_dir_all(&root);
+    let s = crate::test_server(&home);
+    let settings = json!({ "enabled": true, "allowLocalhost": true });
+    crate::api::db(s.clone(), move |db| {
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES('web_browser',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [settings.to_string()],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.1)
+    .unwrap();
+    let (port, server) = serve_hanging().await;
+    assert!(s.web_browser.ai_begin("real-chrome-hang", None));
+
+    let body_s = s.clone();
+    let body = tokio::spawn(async move {
+        let s = body_s;
+        if let Err(e) = s.web_browser.ensure_started(&s).await {
+            panic!("the browser did not start ({}): {}", e.code, e.message);
+        }
+        let open = |path: &'static str| {
+            let s = s.clone();
+            async move {
+                let started = Instant::now();
+                let out = s.web_browser.ai_open(&format!("http://127.0.0.1:{port}{path}")).await.map_err(|e| e.message());
+                eprintln!("{path} in {:?}: {out:?}", started.elapsed());
+                (out, started.elapsed())
+            }
+        };
+        let works = |(out, took): (Result<String, String>, Duration)| {
+            assert!(out.as_ref().is_ok_and(|t| t.starts_with("Opened ")) && took < Duration::from_secs(10), "{out:?} after {took:?}");
+        };
+        works(open("/ok").await);
+
+        // A server that never answers: not said to be opened, and the tab is kept and usable.
+        let tab = s.web_browser.newest_ai_tab().map(|t| t.info.id);
+        let (out, _) = open("/slow").await;
+        assert!(out.as_ref().is_err_and(|t| t.contains("was not opened") && t.contains("load was stopped")), "{out:?}");
+        works(open("/ok").await);
+        assert_eq!(s.web_browser.newest_ai_tab().map(|t| t.info.id), tab, "a slow server cost the AI its tab");
+
+        // A page whose script never yields: its tab is closed, and the next page opens in a new one.
+        let (out, _) = open("/busy").await;
+        assert!(out.as_ref().is_err_and(|t| t.contains("stopped responding")), "{out:?}");
+        works(open("/ok").await);
+        let snapshot = s.web_browser.ai_snapshot().await.map_err(|e| e.message()).unwrap();
+        assert!(snapshot.contains("fine"), "{snapshot}");
+
+        // A dialog: said at once and on every call after it, and the tab is left for the user.
+        let (out, took) = open("/alert").await;
+        assert!(format!("{out:?}").contains("dialog") && took < Duration::from_secs(20), "{out:?} after {took:?}");
+        let tab = s.web_browser.newest_ai_tab().map(|t| t.info.id);
+        let (out, took) = open("/ok").await;
+        assert!(out.as_ref().is_err_and(|t| t.contains("dialog")) && took < Duration::from_secs(5), "{out:?} after {took:?}");
+        assert_eq!(s.web_browser.newest_ai_tab().map(|t| t.info.id), tab, "the tab with the dialog was closed");
+    })
+    .await;
+
+    s.web_browser.stop().await;
+    server.abort();
+    if let Err(e) = body {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

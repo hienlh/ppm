@@ -409,7 +409,12 @@ impl CdpConnection {
             self.pending.lock().unwrap().remove(&id);
             return Err(format!("CDP {method}: transport closed"));
         }
-        match tokio::time::timeout(timeout, rx).await {
+        let sent = std::time::Instant::now();
+        let answered = tokio::time::timeout(timeout, rx).await;
+        if sent.elapsed() >= Duration::from_secs(10) {
+            log_warn!("web-browser", "CDP {method} took {} ms", sent.elapsed().as_millis());
+        }
+        match answered {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(format!("CDP {method}: connection closed")),
             Err(_) => {

@@ -211,7 +211,11 @@ async fn call_within(
             "kind": "browser",
             "url": url,
         });
-        match crate::collab::approvals::ask(s, &project, &orig_id, card, true).await {
+        log_info!("web-browser", "{tool}: asking the user (session {orig_id})");
+        let asked_at = std::time::Instant::now();
+        let asked = crate::collab::approvals::ask(s, &project, &orig_id, card, true).await;
+        log_info!("web-browser", "{tool}: card {} after {} ms (session {orig_id})", if asked.is_ok() { "answered" } else { "ended unanswered" }, asked_at.elapsed().as_millis());
+        match asked {
             Ok(answer) => {
                 let fresh_wb = read_wb_setting(s).await?;
                 if let Some(off) = unavailable(&fresh_wb) {
@@ -345,16 +349,29 @@ async fn call_within(
             _ => return Ok(text_result(&format!("Unknown tool: {tool}"), true)),
         }
     };
+    let started = std::time::Instant::now();
     let outcome: Result<Value, crate::web_browser::ai_control::AiActionError> =
         crate::web_browser::cdp::AI_DEADLINE.scope(deadline, work).await;
+    log_info!("web-browser", "{tool}: {} in {} ms (session {orig_id})", if outcome.is_ok() { "done" } else { "failed" }, started.elapsed().as_millis());
 
     match outcome {
         Ok(val) => Ok(val),
-        Err(err) if tokio::time::Instant::now() >= deadline => Ok(text_result(
-            &format!("The browser did not finish in the call's time: {}", err.message()),
-            true,
-        )),
-        Err(err) => Ok(text_result(&err.message(), true)),
+        Err(err) => {
+            let late = tokio::time::Instant::now() >= deadline;
+            let mut text = err.message();
+            // A command that timed out leaves the question of the tab it ran on.
+            if text.contains("timed out") {
+                if let Some(stuck) = s.web_browser.ai_unstick().await {
+                    if stuck != crate::web_browser::ai_control::Stuck::Answers {
+                        text = format!("{text}. {}", stuck.message());
+                    }
+                }
+            }
+            if late {
+                text = format!("The browser did not finish in the call's time: {text}");
+            }
+            Ok(text_result(&text, true))
+        }
     }
 }
 
@@ -389,5 +406,58 @@ mod tests {
         );
         assert_eq!(unavailable(&json!({"enabled": true, "aiControl": true})), None);
         assert_eq!(unavailable(&json!({"enabled": true})), None);
+    }
+
+    /// ppm/271: a budget that runs out while Chrome is starting, or while the AI's tab is being set up, ends only
+    /// the wait: the next call works, and there is still one Chrome.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn real_chrome_survives_a_budget_that_ran_out() {
+        if std::env::var("PPM_TEST_REAL_CHROME").as_deref() != Ok("1") {
+            eprintln!("skipped: set PPM_TEST_REAL_CHROME=1 to run against a real Chrome or Edge");
+            return;
+        }
+        let root = std::env::temp_dir().join("ppm-real-chrome-budget-test");
+        let home = root.join("ppm-home");
+        crate::web_browser::cdp::kill_orphan_chrome(&home).await;
+        let _ = std::fs::remove_dir_all(&root);
+        let s = crate::test_server(&home);
+        let wb = json!({"enabled": true, "aiControl": true});
+        let settings = wb.to_string();
+        crate::api::db(s.clone(), move |db| {
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('web_browser',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [settings],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.1)
+        .unwrap();
+        s.web_browser.ai_grant("budget-chat");
+
+        let body = tokio::spawn({
+            let (s, wb) = (s.clone(), wb.clone());
+            async move {
+                let args = json!({"url": "about:blank"});
+                let text = |v: Value| v["content"][0]["text"].as_str().unwrap_or("").to_owned();
+                let none = std::time::Duration::from_millis(1);
+                let ms = json!({"ms": 10});
+                let out = text(call_within(&s, "budget-chat", &wb, "browser_wait", &ms, none).await.map_err(|e| e.1).unwrap());
+                assert!(out.contains("still starting"), "{out}");
+                // The same Chrome goes on starting and serves the next call.
+                let out = text(call(&s, "budget-chat", &wb, "browser_wait", &ms).await.map_err(|e| e.1).unwrap());
+                assert!(out.starts_with("Waited"), "{out}");
+                let tabs = json!({"url": args["url"]});
+                let _ = call_within(&s, "budget-chat", &wb, "browser_snapshot", &tabs, none).await.map_err(|e| e.1).unwrap();
+                let out = text(call(&s, "budget-chat", &wb, "browser_snapshot", &tabs).await.map_err(|e| e.1).unwrap());
+                assert!(!out.contains("could not") && !out.contains("did not finish"), "{out}");
+            }
+        })
+        .await;
+        s.web_browser.stop().await;
+        if let Err(e) = body {
+            std::panic::resume_unwind(e.into_panic());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
