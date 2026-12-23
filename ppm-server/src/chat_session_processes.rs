@@ -37,7 +37,6 @@ pub const MAX_LEFTOVER_IDLE_MINUTES: u64 = 1440;
 #[cfg(any(target_os = "linux", test))]
 pub const SLICE_ENV: &str = "PPM_CHAT_SLICE";
 /// Directory under `<ppm-home>/bin/` holding the two scripts; how an inherited copy is recognised.
-#[cfg(any(target_os = "linux", test))]
 pub const SESSION_SHELL_DIR: &str = "chat-session-shell";
 /// Name prefix of the scope every command runs in, as opposed to a unit the agent made itself.
 #[cfg(any(target_os = "linux", test))]
@@ -174,8 +173,7 @@ pub struct SessionShell {
     pub untracked: PathBuf,
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn is_ours(path: &str) -> bool {
+pub(crate) fn is_ours(path: &str) -> bool {
     path.contains(&format!("/{SESSION_SHELL_DIR}/"))
 }
 
