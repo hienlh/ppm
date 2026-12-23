@@ -8807,8 +8807,8 @@ impl Turn {
         let fake_cli=test_cli_for(&self.cwd);
         #[cfg(not(test))]
         let fake_cli:Option<std::ffi::OsString>=None;
-        let mut rpc=match fake_cli {
-            Some(cli)=>crate::codex::Client::open_with_cli_env(&cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
+        let mut rpc=match &fake_cli {
+            Some(cli)=>crate::codex::Client::open_with_cli_env(cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
             None=>crate::codex::Client::open_scoped_with_env(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
         };
         if self.project!="__assistant__" {
@@ -8819,7 +8819,8 @@ impl Turn {
         }
         params["cwd"]=json!(self.cwd);
         if let Some(ref m) = effective_codex_model {params["model"]=json!(m);}
-        let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
+        // PPM reads history from the rollout; with it, the answer's one line can pass `codex.rs`'s limit.
+        let method=if let Some(t)=&thread {params["threadId"]=json!(t);params["excludeTurns"]=json!(true);"thread/resume"}else{"thread/start"};
         let response=rpc.request(method,params.clone()).await?;
         self.preview.lock().unwrap().model=effective_codex_model.clone().or_else(||response["model"].as_str().map(str::to_owned));
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
@@ -8969,7 +8970,10 @@ impl Turn {
                             let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
                             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
                             rpc.close().await;
-                            rpc=crate::codex::Client::open_scoped_with_env(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
+                            rpc=match &fake_cli {
+                                Some(cli)=>crate::codex::Client::open_with_cli_env(cli,&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
+                                None=>crate::codex::Client::open_scoped_with_env(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
+                            };
                             // The new app-server loads the new account's config: its MCP servers are read again.
                             if !is_assistant {
                                 if let Err(refused)=super::codex_mcp_approval::plan_prompts(&mut rpc,&self.cwd,&mut params).await {
@@ -8980,6 +8984,8 @@ impl Turn {
                             account=Some((next,dir));
                             pending.clear();steer_calls.clear();name_calls.clear();smart_waiting.clear();turn_error=None;
                             params["threadId"]=json!(canonical);
+                            // Set here too: a new chat's turn opened with `thread/start`, whose params have none.
+                            params["excludeTurns"]=json!(true);
                             rpc.request("thread/resume",params.clone()).await?;
                             let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});
                             if let Some(ref model) = effective_codex_model {
@@ -15809,6 +15815,10 @@ mod agy_vault_tests;
 #[cfg(all(test, unix))]
 #[path = "live_mode_tests.rs"]
 mod live_mode_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_codex_resume_tests.rs"]
+mod codex_resume_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_phase_tests.rs"]
