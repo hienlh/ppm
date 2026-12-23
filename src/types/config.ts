@@ -340,8 +340,8 @@ export interface AIProviderConfig {
   max_budget_usd?: number;
   thinking_budget_tokens?: number;
   agent_teams?: boolean;
-  // Enable 1M context window via beta header. Requires an entitled account
-  // (Max/Team/Enterprise) and an opus-4/sonnet-4 model; otherwise the API errors.
+  // 1M context window for Opus and Sonnet ([1m] model name). Unset means on: it is
+  // written only when the switch is turned; false holds chats to 200K.
   context_1m?: boolean;
   // Inherit MCP servers from Claude Code's ~/.claude.json (global + project-scoped
   // by cwd). PPM's own MCP servers override inherited ones on name conflict.

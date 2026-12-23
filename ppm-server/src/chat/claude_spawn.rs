@@ -108,12 +108,22 @@ pub(crate) fn cli_model(model: &str, one_m: Option<bool>, provider: &Value) -> S
     let picked_1m = bare.len() != model.len();
     let on = match one_m {
         Some(on) => on,
-        None => picked_1m || truthy(&provider["context_1m"]),
+        None => picked_1m || one_m_switch(provider),
     };
     if on && (picked_1m || takes_1m(bare)) {
         format!("{bare}[1m]")
     } else {
         bare.to_owned()
+    }
+}
+
+/// The provider's "1M context" switch: on unless someone switched it off. PPM writes `context_1m` only when the switch
+/// is turned (Settings, the Assistant's settings tools), so a fresh config and an upgraded one that never touched it have
+/// no value, and both mean on; `false` is a choice and stays.
+pub(crate) fn one_m_switch(provider: &Value) -> bool {
+    match &provider["context_1m"] {
+        Value::Null => true,
+        v => truthy(v),
     }
 }
 
@@ -608,7 +618,7 @@ pub(crate) fn respawn_options(options: &Value, mut env: std::collections::HashMa
     }
     // A turn that turned 1M off (`oneMContext: false`) named its model without the suffix; keep it off.
     let turned_off = o["model"].as_str().is_some_and(|m| !m.to_ascii_lowercase().ends_with("[1m]"));
-    if truthy(&provider["context_1m"]) && api_key && !turned_off {
+    if one_m_switch(provider) && api_key && !turned_off {
         o["betas"] = json!(["context-1m-2025-08-07"]);
     }
     o
@@ -637,13 +647,39 @@ mod cli_model_tests {
         for model in ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "opus", "sonnet"] {
             assert_eq!(cli_model(model, None, &on), format!("{model}[1m]"), "{model} with the switch on");
             assert_eq!(cli_model(model, None, &off), model, "{model} with the switch off");
-            assert_eq!(cli_model(model, None, &unset), model, "{model} with no switch saved");
+            assert_eq!(cli_model(model, None, &unset), format!("{model}[1m]"), "{model} with no switch saved: on by default");
         }
-        // Haiku has no 1M window: the switch never asks for one.
-        for model in ["claude-haiku-5-5", "haiku"] {
+        // Haiku and Fable never get the suffix, whatever the switch says.
+        for model in ["claude-haiku-5-5", "haiku", "claude-fable-5-2", "fable"] {
             assert_eq!(cli_model(model, None, &on), model);
             assert_eq!(cli_model(model, None, &off), model);
+            assert_eq!(cli_model(model, None, &unset), model);
         }
+    }
+
+    /// "1M context" is on unless the user switched it off: a fresh config and an upgraded one that never saved the
+    /// switch have no `context_1m` at all (PPM writes it only when the switch is turned, in Settings or by the
+    /// Assistant); `false` is a choice someone made, and stays.
+    #[test]
+    fn the_1m_switch_is_on_unless_switched_off() {
+        use super::one_m_switch;
+        // A fresh install's provider (`ppm init`, `ensure_codex_config_entry_db`): no `context_1m`.
+        let fresh = json!({"type": "agent-sdk", "model": "claude-opus-5-6", "effort": "high", "max_turns": 1000,
+            "permission_mode": "acceptEdits", "inherit_claude_mcp": true});
+        // An upgraded machine that kept its settings and never touched the switch.
+        let upgraded = json!({"type": "agent-sdk", "api_key_env": "", "model": "claude-opus-5-5", "effort": "high", "max_turns": 1000});
+        let mut chose_off = upgraded.clone();
+        chose_off["context_1m"] = json!(false);
+        let mut chose_on = upgraded.clone();
+        chose_on["context_1m"] = json!(true);
+        assert!(one_m_switch(&fresh));
+        assert!(one_m_switch(&upgraded));
+        assert!(!one_m_switch(&chose_off));
+        assert!(one_m_switch(&chose_on));
+        assert_eq!(cli_model("claude-opus-5-6", None, &fresh), "claude-opus-5-6[1m]");
+        assert_eq!(cli_model("claude-opus-5-5", None, &upgraded), "claude-opus-5-5[1m]");
+        assert_eq!(cli_model("claude-opus-5-6", None, &chose_off), "claude-opus-5-6");
+        assert_eq!(cli_model("claude-haiku-5-5", None, &fresh), "claude-haiku-5-5");
     }
 
     #[test]
@@ -683,6 +719,17 @@ mod cli_model_tests {
         for model in ["claude-haiku-5-5", "haiku", "claude-fable-5-2"] {
             assert!(window(model, &on).is_empty() && window(model, &off).is_empty(), "{model}: no window said");
         }
+    }
+
+    #[test]
+    fn an_sdk_host_cli_opened_again_keeps_the_1m_beta_when_the_switch_was_never_saved() {
+        use super::respawn_options;
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let key = || env(&[("ANTHROPIC_API_KEY", "k")]);
+        let never_saved = respawn_options(&json!({"model": "claude-opus-5-6[1m]"}), key(), &json!({}), false);
+        assert_eq!(never_saved["betas"], json!(["context-1m-2025-08-07"]));
+        let chose_off = respawn_options(&json!({"model": "claude-opus-5-6"}), key(), &json!({"context_1m": false}), false);
+        assert!(chose_off.get("betas").is_none());
     }
 
     #[test]
