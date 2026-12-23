@@ -15,6 +15,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Loader2, Pause, Play, Square, Volume2 } from "@/lib/icons";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
+import { openSettings } from "@/components/settings/open-settings";
 import { loadUploadedAudioUrl } from "@/lib/voice-upload-audio";
 import { speakAnswer, voiceReplySettingsNow } from "@/lib/voice-reply-client";
 import {
@@ -37,6 +38,9 @@ export function voicePathBefore(rows: readonly ChatMessage[], idx: number): stri
   const voice = splitVoiceMessage(decodeMessageBlocks(user.content).content).voice;
   return voice && isStoredVoicePath(voice.path) ? voice.path : undefined;
 }
+
+/** The browser's own words for "no voice here could read this" (ppm/211). */
+const NO_VOICE_ERRORS = new Set(["synthesis-failed", "synthesis-unavailable", "voice-unavailable", "language-unavailable"]);
 
 export interface ListenTarget {
   sessionId: string;
@@ -67,6 +71,16 @@ export function ListenButton({ target }: { target: ListenTarget }) {
   const failed = (e: unknown) =>
     toast.error("Could not read this answer aloud", { description: e instanceof Error ? e.message : String(e) });
 
+  const browserFailed = (error: string) => {
+    if (!NO_VOICE_ERRORS.has(error)) return failed(new Error(error));
+    // One id: the browser refuses sentence by sentence, and one message says it.
+    toast.error("Could not read this answer aloud", {
+      id: "listen-no-voice",
+      description: "This browser has no voice that could read it. Install a voice on this device, or use the PPM voice: Settings → Voice Input.",
+      action: { label: "Open settings", onClick: () => openSettings("voice") },
+    });
+  };
+
   const press = async () => {
     if (playing) { stopVoiceReply(); return; }
     if (making) return;
@@ -74,7 +88,7 @@ export function ListenButton({ target }: { target: ListenTarget }) {
     const seq = beginPress();
     if (mode === "browser") {
       try {
-        await playBrowserSpeech(id, target.text, voiceReplySettingsNow()?.speed ?? 1, (err) => failed(new Error(err)));
+        await playBrowserSpeech(id, target.text, voiceReplySettingsNow()?.speed ?? 1, browserFailed);
       } catch (e) {
         failed(e);
       }
