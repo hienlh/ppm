@@ -16,10 +16,13 @@ import {
 } from "@/components/ui/adaptive-context-menu";
 import { ManagerChatBadge } from "@/components/chat/manager-chat-badge";
 import { managerModeLabel, type ManagerTableRow } from "@/lib/assistant-manager-table";
+import { when } from "@/lib/manager-spec-time";
 import { MANAGER_TOOLS_NEXT_START, type ManagerChatSummary, type ManagerTelegramDetail } from "../../../../shared/assistant-managers";
 
 /** The wide table's columns, shared by the header and every row. */
 export const MANAGER_GRID = "@[680px]:grid @[680px]:grid-cols-[minmax(5.5rem,0.7fr)_minmax(8rem,1.1fr)_6.5rem_minmax(11.5rem,1.3fr)_7.5rem_3.5rem_2.75rem] @[680px]:items-center @[680px]:gap-3";
+
+const GRANTED_WHERE = { settings: "turned on in Settings", card: "turned on from a card" } as const;
 
 const CELL_LABEL = "text-xs text-text-subtle @[680px]:hidden";
 
@@ -29,6 +32,8 @@ export interface ManagerRowActions {
   onAssign: (projectName: string) => void;
   onUnset: (manager: ManagerChatSummary) => void;
   onPatch: (manager: ManagerChatSummary, patch: { digest?: boolean; telegramDetail?: ManagerTelegramDetail }) => void;
+  /** The "Approves specs for you" switch. Turning it on asks first; off takes effect at once. */
+  onApproves: (manager: ManagerChatSummary, on: boolean) => void;
   /** Opens what the manager did in Spec mode, with Revoke and Undo. */
   onSpecHistory: (manager: ManagerChatSummary) => void;
 }
@@ -82,12 +87,21 @@ export function ManagerChatRow({ row, busy, actions }: { row: ManagerTableRow; b
               <ManagerChatBadge session={{ id: m.sessionId, manager: true }} />
             </button>
             {m.toolsPending && <p className="text-xs text-warning" data-tools-pending="">{MANAGER_TOOLS_NEXT_START}</p>}
-            <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-text-subtle" data-manager-specs={m.approves ? "on" : "off"}>
-              <span>{m.approves ? "Manages specs for you" : "Specs: asks you first"}</span>
-              <span aria-hidden>·</span>
-              <button type="button" className="min-h-11 text-primary hover:underline @[680px]:min-h-0" onClick={() => actions.onSpecHistory(m)}
-                aria-label={`Spec history of the ${row.projectName} manager chat`}>{m.approves ? "History · Revoke" : "History"}</button>
-            </p>
+            <div className="text-xs text-text-subtle" data-manager-specs={m.approves ? "on" : "off"}
+              data-settings-field={`managers.${row.projectName.toLowerCase()}.spec_approvals`}>
+              <div className="flex flex-wrap items-center gap-x-3">
+                <label className="flex min-h-11 cursor-pointer items-center gap-2 text-text-secondary @[680px]:min-h-8">
+                  <Switch aria-label={`Approves specs for you in ${row.projectName}`} checked={!!m.approves}
+                    disabled={busy || (!row.registered && !m.approves)} onCheckedChange={(on) => actions.onApproves(m, on)} />
+                  Approves specs for you
+                </label>
+                <button type="button" className="min-h-11 min-w-11 text-primary hover:underline @[680px]:min-h-8 @[680px]:min-w-0" onClick={() => actions.onSpecHistory(m)}
+                  aria-label={`Spec history of the ${row.projectName} manager chat`}>History</button>
+              </div>
+              {m.approves && m.approvedAt !== undefined && (
+                <p data-manager-specs-since="">On since {when(m.approvedAt)}{m.approvedBy ? ` · ${GRANTED_WHERE[m.approvedBy]}` : ""}</p>
+              )}
+            </div>
           </div>
           <Cell label="Mode"><span className="text-sm text-text-secondary">{managerModeLabel(m.permissionMode)}</span></Cell>
           <Cell label="Rules">

@@ -1,6 +1,7 @@
 //! `manager_spec_*` tools on `ppm-sessions` MCP (`manager-spec-actions.ts`,
 //! `manager-spec-tools.ts`, `manager-approvals-db.ts`, `manager-spec-live.ts`).
 use super::{manager_hold, read, scheduler, submit, tasks, testing, valid};
+use crate::assistant::managers::spec_grant;
 use crate::{
     api::{self, Failure},
     collab::approvals,
@@ -183,38 +184,26 @@ async fn gate(
                 if now.project_key != expected_key {
                     return Ok(None);
                 }
-                tx.execute(
-                    "UPDATE manager_chats SET approves = 1 WHERE project_key = ?1",
-                    [&now.project_key],
-                )?;
-                let at = jiff::Timestamp::now().as_millisecond();
-                tx.execute(
-                    "INSERT INTO manager_approvals
-                     (project_key, manager_session_id, spec_slug, action, phase, task_id, detail, summary, reason, at)
-                     VALUES (?1, ?2, '', 'grant', NULL, NULL, NULL, ?3, 'Allowed by the user on the card', ?4)",
-                    params![
-                        now.project_key,
-                        now.session_id,
-                        format!("Allowed the manager chat to manage specs in {}", now.project_name),
-                        at
-                    ],
+                // False when the user switched it on in Settings while the card was open: nothing more to record.
+                let granted = spec_grant::grant(
+                    &tx,
+                    &now.project_key,
+                    &now.session_id,
+                    &now.project_name,
+                    spec_grant::GRANTED_ON_CARD,
                 )?;
                 let managers = crate::assistant::managers::summaries(&tx, &s_tx)?;
                 tx.commit()?;
-                Ok(Some((ManagerRef { approves: true, ..now }, managers)))
+                Ok(Some((ManagerRef { approves: true, ..now }, granted, managers)))
             })
             .await
             .map_err(|e| ActionOutcome::no(e.1))?;
-            let Some((updated, managers)) = result else {
+            let Some((updated, granted, managers)) = result else {
                 return Err(ActionOutcome::no(NOT_THE_MANAGER));
             };
-            let _ = s
-                .events
-                .send(json!({"type":"assistant:managers_changed","managers":managers}).to_string());
-            let _ = s.events.send(
-                json!({"type":"sessions:list_changed","projectName":project_name}).to_string(),
-            );
-            announce_spec_actions(s, &project_name);
+            if granted {
+                spec_grant::announce_grant(s, &project_name, managers);
+            }
             Ok(updated)
         }
     }
@@ -1866,5 +1855,74 @@ mod tests {
             assert!(!approves, "stale manager swap must not flip approves=1");
             assert_eq!(count, 0, "stale manager swap must not insert grant row");
         }
+    }
+
+    #[tokio::test]
+    async fn switching_it_on_while_the_card_is_open_writes_one_grant_and_the_call_goes_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(&home);
+        let proj_str = proj.to_string_lossy().into_owned();
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj_str]).unwrap();
+            db.execute(
+                "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,digest,telegram_detail,approves,assigned_by,assigned_at)
+                 VALUES(?1,?1,'mgr-1','claude',1,'title',0,'user',1)",
+                [&proj_str],
+            )
+            .unwrap();
+        }
+        let _chat_handle = s.chats.insert_test_handle(&s, "demo", proj.clone(), "mgr-1", "thinking");
+        let s_call = s.clone();
+        let handle = tokio::spawn(async move {
+            call(
+                s_call,
+                "demo".into(),
+                "mgr-1".into(),
+                "manager_spec_setup",
+                json!({"action":"create","title":"Both","reason":"Card and switch at once"}),
+            )
+            .await
+            .unwrap()
+        });
+        let mut card = None;
+        for _ in 0..200 {
+            card = s.collab_approvals.pending_id_for("mgr-1");
+            if card.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let card = card.expect("pending spec_manager card did not appear");
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", "ppm.test".parse().unwrap());
+        headers.insert("origin", "http://ppm.test".parse().unwrap());
+        let switched = crate::assistant::managers::spec_grant::turn_on(
+            axum::extract::State(s.clone()),
+            axum::extract::Path("demo".to_owned()),
+            headers,
+        )
+        .await
+        .map_err(|e| e.1)
+        .unwrap();
+        assert_eq!(switched.0["data"]["updated"], true);
+
+        assert!(s.collab_approvals.settle_test(&card, "allow_once"));
+        let res = handle.await.unwrap();
+        assert_ne!(res["isError"], true, "{res}");
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        let reasons: Vec<String> = db
+            .prepare("SELECT reason FROM manager_approvals WHERE action='grant'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(reasons, [spec_grant::GRANTED_IN_SETTINGS]);
     }
 }

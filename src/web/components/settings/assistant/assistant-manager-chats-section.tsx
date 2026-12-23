@@ -15,7 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { refreshManagerChats, useManagerChats } from "@/hooks/use-manager-chats";
 import { useProjectStore } from "@/stores/project-store";
 import { getAssistantSettings, patchAssistantSettings } from "@/lib/assistant-settings-api";
-import { patchManagerChat, unassignManagerChat } from "@/lib/assistant-settings-client";
+import { allowManagerSpecs, patchManagerChat, revokeManagerSpecs, unassignManagerChat } from "@/lib/assistant-settings-client";
 import {
   BYPASS_DEFAULT_CONSEQUENCE, MANAGER_MODE_OPTIONS, RULES_GUARD_HINT, managerTableRows,
 } from "@/lib/assistant-manager-table";
@@ -23,6 +23,7 @@ import { openManagerChat } from "@/components/assistant/open-manager-chat";
 import type { ManagerChatSummary } from "../../../../shared/assistant-managers";
 import type { ManagerMode } from "../../../../shared/assistant-settings";
 import { SettingLine, SettingsCard } from "./assistant-settings-card";
+import { SPEC_MANAGER_CAN, SPEC_RESET_WARNING } from "@/lib/spec-manager-grant";
 import { ConfirmDialog } from "./assistant-settings-dialog";
 import { MANAGER_GRID, ManagerChatRow, type ManagerRowActions } from "./manager-chat-row";
 import { AssignManagerDialog } from "./assign-manager-dialog";
@@ -52,6 +53,7 @@ export function AssistantManagerChatsSection() {
   const [confirmBypass, setConfirmBypass] = useState(false);
   const [editingTemplate, setEditingTemplate] = useState(false);
   const [specHistory, setSpecHistory] = useState<string | null>(null);
+  const [allowing, setAllowing] = useState<ManagerChatSummary | null>(null);
 
   // A rules card asked for one project's rules: open its dialog, where the held change waits.
   const rulesProject = useAssistantSettingsTab((s) => s.rulesProject);
@@ -105,12 +107,25 @@ export function AssistantManagerChatsSection() {
     onAssign: setAssigning,
     onUnset: setUnsetting,
     onSpecHistory: (m) => setSpecHistory(m.projectName),
+    onApproves: (m, on) => (on ? setAllowing(m) : void saveApproves(m, false)),
     onPatch: (m, patch) => {
       setBusy(m.projectName);
       patchManagerChat(m.projectName, patch)
         .catch((e) => toast.error("Could not save", { description: errorText(e) }))
         .finally(() => setBusy(null));
     },
+  };
+
+  // The switch shows the server's list, so a refused press leaves it where it was.
+  const saveApproves = async (m: ManagerChatSummary, on: boolean) => {
+    setBusy(m.projectName);
+    try {
+      await (on ? allowManagerSpecs : revokeManagerSpecs)(m.projectName);
+    } catch (e) {
+      toast.error(on ? "Could not turn it on" : "Could not turn it off", { description: errorText(e) });
+    } finally {
+      setBusy(null);
+    }
   };
 
   const unset = async (m: ManagerChatSummary) => {
@@ -173,6 +188,12 @@ export function AssistantManagerChatsSection() {
       <ConfirmDialog open={confirmBypass} title="Bypass permissions for new manager chats?" confirmLabel="Use bypass"
         destructive onClose={() => setConfirmBypass(false)} onConfirm={() => { setConfirmBypass(false); void saveMode("bypassPermissions"); }}>
         {BYPASS_DEFAULT_CONSEQUENCE}.
+      </ConfirmDialog>
+      <ConfirmDialog open={allowing !== null} title={`Let the ${allowing?.projectName ?? ""} manager chat approve specs for you?`}
+        confirmLabel="Allow" onClose={() => setAllowing(null)} onConfirm={() => { if (allowing) void saveApproves(allowing, true); setAllowing(null); }}>
+        It can then do everything you can do in this project's Spec pane: {SPEC_MANAGER_CAN}
+        <span className="mt-2 block font-medium text-warning">{SPEC_RESET_WARNING}</span>
+        <span className="mt-2 block">It stays on until you turn it off, also if you assign another manager chat.</span>
       </ConfirmDialog>
       <ConfirmDialog open={unsetting !== null} title={`Unset the ${unsetting?.projectName ?? ""} manager chat?`} confirmLabel="Unset"
         onClose={() => setUnsetting(null)} onConfirm={() => { if (unsetting) void unset(unsetting); setUnsetting(null); }}>

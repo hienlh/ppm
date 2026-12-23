@@ -35,6 +35,8 @@ export const patchManagerChat = (projectName: string, patch: { digest?: boolean;
 
 /** Takes back the manager's right to manage the project's specs; its next spec action asks again. */
 export const revokeManagerSpecs = (projectName: string) => api.patch<unknown>(managerUrl(projectName), { approves: false });
+/** Lets the manager chat approve this project's specs. The server takes it from PPM's own page only. */
+export const allowManagerSpecs = (projectName: string) => api.post<unknown>(`${managerUrl(projectName)}/spec-approvals`, {});
 
 /** What the manager did in Spec mode, newest first, and whether it may act now. */
 export const getManagerSpecActions = (projectName: string) =>
