@@ -110,3 +110,31 @@ async fn only_the_persons_own_queued_message_comes_back_to_edit() {
     assert!(take_back(&mut turn, &id("s-1"), true).get("error").is_none());
     assert_eq!(turn.queue.len(), 1);
 }
+
+/// X on a message another chat sent: it stops counting as unread for that chat (whose session_status said "unread"
+/// forever before), and the sender is told by PPM. Edit, refused, changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_on_an_ais_message_stops_it_counting_as_unread_for_the_sender() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-ai-removed");
+    server.collab_unread.add("ql-session", "queue-ai-removed", "d-9");
+    turn.enqueue(json!({"type": "message", "content": "report", "clientMessageId": "d-9", "priority": "next", "_queuedBy": "ql-session"}));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+
+    take_back(&mut turn, &id, false);
+    assert_eq!(server.collab_unread.count("ql-session", "queue-ai-removed", false), 1, "a refused edit changes nothing");
+    take_back(&mut turn, &id, true);
+    assert_eq!(server.collab_unread.count("ql-session", "queue-ai-removed", false), 0, "removed, it is not unread any more");
+    assert!(!server.collab_unread.was_taken("d-9"), "and no turn took it");
+}
+
+/// The sender is a server-only mark: a browser frame that names one loses it, so a person's message never reports to
+/// another chat.
+#[test]
+fn a_browser_frame_cannot_name_a_sender() {
+    let mut frame = json!({"type": "message", "content": "hi", "_queuedBy": "ql-session"});
+    strip_server_fields(&mut frame);
+    assert!(frame.get("_queuedBy").is_none(), "{frame}");
+    assert_eq!(frame["_fromUserSocket"], true);
+}

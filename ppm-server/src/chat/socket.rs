@@ -3548,7 +3548,7 @@ async fn a_non_person_socket_gives_a_mode_only_to_a_chat_it_opens() {
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_telegramRecent");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeContinue");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_telegramRecent");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeContinue");obj.remove("_queuedBy");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -4226,7 +4226,7 @@ pub(crate) async fn send_project_turn_with_mode(
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
     let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,OpenPolicy::ExistingProject { allow_design: true }).await?;
     s.collab_unread.add(sender,&id,delivery);
-    let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"priority":"next","_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()));
+    let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"priority":"next","_collabExpectedMode":expected_mode,"_queuedBy":sender})).map_err(|e|api::bad(e.to_string()));
     if result.is_err(){s.collab_unread.taken(delivery)} else {
         let state=handle.state.lock().unwrap();
         provider_card(&s,&id,&state["pendingApproval"]);
@@ -5774,8 +5774,18 @@ impl Turn {
         }
     }
     /// TS `takeBackQueued`: the entry leaves the queue, every device gets the new list, the asker gets the entry back.
-    fn remove_queued(&mut self, at: usize) -> Value {
-        let (_, entry) = self.queue.remove(at).expect("a queued entry");
+    /// Removed with X (`discard`), a message another chat or the PPM Assistant sent is reported to that chat, once.
+    fn remove_queued(&mut self, at: usize, cmd: &Value) -> Value {
+        let (msg, entry) = self.queue.remove(at).expect("a queued entry");
+        if cmd["discard"] == true {
+            if let Some((sender, start)) = super::queue_sender::removal_notice(&msg, &entry) {
+                if let Some(delivery) = msg["clientMessageId"].as_str() {
+                    self.server.collab_unread.dropped(delivery);
+                }
+                let target = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+                tokio::spawn(super::queue_sender::tell_sender(self.server.clone(), sender, target, start));
+            }
+        }
         self.sync_next_origin();
         self.announce_queue();
         json!({"type":"queue_taken_back","id":entry["id"],"content":entry["content"],"imageCount":entry["imageCount"]})
@@ -5800,7 +5810,7 @@ impl Turn {
         }
         let id = cmd["id"].as_str().unwrap_or("");
         let reply = match self.queue.iter().position(|(_, e)| e["id"] == id) {
-            Some(at) => self.remove_queued(at),
+            Some(at) => self.remove_queued(at, cmd),
             None => take_back_refused(id),
         };
         self.reply_take_back(cmd, reply);
@@ -7456,7 +7466,7 @@ impl Turn {
                         match (cancelled,at,self.queue.iter().position(|(_,e)|e["id"]==id.as_str())) {
                             (true,Some(at),Some(queued))=>{
                                 steered.remove(at);
-                                let reply=self.remove_queued(queued);
+                                let reply=self.remove_queued(queued,&cmd);
                                 self.reply_take_back(&cmd,reply);
                             }
                             _=>self.reply_take_back(&cmd,take_back_refused(&id)),

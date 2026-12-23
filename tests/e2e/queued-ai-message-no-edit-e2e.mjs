@@ -1,9 +1,9 @@
-// Scratch-server E2E: a queued message another chat sent has no Edit button, and the server refuses to take it back for
-// editing, while X still removes it. A worker chat runs a long turn on the fake Claude CLI
-// (fixtures/ai-messaging-fake-claude.py, `HOLD`); the person queues a message over the chat's socket and the project's
-// manager chat sends one with send_to_session through PPM's real MCP endpoint. Then, on desktop and a 390px phone, the
-// queue shows both, with Edit on the person's only. An old tab's edit of the AI's message (no `discard`) is refused and
-// the message stays; X in the page removes it.
+// Scratch-server E2E: only the person's own queued message has an Edit button. A message another chat sent, or PPM's
+// own, is refused for editing by the server too, while X still removes it, and X on another chat's message tells that
+// chat. A worker chat runs a long turn on the fake Claude CLI (fixtures/ai-messaging-fake-claude.py, `HOLD`); the person
+// queues a message over the chat's socket and the project's manager chat sends one with send_to_session through PPM's
+// real MCP endpoint. Then, on desktop and a 390px phone, the queue shows both, with Edit on the person's only. An old tab's edit of the AI's message (no `discard`) is refused and the message
+// stays; X in the page removes it and the manager is told, once. The same for a message the PPM Assistant sent.
 // Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> node queued-ai-message-no-edit-e2e.mjs <out dir>
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -64,12 +64,13 @@ try {
   assert.equal((await call("POST", "/api/projects", { path: alphaDir, name: "alpha" }))[0], 201);
   const chat = async (title) => (await call("POST", "/api/project/alpha/chat/sessions", { providerId: "claude", title }))[1].data.id;
   const worker = await chat("Worker"), manager = await chat("QL Alpha");
+  const miu = (await call("POST", "/api/project/__assistant__/chat/sessions", { providerId: "claude", title: "Miu" }))[1].data.id;
   assert.ok((await call("PUT", "/api/assistant/managers/alpha", { sessionId: manager }))[0] < 300);
   for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending ?? []) await call("POST", "/api/feature-intros/" + encodeURIComponent(intro.id) + "/answer", { answer: "off" });
 
   // A chat's socket as a person's tab holds it: every frame it gets is kept.
-  const open = (id) => new Promise((done, fail) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/project/alpha/chat/${id}?providerId=claude&token=${encodeURIComponent(token)}`);
+  const open = (id, project = "alpha") => new Promise((done, fail) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/project/${project}/chat/${id}?providerId=claude&token=${encodeURIComponent(token)}`);
     const tab = { ws, frames: [], send: (o) => ws.send(JSON.stringify(o)) };
     sockets.push(ws);
     ws.onmessage = (e) => {
@@ -97,7 +98,11 @@ try {
   const ai = queue.find((e) => String(e.content).includes("the build is green"));
   assert.equal(mine.from, "user", JSON.stringify(mine));
   assert.equal(ai.from, "ai", JSON.stringify(ai));
+  // PPM's own messages (no Edit either) are covered by the unit tests: a REST or extension message to a chat running a
+  // turn is refused (BUSY_QUEUED), so none can be queued here.
   ok("the queue names the person's message and the manager's");
+  const inputs = () => existsSync(join(cli, "inputs.jsonl")) ? readFileSync(join(cli, "inputs.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const notes = (sid) => inputs().filter((i) => i.sid === sid && i.text.includes("[PPM] The user removed your message"));
 
   browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
   for (const [device, width, height] of [["desktop", 1440, 900], ["phone-390", 390, 844]]) {
@@ -153,6 +158,26 @@ try {
   assert.equal(await pg.locator("textarea").first().inputValue(), "", "X puts nothing in the composer");
   await ctx.close();
   ok("X removes the AI's message");
+
+  // The manager is told, once, by PPM, with the start of its words.
+  const told = await waitFor("the manager is told", () => notes(manager)[0]);
+  assert.ok(told.text.includes('to "Worker"') && told.text.includes("Report from QL: the build is green"), told.text);
+  await new Promise((r) => setTimeout(r, 2000));
+  assert.equal(notes(manager).length, 1, "told once");
+  ok("X tells the manager its message was removed unread");
+
+  // The same when the PPM Assistant sent it: the manager runs a long turn, Miu writes to it, X removes it.
+  ql.send({ type: "message", content: "HOLD 240", clientMessageId: crypto.randomUUID() });
+  await waitFor("the manager's turn runs", () => ql.frames.some((f) => f.type === "phase_changed" && f.phase !== "idle"));
+  const miuTab = await open(miu, "__assistant__");
+  miuTab.send({ type: "message", content: `CALL ppm-sessions send_to_session ${JSON.stringify({ session_id: manager, message: "Miu here: the user asked for a status line." })}`, clientMessageId: crypto.randomUUID() });
+  const fromMiu = await waitFor("Miu's message is queued for the manager", () => lastQueue(ql).find((e) => String(e.content).includes("Miu here")), 60000);
+  assert.equal(fromMiu.from, "ai", JSON.stringify(fromMiu));
+  ql.send({ type: "queue_take_back", id: fromMiu.id, discard: true });
+  await waitFor("Miu's message is removed", () => !lastQueue(ql).some((e) => e.id === fromMiu.id));
+  const miuTold = await waitFor("Miu is told", () => notes(miu)[0], 60000);
+  assert.ok(miuTold.text.includes("Miu here: the user asked for a status line."), miuTold.text);
+  ok("X tells the PPM Assistant its message was removed unread");
 
   writeFileSync(join(out, "result.json"), JSON.stringify({ ok: true, passed: results }, null, 2));
   console.log(`ALL PASS (${results.length})`);

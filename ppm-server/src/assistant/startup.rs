@@ -585,6 +585,7 @@ fn digest_deps(s: &Server, wake_queue: WakeQueue) -> DigestDeps {
                     "images": [],
                     "priority": "later",
                     "_origin": "session",
+                    "_queuedBy": from,
                 }))
                 .map_err(|e| e.to_string())?;
                 let mut notice = json!({
@@ -729,6 +730,7 @@ async fn deliver_in_assistants_name(s: &Server, project_name: &str, session_id: 
         "images": [],
         "priority": "later",
         "_origin": "session",
+        "_queuedBy": from,
     }))
     .map_err(|e| e.to_string())?;
     let mut notice = json!({
