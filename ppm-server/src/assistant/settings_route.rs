@@ -28,6 +28,7 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PATCH", "/api/settings/files"),
     ("PUT", "/api/settings/clawbot"),
     ("PUT", "/api/settings/design"),
+    ("PUT", crate::proxy::oauth_passthrough::TOOL_PASSTHROUGH_ROUTE),
     ("PUT", "/api/notifications/settings"),
     ("PUT", "/api/speech/voice-settings"),
     ("PUT", "/api/speech/voice-reply-settings"),
@@ -239,6 +240,7 @@ mod tests {
     #[test]
     fn only_the_panes_writes_pass() {
         assert!(check("PUT", "/api/settings/theme", Some(&json!({"style":"slate"}))).is_ok());
+        assert!(check("PUT", "/api/settings/proxy/oauth-tool-passthrough", Some(&json!({"enabled":true}))).is_ok(), "the proxy's one switch");
         assert!(check("PATCH", "/api/settings/files", Some(&json!({}))).is_ok());
         assert!(check("POST", "/api/speech/install", Some(&json!({"model":"base"}))).is_ok());
         assert!(check("POST", "/api/speech/uninstall", Some(&json!({}))).is_ok());

@@ -22,12 +22,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 pub const MAX_CONCURRENT_PROXY_TURNS: usize = 4;
-const BUSY_RETRY_AFTER_S: u64 = 5;
+pub(super) const BUSY_RETRY_AFTER_S: u64 = 5;
 const FIRST_EVENT_TIMEOUT_SECS: u64 = 90;
 const IDLE_TIMEOUT_SECS: u64 = 300;
 const MAX_CLAUDE_STDERR_BYTES: usize = 4096;
 
-struct TurnSlot {
+/// One place under a concurrency cap; the place is given back when the slot is dropped.
+pub(super) struct TurnSlot {
     counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -37,20 +38,28 @@ impl Drop for TurnSlot {
     }
 }
 
-fn acquire_slot(s: &Server) -> Result<TurnSlot, String> {
-    let counter = s.proxy.active_turns.clone();
+/// Takes one of `max` places on `counter`, or answers the busy message the caller turns into a 429.
+pub(super) fn acquire_slot_in(
+    counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    max: usize,
+) -> Result<TurnSlot, String> {
     let mut cur = counter.load(Ordering::SeqCst);
     loop {
-        if cur >= MAX_CONCURRENT_PROXY_TURNS {
+        if cur >= max {
             return Err(format!(
-                "Proxy busy: {MAX_CONCURRENT_PROXY_TURNS} requests are already running. Retry in {BUSY_RETRY_AFTER_S}s."
+                "Proxy busy: {max} requests are already running. Retry in {BUSY_RETRY_AFTER_S}s."
             ));
         }
         match counter.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return Ok(TurnSlot { counter }),
+            Ok(_) => return Ok(TurnSlot { counter: counter.clone() }),
             Err(next) => cur = next,
         }
     }
+}
+
+/// A place for a bridge or agent turn: each one starts a Claude CLI, a query or a chat on this machine.
+fn acquire_slot(s: &Server) -> Result<TurnSlot, String> {
+    acquire_slot_in(&s.proxy.active_turns, MAX_CONCURRENT_PROXY_TURNS)
 }
 
 pub fn proxyable_provider_ids() -> Vec<String> {
@@ -226,6 +235,10 @@ async fn spawn_claude_cli(
             return Ok(ClaudeRun::Host(Some(conn)));
         }
     }
+    // A test's fake CLI for this folder, looked up as chats look up theirs.
+    #[cfg(test)]
+    let cli = crate::chat::socket::test_cli_for(cwd).unwrap_or_else(crate::app_files::claude_cli);
+    #[cfg(not(test))]
     let cli = crate::app_files::claude_cli();
     let mut cmd = Command::new(cli);
     crate::claude::strip_claude_child_env(&mut cmd, false);
@@ -1064,6 +1077,14 @@ pub async fn forward_agent_messages(s: &Server, provider_id: &str, body: &Value)
         return anthropic_error(
             StatusCode::NOT_FOUND,
             format!("Unknown provider \"{provider_id}\". Available: {avail}"),
+        );
+    }
+    // The agent answers as a plan-mode PPM chat and never hands tool_use back, so a caller's own tools would be
+    // dropped without a word. Say so instead, and name the route that passes tool requests through.
+    if super::oauth_passthrough::has_client_tools(body) {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            format!("/proxy/{provider_id}/v1/messages answers as PPM's agent and does not take `tools`; send tool requests to /proxy/v1/messages, which passes them straight to Anthropic"),
         );
     }
     if has_unsupported_anthropic_blocks(body) {

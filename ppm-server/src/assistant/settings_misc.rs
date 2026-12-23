@@ -35,6 +35,19 @@ pub(super) fn misc_rows(_db: &Connection) -> Vec<Entry> {
         )
         .when(|_, after| after == &json!("api"), "when it moves search to an API")
         .reason("It sends the memory's text to another service"),
+        // The proxy's one switch the Assistant reaches; its on/off and key stay the user's (`settings_refused.rs`).
+        Base::direct(
+            "proxy.oauth_tool_passthrough",
+            "proxy",
+            "API Proxy → Pass tool requests through on subscription accounts (raw use of a subscription account for whoever holds the proxy key)",
+            Spec::Boolean,
+        )
+        .with(
+            |db| json!(crate::proxy::oauth_passthrough::tool_passthrough_on(db)),
+            |_, v| put(crate::proxy::oauth_passthrough::TOOL_PASSTHROUGH_ROUTE, json!({"enabled": v})),
+        )
+        .when(|_, after| after == &json!(true), "when it switches it on")
+        .reason("It lets whoever holds the proxy key use a subscription account's raw API"),
     ];
     let bool_spec = || Spec::Boolean;
     for (key, category, label, pref) in [
@@ -134,7 +147,8 @@ mod tests {
         db.execute_batch(
             r#"CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                INSERT INTO settings VALUES('ui_prefs','{"tabWrap":true,"explorerSkin":"macos"}');
-               INSERT INTO settings VALUES('ai','{"memory":{"enabled":true,"embedding":{"source":"local"}}}');"#,
+               INSERT INTO settings VALUES('ai','{"memory":{"enabled":true,"embedding":{"source":"local"}}}');
+               CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);"#,
         )
         .unwrap();
         db
@@ -173,5 +187,23 @@ mod tests {
         assert_eq!(change_tier(&source, &json!("local"), &json!("api")), Tier::Card);
         assert_eq!(change_tier(&source, &json!("api"), &json!("off")), Tier::Direct);
         assert_eq!(change_tier(&entry(&db, "appearance.tab_wrap"), &json!(true), &json!(false)), Tier::Direct);
+    }
+
+    /// Switching tool pass-through on hands raw subscription use to the proxy key's holder: a card. Off is direct.
+    #[test]
+    fn the_proxy_tool_passthrough_asks_to_switch_on_and_reads_its_config_row() {
+        let db = scratch();
+        let row = entry(&db, "proxy.oauth_tool_passthrough");
+        assert_eq!(row.category, "proxy");
+        assert_eq!((row.read)(&db), json!(false), "off unless switched on");
+        db.execute("INSERT INTO config VALUES('proxy_oauth_tool_passthrough','true')", []).unwrap();
+        assert_eq!((row.read)(&db), json!(true));
+        assert_eq!(change_tier(&row, &json!(false), &json!(true)), Tier::Card, "on asks");
+        assert_eq!(change_tier(&row, &json!(true), &json!(false)), Tier::Direct, "off does not");
+        let write = (row.write)(&db, &json!(true));
+        assert_eq!((write.method, write.path.as_str(), write.body), ("PUT", "/api/settings/proxy/oauth-tool-passthrough", json!({"enabled": true})));
+        for key in ["proxy.enabled", "proxy.auth_key"] {
+            assert!(matches!(lookup(&db, key), Lookup::Refused(_)), "{key} stays the user's");
+        }
     }
 }

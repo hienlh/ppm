@@ -2,6 +2,9 @@
 //! Mounted ahead of PPM's auth middleware; authenticates with its own `proxy_auth_key`.
 pub mod agent;
 pub mod format;
+pub mod oauth_passthrough;
+#[cfg(test)]
+mod oauth_passthrough_tests;
 pub mod upstream;
 
 use crate::{api, Server};
@@ -21,12 +24,15 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use upstream::{forward_direct, parse_model, pick_claude_account};
+use upstream::{forward_direct, parse_model, pick_claude_account, DirectOpts};
 
 #[derive(Clone, Default)]
 pub struct ProxyState {
     pub request_count: Arc<AtomicU64>,
+    /// Bridge and agent turns running now (each one runs Claude on this machine).
     pub active_turns: Arc<AtomicUsize>,
+    /// Subscription tool requests being passed straight to Anthropic now.
+    pub passthrough_streams: Arc<AtomicUsize>,
     pub retry_counts: Arc<Mutex<HashMap<String, u32>>>,
     pub image_dir_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
 }
@@ -232,9 +238,11 @@ async fn check_gate(s: &Server, headers: &HeaderMap, dialect: Dialect) -> Option
     None
 }
 
+/// The caller headers an upstream request may carry. Never `authorization` or `x-api-key`: those hold the proxy
+/// key, and the only credential upstream is the account's (`oauth_passthrough::upstream_headers`).
 fn collect_anthropic_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for key in ["anthropic-version", "anthropic-beta", "content-type"] {
+    for key in ["anthropic-version", "anthropic-beta", "content-type", "user-agent", "x-app"] {
         if let Some(val) = headers.get(key).and_then(|v| v.to_str().ok()) {
             out.push((key.to_string(), val.to_string()));
         }
@@ -274,6 +282,51 @@ async fn post_messages(State(s): State<Server>, headers: HeaderMap, body: Bytes)
                 return anthropic_error(StatusCode::BAD_GATEWAY, e.to_string());
             }
         };
+        // A client that runs its own tools (Claude Code with ANTHROPIC_BASE_URL on this proxy) gets its request
+        // passed straight to Anthropic. The plan-mode bridge would drop its tools, and nothing may run here for it.
+        if oauth_passthrough::is_tool_request(&parsed) {
+            let on = api::db(s.clone(), |db| Ok(oauth_passthrough::tool_passthrough_on(db))).await.unwrap_or(false);
+            if !on {
+                insert_proxy_request(
+                    &s,
+                    "/v1/messages",
+                    parsed["model"].as_str().map(str::to_string),
+                    Some(account.id.clone()),
+                    Some(account.label().to_string()),
+                    &caller,
+                    "error",
+                    Some(start.elapsed().as_millis() as i64),
+                )
+                .await;
+                return oauth_passthrough::tool_passthrough_off();
+            }
+            let slot = match oauth_passthrough::acquire_passthrough_slot(&s) {
+                Ok(slot) => slot,
+                Err(msg) => {
+                    insert_proxy_request(
+                        &s,
+                        "/v1/messages",
+                        parsed["model"].as_str().map(str::to_string),
+                        Some(account.id.clone()),
+                        Some(account.label().to_string()),
+                        &caller,
+                        "rate_limited",
+                        Some(start.elapsed().as_millis() as i64),
+                    )
+                    .await;
+                    return format::with_retry_after(
+                        anthropic_error(StatusCode::TOO_MANY_REQUESTS, msg),
+                        agent::BUSY_RETRY_AFTER_S,
+                    );
+                }
+            };
+            let req_headers = collect_anthropic_headers(&headers);
+            let opts = DirectOpts {
+                error_note: Some(oauth_passthrough::TOOL_PASSTHROUGH_ERROR_NOTE),
+                slot: Some(slot),
+            };
+            return forward_direct(&s, "/v1/messages", "POST", &req_headers, &text, &account, &caller, opts).await;
+        }
         s.proxy.inc_request_count();
         let resp = agent::forward_via_sdk(&s, &parsed, &account).await;
         insert_proxy_request(
@@ -290,7 +343,7 @@ async fn post_messages(State(s): State<Server>, headers: HeaderMap, body: Bytes)
         return resp;
     }
     let req_headers = collect_anthropic_headers(&headers);
-    forward_direct(&s, "/v1/messages", "POST", &req_headers, &text, &account, &caller).await
+    forward_direct(&s, "/v1/messages", "POST", &req_headers, &text, &account, &caller, DirectOpts::default()).await
 }
 
 async fn post_count_tokens(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Response {
@@ -325,6 +378,7 @@ async fn post_count_tokens(State(s): State<Server>, headers: HeaderMap, body: By
         &text,
         &account,
         &caller,
+        DirectOpts::default(),
     )
     .await
 }

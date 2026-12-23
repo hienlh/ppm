@@ -47,6 +47,9 @@ fn tunnel_token(db: &Connection) -> bool {
 fn share_host_token(db: &Connection) -> bool {
     field_set("share_host", "token")(db)
 }
+fn proxy_auth_key(db: &Connection) -> bool {
+    db.query_row("SELECT value FROM config WHERE key='proxy_auth_key'", [], |r| r.get::<_, String>(0)).is_ok_and(|k| !k.is_empty())
+}
 
 const fn refused(key: &'static str, category: &'static str, label: &'static str, reason: &'static str) -> Refused {
     Refused { key, category, label, reason, is_set: None, use_instead: None }
@@ -95,6 +98,8 @@ pub static REFUSED_SETTINGS: &[Refused] = &[
     refused("remembered_approvals", "approvals", "Approvals → Allow & remember (switch, new rules)", "Whether requests are approved without a card, and which, is the user's alone: the switch is in Settings → Approvals and a rule is made only by pressing Allow & remember on a card. The Assistant can list rules and remove one (`approvals.rules.<id>`)."),
     refused("hard_limits_in_bypass", "approvals", "Approvals → Always-ask limits also in Bypass", "Which requests a Bypass chat asks about is the user's alone: the user changes it in Settings → Approvals."),
     refused("accounts.sign_in", "accounts", "Accounts → Sign in, add, remove, export, import", "Signing in needs the user, and an export holds the accounts' tokens."),
+    refused("proxy.enabled", "proxy", "API Proxy → Enable Proxy", "The API proxy hands out the user's accounts: the user switches it in Settings → API Proxy."),
+    secret("proxy.auth_key", "proxy", "API Proxy → Auth key", proxy_auth_key),
 ];
 
 /// Whether `key` is a refused one (a `*` stands for one segment).
@@ -117,7 +122,6 @@ pub static UNCOVERED_CATEGORIES: &[Uncovered] = &[
     Uncovered { category: "vault", reason: "The vault has its own tools and password cards." },
     Uncovered { category: "jira", reason: "Jira watchers are set up per project in Settings → Jira Watcher; `jira_config_get` reads them." },
     Uncovered { category: "extensions", reason: "Installing an extension runs its code: the user does it in Settings → Extensions." },
-    Uncovered { category: "proxy", reason: "The API proxy hands out the user's accounts: the user switches it in Settings → API Proxy." },
     Uncovered { category: "remote-access", reason: "Use `public_link_set` and `port_forward_*`; the rest needs a sign-in only the user can do." },
     Uncovered { category: "schedules", reason: "Use the schedule tools (`schedules_list`, `schedule_save`, …)." },
     Uncovered { category: "shortcuts", reason: "Key bindings are edited in Settings → Keyboard Shortcuts." },

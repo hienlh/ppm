@@ -13,7 +13,11 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/settings/proxy", get(proxy).put(set_proxy)).route("/api/settings/auth/password", put(change_password))
+    use crate::proxy::oauth_passthrough::TOOL_PASSTHROUGH_ROUTE;
+    Router::new()
+        .route("/api/settings/proxy", get(proxy).put(set_proxy))
+        .route(TOOL_PASSTHROUGH_ROUTE, put(set_tool_passthrough))
+        .route("/api/settings/auth/password", put(change_password))
 }
 
 // ---- a row of the reference's `config` table: text, never null
@@ -60,6 +64,7 @@ fn proxy_view(c: &Connection, reveal: bool, request_count: u64, tunnel_url: Opti
     let open_ai_endpoint = tunnel_url.map(|u| format!("{u}/proxy/v1/chat/completions"));
     Ok(json!({
         "enabled": config_get(c, "proxy_enabled")?.as_deref() == Some("true"),
+        "oauthToolPassthrough": crate::proxy::oauth_passthrough::tool_passthrough_on(c),
         "authKey": key.as_ref().map(|k| if reveal { k.clone() } else { redact(k) }),
         "authKeyRevealed": reveal && key.is_some(),
         "requestCount": request_count,
@@ -103,6 +108,24 @@ async fn set_proxy(State(s): State<Server>, headers: HeaderMap, RawQuery(query):
             config_put(c, "proxy_auth_key", &key)?;
         }
         Ok(ok(proxy_view(c, reveal, count, tunnel_url.as_deref())?))
+    })
+    .await?;
+    store::announce(&events, &headers, "proxy");
+    Ok(reply)
+}
+
+/// `PUT /api/settings/proxy/oauth-tool-passthrough` `{"enabled": bool}`: the one switch for passing subscription tool
+/// requests straight to Anthropic. A route of its own so the Assistant's settings tools can reach it and nothing else
+/// of the proxy (its on/off and its key stay the user's); it answers only the switch, never the key.
+async fn set_tool_passthrough(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Reply {
+    let body = json_body(&body)?;
+    let Some(on) = body.get("enabled").and_then(Value::as_bool) else {
+        return Err(bad("enabled must be true or false"));
+    };
+    let events = s.clone();
+    let reply = db(s, move |c| {
+        config_put(c, crate::proxy::oauth_passthrough::TOOL_PASSTHROUGH_CONFIG_KEY, &json!(on.to_string()))?;
+        Ok(ok(json!({ "oauthToolPassthrough": crate::proxy::oauth_passthrough::tool_passthrough_on(c) })))
     })
     .await?;
     store::announce(&events, &headers, "proxy");
