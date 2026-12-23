@@ -5,8 +5,8 @@
  * between those sections, so a turn reads as one answer with its work shown
  * inline rather than as a list of events.
  */
-import { useState, useEffect, useRef, useContext } from "react";
-import { ChevronRight, Loader2 } from "@/lib/icons";
+import { useContext } from "react";
+import { Loader2 } from "@/lib/icons";
 import type { ChatMessage, ChatEvent } from "../../../types/chat";
 import type { SessionPhase } from "../../../types/api";
 import type { BashPartialEntry } from "../../hooks/use-chat";
@@ -17,7 +17,7 @@ import { CHAT_MESSAGE_TEXT } from "@/lib/chat-message-text";
 import { groupEvents } from "@/lib/chat-run";
 import { LateResultsContext } from "./late-results-context";
 import { AsyncQuestionCard } from "./async-question-card";
-import { useChatViewMode } from "@/stores/chat-view-mode-store";
+import { ThinkingLine } from "./thinking-line";
 import { ASYNC_QUESTION_TOOL, type ChatQuestion } from "../../../shared/chat-questions";
 import { SessionRecoveredNotice, type SessionRecoveredEvent } from "./session-recovered-notice";
 import { AutoApprovedNotice } from "./auto-approved-notice";
@@ -50,10 +50,12 @@ export function InterleavedEvents({ events, isStreaming, turnRunning = isStreami
     <>
       {groups.map((group, i) => {
         if (group.kind === "thinking") {
-          return <ThinkingBlock key={`think-${i}`} content={group.content} projectName={projectName} isStreaming={isStreaming && i === groups.length - 1} />;
+          return <ThinkingLine key={`think-${i}`} content={group.content} projectName={projectName} isStreaming={isStreaming && i === groups.length - 1} />;
         }
         if (group.kind === "text") {
           const isLast = isStreaming && i === groups.length - 1;
+          // A blank run between two calls would sit between their lines as an empty box.
+          if (!isLast && !group.content.trim()) return null;
           const opening = i === firstText ? splitAnswerOpening(group.content, !isLast) : { pairs: null, rest: group.content };
           return (
             <div key={`text-${i}`} className={`${CHAT_MESSAGE_TEXT} text-text-primary select-text`}>
@@ -77,52 +79,6 @@ export function InterleavedEvents({ events, isStreaming, turnRunning = isStreami
         return <ToolCard key={`tool-${i}`} tool={group.tool} result={group.result} completed={!turnRunning} impliedDone={group.impliedDone} mark={mark ? <AiApprovedMark event={mark} /> : undefined} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
       })}
     </>
-  );
-}
-
-/** Collapsible thinking block — shows the provider's safe reasoning summary, collapsed by default when done */
-function ThinkingBlock({ content, projectName, isStreaming }: { content: string; projectName?: string; isStreaming: boolean }) {
-  // Thinking and Verbose view modes keep every block open; Normal folds a block once it is done.
-  const keepOpen = useChatViewMode((s) => s.mode !== "normal");
-  const [expanded, setExpanded] = useState(isStreaming || keepOpen);
-  const scrollRef = useRef<HTMLDivElement>(null);
-
-  // Auto-collapse when streaming finishes
-  useEffect(() => {
-    if (!isStreaming && content.length > 0 && !keepOpen) setExpanded(false);
-  }, [isStreaming, content.length, keepOpen]);
-  // A change of view mode opens or folds every block, whatever was clicked before.
-  const firstMode = useRef(true);
-  useEffect(() => {
-    if (firstMode.current) { firstMode.current = false; return; }
-    setExpanded(keepOpen || isStreaming);
-  }, [keepOpen, isStreaming]);
-
-  // Auto-scroll to bottom during streaming
-  useEffect(() => {
-    if (isStreaming && expanded && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [content, isStreaming, expanded]);
-
-  return (
-    <div className="rounded border border-border/50 bg-surface/30 text-xs" data-thinking-block="" data-expanded={expanded ? "" : undefined}>
-      <button
-        onClick={() => setExpanded(!expanded)}
-        className="flex items-center gap-2 px-2 py-1.5 w-full text-left hover:bg-surface transition-colors text-text-subtle"
-      >
-        {isStreaming ? <Loader2 className="size-3 animate-spin" /> : <ChevronRight className={`size-3 transition-transform ${expanded ? "rotate-90" : ""}`} />}
-        <span>Thinking{isStreaming ? "..." : ""}</span>
-        {!isStreaming && <span className="text-text-subtle/50 ml-auto">{content.length > 100 ? `${Math.round(content.length / 4)} tokens` : ""}</span>}
-      </button>
-      {expanded && (
-        <div ref={scrollRef} className="max-h-60 overflow-y-auto">
-          <div className="px-2 pb-2 text-text-subtle/80 text-[11px] leading-relaxed">
-            <MarkdownContent content={content} projectName={projectName} isStreaming={isStreaming} />
-          </div>
-        </div>
-      )}
-    </div>
   );
 }
 

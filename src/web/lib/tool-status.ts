@@ -26,7 +26,11 @@ export const CLI_INTERRUPT_NOTES: readonly string[] = [
 /** Not an interruption: the call's outcome is simply not in this copy of the session. */
 const NOT_IN_COPY = "[Tool call result not in this copy";
 
+/** A command the CLI killed on its way out: it keeps the kill's exit code and says so after the output. */
+const CUT_OFF = "\n\nThis command was cut off: it was killed while Claude Code was shutting down";
+
 function interruption(output: string): ToolStatus | null {
+  if (output.startsWith("Exit code ") && output.includes(CUT_OFF)) return "stopped";
   if (output.startsWith(NOT_IN_COPY)) return "no-result";
   // A refusal is the reader's own answer to the call, so it stays a failure.
   if (output.startsWith("The user doesn't want")) return null;

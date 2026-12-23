@@ -59,7 +59,7 @@ export function ToolLine({
         </button>
         {actions && <span className="tl-acts">{actions}</span>}
       </div>
-      {error && <p className="tl-err">{error}</p>}
+      {error && !(open && children) && <p className="tl-err">{error}</p>}
       {below}
       {open && children && <div className="tl-body">{children}</div>}
     </div>

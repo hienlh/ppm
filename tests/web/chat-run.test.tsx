@@ -100,6 +100,14 @@ describe("a call's state", () => {
     expect(call({ bgStatus: "failed" })).toBe("error");
   });
 
+  it("says Stopped for a command the CLI records as killed by its shutdown", () => {
+    // What ppm-rs' Stop leaves in the transcript (CLI 2.1.354).
+    const note = "This command was cut off: it was killed while Claude Code was shutting down, so any exit code comes from the kill.";
+    expect(call({ result: res("a", `Exit code 137\nstill running\n\n${note}`, true) })).toBe("stopped");
+    // A command that only prints those words failed on its own.
+    expect(call({ result: res("a", `Exit code 1\ngrep: ${note}`, true) })).toBe("error");
+  });
+
   it("says Stopped for the CLI's own interrupt notes, not for a refusal", () => {
     for (const note of CLI_INTERRUPT_NOTES) {
       const status = call({ result: res("a", note, true) });

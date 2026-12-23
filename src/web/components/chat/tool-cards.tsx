@@ -6,7 +6,8 @@ import { useState, useEffect, useRef, useMemo, useContext, lazy, Suspense, type 
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
 import { ToolLine, statusWord } from "./tool-line";
 import { ToolOutput } from "./tool-output";
-import { ShellBackgroundContext, ShellCommand } from "./bash-block";
+import { ShellBackgroundContext, ShellCommand } from "./shell-command";
+import { TaskRows } from "./task-tracker";
 import { commandTitle } from "@/lib/command-title";
 import { mcpLabel, mcpToolName, textBlocksOf } from "@/lib/tool-row";
 import { toolStatus, type ToolStatus } from "@/lib/tool-status";
@@ -915,26 +916,7 @@ function TaskStatusBadge({ status }: { status: string }) {
 
 /** Todo list display with checkboxes */
 function TodoDetails({ todos }: { todos: Array<{ content: string; status: string }> }) {
-  return (
-    <div className="space-y-0.5">
-      {todos.map((todo, i) => (
-        <div key={i} className="flex items-start gap-1.5">
-          <span className={`shrink-0 mt-0.5 ${
-            todo.status === "completed"
-              ? "text-success"
-              : todo.status === "in_progress"
-                ? "text-warning"
-                : "text-text-subtle"
-          }`}>
-            {todo.status === "completed" ? "✓" : todo.status === "in_progress" ? "▶" : "○"}
-          </span>
-          <span className={todo.status === "completed" ? "line-through text-text-subtle" : "text-text-secondary"}>
-            {todo.content}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
+  return <TaskRows rows={todos.map((todo, i) => ({ key: String(i), status: todo.status, text: todo.content }))} />;
 }
 
 /** Render tool result with smart formatting — markdown for Agent, collapsible JSON for others */

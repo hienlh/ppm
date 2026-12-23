@@ -1,12 +1,8 @@
 /**
- * The compact tool row (ppm/152, Claude Code 2.1.346's new look): one line per call and the first
- * lines of what it answered under it, the call's input one click away behind "Request".
- * Only for the tools whose output is the point: MCP tools, web fetch and search, and Grep. Shell
- * commands are listed too but draw as the terminal block (`bash-block.tsx`) before this is asked.
- * Read and Edit keep their own cards (a file name, a diff).
+ * Text rules for what a call sent and got back: names of MCP tools, previews of long output
+ * (ppm/152, ppm/289).
  */
 
-const ROW_TOOLS = new Set(["Bash", "PowerShell", "WebFetch", "WebSearch", "Grep"]);
 /** Claude: `mcp__<server>__<tool>`. Codex: `<server>:<tool>`. */
 const CLAUDE_MCP = /^mcp__(.+?)__(.+)$/;
 const CODEX_MCP = /^([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+)$/;
@@ -19,23 +15,15 @@ export function mcpToolName(toolName: string): McpName | null {
   return m ? { server: m[1]!, tool: m[2]! } : null;
 }
 
-/** Whether `toolName` is drawn as a compact row. PPM's own tools have their own cards first. */
-export function usesToolRow(toolName: string): boolean {
-  return ROW_TOOLS.has(toolName) || mcpToolName(toolName) !== null;
-}
-
 /** "slack-relia-mcp" → "Slack-relia-mcp", "conversations_history" → "conversations history". */
 export function mcpLabel(name: McpName): { server: string; tool: string } {
   const server = name.server ? name.server[0]!.toUpperCase() + name.server.slice(1) : name.server;
   return { server, tool: name.tool.replace(/_/g, " ") };
 }
 
-/** Lines shown before "N more lines": four on a desktop, three on a phone. */
-export const PREVIEW_LINES = { desktop: 4, phone: 3 } as const;
-
 /**
  * Characters shown before the output folds, whatever the line count: an MCP answer can be one line of
- * several thousand characters (a JSON string, a CSV cell), which `PREVIEW_LINES` alone never cut.
+ * several thousand characters (a JSON string, a CSV cell), which a line count alone never cuts.
  */
 export const PREVIEW_CHARS = { desktop: 600, phone: 400 } as const;
 

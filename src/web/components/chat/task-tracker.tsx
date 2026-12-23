@@ -4,9 +4,10 @@
  * default; auto-hides once every task is finished (completed/stopped).
  */
 import { useState, useMemo } from "react";
-import { ChevronDown, ChevronRight, ListTodo } from "@/lib/icons";
+import { ArrowRight, CheckCircle2, ChevronRight, Circle, ListTodo, Square } from "@/lib/icons";
+import { cn } from "@/lib/utils";
 import type { ChatMessage } from "../../../types/chat";
-import type { TaskItem, TaskStatus } from "../../../shared/claude-task-items";
+import type { TaskItem } from "../../../shared/claude-task-items";
 import { useTasks } from "@/hooks/use-tasks";
 
 const TASK_TOOLS = new Set(["TaskCreate", "TaskUpdate", "TaskStop"]);
@@ -21,12 +22,45 @@ export function countTaskEvents(messages: ChatMessage[]): number {
   return n;
 }
 
-const GLYPH: Record<TaskStatus, { icon: string; cls: string }> = {
-  completed: { icon: "✓", cls: "text-success" },
-  in_progress: { icon: "▶", cls: "text-warning" },
-  stopped: { icon: "■", cls: "text-text-subtle" },
-  pending: { icon: "○", cls: "text-text-subtle" },
+const ICON = {
+  completed: { Icon: CheckCircle2, cls: "text-success-ink", word: "done" },
+  in_progress: { Icon: ArrowRight, cls: "text-primary", word: "in progress" },
+  stopped: { Icon: Square, cls: "text-warning-ink", word: "stopped" },
+  pending: { Icon: Circle, cls: "", word: "" },
 };
+/** `TaskStatus` and whatever else a TodoWrite call wrote. */
+type RowStatus = keyof typeof ICON;
+
+/** A to-do list's rows, shared by the pinned bar and a TodoWrite call's line. */
+export function TaskRows({ rows, className }: {
+  rows: ReadonlyArray<{ key: string; status: string; text: React.ReactNode }>;
+  className?: string;
+}) {
+  return (
+    <ul className={className}>
+      {rows.map((row) => {
+        const status = (row.status in ICON ? row.status : "pending") as RowStatus;
+        const { Icon, cls, word } = ICON[status];
+        return (
+          <li
+            key={row.key}
+            data-status={status}
+            className={cn(
+              "grid grid-cols-[15px_minmax(0,1fr)] gap-2 py-0.5 text-xs leading-[18px] text-text-2 max-md:text-[13px] max-md:leading-5",
+              status === "in_progress" && "font-medium text-text",
+            )}
+          >
+            <Icon className={cn("mt-px size-[15px] max-md:mt-0.5", cls)} aria-hidden="true" />
+            <span className={cn("[overflow-wrap:anywhere]", status === "completed" && "line-through")}>
+              {row.text}
+              {word && <span className="sr-only"> ({word})</span>}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 export function TaskTracker({
   projectName,
@@ -39,60 +73,48 @@ export function TaskTracker({
 }) {
   const taskEventCount = useMemo(() => countTaskEvents(messages), [messages]);
   const tasks = useTasks(projectName, sessionId, taskEventCount > 0, taskEventCount);
-  const [collapsed, setCollapsed] = useState(true);
 
   if (tasks.length === 0) return null;
   // Auto-hide when all work is finished (no pending/in_progress remains).
-  const allDone = tasks.every((t) => t.status === "completed" || t.status === "stopped");
-  if (allDone) return null;
+  if (tasks.every((t) => t.status === "completed" || t.status === "stopped")) return null;
+  return <TasksBar tasks={tasks} />;
+}
 
+/** The bar itself: closed, it names the task in progress; open, it lists them all. */
+export function TasksBar({ tasks }: { tasks: TaskItem[] }) {
+  const [open, setOpen] = useState(false);
   const completed = tasks.filter((t) => t.status === "completed").length;
   const total = tasks.length;
+  const current = tasks.find((t) => t.status === "in_progress");
   const pct = total ? Math.round((completed / total) * 100) : 0;
 
   return (
-    <div className="shrink-0 border-b border-border bg-surface/60 backdrop-blur-sm">
+    <div className="shrink-0 border-b border-border bg-panel-2" data-tasks-bar="">
       <button
         type="button"
-        onClick={() => setCollapsed((v) => !v)}
-        className="flex items-center gap-2 w-full px-3 min-h-11 text-left text-xs hover:bg-surface transition-colors"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex h-9 w-full items-center gap-2 px-4 text-left text-xs text-text-2 hover:bg-surface max-md:h-11 max-md:text-[13px] pointer-coarse:h-11"
       >
-        {collapsed ? <ChevronRight className="size-3.5 shrink-0" /> : <ChevronDown className="size-3.5 shrink-0" />}
-        <ListTodo className="size-3.5 shrink-0 text-text-secondary" />
-        <span className="text-text-primary font-medium">Tasks</span>
-        <span className="text-text-subtle">{completed}/{total} done</span>
-        <span className="ml-auto h-1 w-16 rounded-full bg-border overflow-hidden shrink-0">
-          <span className="block h-full bg-success/70" style={{ width: `${pct}%` }} />
+        <ListTodo className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="shrink-0 font-medium text-text">Tasks</span>
+        <span className="shrink-0">{completed}/{total}</span>
+        <span className="min-w-0 flex-1 truncate">{current?.subject}</span>
+        <span className="h-1 w-16 shrink-0 overflow-hidden rounded-full bg-border" aria-hidden="true">
+          <span className="block h-full bg-success" style={{ width: `${pct}%` }} />
         </span>
+        <ChevronRight className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")} aria-hidden="true" />
       </button>
-      {!collapsed && (
-        <ul className="px-3 pb-2 space-y-0.5 max-h-48 overflow-y-auto">
-          {tasks.map((t) => (
-            <TaskRow key={t.id} task={t} />
-          ))}
-        </ul>
+      {open && (
+        <TaskRows
+          className="max-h-48 overflow-y-auto px-4 pb-2"
+          rows={tasks.map((t) => ({
+            key: t.id,
+            status: t.status,
+            text: t.subject || <span className="italic">#{t.id} (no title)</span>,
+          }))}
+        />
       )}
     </div>
-  );
-}
-
-function TaskRow({ task }: { task: TaskItem }) {
-  const g = GLYPH[task.status] ?? GLYPH.pending;
-  const isActive = task.status === "in_progress";
-  return (
-    <li className={`flex items-start gap-1.5 text-xs rounded px-1 ${isActive ? "bg-warning/10" : ""}`}>
-      <span className={`shrink-0 mt-0.5 ${g.cls}`}>{g.icon}</span>
-      <span
-        className={
-          task.status === "completed"
-            ? "line-through text-text-subtle"
-            : isActive
-              ? "text-text-primary font-medium"
-              : "text-text-secondary"
-        }
-      >
-        {task.subject || <span className="text-text-subtle italic">#{task.id} (no title)</span>}
-      </span>
-    </li>
   );
 }
