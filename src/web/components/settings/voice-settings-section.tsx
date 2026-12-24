@@ -18,6 +18,8 @@ import { api } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 import { useSettingsStore, type VoiceEngine } from "@/stores/settings-store";
 import { browserRecognizerSupported } from "@/hooks/use-voice-input";
+import { TEXT_BUTTON } from "@/lib/control-size";
+import { effectiveVoiceEngine, shouldSuggestWhisper, type MicFacts } from "@/lib/speech-to-text-mode";
 import { RunInTerminalButton } from "./run-in-terminal-button";
 import { VoiceMessageSettings } from "./voice-message-settings";
 import { VoiceReplySettings } from "./voice-reply-settings";
@@ -94,11 +96,6 @@ export function VoiceSettingsSection() {
     return () => { clearInterval(timer); clearTimeout(stop); };
   }, [awaitingTool, toolArrived, load]);
 
-  // An engine that was removed must not stay selected.
-  useEffect(() => {
-    if (status && !status.ready && voiceEngine === "whisper") setVoiceEngine("browser");
-  }, [status, voiceEngine, setVoiceEngine]);
-
   const build = status ? chosenBuild(status, pickedBuild) : null;
   const install = async () => {
     if (!selectedModel) return;
@@ -118,7 +115,6 @@ export function VoiceSettingsSection() {
     setBusy(true);
     try {
       await api.post("/api/speech/uninstall");
-      setVoiceEngine("browser");
       await load();
     } catch (e) {
       toast.error("Could not remove Whisper", { description: e instanceof Error ? e.message : String(e) });
@@ -144,8 +140,10 @@ export function VoiceSettingsSection() {
         : "Installed";
   const insecure = typeof window !== "undefined" && !window.isSecureContext;
   const recognizer = browserRecognizerSupported();
-  // What the mic does on this device now, the choice or its fallback (`message-input.tsx`).
-  const effective: VoiceEngine = voiceEngine === "whisper" || !recognizer ? "whisper" : "browser";
+  // What the mic does on this device now: its choice, else what the machine has, else the engine that can work
+  // (`speech-to-text-mode.ts`, the same decision `message-input.tsx` makes).
+  const micFacts: MicFacts = { saved: voiceEngine, whisperReady: status ? status.ready : undefined, browserRecognizer: recognizer };
+  const effective: VoiceEngine = effectiveVoiceEngine(micFacts);
 
   return (
     <div className="space-y-6">
@@ -158,6 +156,9 @@ export function VoiceSettingsSection() {
           <h3 className="text-sm font-medium">Speech to text</h3>
           <p className="text-xs text-muted-foreground">
             What the mic button in the chat box uses. This device only.
+            {voiceEngine === null
+              ? " Nothing is chosen here, so it uses PPM on this computer once Whisper is installed, and the browser until then."
+              : ""}
           </p>
         </div>
         <div className="flex flex-col sm:flex-row gap-2">
@@ -184,6 +185,16 @@ export function VoiceSettingsSection() {
             onChange={setVoiceEngine}
           />
         </div>
+        {voiceEngine !== null && (
+          <Button variant="outline" className={TEXT_BUTTON} onClick={() => setVoiceEngine(null)}>
+            Choose automatically
+          </Button>
+        )}
+        {shouldSuggestWhisper(micFacts) && (
+          <p className="text-xs text-muted-foreground">
+            Dictation goes through the browser maker's servers now. Install Whisper below to have PPM write it down on this computer instead.
+          </p>
+        )}
         {voiceMessagesOn && effective === "browser" && (
           <p className="text-xs text-muted-foreground">
             Voice messages are on, but with Browser the mic dictates into the box. Choose PPM on this computer to record voice messages on this device.

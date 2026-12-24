@@ -5,6 +5,8 @@ import { useState, useRef, useCallback, useEffect, useId, memo, type KeyboardEve
 import { ArrowUp, Square, Paperclip, Loader2, Mic, MicOff, Bot, X } from "@/lib/icons";
 import { useVoiceInput } from "@/hooks/use-voice-input";
 import { useWhisperVoiceInput } from "@/hooks/use-whisper-voice-input";
+import { effectiveVoiceEngine, micRecordsVoiceMessage, shouldSuggestWhisper, type MicFacts } from "@/lib/speech-to-text-mode";
+import { suggestWhisperOnce } from "@/lib/suggest-whisper-hint";
 import { useVoiceMessageComposer } from "@/hooks/use-voice-message-composer";
 import { useVoiceMessageSettings } from "@/hooks/use-voice-message-settings";
 import { autoSendStep, composeVoiceContent } from "@/lib/voice-message-compose";
@@ -407,13 +409,17 @@ export const MessageInput = memo(function MessageInput({
   // Voice input. Two engines behind the same button: the browser's own
   // recogniser (text appears as you speak, but Chrome/Edge/Safari only) and
   // Whisper running on the PPM host (any browser, answers once at the end).
-  // Settings picks, per device; an engine the device cannot do falls back.
-  const voiceEngine = useSettingsStore((s) => s.voiceEngine);
+  // The device's choice in Settings wins; with none, Whisper on the host when it is installed, else the browser's
+  // recogniser (`speech-to-text-mode.ts`). An engine the device cannot do falls back.
+  const savedVoiceEngine = useSettingsStore((s) => s.voiceEngine);
   const escapeStops = useSettingsStore((s) => s.escapeStopsTurn);
   // The language chosen in Settings → Voice, else the browser's (`micLanguages`).
-  const micLang = micLanguages(useVoiceMessageSettings(projectName).view?.language);
+  const voiceView = useVoiceMessageSettings(projectName).view;
+  const micLang = micLanguages(voiceView?.language);
   const browserVoice = useVoiceInput({ lang: micLang.locale });
   const whisperVoice = useWhisperVoiceInput(micLang.whisper);
+  const micFacts: MicFacts = { saved: savedVoiceEngine, whisperReady: voiceView?.whisperReady, browserRecognizer: browserVoice.supported };
+  const voiceEngine = effectiveVoiceEngine(micFacts);
   const useWhisper = voiceEngine === "whisper" && whisperVoice.supported;
   const voice = useWhisper ? whisperVoice : browserVoice;
   const isTranscribing = useWhisper && whisperVoice.isTranscribing;
@@ -423,11 +429,10 @@ export const MessageInput = memo(function MessageInput({
     project: projectName, sessionId, providerId, getTyped: () => valueRef.current, uploadFile, discardUpload,
     onPersist: onVoiceDraftChange,
   });
-  // Speech to text is this device's choice (Settings → Voice): with "Browser", the default where
-  // the browser has a recogniser, the mic dictates into the box even while voice messages are on;
-  // with "PPM on this computer" (or a browser with no recogniser) it records a voice message.
-  // Before ppm/156 a voice message always took the mic and the browser's recogniser was out of reach.
-  const voiceMsgOn = voiceMsg.enabled && (voiceEngine === "whisper" || !browserVoice.supported);
+  // Speech to text is this device's choice (Settings → Voice), else the machine's: with "Browser" the mic dictates
+  // into the box even while voice messages are on; with Whisper on the host (chosen, or the default where it is
+  // installed) or a browser with no recogniser it records a voice message.
+  const voiceMsgOn = micRecordsVoiceMessage({ voiceMessagesOn: voiceMsg.enabled, engine: voiceEngine });
   // Known before the first Send or mic tap, which is when audio for an Auto-listen reply is unlocked;
   // and reply events heard from now on, so a new chat's first reply can start before any Listen exists.
   useEffect(() => { void voiceEngineInstalled(); ensureVoiceReplyListening(); }, []);
@@ -460,8 +465,9 @@ export const MessageInput = memo(function MessageInput({
     } else {
       preVoiceTextRef.current = valueRef.current.trim();
       voice.start(voiceResultCb);
+      suggestWhisperOnce(shouldSuggestWhisper(micFacts));
     }
-  }, [voice.isListening, voice.start, voice.stop, voiceResultCb, isTranscribing, voiceMsgOn, voiceMsg.toggle]);
+  }, [voice.isListening, voice.start, voice.stop, voiceResultCb, isTranscribing, voiceMsgOn, voiceMsg.toggle, micFacts.saved, micFacts.whisperReady, micFacts.browserRecognizer]);
 
   const micLabel = isTranscribing
     ? "Transcribing"
