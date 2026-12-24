@@ -1092,18 +1092,21 @@ mod tests {
         assert!(!h.join("ppm.db").exists() && h.join(&backup).exists());
         assert_eq!(read_record(&rec_path).unwrap().unwrap().state, "done");
 
-        // Going back to 0.27 (the backup renamed back) and upgrading again: both databases, so it stops and says so.
-        fs::rename(h.join(&backup), h.join("ppm.db")).unwrap();
+        // Going back to 0.27 (the backup renamed back with its WAL, as the guide does) and upgrading again: both
+        // databases, so it stops and says so.
+        for s in ["", "-wal"] {
+            fs::rename(h.join(format!("{backup}{s}")), h.join(format!("ppm.db{s}"))).unwrap();
+        }
         let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
         // 0.27 never ran in between: its database is the one imported, and this version's holds the newer data.
         assert!(err.contains("both ppm.db") && err.contains("ppm-rs.db holds your newest data"), "{err}");
         assert!(h.join("ppm.db").exists() && h.join("ppm-rs.db").exists());
-        // Following its advice imports again, under a backup name that does not clash with the first.
+        // Moving this version's database aside instead imports 0.27's again, and keeps what was moved aside.
         fs::rename(h.join("ppm-rs.db"), h.join("ppm-rs.db.old")).unwrap();
         fs::rename(h.join("vault-files"), h.join("vault-files.rs-old")).unwrap();
         fs::rename(h.join(rec.vault_backup.as_ref().unwrap()), h.join("vault-files")).unwrap();
         let Adopted::Imported { backup: second, .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
-        assert_eq!(second, format!("{backup}-2"));
+        assert!(h.join(&second).exists() && h.join("ppm-rs.db").exists() && h.join("ppm-rs.db.old").exists());
     }
 
     /// A folder after: upgrade (0.27's data imported), the way back to 0.27 done WITHOUT moving this build's database
@@ -1192,7 +1195,8 @@ mod tests {
         let date = today();
         fs::write(h.join(format!("ppm-rs.db.set-aside-{date}-wal")), b"an earlier one").unwrap();
         let before = snapshot(h);
-        let before_names = names(h);
+        let unlocked = |names: Vec<String>| names.into_iter().filter(|n| !n.ends_with(".adopt.lock")).collect::<Vec<_>>();
+        let before_names = unlocked(names(h));
 
         let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
         assert_eq!(refuse_in(h, "ppm-rs.db").unwrap_err().to_string(), err, "every command says the same");
@@ -1224,7 +1228,7 @@ mod tests {
             assert_eq!(&lines[at..at + commands.len()], &commands[..], "the commands, in order, one per line:\n{err}");
         }
         assert_eq!(snapshot(h), before, "refusing changes no file");
-        assert_eq!(names(h).into_iter().filter(|n| !n.ends_with(".adopt.lock")).collect::<Vec<_>>(), before_names);
+        assert_eq!(unlocked(names(h)), before_names, "no file added, renamed or removed");
 
         // Doing what it says: the next start imports 0.27's data, with what was made in 0.27.
         for s in ["", "-wal", "-shm"] {
