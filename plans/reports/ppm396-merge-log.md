@@ -888,3 +888,29 @@ Test Rust nên chạy: `assistant::settings_` (catalog, misc, learn_and_update_c
 Còn mở sau 4b (hỏi QL 25/12 06:13):
 - **autostart** cho Assistant chưa làm: Rust không có route/pane Settings cho autostart (chỉ CLI); bật từ server sẽ đăng ký service hệ thống và có thể khởi PPM thứ hai → cần chốt thiết kế route trước.
 - Nâng cài đặt Qua đêm từ Assistant hiện cần **2 lần bấm** (thẻ Assistant rồi thẻ `raise.rs`). Giữ, hay chỉ để thẻ `raise.rs`?
+
+## Đợt 4c — Overnight một thẻ, autostart chỉ đọc (nhánh `merge/ppm396-w4c`, gốc `d7b9e60ff`, chưa biên dịch Rust)
+
+`cad676027`, `68318286d` (+ commit merge log này). QL chốt 25/12 06:12. Thay hàng Overnight và hàng autostart của đợt 4b.
+
+### Nâng Overnight từ Assistant: chỉ một thẻ, thẻ `raise.rs`
+- Hàng `overnight.projects.<p>.*` đều **Direct** (bỏ `.when`/`.reason`); thêm ghi chú: nâng không làm ở đây, Overnight ra thẻ riêng. `settings_set` gửi thẳng tới route; route giữ nguyên settings, tạo thẻ `raise.rs`, trả `pending` → `settings_set` trả `pending`, không ghi lịch sử (không có Undo cho thay đổi chưa xảy ra). Trong một lần gọi nhiều thay đổi, phần sau thay đổi `pending` không được gửi và note nói vậy.
+- (a) Thẻ `raise.rs` (`overnight::settings::loosenings`): tiêu đề và thân ghi dự án; mỗi trường được nâng một dòng **cũ → mới**: `Overnight for this project: Off → On.`, `Level [Off] → [Manager decides]`, `Budget: 25% → 60% of the week.`, `Stop at this share of the 5-hour window: 90% → 95%.`, `Morning reserve: 20% → 5%.`, `Items a night: 3 → 5.`, `Chats per item: 2 → 3.`, `Providers: claude → claude, codex.`, `The night: 23:30–07:30 → 22:30–07:45.`, `Dangerous category "…": waits for the morning → night chats may do it without asking.`, `No longer on the dangerous list: …` (giữ chữ cũ, test sẵn có dựa vào). Test `each_raised_field_is_named_with_its_old_and_new_value`.
+- (b) `settings_overnight_raise_tests.rs` (server thật, `plan_set` → `apply_set` → `settings_route::in_process`): 11 kiểu nâng (enabled, autonomy, max_items, max_children, weekly_cap, five_hour_stop, morning_reserve, start_at, wake_at, bỏ lệnh / đường dẫn khỏi danh sách nguy hiểm) đều `pending`, đúng một thẻ mới đang mở, thẻ ghi dự án và dòng cũ → mới, settings không đổi, không có dòng lịch sử, plan không có thẻ Assistant. Không lọt: body có `confirm` (403 ở `settings_route`), `levelSet` tự xưng là người dùng (vẫn thẻ), POST/PATCH route Overnight, bấm thẻ qua `/api/assistant/cards/{id}/choose`, dừng đêm: đều 403, thẻ vẫn chờ.
+- No limits và tắt một nhóm nguy hiểm: vẫn phải gõ tên dự án trong Settings → bị từ chối ngay ở `plan_set` (trước khi có thẻ), kèm link. Providers: chỉ `claude` tồn tại, thêm provider khác bị route từ chối (`providers must be claude`), không thẻ. Đây là 3 loại "nâng" **không** thành `pending` mà bị từ chối hẳn: mạnh hơn yêu cầu, không ghi gì.
+- (c) Hạ: weekly_cap, max_items, wake_at, morning_reserve tăng, bật lại nhóm nguy hiểm, thêm lệnh nguy hiểm → `changed` ngay, có dòng lịch sử, không thẻ (`lowering_is_saved_at_once_with_its_history_row_and_no_card`).
+
+### Autostart: không làm đường đổi cho 0.28.1
+- `docs/deviations.md`: dòng "Auto-start from the PPM Assistant": chỉ qua CLI.
+- Đọc rẻ và an toàn được → thêm hàng **chỉ đọc** `general.autostart` (`settings_autostart.rs`): bật khi `autostart.json` của PPM ghi enabled **và** file plist / systemd user unit / launcher Task Scheduler có mặt. Chỉ đọc 2 file, không gọi `launchctl`/`systemctl`/`schtasks`, nên nghĩa là "đã đăng ký", không phải "đang chạy". `never` từ chối mọi giá trị (set và undo), chỉ lệnh `ppm autostart enable|disable`. Không có route nào. Test `registered_needs_both_ppms_record_and_the_unit_file`, `the_row_reads_and_never_writes`.
+
+### Kiểm
+- Không đổi TS → không chạy test TS.
+
+### Rủi ro biên dịch Rust
+1. `settings_overnight.rs`: bỏ `loosens` và import `loosenings, Settings`; `.noted(RAISE_NOTE)`.
+2. `settings_overnight_raise_tests.rs` (mới, `#[path]` mod con): `crate::test_server`, `storage::open_db_file(&s.home, &s.db_file, Some(s.db_id))`, `store::save_settings(.., Actor::Person, true, "user", None, 0)`, `ToolContext`, gọi `CallRoute` trực tiếp với method `&'static str`, `RouteResult` (Debug).
+3. `overnight/settings.rs` `loosenings` viết lại (f64 in `25%`); test mới dùng `Dangerous`, `Category` qua `use super::*`.
+4. `settings_tools.rs`: vòng `for (at, p) in plan.planned.iter().enumerate()`.
+5. `settings_autostart.rs` (mới): `crate::supervisor::autostart::{load_metadata, get_plist_path, get_service_path, get_launcher_path, get_vbs_path, metadata_path, user_home_dir, AutoStartPlatform}`; closure `never` không bắt biến (fn pointer); test ghi `autostart.json` theo `AutoStartMetadata`/`AutoStartConfig`.
+Test Rust nên chạy: `assistant::settings_overnight` (cả `raise_tests`), `assistant::settings_autostart`, `overnight::settings`, `overnight::route_tests`, `overnight::e2e_tests`, `assistant::settings_entries`.
