@@ -14,10 +14,30 @@ static WRAPPERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 static ASSIGNMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").unwrap());
 
+/// Which shell's quoting a command string follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    /// `'` and `"` quote; `\` escapes (inside `"` only before `$`, `` ` ``, `"`, `\` and a newline).
+    Bash,
+    /// `'` and `"` quote; `\` is a path separator, never an escape.
+    PowerShell,
+    /// cmd.exe: only `"` quotes and `'` is an ordinary character; `^` outside quotes escapes the next
+    /// character and is dropped; `\` is a path separator.
+    Cmd,
+}
+
 /// Splits a command string into simple commands and their words, honoring quotes and (for bash)
 /// backslash escapes, and dropping wrappers/leading env assignments.
 pub(crate) fn simple_commands(command: &str, powershell: bool) -> Vec<Vec<String>> {
-    let escapes = !powershell;
+    simple_commands_in(command, if powershell { Dialect::PowerShell } else { Dialect::Bash })
+}
+
+/// [`simple_commands`] for a given shell's quoting. cmd gets its own: split by bash's or PowerShell's
+/// rules, `cmd /c "echo Don't & rd /s /q C:\x"` opened a quote at `'` that cmd never sees, hiding the
+/// delete behind it, and `r^d` / `C^:\x` hid the program or the drive.
+pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<String>> {
+    let escapes = dialect == Dialect::Bash;
+    let cmd = dialect == Dialect::Cmd;
     let chars: Vec<char> = command.chars().collect();
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -67,10 +87,21 @@ pub(crate) fn simple_commands(command: &str, powershell: bool) -> Vec<Vec<String
             i += 1;
             continue;
         }
-        if ch == '\'' || ch == '"' {
+        if ch == '"' || (ch == '\'' && !cmd) {
             quote = Some(ch);
             in_word = true;
             i += 1;
+            continue;
+        }
+        if cmd && ch == '^' {
+            // `^x` is `x`; `^` before a newline joins the lines; a trailing `^` is dropped.
+            if let Some(&next) = chars.get(i + 1) {
+                if next != '\n' && next != '\r' {
+                    word.push(next);
+                    in_word = true;
+                }
+            }
+            i += 2;
             continue;
         }
         if escapes && ch == '\\' && i + 1 < chars.len() {

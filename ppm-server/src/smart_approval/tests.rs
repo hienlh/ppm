@@ -4,7 +4,7 @@ use super::{
     hard_limits_in_bypass::{hard_limits_in_bypass, set_hard_limits_in_bypass},
     project_settings::{clean_markers, project_settings_patch_error},
     read_only_tools::is_read_only_tool,
-    shell_words::simple_commands,
+    shell_words::{simple_commands, simple_commands_in, Dialect},
     smart_call::claude_smart_call,
     types::{is_waivable_hard_limit, HardLimitCategory},
     upgrade::apply_smart_approvals_upgrade,
@@ -96,6 +96,15 @@ fn shell_words_splits_and_unwraps_wrappers() {
         simple_commands(r#"rm -rf "C:\Users\bob" "a\$b" "q\"x" "s\\t" "l\
 m""#, false),
         vec![vec!["rm", "-rf", r"C:\Users\bob", "a$b", "q\"x", r"s\t", "lm"]]
+    );
+    // cmd: only `"` quotes (`'` is a plain character), `^` escapes the next character outside quotes and stays
+    // inside them, `\` is a path separator.
+    assert_eq!(
+        simple_commands_in(r#"echo Don't & r^d /s /q C^:\Users\bob "a^b c" x^"#, Dialect::Cmd),
+        vec![
+            vec!["echo", "Don't"],
+            vec!["rd", "/s", "/q", r"C:\Users\bob", "a^b c", "x"],
+        ]
     );
     // Unquoted, bash still eats every `\`; single quotes keep it.
     assert_eq!(
@@ -241,6 +250,21 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
     for cmd in [r#"cmd //c "rd /s /q C:\\Users\\bob""#, r#"cmd /c "rd /s /q C:\Users\bob""#] {
         assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
     }
+    // cmd has no `'` quote, so a lone apostrophe does not hide the delete after `&`; `^` escapes are undone, so
+    // `r^d` and `C^:` are still `rd` and `C:`; `/r` (`//r` from Git Bash) runs a script like `/c`.
+    for cmd in [
+        r#"cmd /c "echo Don't worry & rd /s /q C:\Users\PC\old""#,
+        r"cmd /c r^d /s /q C:\Users\bob",
+        r"cmd /c rd /s /q C^:\Users\bob",
+        r"cmd /r rd /s /q C:\Users\bob",
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+    }
+    for cmd in [r#"cmd //c "echo it's & rd /s /q C:\Users\bob""#, r#"cmd //r "rd /s /q C:\Users\bob""#] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+    }
+    // An ordinary cmd script inside the project stays clear.
+    assert!(ps_cats(r#"cmd /c "echo it's fine & del /q build\x.tmp""#, &root, &root, &prod).is_empty());
     // A drive path in double quotes keeps its `\` in bash, so it is still a drive path outside the project.
     for cmd in ["cd / && rm -rf x", "rm -rf /c/Users/bob/stuff", "rm -rf /var/lib/build", r#"rm -rf "C:\Users\PC\Documents""#] {
         assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "cmd={cmd}");

@@ -8,7 +8,7 @@ use super::{
         expand_word, inside_temp, is_abs_like, lexical_resolve, shell_variables, ExpandedWord,
         ShellVar,
     },
-    shell_words::{base_name, simple_commands},
+    shell_words::{base_name, simple_commands_in, Dialect},
     js_re::{DOT, NOT_WS, WS, WS_CHARS},
     types::{has_secret_env_ref, is_secret_path, HardLimitCategory, HardLimitHit},
 };
@@ -130,10 +130,10 @@ static NESTED_SHELLS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(bash|sh|zsh|dash|ksh|fish|pwsh|powershell|cmd)$").unwrap()
 });
 
-/// The flag before a nested shell's script. `//c` and `//k` are how Git Bash spells cmd's `/c` and `/k` (a single
-/// `/c` would be rewritten into a path by MSYS).
+/// The flag before a nested shell's script. cmd takes `/r` as `/c` (an old spelling still accepted); `//c`, `//k` and
+/// `//r` are how Git Bash spells them (a single `/c` would be rewritten into a path by MSYS).
 static NESTED_FLAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i-u)^(-c|-lc|-ic|-command|-c:|/c|/k|//c|//k)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)^(-c|-lc|-ic|-command|-c:|/c|/k|/r|//c|//k|//r)$").unwrap());
 
 static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
@@ -442,14 +442,15 @@ pub(crate) fn shell_hard_limits(
     cwd: Option<&str>,
     powershell: bool,
 ) -> Vec<HardLimitHit> {
-    shell_hard_limits_inner(command, project_root, cwd, powershell, 0)
+    let dialect = if powershell { Dialect::PowerShell } else { Dialect::Bash };
+    shell_hard_limits_inner(command, project_root, cwd, dialect, 0)
 }
 
 fn shell_hard_limits_inner(
     command: &str,
     project_root: Option<&str>,
     cwd: Option<&str>,
-    powershell: bool,
+    dialect: Dialect,
     depth: usize,
 ) -> Vec<HardLimitHit> {
     let mut hits: Vec<HardLimitHit> = Vec::new();
@@ -512,7 +513,7 @@ fn shell_hard_limits_inner(
     static APPROVAL_PERM_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i-u)approval|permission").unwrap());
 
-    for words in simple_commands(command, powershell) {
+    for words in simple_commands_in(command, dialect) {
         let prog = words.first().map(String::as_str).unwrap_or("");
         let sub = words.get(1).map(String::as_str).unwrap_or("");
         let rest = if words.len() > 2 { &words[2..] } else { &[] };
@@ -556,15 +557,19 @@ fn shell_hard_limits_inner(
             if let Some(flag_idx) = args.iter().position(|a| NESTED_FLAG.is_match(a)) {
                 let script = args[flag_idx + 1..].join(" ");
                 if !script.is_empty() {
-                    // PowerShell and cmd keep `\` as a path separator: split their script without bash's
-                    // backslash escapes, or `cmd /c rd /s /q C:\Users\bob` reads as `C:Usersbob`, a name inside
-                    // the project.
-                    let nested_ps = matches!(prog, "pwsh" | "powershell" | "cmd");
+                    // Each nested shell's script is split by its own quoting. PowerShell and cmd keep `\` as a
+                    // path separator, or `cmd /c rd /s /q C:\Users\bob` reads as `C:Usersbob`, a name inside the
+                    // project; cmd also has no `'` quote and escapes with `^`.
+                    let nested = match prog {
+                        "pwsh" | "powershell" => Dialect::PowerShell,
+                        "cmd" => Dialect::Cmd,
+                        _ => Dialect::Bash,
+                    };
                     for h in shell_hard_limits_inner(
                         &script,
                         project_root,
                         base.as_deref(),
-                        nested_ps,
+                        nested,
                         depth + 1,
                     ) {
                         add(h.category, h.reason);
@@ -577,7 +582,7 @@ fn shell_hard_limits_inner(
                 &args.join(" "),
                 project_root,
                 base.as_deref(),
-                false,
+                Dialect::Bash,
                 depth + 1,
             ) {
                 add(h.category, h.reason);
