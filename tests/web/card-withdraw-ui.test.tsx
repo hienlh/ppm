@@ -93,12 +93,12 @@ describe("cards that replaced others or lost their task", () => {
     expect(buttons()).toContain("Dismiss");
   });
 
-  // Needs rust-rewrite bf9cb406f (a card is kept when its task closes, and says so), which wave 4 of ppm/396 merges.
-  it.skip("keeps a done report whose task was closed, saying so, until it is dismissed", async () => {
+  it("keeps a done report whose task was closed, saying so, until it is dismissed", async () => {
     view = await mount(<AssistantCard card={base({ kind: "done", payload: { aboutTask: { taskId: "t", ref: "nxsys/530" }, taskClosed: { closedAs: "done", at: 1 } } })} />);
     const line = view.container.querySelector("[data-card-task-closed]")?.textContent;
     expect(line).toBe("Task nxsys/530 was closed (done).");
-    expect(buttons()).toContain("Dismiss");
+    // A report here is put away with its OK (read), this branch's Dismiss for a done card.
+    expect(buttons()).toContain("OK (read)");
   });
 });
 
