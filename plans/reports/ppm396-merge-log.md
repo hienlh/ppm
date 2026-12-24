@@ -1128,3 +1128,14 @@ Rủi ro biên dịch / test (mốc 1):
 5. `basic/turn_usage.rs`: `session_totals` 2 phần tử; `work_stats` truyền `running`.
 
 | 25/12 06:46 | Gộp đợt 5b mốc 1 (`merge/ppm396-w5b` @dd809660c) | merge --no-ff; chỉ merge log xung đột (hợp). turn_usage thống nhất theo provider (bản tip rr), ppm/285 chuyển tay |
+
+### Mốc 2: ppm/297 + contract nhóm T
+| rr | Ở đây | Ghi chú |
+|---|---|---|
+| 496102a89, 9dcaeb92c | `fc1c52a8f` (chuyển tay) | Đếm pick trên `Preview::mode_picks` (picker qua `pick_mode(tell_tabs)`, `adopt_mode` cho quản lý/Assistant/setting; không đếm mode riêng của tin). Tin được đóng dấu khi vào hàng chờ (`enqueue`, `_modePicks`, bỏ ở `strip_server_fields`); đầu lượt (`run`) có pick mới hơn thì bỏ `permissionMode` của tin → mọi provider chạy theo mode đã lưu, không ghi đè pick (`picked_since` + test). Antigravity: request quyền xét theo mode chặt hơn giữa lượt và chat (`permission_mode::stricter` + test). **Không lấy**: `mode_rev`/`set_mode`/`take_mode` theo handle của rr (dấu ở hàng chờ đủ cho ca tin chờ; tin đã đẩy vào CLI do a441e877b lo), thứ tự ghi hàng của `apply_permission_mode`, và việc **cắt lượt agy giữa hai tool call** để đổi mode trong agy (agy nhận mode đã lưu ở lượt sau; PPM đã xét mọi request theo mode chặt hơn). Test fixture `live_mode_tests` của rr không có |
+| ea619307b | bỏ | chỉ là báo cáo `plans/reports/ppm-297-*` của nhánh rr (không mang file đó) |
+| 00435e109 | `67625543e` | `run-p1.sh`: giữ dòng p8-telegram-path-links + thêm p2-chat-mode → `246b1d2af` (giữ bit thực thi) |
+
+Rủi ro biên dịch (mốc 2): `Preview::mode_picks`; `adopt_mode`/`pick_mode` khoá `state` rồi `preview` (đúng thứ tự khoá thường dùng); `enqueue` đọc `self.preview`; `picked_since(&msg, turn.preview...)` trong `run`; nhánh agy: `judged: Option<&str>` mượn `live.permission_mode` và `chat_mode` rồi `live.client.rpc.respond` sau điều kiện. Test: `chat::socket::a_mode_picked_while_a_message_waits_wins_over_its_own`, `chat::permission_mode::tests::the_stricter_of_two_modes_is_the_lower_one`, contract `p2-chat-mode`.
+
+| 25/12 06:49 | Gộp đợt 5b mốc 2 (`merge/ppm396-w5b` @ed1c765b6) | merge --no-ff; chỉ merge log xung đột (hợp). ppm/297 chuyển tay (mode chọn khi tin đang chờ thắng mode riêng của tin; agy xét quyền theo mode chặt hơn); không lấy cắt lượt agy giữa hai tool call |
