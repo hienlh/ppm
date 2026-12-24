@@ -36,8 +36,10 @@ fn every_field_reads_the_projects_settings() {
     assert_eq!((entry(&db, "dangerous.off").read)(&db), json!([]));
 }
 
+/// One card only, Overnight's own: no Assistant card in either direction. The raise stops at the route
+/// (`settings_overnight_raise_tests.rs` proves it through `settings_set`'s real path).
 #[test]
-fn letting_the_nights_do_more_asks_and_doing_less_does_not() {
+fn every_overnight_change_is_direct_here_so_the_only_card_is_overnights_own() {
     let db = scratch();
     for (key, less, more) in [
         ("enabled", json!(false), json!(true)),
@@ -52,12 +54,11 @@ fn letting_the_nights_do_more_asks_and_doing_less_does_not() {
         ("dangerous.extra_commands", json!(["terraform", "rm"]), json!(["terraform"])),
         ("dangerous.extra_paths", json!(["/etc"]), json!([])),
     ] {
-        assert_eq!(tier(&db, key, less.clone(), more.clone()), Tier::Card, "{key}: more");
+        assert_eq!(tier(&db, key, less.clone(), more.clone()), Tier::Direct, "{key}: more");
         assert_eq!(tier(&db, key, more, less), Tier::Direct, "{key}: less");
+        assert!(entry(&db, key).note.unwrap().contains("Overnight raises its own card"), "{key} says where a raise goes");
     }
-    assert_eq!(tier(&db, "plan_at", json!("21:30"), json!("21:00")), Tier::Direct, "the planning time alone changes nothing a night may do");
     assert_eq!(tier(&db, "dangerous.off", json!(["push"]), json!([])), Tier::Direct, "a category switched back on");
-    assert_eq!(tier(&db, "autonomy", json!("off"), json!("bogus")), Tier::Card, "a value that is not valid settings asks");
 }
 
 #[test]

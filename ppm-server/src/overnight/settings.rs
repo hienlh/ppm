@@ -211,9 +211,10 @@ pub(crate) fn needs_confirm(old: &Settings, new: &Settings) -> bool {
 /// person reads on the card)`. Empty when `new` is no looser. A request that loosens anything is never saved as it is:
 /// from an AI it is refused, otherwise it becomes a card a person must press (`super::raise`).
 pub(crate) fn loosenings(old: &Settings, new: &Settings) -> Vec<(&'static str, String)> {
+    // Each line names one raised field with its old and new value: the card is what the person decides on.
     let mut out = Vec::new();
     if new.enabled && !old.enabled {
-        out.push(("turn Overnight on", "Overnight is switched on for this project.".to_owned()));
+        out.push(("turn Overnight on", "Overnight for this project: Off → On.".to_owned()));
     }
     if new.autonomy > old.autonomy {
         let warn = if new.autonomy == Autonomy::NoLimits {
@@ -223,24 +224,27 @@ pub(crate) fn loosenings(old: &Settings, new: &Settings) -> Vec<(&'static str, S
         };
         out.push(("raise the autonomy level", format!("Level [{}] → [{}]{warn}.", old.autonomy.badge(), new.autonomy.badge())));
     }
-    if new.weekly_cap > old.weekly_cap || new.five_hour_stop > old.five_hour_stop {
-        out.push(("raise a budget cap", format!(
-            "Budget: up to {}% of the week (was {}%), stopping at {}% of the 5-hour window (was {}%).",
-            new.weekly_cap, old.weekly_cap, new.five_hour_stop, old.five_hour_stop
-        )));
+    if new.weekly_cap > old.weekly_cap {
+        out.push(("raise a budget cap", format!("Budget: {}% → {}% of the week.", old.weekly_cap, new.weekly_cap)));
+    }
+    if new.five_hour_stop > old.five_hour_stop {
+        out.push(("raise a budget cap", format!("Stop at this share of the 5-hour window: {}% → {}%.", old.five_hour_stop, new.five_hour_stop)));
     }
     if new.morning_reserve < old.morning_reserve {
-        out.push(("lower the morning reserve", format!("Morning reserve {}% (was {}%).", new.morning_reserve, old.morning_reserve)));
+        out.push(("lower the morning reserve", format!("Morning reserve: {}% → {}%.", old.morning_reserve, new.morning_reserve)));
     }
-    if new.max_items > old.max_items || new.max_children > old.max_children || new.providers.iter().any(|p| !old.providers.contains(p)) {
-        out.push(("let the night do more", format!(
-            "Up to {} item(s) a night (was {}) and {} chat(s) each (was {}).",
-            new.max_items, old.max_items, new.max_children, old.max_children
-        )));
+    if new.max_items > old.max_items {
+        out.push(("let the night do more", format!("Items a night: {} → {}.", old.max_items, new.max_items)));
+    }
+    if new.max_children > old.max_children {
+        out.push(("let the night do more", format!("Chats per item: {} → {}.", old.max_children, new.max_children)));
+    }
+    if new.providers.iter().any(|p| !old.providers.contains(p)) {
+        out.push(("let the night do more", format!("Providers: {} → {}.", old.providers.join(", "), new.providers.join(", "))));
     }
     let (o, n) = (&old.dangerous, &new.dangerous);
     for c in n.off.iter().filter(|c| !o.off.contains(c)) {
-        out.push(("switch a dangerous category off", format!("Night chats may do \"{}\" without asking.", c.label())));
+        out.push(("switch a dangerous category off", format!("Dangerous category \"{}\": waits for the morning → night chats may do it without asking.", c.label())));
     }
     // Each list on its own: an entry moved from the commands to the paths no longer matches a command (review n1).
     let gone_from = |o: &[String], n: &[String]| o.iter().filter(|c| !n.contains(c)).cloned().collect::<Vec<String>>();
@@ -260,7 +264,7 @@ pub(crate) fn loosenings(old: &Settings, new: &Settings) -> Vec<(&'static str, S
     if [&new.plan_at, &new.card_at, &new.answer_by, &new.start_at, &new.wake_at] != [&old.plan_at, &old.card_at, &old.answer_by, &old.start_at, &old.wake_at]
         && (night_order(&new.start_at) < night_order(&old.start_at) || night_order(&new.wake_at) > night_order(&old.wake_at))
     {
-        out.push(("make the night longer", format!("The night runs {}–{} (was {}–{}).", new.start_at, new.wake_at, old.start_at, old.wake_at)));
+        out.push(("make the night longer", format!("The night: {}–{} → {}–{}.", old.start_at, old.wake_at, new.start_at, new.wake_at)));
     }
     out
 }
@@ -384,5 +388,42 @@ mod tests {
         assert!(apply(&s, custom_off, Actor::Person, true).is_err());
         assert_eq!(minutes("23:30"), Some(1410));
         assert_eq!(minutes("24:00"), None);
+    }
+
+    /// The raise card is what the person decides on: one line per raised field, its old value and its new one.
+    #[test]
+    fn each_raised_field_is_named_with_its_old_and_new_value() {
+        let old = Settings { dangerous: Dangerous { extra_commands: vec!["terraform".into()], ..Dangerous::default() }, ..Settings::default() };
+        let new = Settings {
+            enabled: true,
+            autonomy: Autonomy::ManagerDecides,
+            weekly_cap: 60.0,
+            five_hour_stop: 95.0,
+            morning_reserve: 5.0,
+            max_items: 5,
+            max_children: 3,
+            providers: vec!["claude".into(), "codex".into()],
+            start_at: "22:30".into(),
+            wake_at: "07:45".into(),
+            dangerous: Dangerous { off: vec![Category::Push], ..Dangerous::default() },
+            ..Settings::default()
+        };
+        let lines = card_lines(&old, &new).join("\n");
+        for want in [
+            "Overnight for this project: Off → On.",
+            "Level [Off] → [Manager decides]",
+            "Budget: 25% → 60% of the week.",
+            "Stop at this share of the 5-hour window: 90% → 95%.",
+            "Morning reserve: 20% → 5%.",
+            "Items a night: 3 → 5.",
+            "Chats per item: 2 → 3.",
+            "Providers: claude → claude, codex.",
+            "The night: 23:30–07:30 → 22:30–07:45.",
+            "waits for the morning → night chats may do it without asking.",
+            "No longer on the dangerous list: terraform.",
+        ] {
+            assert!(lines.contains(want), "missing {want:?} in:\n{lines}");
+        }
+        assert!(card_lines(&new, &old).is_empty(), "lowering every field raises nothing");
     }
 }
