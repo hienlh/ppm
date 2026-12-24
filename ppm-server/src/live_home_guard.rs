@@ -84,7 +84,7 @@ pub(crate) fn live_holders_with(
 
 /// Whether a supervisor runs in `home`, whichever database it serves.
 pub(crate) fn supervisor_runs(home: &Path, db_file: &str) -> bool {
-    !live_holders_with(home, db_file, std::process::id(), recorded_pid_is_live).supervisors.is_empty()
+    !live_holders_with(home, db_file, std::process::id(), crate::supervisor::watchdog::is_live_recorded_pid).supervisors.is_empty()
 }
 
 /// Whether a server may open a database with these holders: nobody else holds it, or our parent is the folder's own
