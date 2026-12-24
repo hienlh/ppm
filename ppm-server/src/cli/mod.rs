@@ -318,11 +318,11 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "backup" => {
-            cmd_backup(profile.as_deref(), &cmd_args[1..]);
+            cmd_backup(profile, parsed.instance, &cmd_args[1..]);
             return Ok(());
         }
         "restore" => {
-            cmd_restore(profile.as_deref(), &cmd_args[1..]);
+            cmd_restore(profile, parsed.instance, &cmd_args[1..]);
             return Ok(());
         }
         "skills" => {
@@ -397,7 +397,7 @@ fn strict_args_or_exit(
     }
 }
 
-fn cmd_backup(profile: Option<&str>, args: &[String]) {
+fn cmd_backup(profile: Option<String>, instance: Option<String>, args: &[String]) {
     let Some(parsed) = strict_args_or_exit(
         &BACKUP_SPEC,
         args,
@@ -413,27 +413,22 @@ fn cmd_backup(profile: Option<&str>, args: &[String]) {
     if !as_json {
         print_banner();
     }
-    let home = match storage::data_home_path() {
-        Ok(h) => h,
+    // Through `CliContext`, as every command that reads the database: in PPM 0.27's folder it takes 0.27's data over
+    // first, and refuses data too old to take over (ppm/112).
+    let ctx = match CliContext::from_profile(profile, instance) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("Backup failed: {e}");
             std::process::exit(1);
         }
     };
-    let db_path = match storage::db_path_for(&home, profile) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("✗ {e}");
-            std::process::exit(1);
-        }
-    };
-    if let Err(e) = crate::database::backup::run_backup_cli(as_json, &db_path) {
+    if let Err(e) = crate::database::backup::run_backup_cli(as_json, &ctx.db_path) {
         eprintln!("Backup failed: {e}");
         std::process::exit(1);
     }
 }
 
-fn cmd_restore(profile: Option<&str>, args: &[String]) {
+fn cmd_restore(profile: Option<String>, instance: Option<String>, args: &[String]) {
     let Some(parsed) = strict_args_or_exit(
         &RESTORE_SPEC,
         args,
@@ -446,20 +441,28 @@ fn cmd_restore(profile: Option<&str>, args: &[String]) {
     if !as_json {
         print_banner();
     }
-    let home = match storage::data_home_path() {
-        Ok(h) => h,
+    // Through `CliContext` (ppm/112): in PPM 0.27's folder a restore would otherwise write this version's database
+    // beside 0.27's, which is then never imported. Data too old to take over is refused, as by every command that
+    // writes the database; `--list` only reads the snapshot folder, so it answers then too.
+    let built = if list_only {
+        CliContext::for_lifecycle(profile, instance)
+    } else {
+        CliContext::from_profile(profile, instance)
+    };
+    let ctx = match built {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("Restore failed: {e}");
             std::process::exit(1);
         }
     };
-    let db_path = match storage::db_path_for(&home, profile) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("✗ {e}");
+    if !list_only {
+        if let Some(why) = restore_before_takeover(storage::home_kind(), &ctx.home, &ctx.db_file) {
+            eprintln!("{why}");
             std::process::exit(1);
         }
-    };
+    }
+    let db_path = ctx.db_path;
     if !list_only && !in_ai_chat() {
         let _ = storage::data_home();
     }
@@ -479,6 +482,23 @@ fn cmd_restore(profile: Option<&str>, args: &[String]) {
         }
         std::process::exit(1);
     }
+}
+
+/// Why `ppm restore` must not write this version's database yet: in PPM 0.27's folder, 0.27's database is still there
+/// after `CliContext`, which takes it over whenever it can, so 0.27 is still running. A restored file beside it would
+/// stop the next start ("both … are in"), and 0.27's data would never be imported.
+fn restore_before_takeover(kind: storage::HomeKind, home: &Path, db_file: &str) -> Option<String> {
+    if kind != storage::HomeKind::TsHome {
+        return None;
+    }
+    let ts_db = storage::ts_adopt::ts_db_name_for(db_file)?;
+    home.join(&ts_db).exists().then(|| {
+        format!(
+            "Restore refused: PPM 0.27 is still running on its data ({ts_db} in {}), which this version has not taken \
+             over yet. Upgrade first (install this version, then ppm restart), then restore.",
+            home.display()
+        )
+    })
 }
 
 async fn probe_health(port: u16) -> bool {
@@ -523,10 +543,10 @@ fn find_system_processes(name: &str) -> Vec<ProcessInfo> {
         let script = format!(
             "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{name}*' }} | ForEach-Object {{ \"$($_.ProcessId)`t$($_.CommandLine)\" }}"
         );
-        let Ok(out) = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-        else {
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        crate::hidden_spawn::hide(&mut ps);
+        let Ok(out) = ps.output() else {
             return Vec::new();
         };
         let text = String::from_utf8_lossy(&out.stdout);
@@ -797,5 +817,22 @@ mod tests {
         assert_eq!(procs[1].pid, 5678);
         assert!(redact_secrets(&procs[1].args).contains("--token=[REDACTED]"));
         assert!(!redact_secrets(&procs[1].args).contains("secret123"));
+    }
+
+    /// ppm/112: in 0.27's folder a restore waits until 0.27's database of that profile has been taken over; a
+    /// folder of this version's own, or another profile's 0.27 database, never stops it.
+    #[test]
+    fn a_restore_waits_while_027s_database_is_still_in_its_folder() {
+        use storage::HomeKind::{RsHome, TsHome};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert_eq!(restore_before_takeover(TsHome, home, "ppm-rs.db"), None);
+        std::fs::write(home.join("ppm.db"), b"").unwrap();
+        let why = restore_before_takeover(TsHome, home, "ppm-rs.db").expect("refused");
+        assert!(why.starts_with("Restore refused:") && why.contains("ppm.db") && why.contains("still running"), "{why}");
+        assert_eq!(restore_before_takeover(RsHome, home, "ppm-rs.db"), None, "a folder of this version's own");
+        assert_eq!(restore_before_takeover(TsHome, home, "ppm-rs.dev.db"), None, "another profile");
+        std::fs::write(home.join("ppm.dev.db"), b"").unwrap();
+        assert!(restore_before_takeover(TsHome, home, "ppm-rs.dev.db").is_some());
     }
 }

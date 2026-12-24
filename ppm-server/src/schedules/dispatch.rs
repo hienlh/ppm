@@ -606,6 +606,7 @@ async fn begin(s: &Server, session: &str) {
     let _ = recurring;
     let (id, sid) = (schedule["id"].as_i64().unwrap_or(0), session.to_owned());
     let turn = s.schedules.dispatch().0.lock().unwrap().flights.get(session).and_then(|f| f.turn_id.clone());
+    let turn_written = turn.is_some();
     // Read again: the schedule may have been edited or deleted while its message went in.
     let run_id = q(s, move |db| {
         // One transaction: tried again after a busy answer, it must not leave a second run row behind.
@@ -624,10 +625,25 @@ async fn begin(s: &Server, session: &str) {
     })
     .await
     .flatten();
-    if let Some(f) = s.schedules.dispatch().0.lock().unwrap().flights.get_mut(session) {
-        f.run_id = run_id;
-    }
+    attach_run(s, session, run_id, turn_written).await;
     announce(s);
+}
+
+/// Puts the run `begin` recorded on its flight. A turn named after `begin` read the flight but before the run was on it
+/// found no run to write its id on and only kept it on the flight (`on_turn_started`); it is written now, or the run
+/// would never know its turn. A turn `begin` already wrote is not written again.
+async fn attach_run(s: &Server, session: &str, run_id: Option<i64>, turn_written: bool) {
+    let late = {
+        let mut g = s.schedules.dispatch().0.lock().unwrap();
+        let Some(f) = g.flights.get_mut(session) else { return };
+        f.run_id = run_id;
+        run_id.zip(f.turn_id.clone().filter(|_| !turn_written))
+    };
+    if let Some((run, turn)) = late {
+        if let Err(e) = api::db(s.clone(), move |db| Ok(store::set_run_turn(db, run, &turn)?)).await {
+            log_warn!("scheduler", "could not record the turn of run {run}: {}", e.1);
+        }
+    }
 }
 
 /// `turnFailed`: the provider threw, or an error (not the user, not the turn limit) cut it off.
@@ -1018,6 +1034,52 @@ mod tests {
             assert!(g.watchers.contains("thread-1"));
         }
         dummy.abort();
+    }
+
+    /// A turn named while `begin` writes the run (it read no turn; the turn found no run yet) is written onto the run
+    /// once the run is put on the flight; a turn `begin` already wrote is left as it is.
+    #[tokio::test]
+    async fn a_turn_named_while_the_run_is_written_still_reaches_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let flight = |turn: Option<&str>| Flight {
+            schedule: json!({"id": 1}),
+            chat: Chat { session_id: "chat-1".into(), project: "demo".into(), provider: "claude".into() },
+            client: "schedule-1".into(),
+            phase: Phase::Started,
+            run_id: None,
+            opened: true,
+            turn_id: turn.map(str::to_owned),
+            worked: false,
+            early_end: None,
+            check: None,
+            idle_checks: 0,
+        };
+        let turn_of = |run: i64| -> Option<String> {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            db.query_row("SELECT turn_id FROM schedule_runs WHERE id=?1", [run], |r| r.get(0)).unwrap()
+        };
+        let (late, first) = {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled)
+                 VALUES('Late turn','0 0 1 1 *','claude','/p','ping','session','chat-1',1)",
+                [],
+            )
+            .unwrap();
+            let id = db.last_insert_rowid();
+            let late = store::insert_run(&db, id, Some("chat-1"), "running").unwrap();
+            let first = store::insert_run(&db, id, Some("chat-1"), "running").unwrap();
+            store::set_run_turn(&db, first, "t-5").unwrap();
+            (late, first)
+        };
+        server.schedules.dispatch().0.lock().unwrap().flights.insert("chat-1".into(), flight(Some("t-4")));
+        attach_run(&server, "chat-1", Some(late), false).await;
+        assert_eq!(turn_of(late).as_deref(), Some("t-4"));
+        assert_eq!(server.schedules.dispatch().0.lock().unwrap().flights.get("chat-1").unwrap().run_id, Some(late));
+        server.schedules.dispatch().0.lock().unwrap().flights.insert("chat-1".into(), flight(Some("t-other")));
+        attach_run(&server, "chat-1", Some(first), true).await;
+        assert_eq!(turn_of(first).as_deref(), Some("t-5"));
     }
 
     #[tokio::test]

@@ -54,14 +54,16 @@ pub async fn run_command_timeout(argv: &[String], timeout_ms: u64) -> RunResult 
             timed_out: false,
         };
     };
-    let child = match Command::new(prog)
-        .args(args)
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    // `tailscale.exe` and `powershell.exe` are console programs: without the flag each call
+    // flashes a black console window on the user's desktop.
+    crate::hidden_spawn::hide(cmd.as_std_mut());
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return RunResult {

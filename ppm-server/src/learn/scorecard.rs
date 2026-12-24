@@ -40,7 +40,16 @@ pub(crate) struct Tally {
     pub skill_refs: Vec<String>,
     /// The tool-use ids of this turn's memory calls, so their results are read for ids too.
     pub memory_calls: Vec<String>,
+    /// The person wrote a correction while this turn was running (ppm/196); graded like a correction one message later.
+    pub corrected: bool,
+    /// The shell commands of this turn's calls still waiting for their result (toolUseId → command), so a result of
+    /// `Exit code N` can be read against the program that gave it. Forgotten when the result arrives.
+    pub tool_commands: HashMap<String, String>,
 }
+
+/// Commands kept per turn while waiting for results, and the longest one kept: past either the call simply counts.
+const MAX_PENDING_COMMANDS: usize = 500;
+const MAX_COMMAND_CHARS: usize = 8000;
 
 impl Tally {
     pub(crate) fn new(started_at: i64, origin: &str) -> Self {
@@ -56,6 +65,13 @@ impl Tally {
                 }
             }
         }
+        if event["type"] == "tool_use" {
+            if let (Some(id), Some(cmd)) = (event["toolUseId"].as_str(), event["input"]["command"].as_str()) {
+                if self.tool_commands.len() < MAX_PENDING_COMMANDS && cmd.len() <= MAX_COMMAND_CHARS {
+                    self.tool_commands.insert(id.to_owned(), cmd.to_owned());
+                }
+            }
+        }
         match event["type"].as_str() {
             Some("tool_use") if is_memory_call(event) => {
                 if let Some(id) = event["toolUseId"].as_str() {
@@ -64,8 +80,12 @@ impl Tally {
                 self.note_memory_ids(&event["input"].to_string());
             }
             Some("tool_result") => {
+                let command = event["toolUseId"].as_str().and_then(|id| self.tool_commands.remove(id));
                 if event["isError"] == true {
-                    self.tool_errors += 1;
+                    let output = event["output"].as_str().unwrap_or("");
+                    if !command.is_some_and(|c| exit_is_no_error(&c, output)) {
+                        self.tool_errors += 1;
+                    }
                 } else if event["toolUseId"].as_str().is_some_and(|id| self.memory_calls.iter().any(|c| c == id)) {
                     let output = event["output"].as_str().map(str::to_owned).unwrap_or_else(|| event["output"].to_string());
                     self.note_memory_ids(&output);
@@ -173,36 +193,295 @@ pub(crate) fn grade(o: &Outcome, corrected: bool, spec_verdict: Option<&str>) ->
     "clean"
 }
 
-/// Openings that, at the start of a person's message, mean "that was not right".
+/// What follows a command in a shell line.
+#[derive(Clone, Copy, PartialEq)]
+enum Sep {
+    Pipe,
+    And,
+    /// `;`, `||`, a newline or a `&` that backgrounds: the next command runs whatever this one did.
+    Other,
+    End,
+}
+
+/// The commands of a shell line, each with its separator. A separator inside quotes, backticks or parentheses does
+/// not split, nor does the `&` of a redirect (`2>&1`). None when the line cannot be read (an open quote or paren).
+fn split_commands(line: &str) -> Option<Vec<(String, Sep)>> {
+    let mut out: Vec<(String, Sep)> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut depth = 0i32;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == '\\' && q == '"' {
+                cur.extend(chars.next());
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\\' => {
+                cur.push(c);
+                cur.extend(chars.next());
+            }
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            '|' | '&' | ';' | '\n' if depth == 0 => {
+                let redirect = c == '&' && (cur.ends_with('>') || cur.ends_with('<') || chars.peek() == Some(&'>'));
+                if redirect {
+                    cur.push(c);
+                    continue;
+                }
+                let sep = match c {
+                    '|' if chars.peek() == Some(&'|') => {
+                        chars.next();
+                        Sep::Other
+                    }
+                    '|' => Sep::Pipe,
+                    '&' if chars.peek() == Some(&'&') => {
+                        chars.next();
+                        Sep::And
+                    }
+                    _ => Sep::Other,
+                };
+                if cur.trim().is_empty() {
+                    // `a &&\n b`, `;;`, a blank line: no command here, the separator before it stands.
+                    cur.clear();
+                    continue;
+                }
+                out.push((std::mem::take(&mut cur), sep));
+            }
+            _ => cur.push(c),
+        }
+    }
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    if !cur.trim().is_empty() {
+        out.push((cur, Sep::End));
+    }
+    Some(out)
+}
+
+/// The words of one command, quotes removed.
+fn shell_words(cmd: &str) -> Vec<String> {
+    let (mut words, mut cur, mut quote, mut open) = (Vec::new(), String::new(), None::<char>, false);
+    for c in cmd.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                open = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if open || !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                    open = false;
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if open || !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn basename(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
+}
+
+/// The program a command runs and its arguments, past `VAR=x`, `env [-i] [-u NAME] [VAR=x]`, `timeout [opts] N`,
+/// `time`, `nice [-n N]`, `command` and `npx`.
+fn program_of(words: &[String]) -> Option<(String, Vec<String>)> {
+    let mut i = 0;
+    loop {
+        let w = words.get(i)?;
+        if is_assignment(w) {
+            i += 1;
+            continue;
+        }
+        match basename(w) {
+            "env" => {
+                i += 1;
+                while let Some(a) = words.get(i) {
+                    if matches!(a.as_str(), "-u" | "-C" | "-S") {
+                        i += 2;
+                    } else if a.starts_with('-') || is_assignment(a) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while let Some(a) = words.get(i).filter(|a| a.starts_with('-')) {
+                    i += if matches!(a.as_str(), "-k" | "-s" | "--kill-after" | "--signal") { 2 } else { 1 };
+                }
+                i += 1; // the duration
+            }
+            "time" | "command" | "npx" | "nice" => {
+                let nice = basename(w) == "nice";
+                i += 1;
+                while let Some(a) = words.get(i).filter(|a| a.starts_with('-')) {
+                    i += if nice && a == "-n" { 2 } else { 1 };
+                }
+            }
+            prog => return Some((prog.to_owned(), words.get(i + 1..).unwrap_or_default().to_vec())),
+        }
+    }
+}
+
+/// A command that cannot fail in a way worth a word, so a `&&` chain it leads is judged by what follows.
+fn is_harmless(words: &[String]) -> bool {
+    words.iter().all(|w| is_assignment(w))
+        || program_of(words).is_some_and(|(p, _)| matches!(p.as_str(), "cd" | "echo" | "printf" | "export" | "sleep" | "true" | ":" | "pwd" | "unset"))
+}
+
+/// Whether this program's exit status `code` (1..=123) is its answer rather than a failure: "no match" and "differs"
+/// for the programs that say it with 1, "tests failed" for a test runner, "not active" for `systemctl is-active`.
+fn is_answer(words: &[String], code: u32) -> bool {
+    let Some((prog, args)) = program_of(words) else { return false };
+    let arg = |n: usize| args.get(n).map(String::as_str);
+    match prog.as_str() {
+        "grep" | "egrep" | "fgrep" | "rg" | "diff" | "cmp" | "test" | "[" | "[[" => code == 1,
+        "pytest" | "jest" | "vitest" => true,
+        "cargo" => matches!(arg(0), Some("test" | "nextest")),
+        "bun" | "go" | "yarn" | "pnpm" => arg(0) == Some("test"),
+        "npm" => arg(0) == Some("test") || (arg(0) == Some("run") && arg(1) == Some("test")),
+        "systemctl" => args.iter().any(|a| matches!(a.as_str(), "is-active" | "is-enabled" | "is-failed")),
+        _ => false,
+    }
+}
+
+/// Whether a Bash result of Claude's `Exit code N` form (the only form read) is an answer, not a failure (ppm/196).
+/// The status is that of the command's LAST pipeline's last program (bash gives a pipeline its last member's status
+/// without `pipefail`), and of an earlier link of a `&&` chain when that one failed and stopped the chain, so every
+/// link before must be harmless or an answer itself. `pipefail` and `set -e` anywhere: never. 124 and up (a timeout,
+/// a program that would not run, a signal) is never an answer.
+pub(crate) fn exit_is_no_error(command: &str, output: &str) -> bool {
+    let Some(rest) = output.strip_prefix("Exit code ") else { return false };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(code) = digits.parse::<u32>() else { return false };
+    if code == 0 || code >= 124 || command.contains("pipefail") {
+        return false;
+    }
+    let Some(commands) = split_commands(command) else { return false };
+    // Pipelines: the words of the last member of each, and the separator after the pipeline.
+    let mut pipelines: Vec<(Vec<String>, Sep)> = Vec::new();
+    for (cmd, sep) in &commands {
+        let words = shell_words(cmd);
+        if words.first().is_some_and(|w| w == "set") && words.iter().skip(1).any(|a| (a.starts_with('-') && !a.starts_with("--") && a.contains('e')) || a == "errexit") {
+            return false;
+        }
+        if matches!(pipelines.last(), Some((_, Sep::Pipe))) {
+            pipelines.pop();
+        }
+        pipelines.push((words, *sep));
+    }
+    let Some((last, _)) = pipelines.last() else { return false };
+    if !is_answer(last, code) {
+        return false;
+    }
+    let mut i = pipelines.len() - 1;
+    while i > 0 && pipelines[i - 1].1 == Sep::And {
+        let before = &pipelines[i - 1].0;
+        if !(is_harmless(before) || is_answer(before, code)) {
+            return false;
+        }
+        i -= 1;
+    }
+    true
+}
+
+/// Openings that, at the start of a person's message, mean "that was not right". Bare "sai" is not one: "sai đệ làm"
+/// is an order ("have the junior do it").
 const STARTS: &[&str] = &[
-    "sai", "không phải", "ko phải", "k phải", "không đúng", "chưa đúng", "làm lại", "nhầm", "đã bảo", "đã nói", "đừng",
-    "sao lại", "không, ", "no,", "no.", "no ", "wrong", "that's not", "that is not", "thats not", "not what", "i said",
+    "sai rồi", "sai hết", "sai,", "sai.", "không phải", "ko phải", "k phải", "không đúng", "ko đúng", "chưa đúng", "làm lại",
+    "nhầm", "đã bảo", "đã nói", "đừng", "sao lại", "sao em", "ủa sao", "ủa em", "ủa,", "đâu phải", "ý anh là", "mà cái đó",
+    "tại sao bị", "không, ", "no,", "no.", "no ", "wrong", "that's not", "that is not", "thats not", "not what", "i said",
     "i told you", "undo", "revert", "stop",
 ];
 /// Phrases that mean it anywhere in the message.
 const ANYWHERE: &[&str] = &[
-    "sai rồi", "hiểu sai", "không đúng ý", "không phải thế", "không phải vậy", "đã bảo là", "anh đã nói", "làm sai",
-    "that's wrong", "that is wrong", "not what i asked", "i told you", "you broke", "you misunderstood",
+    "sai rồi", "sai hết", "hiểu sai", "hiểu nhầm", "không đúng ý", "ko đúng ý", "không phải thế", "không phải vậy",
+    "ko phải thế", "ko phải vậy", "đã bảo", "anh đã nói", "nói nhầm", "nói rồi mà", "làm sai", "làm lại", "ko đúng",
+    "không đúng", "chưa đúng", "overthinking", "đâu phải", "ai yêu cầu", "ai bảo em", "sao em cứ", "sao lại",
+    "ko cần sao", "không cần sao", "đừng có", "mà cha", "cứ đòi", "bực", "that's wrong", "that is wrong",
+    "not what i asked", "i told you", "you broke", "you misunderstood",
 ];
 /// Openings that look like a correction and are not one.
 const NOT: &[&str] = &[
     "không phải lo", "không sao", "ko sao", "no problem", "no worries", "no need", "nope, all good", "stop the server",
-    "sai số", "đừng lo",
+    "sai số", "đừng lo", "đừng quên", "đừng ngại",
 ];
+/// A message longer than this is judged by its first line only, and only a short one.
+const MAX_WHOLE_MESSAGE_CHARS: usize = 400;
+const MAX_FIRST_LINE_CHARS: usize = 80;
+
+/// The part of a message a correction is looked for in (ppm/196): the person's own words. Nothing for automated text
+/// (`[Tự động …`, a continue nudge), a pasted link, a TL;DR or a Markdown document (`# `…`###### ` heading, not a
+/// `#204` ticket). A message over [`MAX_WHOLE_MESSAGE_CHARS`] is a short line in front of something pasted or a paste:
+/// only its first line counts, and only when that is short. A correction written after a long paste is missed on
+/// purpose.
+fn words_to_judge(text: &str) -> Option<String> {
+    let text = text.split("<ppm-reply-v1>").next().unwrap_or("");
+    let kept: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with("[Attached ")).collect();
+    let t = kept.join("\n");
+    let t = t.trim();
+    let lower = t.to_lowercase();
+    let hashes = lower.chars().take_while(|c| *c == '#').count();
+    if lower.is_empty()
+        || ["[tự động", "continue from where", "tl;dr", "http"].iter().any(|p| lower.starts_with(p))
+        || ((1..=6).contains(&hashes) && lower[hashes..].starts_with(' '))
+    {
+        return None;
+    }
+    if lower.chars().count() <= MAX_WHOLE_MESSAGE_CHARS {
+        return Some(lower.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    let first = lower.lines().next().unwrap_or("").trim();
+    (first.chars().count() <= MAX_FIRST_LINE_CHARS).then(|| first.to_owned())
+}
 
 /// Whether a person's message reads as a correction of the answer before it. Word lists only, no model.
 pub(crate) fn is_correction(text: &str) -> bool {
-    let t = text.trim().to_lowercase();
-    if t.is_empty() || NOT.iter().any(|p| t.starts_with(p)) {
+    let Some(t) = words_to_judge(text) else { return false };
+    if NOT.iter().any(|p| t.starts_with(p)) {
         return false;
     }
     let head: String = t.chars().take(60).collect();
-    STARTS.iter().any(|p| head.starts_with(p) && word_ends(&head, p.len())) || ANYWHERE.iter().any(|p| t.contains(p))
+    STARTS.iter().any(|p| head.starts_with(p) && word_ends(&head, p.len())) || ANYWHERE.iter().any(|p| mentions(&t, p))
 }
 
-/// The pattern ends at a word boundary ("no " but not "notes", "sai" but not "saigon").
+/// `pattern` occurs in `text` and ends at a word boundary ("mà cha" is not in "mà chat kia xong chưa").
+fn mentions(text: &str, pattern: &str) -> bool {
+    text.match_indices(pattern).any(|(at, _)| word_ends(text, at + pattern.len()))
+}
+
+/// The pattern ends at a word boundary ("no " but not "notes", "sai rồi" but not "sai rồix"); a pattern that ends in
+/// punctuation or a space already did.
 fn word_ends(text: &str, at: usize) -> bool {
-    text[at..].chars().next().is_none_or(|c| !c.is_alphanumeric())
+    text[..at].chars().next_back().is_some_and(|c| !c.is_alphanumeric()) || text[at..].chars().next().is_none_or(|c| !c.is_alphanumeric())
 }
 
 /// The last spec gate each task ran in this process, keyed by (project, slug, task id): `"<kind>:<outcome>"`.
@@ -238,15 +517,16 @@ pub(crate) fn enabled(db: &Connection) -> bool {
 pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &str, o: &Outcome) -> rusqlite::Result<Value> {
     let spec = take_spec(db, session)?;
     let verdict = spec.as_ref().and_then(|s| s.2.clone());
-    let grade = grade(o, false, verdict.as_deref());
+    let grade = grade(o, o.tally.corrected, verdict.as_deref());
     let t = &o.tally;
     let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs, &t.skill_refs)?;
-    // Claude reports the chat's running totals (`total_cost_usd`, and the usage summed over its life, kept across a
-    // restart), not the turn's own: the row keeps the turn's part and the totals it was taken from.
+    // Claude reports the chat's running cost (`total_cost_usd`, kept across a restart), not the turn's own: the row keeps
+    // the turn's part and the total it was taken from. The tokens on `done.usage` are already the turn's own part
+    // (`turn_usage::record` reads them against the turns before it), so they are kept as they are, with no total.
     // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
     let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
-        let (c, i, out) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, t.tokens_in, t.tokens_out))?;
-        (c, i, out, (t.cost_usd, t.tokens_in, t.tokens_out))
+        let (c, _, _) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, None, None))?;
+        (c, t.tokens_in, t.tokens_out, (t.cost_usd, None::<i64>, None::<i64>))
     } else {
         (t.cost_usd, t.tokens_in, t.tokens_out, (None, None, None))
     };
@@ -254,10 +534,10 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
         "INSERT INTO run_outcomes(session_id,project,provider_id,turn_id,origin,started_at,ended_at,grade,end_kind,subtype,
            tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict,in_force_json,
            cost_total_usd,tokens_in_total,tokens_out_total)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             session, project, provider, o.turn_id, o.origin, t.started_at, o.ended_at, grade, o.end_kind, t.subtype,
-            t.tool_errors, t.errors, t.approvals_denied, t.hard_limits, cost, tokens_in, tokens_out,
+            t.tool_errors, t.errors, t.approvals_denied, t.hard_limits, t.corrected, cost, tokens_in, tokens_out,
             spec.as_ref().map(|s| &s.0), spec.as_ref().map(|s| &s.1), verdict, in_force, totals.0, totals.1, totals.2
         ],
     )?;
@@ -524,6 +804,136 @@ mod tests {
         ] {
             assert!(!is_correction(no), "{no}");
         }
+    }
+
+    /// ppm/196 (a): the wording people really use (invented lines in the same style, not copied messages).
+    #[test]
+    fn corrections_follow_the_vietnamese_people_really_write() {
+        for yes in [
+            "ko đúng rồi em", "này đâu phải cái anh nhờ", "ủa sao em lại sửa file đó", "Này overthinking quá em",
+            "mà cái đó ai yêu cầu vậy em", "có logs mà cha", "đã bảo ko cần rồi sao em cứ làm", "anh đã bảo để sau",
+            "chưa đúng format em sửa lại đi", "sao em ko dùng cách kia", "ý anh là làm cái khác", "thông số này ko đúng",
+            "nảy nói nhầm nha em, làm theo bản mới",
+        ] {
+            assert!(is_correction(yes), "{yes}");
+        }
+        for no in [
+            "sai đệ antigravity làm", "em sai session khác làm", "em cứ làm đi em", "ok em cứ làm tiếp đi", "ko cần xoá",
+            "anh bị nhầm, làm giống cũ đi", "Continue from where you left off.", "[Tự động — script deploy] sai rồi",
+            "TL;DR: lỗi round đã sửa, sai rồi thì báo", "# Runner brief\nlàm sai thì làm lại",
+            "https://example.slack.com/archives/C1/p1 sai rồi", "mà chat kia xong chưa",
+        ] {
+            assert!(!is_correction(no), "{no}");
+        }
+    }
+
+    /// ppm/196 (a): a pasted article or brief is no correction, but a short correction in front of a pasted log is.
+    #[test]
+    fn a_pasted_text_is_skipped_and_a_short_correction_before_a_log_is_not() {
+        let log = "error[E0432]: unresolved import `x`\n  --> src/lib.rs:3:5\n".repeat(60);
+        assert!(log.len() > 2000);
+        assert!(is_correction(&format!("sai rồi\n{log}")), "the first line says it");
+        assert!(is_correction(&format!("không đúng, lỗi này nè\n{log}")));
+        let article = "Đừng vội bán ve chai điện thoại cũ, một lập trình viên vừa biến nó thành món đồ chơi công nghệ. ".repeat(8);
+        assert!(article.len() > 400);
+        assert!(!is_correction(&article), "a long first line is a paste");
+        assert!(!is_correction(&format!("# Brief\n{log}sai rồi")), "words buried in a paste do not count");
+        assert!(!is_correction("## Brief\nlàm sai thì làm lại"), "a Markdown heading opens a document");
+        assert!(is_correction("#204 ko đúng rồi"), "a ticket number is not a heading");
+        assert!(is_correction("#204 sai rồi em"));
+        assert!(!is_correction(&format!("Chạy lại giúp anh\n{log}\nsai rồi")), "nor a later line of a long message");
+    }
+
+    /// ppm/196 (c): `Exit code N` from Claude's Bash tool (the only form read) is an answer for programs that use the
+    /// status to say "no" and for test runners; the program is the LAST segment's, as bash gives it without pipefail.
+    #[test]
+    fn an_exit_status_that_is_an_answer_is_no_tool_error() {
+        let ex = |cmd: &str, code: i32| exit_is_no_error(cmd, &format!("Exit code {code}\nsome output"));
+        // Exit 1 only, for grep and the other "no match / differs / false" programs.
+        for (cmd, code) in [
+            ("cat missing | grep x", 1), ("grep -rn foo src", 1), ("/usr/bin/grep x f", 1), ("rg foo src", 1), ("diff a b", 1),
+            ("cmp a b", 1), ("test -f x", 1), ("[ -f x ]", 1), ("[[ -f x ]]", 1), ("cd /tmp && env FOO=1 timeout 60 grep -q x f", 1),
+            ("FOO=1 grep x f", 1), ("cat a\ngrep y z", 1), ("[ -n \"$f\" ] && grep -iE \"a|b\" log", 1),
+            // A chain of `&&`: every link before must be harmless or an answer itself.
+            ("cd X && cargo test", 101), ("echo hi && sleep 1 && grep x f", 1), ("export A=1 && grep x f", 1), ("A=1 && grep x f", 1),
+            ("grep a f && grep b f", 1), ("cd d && env -u FOO -i grep x f", 1), ("env -u NAME timeout -k 5 60 grep x f", 1),
+            ("a=1; set -x; grep x f", 1),
+        ] {
+            assert!(ex(cmd, code), "{cmd} exit {code}");
+        }
+        for (cmd, code) in [
+            ("grep -P '(' f", 2), ("grep x f", 127), ("grep x f", 143), ("diff a b", 2), ("test -f x", 2), ("rg x", 2),
+            // 124 and up are never an answer: a timeout, a program that would not run, a signal.
+            ("pytest", 127), ("pytest", 126), ("timeout 60 bun test", 124), ("cargo test", 137), ("cargo test", 143),
+            ("systemctl --user is-active x.service", 127), ("go test ./...", 124),
+        ] {
+            assert!(!ex(cmd, code), "{cmd} exit {code} is a real error");
+        }
+        // Test runners: any failure status is the tests' answer.
+        for (cmd, code) in [
+            ("pytest", 1), ("pytest -x tests/", 5), ("cargo test -p ppm-server", 101), ("cargo nextest run", 100), ("bun test tests/web", 1),
+            ("go test ./...", 1), ("npm test", 1), ("npm run test", 1), ("yarn test", 1), ("FOO=1 pytest", 1), ("jest", 1),
+            ("vitest run", 1), ("systemctl --user is-active foo.service", 3), ("systemctl --user is-active foo.service", 4),
+        ] {
+            assert!(ex(cmd, code), "{cmd} exit {code}");
+        }
+        // Not a match: substrings of other words, other programs, the wrong segment.
+        for (cmd, code) in [
+            ("./latest.sh", 1), ("latest", 1), ("ls [abc]", 2), ("ls [abc]", 1), ("cargo build --tests", 101), ("npm run build", 1),
+            ("systemctl --user restart foo", 1), ("grep x f; rm nothing", 1), ("echo 'a | grep'", 1), ("grep foo f | wc -l", 1),
+            ("false", 1), ("exit 1", 1), ("(grep x f)", 1), ("pytest_helper.sh", 1), ("make test-all", 2),
+            // A failed link in a `&&` chain stops it: the status is that link's, not the last program's.
+            ("cargo build && cargo test", 101), ("cargo build && cargo test", 1), ("rm x && grep y f", 1), ("mkdir d && pytest", 1),
+            ("grep a f && rm x", 1),
+            // `pipefail` and `set -e` change whose status it is.
+            ("set -o pipefail; cat a | grep x", 1), ("set -eo pipefail\ngrep x f", 1), ("set -e; grep x f", 1),
+            ("set -euo pipefail && pytest", 1),
+        ] {
+            assert!(!ex(cmd, code), "{cmd} exit {code} stays an error");
+        }
+        // Only the `Exit code N` form: a signal, a held command, a tool error or plain text is not read.
+        assert!(!exit_is_no_error("grep x f", "Command was terminated by signal or canceled."));
+        assert!(!exit_is_no_error("grep x f", "<tool_use_error>Blocked: sleep 60</tool_use_error>"));
+        assert!(!exit_is_no_error("grep x f", "PreToolUse:Bash hook error: PPM held this command"));
+        assert!(!exit_is_no_error("grep x f", "no matches"));
+    }
+
+    #[test]
+    fn a_tally_counts_only_real_tool_errors() {
+        let mut t = Tally::new(5, "ws");
+        let mut call = |id: &str, cmd: &str, out: &str| {
+            t.see(&json!({"type": "tool_use", "tool": "Bash", "toolUseId": id, "input": {"command": cmd}}));
+            t.see(&json!({"type": "tool_result", "toolUseId": id, "isError": true, "output": out}));
+        };
+        call("u1", "grep -rn nothing src", "Exit code 1\n");
+        call("u2", "pytest", "Exit code 1\nFAILED tests/a.py");
+        call("u3", "cargo test | grep -c ok; systemctl --user is-active x.service", "Exit code 3\ninactive");
+        assert_eq!(t.tool_errors, 0, "answers, not failures");
+        assert!(t.tool_commands.is_empty(), "a command is forgotten when its result arrives");
+        let mut t2 = Tally::new(5, "ws");
+        let mut call2 = |id: &str, cmd: &str, out: &str| {
+            t2.see(&json!({"type": "tool_use", "tool": "Bash", "toolUseId": id, "input": {"command": cmd}}));
+            t2.see(&json!({"type": "tool_result", "toolUseId": id, "isError": true, "output": out}));
+        };
+        call2("a", "./latest.sh", "Exit code 1\n");
+        call2("b", "grep -P '(' f", "Exit code 2\ngrep: unmatched");
+        call2("c", "sleep 600", "Command was terminated by signal or canceled.");
+        t2.see(&json!({"type": "tool_result", "toolUseId": "unknown", "isError": true, "output": "Exit code 1\n"}));
+        assert_eq!(t2.tool_errors, 4, "a real failure, a bad pattern, a kill, and a result whose call was never seen");
+    }
+
+    /// ppm/196 (a): the row carries the correction made while the turn ran.
+    #[test]
+    fn a_turn_corrected_while_it_ran_is_stored_corrected_and_rough() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let mut t = Tally::new(1, "ws");
+        t.see(&json!({"type": "done", "resultSubtype": "success"}));
+        t.corrected = true;
+        let o = t.finish(Some("t1".into()), "done", 2);
+        assert_eq!(grade(&o, o.tally.corrected, None), "rough");
+        let row = insert(&db, "s1", "alpha", "claude", &o).unwrap();
+        assert_eq!((row["grade"].as_str(), row["corrected"].as_bool()), (Some("rough"), Some(true)));
     }
 
     #[test]

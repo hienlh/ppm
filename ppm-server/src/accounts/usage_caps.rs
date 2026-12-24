@@ -321,11 +321,23 @@ fn same_window(a: Option<i64>, b: Option<i64>) -> bool {
     }
 }
 
+/// The reading a day's count starts from. Claude's last reading before 00:00 — but only when it is of the same window
+/// as the day's first reading: an old one (a run of failed reads before midnight) from a window that has since reset
+/// would make the day own what was used before 00:00. Otherwise the day's first reading, which can only under-count.
+fn day_start(day: &Day, pick: fn(&Sample) -> Option<Bucket>) -> Option<Bucket> {
+    let first = day.today.first().and_then(pick);
+    match (day.before.as_ref().and_then(pick), first) {
+        (Some(before), Some(first)) if !same_window(before.resets_ms, first.resets_ms) => Some(first),
+        (Some(before), _) => Some(before),
+        (None, first) => first,
+    }
+}
+
 /// Points of the week used since 00:00: the weekly figure now minus the one the day started on. A week that reset during
 /// the day started it empty.
 pub(crate) fn daily_week_used(day: &Day) -> Option<f64> {
     let now = day.today.last()?.weekly?;
-    let base = day.before.as_ref().and_then(|s| s.weekly).or_else(|| day.today.first().and_then(|s| s.weekly))?;
+    let base = day_start(day, |s| s.weekly)?;
     let start = if same_window(base.resets_ms, now.resets_ms) { base.util } else { 0.0 };
     Some(((now.util - start) * 100.0).max(0.0))
 }
@@ -334,7 +346,7 @@ pub(crate) fn daily_week_used(day: &Day) -> Option<f64> {
 /// highest figure already seen counts (two readings of one window can round differently, so a dip then a recovery is
 /// not use); a new window (its reset time moved) counts from empty.
 pub(crate) fn daily_5h_used(day: &Day) -> Option<f64> {
-    let seed = day.before.as_ref().and_then(|s| s.session).or_else(|| day.today.first().and_then(|s| s.session))?;
+    let seed = day_start(day, |s| s.session)?;
     let (mut high, mut resets, mut total) = (seed.util, seed.resets_ms, 0.0);
     for b in day.today.iter().filter_map(|s| s.session) {
         if same_window(resets, b.resets_ms) {
@@ -1310,8 +1322,12 @@ mod tests {
         // Codex/Antigravity: no earlier row, so the first row of today is the start and its own rise is not counted.
         let d = day(None, vec![reading(10, None, b(0.43, week)), reading(500, None, b(0.52, week))]);
         assert!((daily_week_used(&d).unwrap() - 9.0).abs() < 1e-9);
-        // The week reset during the day (its reset time moved): the day started empty.
+        // The week reset between the last reading before 00:00 and the first one today: that reading is the start,
+        // so what it already held is not counted (an under-count, never the whole new week).
         let d = day(Some(reading(-5, None, b(0.90, Some(100)))), vec![reading(60, None, b(0.02, week)), reading(500, None, b(0.07, week))]);
+        assert!((daily_week_used(&d).unwrap() - 5.0).abs() < 1e-9);
+        // The week reset between two readings of today (its reset time moved): the new week started empty.
+        let d = day(Some(reading(-5, None, b(0.90, week))), vec![reading(60, None, b(0.91, week)), reading(300, None, b(0.02, Some(9_000))), reading(500, None, b(0.07, Some(9_000)))]);
         assert!((daily_week_used(&d).unwrap() - 7.0).abs() < 1e-9);
         // A dip is never negative use.
         let d = day(Some(reading(-5, None, b(0.40, week))), vec![reading(10, None, b(0.39, week))]);
@@ -1360,6 +1376,24 @@ mod tests {
         // A reset time within SAME_WINDOW_MS of the old one is the same window.
         let d = day(None, vec![reading(10, Some(Bucket { util: 0.3, resets_ms: Some(300 * MIN) }), None), reading(20, Some(Bucket { util: 0.4, resets_ms: Some(300 * MIN + 30_000) }), None)]);
         assert!((daily_5h_used(&d).unwrap() - 10.0).abs() < 1e-9);
+    }
+
+    /// Claude's last reading before 00:00 can be old (reads failing for hours) and from a window that has since reset:
+    /// then it is no start for the day, and what the first reading of today already held is not today's use.
+    #[test]
+    fn an_old_reading_before_midnight_from_another_window_is_not_the_start_of_the_day() {
+        let (w1, w2) = (Some(300), Some(900));
+        // 5-hour: the old reading is of window W1, today starts in W2 at 60%. Only the rise inside W2 counts.
+        let d = day(Some(reading(-360, b(0.40, w1), None)), vec![reading(5, b(0.60, w2), None), reading(60, b(0.65, w2), None)]);
+        assert!((daily_5h_used(&d).unwrap() - 5.0).abs() < 1e-9, "{:?}", daily_5h_used(&d));
+        // Weekly: the week reset at 20:00 yesterday, the old reading is of the previous week. Nothing before 00:00 is today's.
+        let (old, new) = (Some(5_000), Some(15_000));
+        let d = day(Some(reading(-360, None, b(0.90, old))), vec![reading(5, None, b(0.30, new)), reading(500, None, b(0.34, new))]);
+        assert!((daily_week_used(&d).unwrap() - 4.0).abs() < 1e-9, "{:?}", daily_week_used(&d));
+        // A reading of the same window is still the start: the part used before the first reading of today counts.
+        let d = day(Some(reading(-5, b(0.40, w1), b(0.30, old))), vec![reading(5, b(0.45, w1), b(0.31, old))]);
+        assert!((daily_5h_used(&d).unwrap() - 5.0).abs() < 1e-9);
+        assert!((daily_week_used(&d).unwrap() - 1.0).abs() < 1e-9);
     }
 
     #[test]

@@ -1781,11 +1781,18 @@ impl Recorder {
     /// pushed into the live stream and opens a turn of its own (`traceFollowUp`). Says whether a run was opened.
     pub(crate) fn user_message(&mut self, msg: &Value, origin: &str) -> bool {
         let turn = uuid::Uuid::new_v4().to_string();
-        if let (Some(sink), Some((done, at))) = (&self.scores, self.last_done.take()) {
+        // A correction (ppm/196). Only a person's message counts. While a turn runs it is about THAT turn, which is
+        // marked on its own tally (and the turn finished before it is left alone); at an idle point it is about the
+        // turn that just finished, one message later.
+        if self.scores.is_some() && matches!(origin, "ws" | "telegram") {
             use crate::learn::scorecard::{is_correction, ScoreEvent, CORRECTION_WINDOW_MS};
-            let person = matches!(origin, "ws" | "telegram");
-            if person && now_ms() - at <= CORRECTION_WINDOW_MS && is_correction(msg["content"].as_str().unwrap_or("")) {
-                sink(ScoreEvent::Corrected { turn_id: done });
+            let correcting = is_correction(msg["content"].as_str().unwrap_or(""));
+            if let Some(tally) = self.run.as_mut().filter(|r| r.turn.is_some()).and_then(|r| r.tally.as_mut()) {
+                tally.corrected |= correcting;
+            } else if let (Some(sink), Some((done, at))) = (&self.scores, self.last_done.take()) {
+                if correcting && now_ms() - at <= CORRECTION_WINDOW_MS {
+                    sink(ScoreEvent::Corrected { turn_id: done });
+                }
             }
         }
         let mut payload = user_message_payload(msg);
@@ -2167,6 +2174,69 @@ mod tests {
         assert_eq!(finished.len(), 4);
         assert_eq!(finished[3].origin, "telegram");
         assert_eq!(finished[3].tally.subtype.as_deref(), Some("error_max_turns"));
+    }
+
+    /// ppm/196: a person's message pushed into a turn that is running corrects THAT turn (its own tally), never also the
+    /// one that finished before it, and says so on the row instead of waiting for a `last_done` that is not there.
+    #[test]
+    fn a_correction_written_while_a_turn_runs_marks_that_turn_and_no_other() {
+        use crate::learn::scorecard::ScoreEvent;
+        let finished = |events: &[ScoreEvent]| -> Vec<crate::learn::scorecard::Outcome> {
+            events.iter().filter_map(|e| if let ScoreEvent::Finished(o) = e { Some(o.clone()) } else { None }).collect()
+        };
+        for origin in ["ws", "telegram"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut trace = recorder(dir.path(), "s-mid");
+            let seen = scored(&mut trace);
+            trace.user_message(&json!({"content": "build it"}), "ws");
+            trace.observe(&json!({"type": "done", "sessionId": "s-mid", "resultSubtype": "success"}));
+            // A schedule opens turn B at an idle point; turn A is still the last one finished.
+            trace.user_message(&json!({"content": "run the nightly"}), "scheduler");
+            trace.user_message(&json!({"content": "ko đúng rồi, làm lại"}), origin);
+            trace.observe(&json!({"type": "done", "sessionId": "s-mid", "resultSubtype": "success"}));
+            let events = seen.lock().unwrap().clone();
+            let done = finished(&events);
+            assert_eq!(done.len(), 2, "{origin}");
+            assert_eq!((done[0].tally.corrected, done[1].tally.corrected), (false, true), "{origin}: only turn B, which was running");
+            assert!(!events.iter().any(|e| matches!(e, ScoreEvent::Corrected { .. })), "{origin}: turn A is not marked as well");
+            // The pushed message is a turn of its own, and the correction was not about it.
+            trace.observe(&json!({"type": "done", "sessionId": "s-mid", "resultSubtype": "success"}));
+            let done = finished(&seen.lock().unwrap());
+            assert_eq!((done.len(), done[2].tally.corrected), (3, false), "{origin}");
+        }
+    }
+
+    /// ppm/196: only a person's message uses up the chance to correct the turn before it.
+    #[test]
+    fn a_message_that_is_not_a_persons_leaves_the_last_finished_turn_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = recorder(dir.path(), "s-keep");
+        let _seen = scored(&mut trace);
+        trace.user_message(&json!({"content": "build it"}), "ws");
+        trace.observe(&json!({"type": "done", "sessionId": "s-keep", "resultSubtype": "success"}));
+        let finished = trace.last_done.clone().expect("turn A is the last one finished");
+        for origin in ["scheduler", "session", "ppm_ui"] {
+            trace.user_message(&json!({"content": "fyi"}), origin);
+            assert_eq!(trace.last_done.as_ref(), Some(&finished), "{origin}");
+        }
+    }
+
+    #[test]
+    fn a_message_pushed_into_a_running_turn_is_no_correction_unless_a_person_wrote_it_that_way() {
+        use crate::learn::scorecard::ScoreEvent;
+        for (origin, text) in [("scheduler", "sai rồi"), ("session", "sai rồi"), ("ppm_ui", "ko đúng"), ("ws", "ok em, làm tiếp đi")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut trace = recorder(dir.path(), "s-mid2");
+            let seen = scored(&mut trace);
+            trace.user_message(&json!({"content": "go"}), "ws");
+            trace.user_message(&json!({"content": text}), origin);
+            trace.observe(&json!({"type": "done", "sessionId": "s-mid2", "resultSubtype": "success"}));
+            let events = seen.lock().unwrap().clone();
+            match &events[0] {
+                ScoreEvent::Finished(o) => assert!(!o.tally.corrected, "{origin}: {text}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

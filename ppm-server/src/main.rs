@@ -42,6 +42,8 @@ mod logs;
 mod ops;
 mod session_trace;
 mod files;
+#[cfg(any(target_os = "macos", test))]
+mod darwin_plist;
 mod metrics;
 mod voice_settings;
 mod metrics_full;
@@ -400,6 +402,10 @@ async fn run() -> storage::Result<()> {
     if !token_door {
         live_home_guard::check_server_start(&home, &db_file)?;
     }
+    // The port is taken BEFORE the database is opened (and migrated): a CLI that finds the port refused and no
+    // endpoint file writes the database itself, so a server still migrating with its port free would be written
+    // under. Bound first, the port reads as held (connects queue in the backlog) until the endpoint is published.
+    let bound = if token_door { None } else { Some(tokio::net::TcpListener::bind(bind_addr).await?) };
     let db = storage::open_db_file(&home, &db_file, None)?;
     let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0))?;
     if token_door {
@@ -417,7 +423,7 @@ async fn run() -> storage::Result<()> {
     chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
     chat::sdk_host::start_if_on();
     install_parts::start_if_needed(home.clone());
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let listener = bound.expect("bound above unless the token door, which returned");
     let port = listener.local_addr()?.port();
     let public_port = std::env::var("PPM_PUBLIC_PORT")
         .ok()
@@ -438,6 +444,15 @@ async fn run() -> storage::Result<()> {
         }
     }
     let _ = jira::db::reset_zombie_results(&db);
+    // Once, before the pollers, the backup scheduler and the first request: what accounts deleted earlier left behind (ppm/184).
+    match storage::db_path(&home) {
+        Ok(path) => {
+            if let Err(e) = accounts::orphans::sweep_orphans_at_start(&db, &path) {
+                log_error!("accounts", "Leftover rows of deleted accounts not removed: {e}");
+            }
+        }
+        Err(e) => log_error!("accounts", "Leftover rows of deleted accounts not removed: {e}"),
+    }
     let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db.detach()));
     let db_path = storage::db_path(&home)?;
     let user_home = platform::user_home_dir().ok_or("HOME required")?;
@@ -626,6 +641,8 @@ async fn run() -> storage::Result<()> {
     learn::effects::start((*root).clone());
     // The next-step box (ppm/155) listens to every chat through the lifecycle bus, as the suggestions do.
     next_step::live::start((*root).clone());
+    // ppm/196: the day's "Lessons today" card is kept on its own clock (hourly, and just after midnight).
+    learn::daily::start((*root).clone());
     let shutdown_signals = ShutdownSignals::install(&root.home);
     for project in new_rules {
         org::write_joined_rules(&root, project).await;
@@ -2218,7 +2235,11 @@ mod router_fallback_tests {
             tabs_cfg["mcpServers"]["ppm-tabs"]["url"],
             "http://127.0.0.1:3210/api/tab-tools-mcp"
         );
-        assert_eq!(tabs_cfg["mcpServers"]["ppm-tabs"]["timeout"], 60_000);
+        // ppm/271: the browser's card waits inside the call (60 min), then the call works (45 s) + 2 min margin.
+        assert_eq!(tabs_cfg["mcpServers"]["ppm-tabs"]["timeout"], 3_765_000);
+        // Codex is given no tool that shows a card, so its calls keep a minute.
+        let remote = tab_tools::Access::remote(&server, "s-port-3210");
+        assert_eq!(remote.thread_config()["tool_timeout_sec"], 60);
 
         let ext = extensions::mcp::Access::new(&server, "s-port-3210", "demo", "chat")
             .expect("ext mcp");
@@ -2719,5 +2740,20 @@ mod shutdown_panic_tests {
         );
         assert_eq!(next["cleanStop"], serde_json::json!(false));
         assert_eq!(next["kind"], serde_json::json!("crash"));
+    }
+}
+
+/// ppm/10: the server takes its port before it opens (and migrates) its database. A CLI that sees the port refused and
+/// no endpoint file writes the database itself, so the other order leaves a window in which a starting server is
+/// written under. A source test, because the order cannot be observed from a unit: the real binary would have to be
+/// stopped mid-migration.
+#[cfg(test)]
+mod serve_order_tests {
+    #[test]
+    fn the_port_is_bound_before_the_database_is_opened() {
+        let src = include_str!("main.rs");
+        let bind = src.find("TcpListener::bind(bind_addr)").expect("the server binds its port");
+        let open = src.find("storage::open_db_file(&home, &db_file, None)").expect("the server opens its database");
+        assert!(bind < open, "bind (at {bind}) must come before the database is opened (at {open})");
     }
 }

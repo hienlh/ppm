@@ -43,6 +43,10 @@ pub(crate) const BROKEN_FILE: &str = ".upgrade-broken.json";
 const FAILED_VERSION_FILE: &str = ".upgrade-failed.json";
 const STAGE_LOCK: &str = ".upgrade-stage.lock";
 const STAGE_RECORD: &str = "stage.json";
+/// What the person is told after a swap that left something out, for the next start's restart news ([`take_notice`]).
+const NOTICE_FILE: &str = ".upgrade-notice.json";
+/// Told after an upgrade whose Console Host viewer package failed its check (the folder kept its own viewer).
+pub(crate) const VIEWER_NOT_UPDATED: &str = "Console viewer not updated: signature check failed; it keeps the previous version";
 /// How long a new build's server has to answer its first health check before the previous build comes back.
 pub(crate) const PROBATION: Duration = Duration::from_secs(180);
 /// How many starts a build on probation may take before it is given up as crashing.
@@ -252,6 +256,26 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
+/// Records in the stage that its viewer package was left out, so the swap tells the person ([`swap_in`]).
+fn note_viewer_skipped(stage: &Path, why: &str) -> Result<(), String> {
+    let path = stage.join(STAGE_RECORD);
+    let mut rec = read_json(&path).unwrap_or_else(|| json!({}));
+    rec["viewerSkipped"] = json!(why);
+    write_json(&path, &rec)
+}
+
+/// The notice the last swap left for the build `home` now runs, taken once: `Some` only for this folder's own home and
+/// only when the swap put this very version in place.
+pub(crate) fn take_notice(dir: &Path, home: &Path) -> Option<String> {
+    if !crate::install_parts::may_act(dir, home) {
+        return None;
+    }
+    let path = dir.join(NOTICE_FILE);
+    let rec = read_json(&path)?;
+    let _ = fs::remove_file(&path);
+    (rec["to"].as_str() == Some(crate::ops::upgrade::VERSION)).then(|| rec["notice"].as_str().map(str::to_owned)).flatten()
+}
+
 /// Runs a staged binary once with `--version` and checks it answers `version`, so a truncated or foreign download
 /// never becomes the live build.
 fn check_runs(exe: &Path, version: &str) -> Result<(), String> {
@@ -301,9 +325,11 @@ pub(crate) async fn stage(dir: &Path, home: &Path, platform_package: &str, versi
         let (d, v) = (dir.to_path_buf(), version.to_owned());
         tokio::task::spawn_blocking(move || {
             let stage = lay_out_stage(&d, &root, crate::ops::upgrade::VERSION, &v, Kind::Upgrade, true)?;
-            // Checked as the Console Host checks it at `update.ps1 -Ui`; one that fails stays out, the folder keeps its own.
+            // Checked as the Console Host checks it at `update.ps1 -Ui`; one that fails stays out, the folder keeps its own,
+            // and the swap leaves a notice. Nothing remembers the failure: the next release's viewer is checked afresh.
             if let Some(why) = viewer_package::keep_only_if_signed(&stage) {
                 log_warn!("upgrade", "v{v}'s Console Host viewer package is left out, the folder keeps its own: {why}");
+                note_viewer_skipped(&stage, &why)?;
             }
             check_runs(&stage.join(parts()[0]), &v)
         })
@@ -518,6 +544,10 @@ pub(crate) fn swap_in(dir: &Path, home: &Path) -> Result<Option<(String, String)
     }
     let name = outgoing.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let _ = fs::remove_file(dir.join(PROBATION_FILE));
+    let _ = fs::remove_file(dir.join(NOTICE_FILE));
+    if rec["viewerSkipped"].is_string() {
+        let _ = write_json(&dir.join(NOTICE_FILE), &json!({ "to": to, "notice": VIEWER_NOT_UPDATED, "why": rec["viewerSkipped"] }));
+    }
     match kind {
         Kind::Upgrade => {
             write_json(&dir.join(PREV_POINTER), &json!({ "dir": name, "version": from }))?;

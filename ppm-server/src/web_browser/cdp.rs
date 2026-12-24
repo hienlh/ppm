@@ -27,6 +27,12 @@ use tokio::{
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    /// When the AI's browser call running this task has to be answered: no command waits past it, and none is
+    /// sent after it.
+    pub(crate) static AI_DEADLINE: tokio::time::Instant;
+}
 const DEVTOOLS_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +389,11 @@ impl CdpConnection {
         if self.closed.load(Ordering::SeqCst) {
             return Err(format!("CDP {method}: connection closed"));
         }
+        let timeout = match AI_DEADLINE.try_with(|by| by.saturating_duration_since(tokio::time::Instant::now())) {
+            Ok(left) if left.is_zero() => return Err(format!("CDP {method}: not sent, the call's time was up")),
+            Ok(left) => timeout.min(left),
+            Err(_) => timeout,
+        };
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -398,7 +409,12 @@ impl CdpConnection {
             self.pending.lock().unwrap().remove(&id);
             return Err(format!("CDP {method}: transport closed"));
         }
-        match tokio::time::timeout(timeout, rx).await {
+        let sent = std::time::Instant::now();
+        let answered = tokio::time::timeout(timeout, rx).await;
+        if sent.elapsed() >= Duration::from_secs(10) {
+            log_warn!("web-browser", "CDP {method} took {} ms", sent.elapsed().as_millis());
+        }
+        match answered {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(format!("CDP {method}: connection closed")),
             Err(_) => {
@@ -410,6 +426,11 @@ impl CdpConnection {
             }
         }
     }
+}
+
+/// Whether a command's error says it ran out of time (`send_timeout`), rather than that Chrome refused it.
+pub(crate) fn timed_out(error: &str) -> bool {
+    error.contains(": timed out after ") || error.ends_with("the call's time was up")
 }
 
 fn dispatch_raw(raw: &str, pending: &PendingMap, events: &broadcast::Sender<CdpEvent>) {
@@ -1273,6 +1294,27 @@ pub async fn chrome_memory_mb(cdp: &CdpConnection, browser_pid: u32) -> Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ppm/271: a `browser_*` call has one budget for all its commands, and a command it never got to is not sent
+    /// afterwards: the AI was already told the call failed.
+    #[tokio::test]
+    async fn no_command_waits_past_the_ai_deadline_or_is_sent_after_it() {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (conn, ..) = CdpConnection::new(out_tx);
+        let by = tokio::time::Instant::now() + Duration::from_millis(200);
+        AI_DEADLINE
+            .scope(by, async {
+                let started = std::time::Instant::now();
+                let waiting = tokio::time::timeout(Duration::from_secs(5), conn.send("Page.navigate", json!({}), None)).await;
+                assert!(waiting.is_ok_and(|r| r.is_err()), "still waiting after {:?}", started.elapsed());
+                assert!(out_rx.try_recv().is_ok(), "the command in time was sent");
+                let late = tokio::time::timeout(Duration::from_secs(5), conn.send("Input.dispatchMouseEvent", json!({}), None)).await;
+                assert!(late.is_ok_and(|r| r.is_err()), "a command after the deadline still waits");
+                assert!(out_rx.try_recv().is_err(), "a command after the deadline was sent");
+            })
+            .await;
+    }
+
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     fn dummy_cdp() -> Arc<CdpConnection> {

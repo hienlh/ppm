@@ -426,13 +426,50 @@ pub enum AiActionError {
     User(String),
     /// Unexpected/CDP error — prefixed with `"The browser could not do that: "`.
     Other(String),
+    /// The call or one of its commands ran out of time: the AI's tab has to be looked at (`ai_unstick`).
+    TimedOut(String),
 }
 
 impl AiActionError {
+    fn from_cdp(error: String) -> Self {
+        if super::cdp::timed_out(&error) {
+            Self::TimedOut(format!("The browser could not do that: {error}"))
+        } else {
+            Self::Other(error)
+        }
+    }
+
     pub fn message(self) -> String {
         match self {
-            Self::User(m) => m,
+            Self::User(m) | Self::TimedOut(m) => m,
             Self::Other(m) => format!("The browser could not do that: {m}"),
+        }
+    }
+}
+
+/// What the AI's tab is found to be after it did not answer in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stuck {
+    /// A dialog waits for the user.
+    Dialog,
+    /// The page still runs scripts: it is slow, not stuck.
+    Answers,
+    /// It answered once its load was stopped.
+    Stopped,
+    /// It no longer ran scripts and was closed.
+    Closed,
+    /// It no longer runs scripts and was not closed: the user holds the browser, or Chrome kept the tab.
+    Left,
+}
+
+impl Stuck {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Dialog => "The page is showing a dialog that waits for the user's answer, so the tab is left open.",
+            Self::Answers => "",
+            Self::Stopped => "The page had not finished loading, so PPM stopped the load; the tab is still open.",
+            Self::Closed => "The page stopped responding, so PPM closed the AI's tab; the next browser_open starts a new one.",
+            Self::Left => "The page stopped responding and its tab is still open; ask the user to close it.",
         }
     }
 }
@@ -487,6 +524,11 @@ fn key_press_events(key: &str) -> [Value; 2] {
     [down, up]
 }
 
+/// `end`, or the call's deadline when that comes first.
+fn within_the_call(end: Instant) -> Instant {
+    super::cdp::AI_DEADLINE.try_with(|by| end.min(by.into_std())).unwrap_or(end)
+}
+
 impl WebBrowserState {
     fn ai_cdp(&self) -> Result<Arc<CdpConnection>, AiActionError> {
         if self.ai_is_held_by_user() {
@@ -499,6 +541,85 @@ impl WebBrowserState {
     }
 
     async fn ai_tab(&self, create_with: Option<&str>) -> Result<(String, String), AiActionError> {
+        // Opening the tab and streaming it run in a task of their own: the call's deadline ends only the wait.
+        let host = self.clone();
+        let create_with = create_with.map(str::to_owned);
+        let task = tokio::spawn(async move { host.ai_tab_now(create_with.as_deref()).await });
+        let done = match super::cdp::AI_DEADLINE.try_with(|by| *by) {
+            Ok(by) => tokio::time::timeout_at(by, task)
+                .await
+                .map_err(|_| AiActionError::TimedOut("The AI's tab was not ready in the call's time.".into()))?,
+            Err(_) => task.await,
+        };
+        let (tab_id, session_id) = done.map_err(|e| AiActionError::Other(e.to_string()))??;
+        // No command on the page is answered while its dialog is open.
+        if self.has_dialog(&session_id) {
+            return Err(AiActionError::User(Stuck::Dialog.message().into()));
+        }
+        Ok((tab_id, session_id))
+    }
+
+    /// Looks at the AI's tab after it did not answer, and closes it when it no longer runs scripts, so that the next
+    /// call does not use it again. Only the AI's own tab, and not while the user holds the browser.
+    pub(crate) async fn ai_unstick(&self) -> Option<Stuck> {
+        let tab = self.newest_ai_tab()?;
+        if self.has_dialog(&tab.session_id) {
+            return Some(Stuck::Dialog);
+        }
+        // Not `ai_cdp`: a user who holds the browser still has to be told what the tab is.
+        let cdp = self.cdp_connection()?;
+        // A few seconds of its own: the call's time may already be up.
+        let by = tokio::time::Instant::now() + Duration::from_secs(12);
+        super::cdp::AI_DEADLINE
+            .scope(by, async {
+                let answers = || async {
+                    cdp.send_timeout("Runtime.evaluate", json!({"expression": "1"}), Some(&tab.session_id), Duration::from_secs(2))
+                        .await
+                        .is_ok()
+                };
+                if answers().await {
+                    return Some(Stuck::Answers);
+                }
+                if self.has_dialog(&tab.session_id) {
+                    return Some(Stuck::Dialog);
+                }
+                if self.ai_is_held_by_user() {
+                    return Some(Stuck::Left);
+                }
+                // Chrome holds a tab's evaluations while its navigation waits for the server.
+                self.ai_stop_load(&cdp, &tab.session_id).await;
+                if answers().await {
+                    return Some(Stuck::Stopped);
+                }
+                let _ = cdp
+                    .send_timeout("Target.closeTarget", json!({"targetId": tab.info.id}), None, Duration::from_secs(3))
+                    .await;
+                for _ in 0..40 {
+                    if self.tab_by_id(&tab.info.id).is_none() {
+                        return Some(Stuck::Closed);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Some(Stuck::Left)
+            })
+            .await
+    }
+
+    async fn ai_stop_load(&self, cdp: &Arc<CdpConnection>, session_id: &str) {
+        let _ = cdp.send_timeout("Page.stopLoading", json!({}), Some(session_id), Duration::from_secs(2)).await;
+    }
+
+    /// What a click, a key or Back says of a page that had not finished loading. Nothing is stopped or closed here:
+    /// Chrome holds a tab's evaluations while a navigation waits for its server, and a form may be on its way.
+    fn still_loading(&self, session_id: &str) -> &'static str {
+        if self.has_dialog(session_id) {
+            " The page is now showing a dialog that waits for the user's answer."
+        } else {
+            " The page has not finished loading."
+        }
+    }
+
+    async fn ai_tab_now(&self, create_with: Option<&str>) -> Result<(String, String), AiActionError> {
         let cdp = self.ai_cdp()?;
         let existing = self.newest_ai_tab();
         let tab_id = if let Some(t) = existing {
@@ -524,30 +645,34 @@ impl WebBrowserState {
         Ok((tab.info.id, tab.session_id))
     }
 
-    async fn ai_wait_for_load(&self, tab_id: &str, timeout_ms: u64) -> Result<(), AiActionError> {
-        let end = Instant::now() + Duration::from_millis(timeout_ms);
+    async fn ai_wait_for_load(&self, tab_id: &str, timeout_ms: u64) -> Result<bool, AiActionError> {
+        let end = within_the_call(Instant::now() + Duration::from_millis(timeout_ms));
         tokio::time::sleep(Duration::from_millis(100)).await;
         while Instant::now() < end {
             let Some(tab) = self.tab_by_id(tab_id) else {
-                return Ok(());
+                return Ok(true);
             };
+            if self.has_dialog(&tab.session_id) {
+                return Ok(false);
+            }
             let cdp = self.ai_cdp()?;
             let ready = cdp
-                .send(
+                .send_timeout(
                     "Runtime.evaluate",
                     json!({"expression": "document.readyState", "returnByValue": true}),
                     Some(&tab.session_id),
+                    Duration::from_secs(2),
                 )
                 .await
                 .ok()
                 .and_then(|v| v["result"]["value"].as_str().map(ToOwned::to_owned));
             let still_loading = self.tab_by_id(tab_id).is_some_and(|t| t.info.loading);
             if !still_loading && ready.as_deref() == Some("complete") {
-                return Ok(());
+                return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn ai_center_of(
@@ -577,7 +702,10 @@ impl WebBrowserState {
                 Some(session_id),
             )
             .await
-            .map_err(|_| {
+            .map_err(|e| {
+                if super::cdp::timed_out(&e) {
+                    return AiActionError::from_cdp(e);
+                }
                 AiActionError::User(format!(
                     "Element {ref_name} is gone or hidden; take a new snapshot."
                 ))
@@ -616,13 +744,46 @@ impl WebBrowserState {
                 ));
             }
         };
-        let (tab_id, _) = self.ai_tab(None).await?;
+        let (tab_id, session_id) = self.ai_tab(None).await?;
         let cdp = self.ai_cdp()?;
-        self.navigate_tab_pub(&cdp, &tab_id, &resolved)
-            .await
-            .map_err(AiActionError::Other)?;
+        match cdp.send("Page.navigate", json!({"url": resolved}), Some(&session_id)).await {
+            Err(e) if super::cdp::timed_out(&e) => {
+                let stopped = "The server has not answered, so the load was stopped.";
+                let why = match self.ai_unstick().await {
+                    Some(Stuck::Answers) => {
+                        // The AI is told the page was not opened, so it must not arrive later.
+                        self.ai_stop_load(&cdp, &session_id).await;
+                        stopped
+                    }
+                    Some(Stuck::Stopped) => stopped,
+                    Some(stuck) => stuck.message(),
+                    None => "The browser did not answer.",
+                };
+                return Err(AiActionError::User(format!("{resolved} was not opened. {why}")));
+            }
+            Err(e) => return Err(AiActionError::Other(e)),
+            Ok(sent) => {
+                if let Some(why) = sent["errorText"].as_str().filter(|w| !w.is_empty()) {
+                    if why == "net::ERR_ABORTED" {
+                        return Err(AiActionError::User(format!(
+                            "{resolved} did not open a page: the load was aborted ({why}). It may be a file download or an empty answer."
+                        )));
+                    }
+                    return Err(AiActionError::User(format!("{resolved} was not opened: {why}.")));
+                }
+            }
+        }
         self.clear_ai_refs(&tab_id);
-        self.ai_wait_for_load(&tab_id, 15_000).await?;
+        let note = if self.ai_wait_for_load(&tab_id, 15_000).await? {
+            " Take a snapshot to read it."
+        } else {
+            match self.ai_unstick().await {
+                Some(Stuck::Dialog) => " The page is showing a dialog that waits for the user's answer.",
+                Some(Stuck::Answers) | None => " It was still loading; take a snapshot to read what is there.",
+                Some(Stuck::Stopped) => " It was still loading, so PPM stopped the load; take a snapshot to read what is there.",
+                Some(stuck) => return Err(AiActionError::User(format!("{resolved}: {}", stuck.message()))),
+            }
+        };
         let tab = self.tab_by_id(&tab_id);
         let final_url = tab
             .as_ref()
@@ -630,11 +791,9 @@ impl WebBrowserState {
             .unwrap_or(&resolved);
         let title = tab.as_ref().map(|t| t.info.title.as_str()).unwrap_or("");
         if title.is_empty() {
-            Ok(format!("Opened {final_url}. Take a snapshot to read it."))
+            Ok(format!("Opened {final_url}.{note}"))
         } else {
-            Ok(format!(
-                "Opened {final_url} — {title}. Take a snapshot to read it."
-            ))
+            Ok(format!("Opened {final_url} — {title}.{note}"))
         }
     }
 
@@ -644,7 +803,7 @@ impl WebBrowserState {
         let res = cdp
             .send("Accessibility.getFullAXTree", json!({}), Some(&session_id))
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         let nodes: Vec<AxNode> = res["nodes"]
             .as_array()
             .map(|arr| arr.iter().filter_map(AxNode::from_cdp).collect())
@@ -667,7 +826,7 @@ impl WebBrowserState {
                 Some(&session_id),
             )
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         let data = shot["data"].as_str().unwrap_or_default().to_owned();
         Ok(data)
     }
@@ -690,10 +849,10 @@ impl WebBrowserState {
                 Some(&session_id),
             )
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         }
-        self.ai_wait_for_load(&tab_id, 5_000).await?;
-        Ok(format!("Clicked {ref_name}."))
+        let note = if self.ai_wait_for_load(&tab_id, 5_000).await? { "" } else { self.still_loading(&session_id) };
+        Ok(format!("Clicked {ref_name}.{note}"))
     }
 
     async fn ai_press_on_tab(
@@ -706,10 +865,10 @@ impl WebBrowserState {
             let cdp = self.ai_cdp()?;
             cdp.send("Input.dispatchKeyEvent", params, Some(session_id))
                 .await
-                .map_err(AiActionError::Other)?;
+                .map_err(AiActionError::from_cdp)?;
         }
-        self.ai_wait_for_load(tab_id, 5_000).await?;
-        Ok(format!("Pressed {key}."))
+        let note = if self.ai_wait_for_load(tab_id, 5_000).await? { "" } else { self.still_loading(session_id) };
+        Ok(format!("Pressed {key}.{note}"))
     }
 
     pub async fn ai_type(
@@ -728,7 +887,10 @@ impl WebBrowserState {
                 Some(&session_id),
             )
             .await
-            .map_err(|_| {
+            .map_err(|e| {
+                if super::cdp::timed_out(&e) {
+                    return AiActionError::from_cdp(e);
+                }
                 AiActionError::User(format!(
                     "Element {ref_name} could not be focused; take a new snapshot."
                 ))
@@ -741,7 +903,7 @@ impl WebBrowserState {
             Some(&session_id),
         )
         .await
-        .map_err(AiActionError::Other)?;
+        .map_err(AiActionError::from_cdp)?;
         if submit {
             self.ai_press_on_tab(&tab_id, &session_id, "Enter").await?;
         }
@@ -771,7 +933,7 @@ impl WebBrowserState {
             Some(&session_id),
         )
         .await
-        .map_err(AiActionError::Other)?;
+        .map_err(AiActionError::from_cdp)?;
         let dir = if dy > 0.0 { "down" } else { "up" };
         Ok(format!("Scrolled {dir} {} px.", fmt_js_number(dy.abs())))
     }
@@ -782,7 +944,7 @@ impl WebBrowserState {
         let h = cdp
             .send("Page.getNavigationHistory", json!({}), Some(&session_id))
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         let idx = h["currentIndex"].as_i64().unwrap_or(0);
         let entry_id = if idx > 0 {
             h["entries"]
@@ -802,10 +964,10 @@ impl WebBrowserState {
             Some(&session_id),
         )
         .await
-        .map_err(AiActionError::Other)?;
+        .map_err(AiActionError::from_cdp)?;
         self.clear_ai_refs(&tab_id);
-        self.ai_wait_for_load(&tab_id, 15_000).await?;
-        Ok("Went back.".into())
+        let note = if self.ai_wait_for_load(&tab_id, 15_000).await? { "" } else { self.still_loading(&session_id) };
+        Ok(format!("Went back.{note}"))
     }
 
     pub async fn ai_wait_for(
@@ -829,10 +991,10 @@ impl WebBrowserState {
                 Some(&session_id),
             )
             .await
-            .map_err(AiActionError::Other)?;
+            .map_err(AiActionError::from_cdp)?;
         let ctx_id = world["executionContextId"].as_i64();
         let timeout_ms = ms.clamp(0.0, 15_000.0) as u64;
-        let end = Instant::now() + Duration::from_millis(timeout_ms);
+        let end = within_the_call(Instant::now() + Duration::from_millis(timeout_ms));
         let expr = format!(
             "document.body ? document.body.innerText.includes({}) : false",
             serde_json::to_string(needle).unwrap()

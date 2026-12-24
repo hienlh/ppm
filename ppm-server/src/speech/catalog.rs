@@ -253,8 +253,51 @@ pub fn find_system_binary() -> Option<PathBuf> {
     None
 }
 
+/// Re-creates the shared-library links a copy of an install lost. `whisper-cli` finds its libraries through
+/// `RUNPATH $ORIGIN` by their soname (`libwhisper.so.1`), but the first import from the TS app copied only the
+/// versioned files (`libwhisper.so.1.9.4`), so the CLI died with "cannot open shared object file". For each
+/// `libX.so.N.M[.P…]` in `dir` this adds the soname link `libX.so.N` and the development link `libX.so`, only where
+/// the name is free. Best effort and Unix only; an install that already has its links is left byte for byte as it is.
+#[cfg(unix)]
+pub fn repair_soname_links(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    // Names sort as text, so of two builds of one library the one listed first (not the newest) gets a free link;
+    // a bundle ships a single build, and a link that is already there is never moved.
+    names.sort();
+    for name in names {
+        let Some(at) = name.find(".so.").filter(|_| name.starts_with("lib")) else {
+            continue;
+        };
+        let base = &name[..at + 3];
+        let version: Vec<&str> = name[at + 4..].split('.').collect();
+        if version.len() < 2 || version.iter().any(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let soname = format!("{base}.{}", version[0]);
+        for (link, target) in [(&soname, name.as_str()), (&base.to_string(), soname.as_str())] {
+            let path = dir.join(link);
+            if std::fs::symlink_metadata(&path).is_err() {
+                let _ = std::os::unix::fs::symlink(target, &path);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn repair_soname_links(_dir: &Path) {}
+
 pub fn find_whisper_binary(home: &Path, platform: &str) -> Option<WhisperBinary> {
     if let Some(p) = find_bundled_binary(platform, &whisper_bin_dir(home)) {
+        if let Some(dir) = p.parent() {
+            repair_soname_links(dir);
+        }
         return Some(WhisperBinary {
             path: p.to_string_lossy().into_owned(),
             source: "bundled",
@@ -272,4 +315,81 @@ pub fn installed_model(home: &Path) -> Option<WhisperModel> {
         .iter()
         .copied()
         .find(|m| dir.join(m.file).exists())
+}
+
+#[cfg(all(test, unix))]
+mod soname_tests {
+    use super::*;
+    use std::fs;
+
+    fn link_target(p: &Path) -> Option<PathBuf> {
+        fs::read_link(p).ok()
+    }
+
+    #[test]
+    fn an_imported_install_without_links_gets_its_soname_links_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = whisper_bin_dir(home).join("whisper-bin-ubuntu-x64");
+        fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "whisper-cli",
+            "libwhisper.so.1.9.4",
+            "libggml.so.0.23.0",
+            "libggml-base.so.0.23.0",
+            "libparakeet.so.1.9.4",
+            "libggml-cpu-haswell.so",
+        ] {
+            fs::write(dir.join(f), b"x").unwrap();
+        }
+        let found = find_whisper_binary(home, "linux").unwrap();
+        assert_eq!(found.source, "bundled");
+        for (link, target) in [
+            ("libwhisper.so.1", "libwhisper.so.1.9.4"),
+            ("libwhisper.so", "libwhisper.so.1"),
+            ("libggml.so.0", "libggml.so.0.23.0"),
+            ("libggml.so", "libggml.so.0"),
+            ("libggml-base.so.0", "libggml-base.so.0.23.0"),
+            ("libggml-base.so", "libggml-base.so.0"),
+            ("libparakeet.so.1", "libparakeet.so.1.9.4"),
+            ("libparakeet.so", "libparakeet.so.1"),
+        ] {
+            assert_eq!(link_target(&dir.join(link)).as_deref(), Some(Path::new(target)), "{link}");
+            assert!(dir.join(link).exists(), "{link} resolves");
+        }
+        // nothing else appeared: the CPU backend and the CLI have no version suffix
+        assert!(link_target(&dir.join("libggml-cpu-haswell.so")).is_none());
+        assert!(link_target(&dir.join("whisper-cli")).is_none());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 6 + 8);
+    }
+
+    #[test]
+    fn existing_links_and_files_are_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("libwhisper.so.1.9.4"), b"real").unwrap();
+        fs::write(dir.join("libwhisper.so.1"), b"mine").unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.join("libwhisper.so")).unwrap();
+        repair_soname_links(dir);
+        repair_soname_links(dir);
+        assert_eq!(fs::read(dir.join("libwhisper.so.1")).unwrap(), b"mine");
+        assert_eq!(link_target(&dir.join("libwhisper.so")).as_deref(), Some(Path::new("elsewhere")));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn names_that_are_not_versioned_libraries_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for f in ["libx.so.1", "libx.so.1.beta", "notlib.so.1.2", "libx.so.", "libx.so.1..2", "README.so.1.2"] {
+            fs::write(dir.join(f), b"x").unwrap();
+        }
+        repair_soname_links(dir);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 6);
+    }
+
+    #[test]
+    fn a_missing_directory_is_not_an_error() {
+        repair_soname_links(Path::new("/nonexistent/ppm130"));
+    }
 }

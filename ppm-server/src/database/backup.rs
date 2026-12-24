@@ -925,6 +925,20 @@ pub fn live_supervisor_pid(home: &Path) -> Option<i64> {
     supervisor_state::pid_alive(pid).then_some(pid.as_raw_nonzero().get() as i64)
 }
 
+/// Name and PID of a live server's endpoint file for `db_path` (`server-endpoint.<db>.<pid>.json`
+/// in the database's folder), or `None`. A server run straight from systemd (`__serve__`) has no
+/// supervisor and no `status.json`; its endpoint file is the only thing that says it is using the
+/// database. The PID is only a claim: a crash leaves the file behind and the PID may be reused.
+pub fn live_server_endpoint(db_path: &Path) -> Option<(String, u32)> {
+    let home = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let db_file = db_path.file_name()?.to_str()?;
+    let entry = crate::ops::endpoint_file::read_server_endpoints(db_file, home)
+        .into_iter()
+        .find(|e| e.alive)?;
+    let name = entry.file.file_name()?.to_string_lossy().into_owned();
+    Some((name, entry.endpoint.pid))
+}
+
 /// Resolve a user-supplied backup argument: direct path, or bare filename inside `backups_dir`.
 pub fn resolve_backup_arg(arg: &str, backups_dir: &Path) -> Result<PathBuf, String> {
     let direct = Path::new(arg);
@@ -979,6 +993,11 @@ where
         if let Some(pid) = live_supervisor_pid(home) {
             return Err(format!(
                 "PPM is running (supervisor PID {pid}). Run `ppm stop` first, or pass --force to restore anyway."
+            ));
+        }
+        if let Some((file, pid)) = live_server_endpoint(db_path) {
+            return Err(format!(
+                "PPM looks to be running: {file} names PID {pid}. Stop that server first (the service that runs it, if it was not started with `ppm start`). If PID {pid} is not PPM, the file was left by a crash: delete it and try again. --force restores anyway."
             ));
         }
     }
@@ -1586,6 +1605,71 @@ mod tests {
             .unwrap(),
             fs::canonicalize(&snap.path).unwrap()
         );
+    }
+
+    fn publish_test_endpoint(home: &Path, pid: u32, db_file: &str) -> crate::ops::endpoint_file::EndpointGuard {
+        crate::ops::endpoint_file::publish_server_endpoint_for_pid(
+            home,
+            pid,
+            &crate::ops::endpoint_file::PublishEndpointInfo {
+                port: 8303,
+                host: "127.0.0.1",
+                db_file,
+                version: "0.0.0-test",
+                instance_id: "inst-p208",
+                hello_port: None,
+            },
+        )
+        .unwrap()
+    }
+
+    // ppm/208: a server started as `ppm-server __serve__` straight from systemd has no supervisor and no
+    // status.json; its endpoint file is the only trace that it holds the database.
+    #[test]
+    fn restore_refuses_when_a_server_without_supervisor_holds_the_db_unless_forced() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("iso-live-serve");
+        fs::create_dir_all(&home).unwrap();
+        let db = crate::storage::open(&home).unwrap();
+        drop(db);
+        let db_path = home.join("ppm-rs.db");
+        let bdir = backups_dir(&home);
+        let snap = backup_db_sync(BackupReason::Manual, BackupOptions::for_path(&db_path)).unwrap();
+        assert!(!home.join("status.json").exists());
+        let before = fs::read(&db_path).unwrap();
+
+        let _guard = publish_test_endpoint(&home, std::process::id(), "ppm-rs.db");
+
+        let err = restore_db(&snap.path, &db_path, Some(&bdir), false, None).unwrap_err();
+        let pid = std::process::id();
+        let file = format!("server-endpoint.ppm-rs.db.{pid}.json");
+        assert!(err.contains("PPM looks to be running"), "unexpected err: {err}");
+        assert!(err.contains(&file), "names the endpoint file {file}: {err}");
+        assert!(err.contains(&format!("PID {pid}")), "names the server pid: {err}");
+        assert_eq!(fs::read(&db_path).unwrap(), before, "refused restore must leave the DB untouched");
+
+        let ok = restore_db(&snap.path, &db_path, Some(&bdir), true, None).unwrap();
+        assert!(ok.bytes > 0, "--force keeps its old meaning");
+    }
+
+    #[test]
+    fn restore_ignores_dead_servers_and_servers_holding_another_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("iso-other-serve");
+        fs::create_dir_all(&home).unwrap();
+        let db = crate::storage::open(&home).unwrap();
+        drop(db);
+        let db_path = home.join("ppm-rs.db");
+        let bdir = backups_dir(&home);
+        let snap = backup_db_sync(BackupReason::Manual, BackupOptions::for_path(&db_path)).unwrap();
+
+        // Another database's server (this pid is alive) and a dead server of this database.
+        let _other = publish_test_endpoint(&home, std::process::id(), "ppm-rs.dev.db");
+        let dead = 999_999u32;
+        assert!(!crate::supervisor::is_pid_running(dead));
+        let _dead = publish_test_endpoint(&home, dead, "ppm-rs.db");
+
+        assert!(restore_db(&snap.path, &db_path, Some(&bdir), false, None).is_ok());
     }
 
     #[tokio::test]

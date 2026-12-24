@@ -2226,6 +2226,8 @@ mod linux_real {
 }
 
 #[cfg(not(target_os = "linux"))]
+// macOS injects through `darwin_input`, so its input stubs here go unused.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod linux_real {
     use super::*;
     #[cfg(not(windows))]
@@ -2395,7 +2397,11 @@ impl HostBackend for SystemHostBackend {
         {
             true
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         {
             detect_linux_session().is_some()
         }
@@ -2413,7 +2419,11 @@ impl HostBackend for SystemHostBackend {
         {
             super::win32_input::inject_pointer(x_frac, y_frac, button, down, display)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            super::darwin_input::inject_pointer(x_frac, y_frac, button, down, display)
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => {
                 linux_real::x11_inject_pointer(&d, x_frac, y_frac, button, down, display)
@@ -2430,7 +2440,11 @@ impl HostBackend for SystemHostBackend {
         {
             super::win32_input::inject_wheel(dy)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            super::darwin_input::inject_wheel(dy)
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_inject_wheel(&d, dy),
             Some(LinuxSession::Wayland { .. }) => linux_real::uinput_inject_wheel(dy),
@@ -2443,7 +2457,11 @@ impl HostBackend for SystemHostBackend {
         {
             super::win32_input::inject_key(code, down)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            super::darwin_input::inject_key(code, down)
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_inject_key(&d, code, down),
             Some(LinuxSession::Wayland { .. }) => linux_real::uinput_inject_key(code, down),
@@ -2456,7 +2474,11 @@ impl HostBackend for SystemHostBackend {
         {
             super::win32_input::inject_text(text)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            super::darwin_input::inject_text(text)
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_inject_text(&d, text),
             // uinput carries key codes, not characters: the layout that turns a code into a
@@ -2483,7 +2505,11 @@ impl HostBackend for SystemHostBackend {
         {
             super::win32_input::release_all_modifiers()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            super::darwin_input::release_all_modifiers()
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_release_all_modifiers(&d),
             Some(LinuxSession::Wayland { .. }) => linux_real::uinput_release_all_modifiers(),

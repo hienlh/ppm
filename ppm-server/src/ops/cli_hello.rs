@@ -49,10 +49,12 @@ pub(crate) fn is_edge_forwarded_port(port: u16) -> bool {
     port > 0 && edge_ports().lock().is_ok_and(|g| g.contains(&port))
 }
 
+/// Forgets one marked port. Tests mark ports they hold bound (so no other test gets the same number) and forget only
+/// their own: clearing the whole set raced with tests running beside them (ppm/114).
 #[cfg(test)]
-pub(crate) fn clear_edge_forwarded_ports() {
+pub(crate) fn unmark_edge_forwarded_port(port: u16) {
     if let Ok(mut g) = edge_ports().lock() {
-        g.clear();
+        g.remove(&port);
     }
 }
 
@@ -336,17 +338,19 @@ mod tests {
             Some("Answered only to a direct request from this machine, not through a tunnel or proxy")
         );
 
-        // Edge-forwarded port check
-        clear_edge_forwarded_ports();
+        // Edge-forwarded port check, on two ports held bound so no test running beside this one uses them.
+        let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let other = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (port, other_port) = (held.local_addr().unwrap().port(), other.local_addr().unwrap().port());
         let empty = HeaderMap::new();
-        assert_eq!(cli_hello_refusal_for_port(&empty, lo, Some(54321)), None);
-        mark_edge_forwarded_port(54321);
+        assert_eq!(cli_hello_refusal_for_port(&empty, lo, Some(port)), None);
+        mark_edge_forwarded_port(port);
         assert_eq!(
-            cli_hello_refusal_for_port(&empty, lo, Some(54321)),
+            cli_hello_refusal_for_port(&empty, lo, Some(port)),
             Some("Not answered on the port the network reaches; the ppm command line asks this server's own loopback port")
         );
-        assert_eq!(cli_hello_refusal_for_port(&empty, lo, Some(54322)), None);
-        clear_edge_forwarded_ports();
+        assert_eq!(cli_hello_refusal_for_port(&empty, lo, Some(other_port)), None);
+        unmark_edge_forwarded_port(port);
     }
 
     #[test]
@@ -364,7 +368,9 @@ mod tests {
     async fn dedicated_hello_listener_signs_main_port_while_main_port_is_marked() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = crate::test_server(dir.path());
-        let main_port = 55123u16;
+        // A port held bound for the whole test, so no test beside it marks or forgets the same number (ppm/114).
+        let main_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let main_port = main_listener.local_addr().unwrap().port();
         s.port = main_port;
         let hello_port = start_cli_hello_listener(s.clone(), main_port)
             .await
@@ -425,6 +431,7 @@ mod tests {
         .await
         .expect("other path answers 404");
         assert_eq!(other.status, 404);
-        clear_edge_forwarded_ports();
+        unmark_edge_forwarded_port(main_port);
+        drop(main_listener);
     }
 }

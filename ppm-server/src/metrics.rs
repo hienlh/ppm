@@ -229,6 +229,30 @@ mod darwin_host {
         Ok(out)
     }
 
+    pub(super) fn memory() -> io::Result<(u64, u64, super::MemoryExtras)> {
+        let total_bytes = sysctl_u64(c"hw.memsize")
+            .ok_or_else(|| io::Error::other("sysctl hw.memsize failed"))?;
+        let page_size = sysctl_u64(c"vm.pagesize").or_else(|| sysctl_u64(c"hw.pagesize")).unwrap_or(16_384);
+        let mut raw = [0u32; HOST_VM_INFO64_COUNT as usize];
+        let mut count = HOST_VM_INFO64_COUNT;
+        let kr = unsafe { host_statistics64(host_port(), HOST_VM_INFO64, raw.as_mut_ptr().cast(), &mut count) };
+        if kr != KERN_SUCCESS || count < HOST_VM_INFO64_COUNT {
+            let (t, a) = memory_kb()?;
+            return Ok((t, a, super::MemoryExtras::default()));
+        }
+        // `struct xsw_usage`: xsu_total at 0, xsu_used at 16.
+        let mut xsw = [0u8; 32];
+        let mut len = xsw.len();
+        let rc = unsafe {
+            sysctlbyname(c"vm.swapusage".as_ptr(), xsw.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+        };
+        let swap = (rc == 0 && len >= 24).then(|| {
+            let at = |o: usize| u64::from_ne_bytes(xsw[o..o + 8].try_into().unwrap()) as f64;
+            (at(0), at(16))
+        });
+        Ok(super::darwin_memory(total_bytes as f64, page_size as f64, &raw, swap))
+    }
+
     pub(super) fn memory_kb() -> io::Result<(u64, u64)> {
         let total_bytes = sysctl_u64(c"hw.memsize")
             .ok_or_else(|| io::Error::other("sysctl hw.memsize failed"))?;
@@ -554,6 +578,38 @@ struct MemoryExtras {
     swap_used_mb: Option<f64>,
     zram_compressed_mb: Option<f64>,
     zram_savings_mb: Option<f64>,
+    /// macOS states its used figure itself: available (cached + free) is not total − used there, because the
+    /// firmware holds ~0.9 GiB of `hw.memsize` in no page state.
+    used_mb: Option<f64>,
+}
+
+/// Activity Monitor's figures from `host_statistics64(HOST_VM_INFO64)` (`toDarwinMemory`): used = (internal −
+/// purgeable) + wired + compressor, cached = external + purgeable, available = cached + free. `vm` is the struct as
+/// u32 words; `swap` is `vm.swapusage` (total, used) in bytes. Answers (total, available) in KiB and the extras.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn darwin_memory(total_bytes: f64, page: f64, vm: &[u32], swap: Option<(f64, f64)>) -> (u64, u64, MemoryExtras) {
+    const MB: f64 = 1024.0 * 1024.0;
+    let w = |i: usize| vm.get(i).copied().unwrap_or(0) as f64;
+    let (free, wire, purgeable, compressor, external, internal) = (w(0), w(3), w(22), w(32), w(34), w(35));
+    let uncompressed = w(36) + w(37) * 4_294_967_296.0;
+    let clamp = |v: f64, lo: f64, hi: f64| v.max(lo).min(hi.max(lo));
+    let total = total_bytes.max(0.0);
+    let used = clamp((internal - purgeable).max(0.0) * page + wire * page + compressor * page, 0.0, total);
+    let cached = clamp((external + purgeable) * page, 0.0, total - used);
+    let free_b = clamp(free * page, 0.0, total - used - cached);
+    let extras = MemoryExtras {
+        in_use_bytes: Some(used),
+        standby_bytes: Some(cached),
+        free_bytes: Some(free_b),
+        cached_mb: Some(round1(cached / MB)),
+        zram_compressed_mb: Some(round1(compressor * page / MB)),
+        zram_savings_mb: Some(round1((uncompressed - compressor).max(0.0) * page / MB)),
+        swap_total_mb: swap.map(|(t, _)| round1(t / MB)),
+        swap_used_mb: swap.map(|(t, u)| round1(u.min(t) / MB)),
+        used_mb: Some(round1(used / MB)),
+        ..MemoryExtras::default()
+    };
+    ((total / 1024.0) as u64, ((cached + free_b) / 1024.0) as u64, extras)
 }
 
 fn js_round(x: f64) -> f64 {
@@ -688,6 +744,7 @@ fn parse_linux_meminfo_extras(text: &str, zram: Option<ZramTotals>) -> MemoryExt
         swap_used_mb: Some(round1((swap_total - swap_free).max(0.0) / BYTES_PER_MIB)),
         zram_compressed_mb: zram.map(|z| round1(z.compressed_bytes / BYTES_PER_MIB)),
         zram_savings_mb: zram.map(|z| round1(z.savings_bytes / BYTES_PER_MIB)),
+        used_mb: None,
     }
 }
 
@@ -815,8 +872,7 @@ fn memory_snapshot() -> io::Result<(u64, u64, MemoryExtras)> {
     }
     #[cfg(target_os = "macos")]
     {
-        let (t, a) = darwin_host::memory_kb()?;
-        Ok((t, a, MemoryExtras::default()))
+        darwin_host::memory()
     }
     #[cfg(windows)]
     {
@@ -905,7 +961,7 @@ pub(crate) fn sample(
     let available = available.min(total);
     let total_mb = round1(total as f64 / 1024.0);
     let available_mb = round1(available as f64 / 1024.0);
-    let used_mb = round1((total_mb - available_mb).max(0.0));
+    let used_mb = extras.used_mb.unwrap_or_else(|| round1((total_mb - available_mb).max(0.0)));
     let percent = if total_mb > 0.0 {
         round1(used_mb / total_mb * 100.0)
     } else {
@@ -1076,6 +1132,31 @@ async fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn darwin_memory_is_activity_monitors_figures() {
+        const MB: f64 = 1024.0 * 1024.0;
+        let page = 16384.0;
+        let mut vm = [0u32; 38];
+        vm[0] = 640; // free: 10 MiB
+        vm[3] = 64_000; // wired
+        vm[22] = 640; // purgeable
+        vm[32] = 6_400; // compressor
+        vm[34] = 12_800; // external
+        vm[35] = 64_640; // internal
+        vm[36] = 12_800; // uncompressed in compressor (low word)
+        let total = 32.0 * 1024.0 * MB;
+        let (t, a, x) = darwin_memory(total, page, &vm, Some((2048.0 * MB, 4096.0 * MB)));
+        // used = (64640 − 640 + 64000 + 6400) pages = 2100 MiB; cached = 13440 pages = 210 MiB; free 10 MiB.
+        assert_eq!(x.used_mb, Some(2100.0));
+        assert_eq!(x.cached_mb, Some(210.0));
+        assert_eq!(x.free_bytes, Some(10.0 * MB));
+        assert_eq!((t, a), (32 * 1024 * 1024, 220 * 1024), "available is cached + free, not total − used");
+        assert_eq!((x.zram_compressed_mb, x.zram_savings_mb), (Some(100.0), Some(100.0)));
+        assert_eq!((x.swap_total_mb, x.swap_used_mb), (Some(2048.0), Some(2048.0)), "used clamped to total");
+        let (_, _, none) = darwin_memory(total, page, &vm, None);
+        assert_eq!(none.swap_total_mb, None);
+    }
 
     #[test]
     fn sample_reports_positive_memory_and_cores() {

@@ -218,6 +218,68 @@ pub async fn setting(State(s): State<Server>, Path(key): Path<String>) -> Reply 
     })
     .await
 }
+/// What `/ws/global` does with one receive from the event broadcast.
+#[derive(Debug, PartialEq)]
+enum GlobalFrame {
+    Send(String),
+    /// Nothing to send now: a lag whose resync is owed (`LagResync::due_at`).
+    Wait,
+    End,
+}
+
+/// A socket that falls behind the broadcast (`Lagged`: more than its capacity queued while this loop was busy, as
+/// in a burst of card and attention events) used to be closed. The browser then reconnected and its `global_ready`
+/// re-read every store at once, the Assistant's cards included, several times a minute (ppm/161). The socket is
+/// kept instead, and since events were dropped the tab is sent `global_ready`, which is what makes it read
+/// everything again. Only a closed broadcast (the server going away) ends it.
+fn global_frame(
+    event: Result<String, tokio::sync::broadcast::error::RecvError>,
+    resync: &mut LagResync,
+    now: tokio::time::Instant,
+) -> GlobalFrame {
+    match event {
+        Ok(text) => GlobalFrame::Send(text),
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => match resync.lagged(missed, now) {
+            Some(frame) => GlobalFrame::Send(frame),
+            None => GlobalFrame::Wait,
+        },
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => GlobalFrame::End,
+    }
+}
+
+/// The least time between two lag resyncs of one socket: each makes the tab read every store again.
+const LAG_RESYNC_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One socket's resyncs after lags. A flood lags a socket over and over, and a `global_ready` for each would have
+/// the tab read every store again each time. One goes out at once; a lag within `LAG_RESYNC_GAP` of it is owed
+/// one more, sent when the gap ends (`due_at`), so the last events dropped are never left unread.
+#[derive(Default)]
+struct LagResync {
+    sent_at: Option<tokio::time::Instant>,
+    /// Events dropped since the last resync went out; non-zero means one is owed.
+    missed: u64,
+}
+
+impl LagResync {
+    /// A lag of `missed` events: the frame to send now, or `None` when one is owed instead.
+    fn lagged(&mut self, missed: u64, now: tokio::time::Instant) -> Option<String> {
+        self.missed += missed;
+        if self.sent_at.is_some_and(|at| now.duration_since(at) < LAG_RESYNC_GAP) { return None; }
+        Some(self.send(now))
+    }
+    /// When the owed resync may go out, if one is owed.
+    fn due_at(&self) -> Option<tokio::time::Instant> {
+        if self.missed == 0 { return None; }
+        Some(self.sent_at.map_or_else(tokio::time::Instant::now, |at| at + LAG_RESYNC_GAP))
+    }
+    fn send(&mut self, now: tokio::time::Instant) -> String {
+        log_warn!("ws-global", "/ws/global fell {} events behind: kept open, global_ready sent to resync", self.missed);
+        self.missed = 0;
+        self.sent_at = Some(now);
+        global_ready_frame()
+    }
+}
+
 /// The first frame of every `/ws/global` socket. It carries the server's version, as `ws/global.ts` does, so a
 /// page left open across an upgrade can tell it runs an older bundle (`src/web/lib/stale-web-version.ts`).
 fn global_ready_frame() -> String {
@@ -509,6 +571,7 @@ pub async fn socket(
         // answered from (`user_devices.rs`). A routing hint, never a credential.
         let client=crate::assistant::user_devices::client_id_from(raw.as_deref().and_then(|q|url::form_urlencoded::parse(q.as_bytes()).find(|(k,_)|k=="clientId")).map(|(_,v)|v.into_owned()).as_deref());
         let mut tab=client.clone().map(|c|crate::assistant::user_devices::TABS.register(c,first_token(raw.as_deref())));
+        let mut resync=LagResync::default();
         if ws.send(Message::Text(global_ready_frame().into())).await.is_err(){return;}
         'socket: loop{tokio::select!{
             _=agents_tick.tick(), if !agents.is_empty() => {
@@ -524,7 +587,12 @@ pub async fn socket(
                 agents=back;
                 for f in frames { if ws.send(Message::Text(f.into())).await.is_err(){break 'socket;} }
             },
-            event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
+            event=events.recv()=>match global_frame(event,&mut resync,tokio::time::Instant::now()){GlobalFrame::Send(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},GlobalFrame::Wait=>{},GlobalFrame::End=>break},
+            // The resync a lag within `LAG_RESYNC_GAP` of the last one is owed.
+            _=tokio::time::sleep_until(resync.due_at().unwrap_or_else(tokio::time::Instant::now)), if resync.due_at().is_some() => {
+                let frame=resync.send(tokio::time::Instant::now());
+                if ws.send(Message::Text(frame.into())).await.is_err(){break;}
+            },
             ask=async{match tab.as_mut(){Some((_,rx))=>rx.recv().await,None=>std::future::pending().await}}=>match ask{
                 Some(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},
                 None=>tab=None,
@@ -872,6 +940,52 @@ mod token_tests {
         assert!(!live.is_empty());
         assert!(live.is(Some("rotated-secret")));
         assert!(!live.is(Some("wrong")));
+    }
+
+    #[tokio::test]
+    async fn a_lagged_global_socket_stays_open_and_tells_the_tab_to_resync() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(2);
+        for i in 0..5 { tx.send(format!("event-{i}")).unwrap(); }
+        let mut lag = LagResync::default();
+        let now = tokio::time::Instant::now();
+        // Three events were dropped for this receiver: the socket gets global_ready, not a close.
+        let GlobalFrame::Send(text) = global_frame(rx.recv().await, &mut lag, now) else { panic!("kept open, resync sent") };
+        let resync: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(resync["type"], "global_ready");
+        // And goes on with what is still queued.
+        assert_eq!(global_frame(rx.recv().await, &mut lag, now), GlobalFrame::Send("event-3".into()));
+        assert_eq!(global_frame(rx.recv().await, &mut lag, now), GlobalFrame::Send("event-4".into()));
+        tx.send("event-5".into()).unwrap();
+        assert_eq!(global_frame(rx.recv().await, &mut lag, now), GlobalFrame::Send("event-5".into()));
+        // Only the broadcast closing ends it.
+        drop(tx);
+        assert_eq!(global_frame(rx.recv().await, &mut lag, now), GlobalFrame::End);
+    }
+
+    #[test]
+    fn repeated_lags_send_one_global_ready_per_gap_and_never_drop_the_last() {
+        let ready = |f: Option<String>| f.is_some_and(|t| serde_json::from_str::<Value>(&t).unwrap()["type"] == "global_ready");
+        let t0 = tokio::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let mut lag = LagResync::default();
+        assert_eq!(lag.due_at(), None);
+        // The first lag resyncs at once.
+        assert!(ready(lag.lagged(3, t0)));
+        assert_eq!(lag.due_at(), None);
+        // A flood: every lag inside the gap is folded into one resync, owed for the end of the gap.
+        for at in [100, 400, 900, 1_500, 1_999] { assert_eq!(lag.lagged(5, ms(at)), None); }
+        assert_eq!(lag.due_at(), Some(t0 + LAG_RESYNC_GAP));
+        assert_eq!(lag.missed, 25);
+        // The owed one goes out once, and the gap starts again from it.
+        assert!(ready(Some(lag.send(ms(2_000)))));
+        assert_eq!(lag.due_at(), None);
+        assert_eq!(lag.lagged(1, ms(3_000)), None);
+        assert_eq!(lag.due_at(), Some(ms(4_000)));
+        // A lag a whole gap after the last resync goes out at once again.
+        let mut quiet = LagResync::default();
+        assert!(ready(quiet.lagged(1, t0)));
+        assert!(ready(quiet.lagged(1, ms(2_000))));
+        assert_eq!(quiet.due_at(), None);
     }
 
     #[test]

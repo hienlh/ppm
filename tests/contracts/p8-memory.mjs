@@ -85,7 +85,7 @@ for (const [port, home, file, query] of [
     let received;
     const typed = "fixture-typed-"+port;
     const endpoint = Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-        received = {path:new URL(req.url).pathname,body:await req.json(),usedStored:req.headers.get("authorization")==="Bearer "+marker};
+        received = {path:new URL(req.url).pathname,body:await req.json(),authorization:req.headers.get("authorization")};
         if(received.path==="/invalid/embeddings"){
             return Response.json({error:{message:`rejected ${typed} and ${marker}`}}, {status:400});
         }
@@ -93,10 +93,20 @@ for (const [port, home, file, query] of [
     }});
     try {
         const base = endpoint.url.origin;
-        const success = await probe({source:"api",api_model:"fixture-e5-small",api_url:base+"/v1/"});
+        const another = {source:"api",api_model:"fixture-e5-small",api_url:base+"/v1/"};
+        const retyped = "fixture-retyped-"+port;
+        let success;
+        if(port===RS_PORT){
+            // Deliberate difference (docs/deviations.md, ppm/88): the saved key belongs to the saved URL, so testing another URL
+            // without a key of its own is refused and nothing is sent; TS sends the saved key to whatever URL the request names.
+            // The same request with a key typed (not the saved one) is probed with exactly that key, never the saved one.
+            assert.deepEqual(await probe(another),[400,{ok:false,error:"Enter the API key to test another URL: the saved key is only sent to the saved URL"}]);
+            assert.equal(received,undefined);
+            success = await probe({...another,api_key:retyped});
+        } else success = await probe(another);
         assert.equal(success[1].data.ok,true,JSON.stringify(success));
         assert.equal(success[1].data.dims,3);
-        assert.deepEqual(received,{path:"/v1/embeddings",usedStored:true,body:{model:"fixture-e5-small",input:["query: PPM keeps memories that every provider can read."]}});
+        assert.deepEqual(received,{path:"/v1/embeddings",authorization:"Bearer "+(port===RS_PORT?retyped:marker),body:{model:"fixture-e5-small",input:["query: PPM keeps memories that every provider can read."]}});
         const failure = await probe({source:"api",api_url:base+"/invalid",api_key:typed});
         assert.deepEqual(failure,[200,{ok:true,data:{ok:false,error:"Embedding API HTTP 400: rejected [REDACTED] and [REDACTED]"}}]);
         assert.deepEqual(await settings({}),expected);

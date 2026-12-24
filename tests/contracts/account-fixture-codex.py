@@ -172,8 +172,8 @@ for line in sys.stdin:
     elif method == "account/rateLimits/read":
         full=auth.is_file() and "fixture-full" in auth.read_text()
         # A weekly-only plan, as codex reports a Business account: one 10080-minute window, no five-hour one. The week
-        # started today 00:00 UTC, so the daily guard allows 20% on a weekday and 0% on a weekend day: half used is over
-        # it on any day, yet under the 95% that would skip the account anyway.
+        # started today 00:00 UTC, so in any zone the daily guard counts at most two dates and allows at most 40%: half
+        # used is over it on any day, yet under the 95% that would skip the account anyway.
         weekly=auth.is_file() and next((k for k in ("fixture-guard","fixture-free") if k in auth.read_text()),None)
         if weekly:
             resets=(int(time.time()//86400)+7)*86400

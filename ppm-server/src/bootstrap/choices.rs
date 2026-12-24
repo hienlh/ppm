@@ -2,6 +2,7 @@ use crate::{api, Server};
 use axum::{
     body::Bytes,
     extract::{Path, State},
+    http::HeaderMap,
     routing::{get, post},
     Router,
 };
@@ -411,7 +412,7 @@ fn json_body(body: &Bytes) -> Option<serde_json::Map<String, Value>> {
 }
 
 /// `POST /answers`: the one screen's Save, every switch at once, applied in registry order (voice messages before their self-learning).
-async fn answers(State(s): State<Server>, body: Bytes) -> api::Reply {
+async fn answers(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> api::Reply {
     let answers = match json_body(&body).and_then(|mut o| o.remove("answers")) {
         Some(Value::Object(a)) => a,
         _ => return Err(api::bad("answers must be an object of feature ids")),
@@ -423,7 +424,7 @@ async fn answers(State(s): State<Server>, body: Bytes) -> api::Reply {
         return Err(api::bad("every answer must be \"on\" or \"off\""));
     }
     let ids: Vec<String> = answers.keys().cloned().collect();
-    batch(s, "answer", ids, Some(answers)).await
+    batch(s, headers, "answer", ids, Some(answers)).await
 }
 /// `POST /skip`: the one screen's "Later", one skip per feature under the single skip's rules.
 async fn skip(State(s): State<Server>, body: Bytes) -> api::Reply {
@@ -433,7 +434,7 @@ async fn skip(State(s): State<Server>, body: Bytes) -> api::Reply {
         .flatten()
         .filter(|ids| !ids.is_empty());
     let Some(ids) = ids else { return Err(api::bad("ids must be a non-empty list of feature ids")) };
-    batch(s, "skip", ids, None).await
+    batch(s, HeaderMap::new(), "skip", ids, None).await
 }
 /// What one Save or Later did, for the route to announce once the transaction has committed.
 struct BatchOut {
@@ -485,7 +486,7 @@ fn batch_in(db: &mut rusqlite::Connection, kind: &str, ids: &[String], answers: 
     let card_desk = touched && changed.iter().any(|c| c == "telegram-card-desk-2026-11");
     Ok(BatchOut { states: Value::Object(parse_states(&states)), saved: touched.then_some((before, after)), moved, smart_on, card_desk, changed })
 }
-async fn batch(s: Server, kind: &'static str, ids: Vec<String>, answers: Option<serde_json::Map<String, Value>>) -> api::Reply {
+async fn batch(s: Server, headers: HeaderMap, kind: &'static str, ids: Vec<String>, answers: Option<serde_json::Map<String, Value>>) -> api::Reply {
     let announce_ids = ids.clone();
     let BatchOut { changed, states, saved, moved, smart_on, card_desk } =
         api::db(s.clone(), move |db| batch_in(db, kind, &ids, answers.as_ref())).await?;
@@ -500,7 +501,7 @@ async fn batch(s: Server, kind: &'static str, ids: Vec<String>, answers: Option<
         }
         if smart_on {
             let _ = s.events.send(json!({"type":"approvals:rules_changed"}).to_string());
-            let _ = s.events.send(json!({"type":"settings:changed","section":"ai"}).to_string());
+            crate::basic::settings_store::announce(&s, &headers, "ai");
         }
     }
     // Like a single skip, a skip is announced even when nothing was counted: it tells every other open device to close the question.
@@ -512,6 +513,7 @@ async fn batch(s: Server, kind: &'static str, ids: Vec<String>, answers: Option<
 
 async fn change(
     State(s): State<Server>,
+    headers: HeaderMap,
     Path((id, action)): Path<(String, String)>,
     body: Bytes,
 ) -> api::Reply {
@@ -543,7 +545,7 @@ async fn change(
             for id in &moved { let canonical=s.chats.canonical_of(id); s.chats.put_mode_in_force(&s, id, &canonical, "acceptEdits"); }
             if item["setting"]=="smart_approvals" && state["answer"]=="on" {
                 let _ = s.events.send(json!({"type":"approvals:rules_changed"}).to_string());
-                let _ = s.events.send(json!({"type":"settings:changed","section":"ai"}).to_string());
+                crate::basic::settings_store::announce(&s, &headers, "ai");
             }
         }
         if before!=state || action=="skip"{let _=s.events.send(json!({"type":"feature-intros:changed","id":id,"change":if action=="seen-in-settings"{"seen"}else{&action},"answer":state["answer"]}).to_string());}
@@ -819,5 +821,92 @@ mod tests {
         let out = batch_in(&mut db, "answer", &strs(&["session-tools-2026-11"]), answers.as_object()).unwrap();
         assert_eq!(out.changed, strs(&["session-tools-2026-11"]));
         assert_eq!(out.states["session-tools-2026-11"]["via"], "tour");
+    }
+
+    async fn post_intro_and_collect_ai_changed(path: &str, body: &str, headers: &[(&str, &str)]) -> Value {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        // A brand-new DB seeds `smart_approvals = {"enabled": true}`; clear it so answering "on"
+        // runs the upgrade and broadcasts `settings:changed` for section `ai`.
+        api::db(server.clone(), |db| {
+            db.execute("DELETE FROM settings WHERE key='smart_approvals'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let app = routes().with_state(server.clone());
+        let mut rx = server.events.subscribe();
+
+        let mut req = Request::post(path);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = app
+            .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut ai_events = vec![];
+        while let Ok(raw) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["type"] == "settings:changed" && v["section"] == "ai" {
+                ai_events.push(v);
+            }
+        }
+        assert_eq!(ai_events.len(), 1, "expected exactly one settings:changed ai event");
+        ai_events.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn answers_smart_approvals_broadcasts_client_id_from_header() {
+        let path = "/api/feature-intros/answers";
+        let body = r#"{"answers":{"smart-approvals-2026-11":"on"}}"#;
+        let client_id = "550e8400-e29b-41d4-a716-446655440000";
+
+        let ev = post_intro_and_collect_ai_changed(path, body, &[("x-ppm-settings-client", client_id)]).await;
+        assert_eq!(ev, json!({"type": "settings:changed", "section": "ai", "clientId": client_id}));
+
+        let ev = post_intro_and_collect_ai_changed(path, body, &[]).await;
+        assert_eq!(ev, json!({"type": "settings:changed", "section": "ai"}));
+
+        let ev = post_intro_and_collect_ai_changed(path, body, &[("x-ppm-settings-client", "bad_id!")]).await;
+        assert_eq!(ev, json!({"type": "settings:changed", "section": "ai"}));
+
+        let ev = post_intro_and_collect_ai_changed(
+            path,
+            body,
+            &[("x-ppm-settings-client", "page-1234-abcd"), ("x-ppm-settings-client", "page-5678-efgh")],
+        )
+        .await;
+        assert_eq!(ev, json!({"type": "settings:changed", "section": "ai"}));
+    }
+
+    #[tokio::test]
+    async fn single_smart_approvals_answer_broadcasts_client_id_from_header() {
+        let path = "/api/feature-intros/smart-approvals-2026-11/answer";
+        let body = r#"{"answer":"on"}"#;
+        let client_id = "550e8400-e29b-41d4-a716-446655440000";
+
+        let ev = post_intro_and_collect_ai_changed(path, body, &[("x-ppm-settings-client", client_id)]).await;
+        assert_eq!(ev, json!({"type": "settings:changed", "section": "ai", "clientId": client_id}));
+
+        let ev = post_intro_and_collect_ai_changed(path, body, &[]).await;
+        assert_eq!(ev, json!({"type": "settings:changed", "section": "ai"}));
+
+        let ev = post_intro_and_collect_ai_changed(path, body, &[("x-ppm-settings-client", "bad_id!")]).await;
+        assert_eq!(ev, json!({"type": "settings:changed", "section": "ai"}));
+
+        let ev = post_intro_and_collect_ai_changed(
+            path,
+            body,
+            &[("x-ppm-settings-client", "page-1234-abcd"), ("x-ppm-settings-client", "page-5678-efgh")],
+        )
+        .await;
+        assert_eq!(ev, json!({"type": "settings:changed", "section": "ai"}));
     }
 }

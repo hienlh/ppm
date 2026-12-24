@@ -80,7 +80,7 @@ export const TabBar = memo(function TabBar({ panelId }: TabBarProps) {
   const activeTabId = tabs.some((tab) => tab.id === panel?.activeTabId) ? panel!.activeTabId : tabs[0]?.id ?? null;
   const effectivePanelId = panel?.id ?? usePanelStore.getState().focusedPanelId;
 
-  const { dropIndex, handleDragStart, handleDragOver, handleDragOverBar, handleDrop, handleDragEnd } =
+  const { dropLine, draggedTabId, handleDragStart, handleDragOver, handleDragLeave, handleDrop, handleDragEnd } =
     useTabDrag(effectivePanelId);
   const { handleTouchStart, handleTouchMove, handleTouchEnd, handleTouchCancel } =
     useTouchTabDrag(effectivePanelId);
@@ -314,7 +314,9 @@ export const TabBar = memo(function TabBar({ panelId }: TabBarProps) {
         "hidden md:flex items-center border-b border-border relative shrink-0",
         tabWrap ? "min-h-[41px] flex-wrap" : "h-[41px]",
       )}
-      onDragOver={handleDragOverBar}
+      data-tab-bar={effectivePanelId}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       onDoubleClick={handleBarDoubleClick}
     >
@@ -336,13 +338,14 @@ export const TabBar = memo(function TabBar({ panelId }: TabBarProps) {
       {/* Scrollable tabs + sticky + button */}
       <div
         ref={scrollRef}
+        data-tab-strip
         className={cn(
           "flex-1 min-w-0 scrollbar-none",
           tabWrap ? "overflow-y-auto overflow-x-hidden" : "overflow-x-auto overflow-y-hidden",
         )}
       >
         <div className={tabRowClass(editorTabStyle, tabWrap)}>
-          {tabs.map((tab, i) => {
+          {tabs.map((tab) => {
             const sessionId = tabSessionId(tab);
             const entry = sessionId ? notifications.get(sessionId) : undefined;
             const notiType = entry && entry.count > 0 ? entry.type : null;
@@ -354,7 +357,8 @@ export const TabBar = memo(function TabBar({ panelId }: TabBarProps) {
               tab={tab}
               isActive={tab.id === activeTabId}
               icon={getTabIcon(tab)}
-              showDropBefore={dropIndex === i}
+              dropSide={dropLine?.tabId === tab.id ? dropLine.side : null}
+              isDragged={draggedTabId === tab.id}
               notificationType={notiType}
               notificationManual={notiManual}
               isStreaming={isTabStreaming}
@@ -365,7 +369,6 @@ export const TabBar = memo(function TabBar({ panelId }: TabBarProps) {
               }}
               onClose={() => void closeTabsAsked([tab.id], effectivePanelId)}
               onDragStart={(e) => handleDragStart(e, tab.id)}
-              onDragOver={(e) => handleDragOver(e, tab.id, i)}
               onDragEnd={handleDragEnd}
               onTouchStart={(e) => handleTouchStart(e, tab.id, tab.title)}
               onTouchMove={handleTouchMove}
@@ -429,11 +432,6 @@ export const TabBar = memo(function TabBar({ panelId }: TabBarProps) {
             />
             );
           })}
-          {/* Show drop indicator at the end */}
-          {dropIndex !== null && dropIndex >= tabs.length && (
-            <div className="w-0.5 h-6 bg-primary rounded-full" />
-          )}
-
           {/* + button — opens a terminal when in the dock, command palette otherwise */}
           <button
             onClick={() => {

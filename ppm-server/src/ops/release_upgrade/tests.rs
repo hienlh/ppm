@@ -412,3 +412,92 @@ fn a_folder_without_the_viewer_gets_it_from_the_next_release() {
     assert_eq!(tag_of(&live), ("old".into(), "old".into()));
     assert_eq!(viewer_tag(&live).as_deref(), Some("new"), "a build without one leaves the folder's own");
 }
+/// The signed viewer package this repository carries, copied into `<dir>/console-host/ui`.
+fn signed_viewer(dir: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../native/ppm-console-host/ui");
+    let ui = dir.join(viewer_package::PART).join("ui");
+    fs::create_dir_all(&ui).unwrap();
+    for e in fs::read_dir(&src).unwrap().flatten() {
+        fs::copy(e.path(), ui.join(e.file_name())).unwrap();
+    }
+}
+
+/// What `stage` does after laying out: the viewer is checked, and one that fails is left out and noted.
+fn check_viewer(stage: &Path) -> Option<String> {
+    let why = viewer_package::keep_only_if_signed(stage)?;
+    note_viewer_skipped(stage, &why).unwrap();
+    Some(why)
+}
+
+/// A viewer that fails its check: the reason names the file (it goes into the WARN line), the swap leaves the notice
+/// the next start's restart news carries, word for word, once, and only for the build the swap put in place.
+#[test]
+fn a_viewer_that_fails_its_check_is_named_and_the_person_is_told_after_the_swap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    viewer(&live, "old");
+    build(&pkg, "new");
+    signed_viewer(&pkg);
+    fs::write(pkg.join("console-host/ui/viewer-DISK1l6A.css"), "body{}").unwrap();
+    let to = crate::ops::upgrade::VERSION;
+    let stage = lay_out_stage(&live, &pkg, "0.0.1", to, Kind::Upgrade, true).unwrap();
+    let why = check_viewer(&stage).expect("the changed file fails");
+    assert!(why.contains("viewer-DISK1l6A.css"), "{why}");
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(viewer_tag(&live).as_deref(), Some("old"), "the folder keeps its viewer");
+    // Another data home is told nothing and takes nothing away.
+    assert_eq!(take_notice(&live, &tmp.path().join("scratch")), None);
+    assert_eq!(take_notice(&live, tmp.path()).as_deref(), Some(VIEWER_NOT_UPDATED));
+    assert_eq!(VIEWER_NOT_UPDATED, "Console viewer not updated: signature check failed; it keeps the previous version");
+    assert_eq!(take_notice(&live, tmp.path()), None, "told once");
+}
+
+/// A manifest whose signature does not match is named too.
+#[test]
+fn a_viewer_with_a_changed_manifest_names_the_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    signed_viewer(tmp.path());
+    let manifest = tmp.path().join("console-host/ui/manifest.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, text.replace("1.0.3", "1.0.4")).unwrap();
+    let why = viewer_package::keep_only_if_signed(tmp.path()).unwrap();
+    assert!(why.contains("manifest.json"), "{why}");
+}
+
+/// A notice left for another version (a swap whose build never started, then a different one) is dropped, not told.
+#[test]
+fn a_notice_for_another_version_is_not_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live = tmp.path().join("bin");
+    build(&live, "old");
+    write_json(&live.join(NOTICE_FILE), &json!({ "to": "0.0.0-other", "notice": VIEWER_NOT_UPDATED })).unwrap();
+    assert_eq!(take_notice(&live, tmp.path()), None);
+    assert!(!live.join(NOTICE_FILE).exists());
+}
+
+/// Nothing remembers a failed viewer: the next release's viewer is checked afresh and goes in when it passes, and
+/// that swap tells nothing.
+#[test]
+fn the_next_upgrade_tries_the_viewer_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, bad, good) = (tmp.path().join("bin"), tmp.path().join("bad"), tmp.path().join("good"));
+    build(&live, "old");
+    viewer(&live, "old");
+    build(&bad, "new");
+    signed_viewer(&bad);
+    fs::write(bad.join("console-host/ui/index.html"), "x").unwrap();
+    let stage = lay_out_stage(&live, &bad, "0.0.1", "0.0.2", Kind::Upgrade, true).unwrap();
+    assert!(check_viewer(&stage).is_some());
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(viewer_tag(&live).as_deref(), Some("old"));
+
+    build(&good, "newer");
+    signed_viewer(&good);
+    let to = crate::ops::upgrade::VERSION;
+    let stage = lay_out_stage(&live, &good, "0.0.2", to, Kind::Upgrade, true).unwrap();
+    assert_eq!(check_viewer(&stage), None, "the signed viewer passes");
+    swap_in(&live, tmp.path()).unwrap();
+    assert!(viewer_package::verify(&live.join("console-host/ui")).is_ok(), "the signed viewer is in place");
+    assert_eq!(take_notice(&live, tmp.path()), None, "a swap that kept nothing back tells nothing");
+}

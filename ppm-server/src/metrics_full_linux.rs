@@ -485,6 +485,7 @@ pub(crate) struct DrmProcRow {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct DrmUsage {
     pub per_device: HashMap<String, HashMap<String, f64>>,
     #[cfg(not(windows))]

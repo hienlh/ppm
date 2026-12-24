@@ -2,7 +2,7 @@
 //! Every connection from PPM's browser passes through this loopback SOCKS5 proxy.
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -78,7 +78,7 @@ impl EgressGuard {
                 let b = blocked_c.clone();
                 let rl = rate_limit.clone();
                 tokio::spawn(async move {
-                    let _ = handle_client(stream, o, c, cs, b, rl).await;
+                    let _ = handle_client(stream, o, c, cs, b, rl, lookup).await;
                 });
             }
         });
@@ -141,23 +141,14 @@ fn is_metadata_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             v4 == Ipv4Addr::new(169, 254, 169, 254) || v4 == Ipv4Addr::new(100, 100, 100, 200)
         }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_metadata_ip(IpAddr::V4(v4));
-            }
-            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254)
-        }
+        IpAddr::V6(v6) => v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254),
     }
 }
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
     }
 }
 
@@ -172,9 +163,6 @@ fn is_private_or_lan_ip(ip: IpAddr) -> bool {
                 || (a == 100 && (64..=127).contains(&b))
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_private_or_lan_ip(IpAddr::V4(v4));
-            }
             let seg0 = v6.segments()[0];
             v6.is_unique_local()
                 || (seg0 & 0xffc0) == 0xfe80
@@ -183,7 +171,71 @@ fn is_private_or_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether `ip` is an address of this machine. PPM listens on all of them, not on loopback alone.
+/// The kernel is asked, not an interface list: PPM also answers on interfaces that are not RUNNING.
+fn is_own_ip(ip: IpAddr) -> bool {
+    if ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
+        return false;
+    }
+    let (any, nobodys): (IpAddr, IpAddr) = match ip {
+        IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED.into(), Ipv4Addr::new(192, 0, 2, 1).into()),
+        IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED.into(), Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).into()),
+    };
+    // Towards one of its own addresses the kernel sends from that address. Nothing is sent by asking.
+    let sends_from_itself = UdpSocket::bind((any, 0))
+        .and_then(|s| s.connect((ip, 9)).and_then(|()| s.local_addr()))
+        .is_ok_and(|from| from.ip() == ip);
+    // A second IPv4 on a Linux interface sends from the first one, but it can be bound. Binding proves nothing
+    // where net.ipv4.ip_nonlocal_bind lets anything be bound (an address nobody here has shows that); such a
+    // second address then goes unseen.
+    let bindable = |ip: IpAddr| UdpSocket::bind((ip, 0)).is_ok();
+    sends_from_itself || (bindable(ip) && !bindable(nobodys))
+}
+
+/// The IPv4 addresses an IPv6 address really reaches (`address-policy.ts` `embeddedV4`).
+fn carried_ipv4(ip: IpAddr) -> Vec<Ipv4Addr> {
+    let IpAddr::V6(v6) = ip else { return Vec::new() };
+    let n = u128::from(v6);
+    if n <= 1 {
+        return Vec::new(); // `::` and `::1` are themselves
+    }
+    let low = n as u32;
+    let top96 = n >> 32;
+    let carried = if top96 == 0xffff || top96 == 0 || top96 == 0x0064_ff9b << 64 || n >> 80 == 0x0064_ff9b_0001 {
+        vec![low] // mapped, compatible, NAT64 64:ff9b::/96, local-use NAT64 64:ff9b:1::/48
+    } else if n >> 112 == 0x2002 {
+        vec![(n >> 80) as u32] // 6to4
+    } else if n >> 96 == 0x2001_0000 {
+        vec![(n >> 64) as u32, !low] // Teredo: server, client
+    } else {
+        Vec::new()
+    };
+    carried.into_iter().map(Ipv4Addr::from).collect()
+}
+
+/// The verdict on an address and on every IPv4 address it carries: the most telling refusal of them.
 pub(crate) fn check_ip_policy(
+    ip: IpAddr,
+    port: u16,
+    hostname: Option<&str>,
+    opts: &EgressOptions,
+) -> Result<(), &'static str> {
+    let rank = |reason: &&str| match *reason {
+        "metadata" => 3,
+        "own-port" => 2,
+        "public-name-inward" => 1,
+        _ => 0,
+    };
+    carried_ipv4(ip)
+        .into_iter()
+        .map(IpAddr::V4)
+        .chain([ip])
+        .filter_map(|ip| check_one_address(ip, port, hostname, opts).err())
+        .max_by_key(rank)
+        .map_or(Ok(()), Err)
+}
+
+fn check_one_address(
     ip: IpAddr,
     port: u16,
     hostname: Option<&str>,
@@ -192,7 +244,7 @@ pub(crate) fn check_ip_policy(
     if is_metadata_ip(ip) {
         return Err("metadata");
     }
-    if is_loopback_ip(ip) {
+    if is_loopback_ip(ip) || is_own_ip(ip) {
         if opts.blocked_local_ports.contains(&port) {
             return Err("own-port");
         }
@@ -216,6 +268,36 @@ pub(crate) fn check_ip_policy(
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum Resolved {
+    Connect(SocketAddr),
+    Refuse(&'static str),
+    /// Refused like the rest, but with no banner.
+    DnsBlocked,
+}
+
+/// What to do with a name's addresses (`resolved` is not empty).
+fn judge_resolved(resolved: &[SocketAddr], port: u16, name: &str, opts: &EgressOptions) -> Resolved {
+    // An ad-blocking DNS answers 0.0.0.0 / :: for a name it blocks, which is not rebinding. PPM's own ports keep
+    // their banner: 0.0.0.0 reaches loopback.
+    if !is_local_name(name)
+        && !opts.blocked_local_ports.contains(&port)
+        && resolved.iter().all(|a| a.ip().is_unspecified())
+    {
+        return Resolved::DnsBlocked;
+    }
+    for addr in resolved {
+        if let Err(reason) = check_ip_policy(addr.ip(), port, Some(name), opts) {
+            return Resolved::Refuse(reason);
+        }
+    }
+    Resolved::Connect(resolved[0])
+}
+
+async fn lookup(name: String, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    tokio::net::lookup_host((name.as_str(), port)).await.map(Iterator::collect)
+}
+
 async fn send_reply(stream: &mut TcpStream, rep: u8) {
     let reply = [0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
     let _ = stream.write_all(&reply).await;
@@ -229,28 +311,36 @@ fn emit_blocked(
     reason: &'static str,
 ) {
     let key = format!("{host}:{port}");
+    if report_due(rl, &key) {
+        let _ = tx.send(BlockedEvent { url: key, reason });
+    }
+}
+
+/// Whether `key` has not been reported for `BLOCK_REPORT_EVERY`; marks it reported.
+fn report_due(rl: &Mutex<HashMap<String, Instant>>, key: &str) -> bool {
     let mut map = rl.lock().unwrap();
     let now = Instant::now();
     if map
-        .get(&key)
+        .get(key)
         .is_some_and(|at| now.saturating_duration_since(*at) < BLOCK_REPORT_EVERY)
     {
-        return;
+        return false;
     }
     if map.len() > 512 {
         map.clear();
     }
-    map.insert(key.clone(), now);
-    let _ = tx.send(BlockedEvent { url: key, reason });
+    map.insert(key.to_string(), now);
+    true
 }
 
-async fn handle_client(
+async fn handle_client<R: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>>(
     mut client: TcpStream,
     opts: Arc<Mutex<EgressOptions>>,
     canary: Arc<Notify>,
     canary_seen: Arc<std::sync::atomic::AtomicBool>,
     blocked_tx: broadcast::Sender<BlockedEvent>,
     rate_limit: Arc<Mutex<HashMap<String, Instant>>>,
+    resolve: impl FnOnce(String, u16) -> R,
 ) -> std::io::Result<()> {
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
@@ -352,8 +442,8 @@ async fn handle_client(
         }
         SocketAddr::new(ip, port)
     } else {
-        let resolved: Vec<SocketAddr> = match tokio::net::lookup_host((normalized, port)).await {
-            Ok(iter) => iter.collect(),
+        let resolved = match resolve(normalized.to_string(), port).await {
+            Ok(addrs) => addrs,
             Err(_) => {
                 emit_blocked(&blocked_tx, &rate_limit, &host_str, port, "dns-failed");
                 send_reply(&mut client, 0x04).await;
@@ -365,14 +455,22 @@ async fn handle_client(
             send_reply(&mut client, 0x04).await;
             return Ok(());
         }
-        for addr in &resolved {
-            if let Err(reason) = check_ip_policy(addr.ip(), port, Some(normalized), &snapshot) {
+        match judge_resolved(&resolved, port, normalized, &snapshot) {
+            Resolved::Connect(addr) => addr,
+            Resolved::Refuse(reason) => {
                 emit_blocked(&blocked_tx, &rate_limit, &host_str, port, reason);
                 send_reply(&mut client, 0x02).await;
                 return Ok(());
             }
+            Resolved::DnsBlocked => {
+                // A key of its own: a later refusal of the same host:port must still reach the banner.
+                if report_due(&rate_limit, &format!("dns-blocked|{host_str}")) {
+                    log_debug!("web-browser", "{host_str:?} is blocked by DNS (0.0.0.0 / ::)");
+                }
+                send_reply(&mut client, 0x02).await;
+                return Ok(());
+            }
         }
-        resolved[0]
     };
 
     let mut upstream = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target_addr)).await {
@@ -386,3 +484,7 @@ async fn handle_client(
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "egress_tests.rs"]
+mod tests;

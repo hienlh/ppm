@@ -74,14 +74,32 @@ pub fn parse_loopback_url(base_url: &str) -> Option<LoopbackTarget> {
     })
 }
 
-/// True when something accepts a TCP connection on `host`:`port`. A timeout counts as an answer
-/// (matching TS `portAnswers` in `server-discovery.ts`).
+/// How long `port_answers` waits for a connect to settle before it gives up and assumes a server is there.
 ///
-/// The wait is 3 s, not the reference's 1 s: Windows refuses a connection to a closed loopback port only
-/// after retrying the SYN, about 2 s later (measured 2,027 ms on HIEN-PC, 14/12/2026). With 1 s every
-/// closed port read as "something is listening", so every CLI command that may write directly refused
-/// to run on Windows with no PPM up. Elsewhere a refusal comes back at once, so nothing waits longer.
-pub async fn port_answers(host: &str, port: u16) -> bool {
+/// A closed loopback port answers with a refusal at once on Linux and macOS, so one second is ample. Windows
+/// retries a refused SYN twice more before it reports `ConnectionRefused`: measured on the win11 VM, 2246 ms for
+/// a port nothing listens on. A one-second limit therefore read every closed port as "something answers" and
+/// every CLI direct write failed with PPM stopped. Five seconds clears that with room to spare, and still ends
+/// for a listener whose backlog is full (its connects hang), which must read as present: writing the database
+/// while a live but busy server holds it is the harm this probe exists to prevent.
+#[cfg(windows)]
+const PORT_PROBE_LIMIT: Duration = Duration::from_secs(5);
+#[cfg(not(windows))]
+const PORT_PROBE_LIMIT: Duration = Duration::from_secs(1);
+
+/// Whether the outcome of a bounded connect means "something holds this port". `None` is a timeout: a busy
+/// server and a black-holed port look the same, and only the first is dangerous to be wrong about, so it counts
+/// as an answer (matching TS `portAnswers` in `server-discovery.ts`). Only a refusal means the port is free.
+fn connect_means_answered(outcome: Option<std::io::Result<()>>) -> bool {
+    match outcome {
+        Some(Ok(())) => true,
+        Some(Err(e)) => e.kind() != std::io::ErrorKind::ConnectionRefused,
+        None => true,
+    }
+}
+
+/// True when something accepts a TCP connection on `host`:`port`, or cannot be proven absent within `limit`.
+pub async fn port_answers_within(host: &str, port: u16, limit: Duration) -> bool {
     if port == 0 {
         return false;
     }
@@ -90,11 +108,16 @@ pub async fn port_answers(host: &str, port: u16) -> bool {
     } else {
         format!("{host}:{port}")
     };
-    match timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(e)) => e.kind() != std::io::ErrorKind::ConnectionRefused,
-        Err(_) => true,
-    }
+    let outcome = timeout(limit, TcpStream::connect(addr))
+        .await
+        .ok()
+        .map(|r| r.map(|_| ()));
+    connect_means_answered(outcome)
+}
+
+/// `port_answers_within` with the platform's limit (`PORT_PROBE_LIMIT`).
+pub async fn port_answers(host: &str, port: u16) -> bool {
+    port_answers_within(host, port, PORT_PROBE_LIMIT).await
 }
 
 #[derive(Debug)]
@@ -557,5 +580,33 @@ mod tests {
 
         let redir = b"HTTP/1.1 302 Found\r\nLocation: http://evil.test\r\n\r\n";
         assert!(matches!(parse_http_response(redir), Err(LoopbackError::Redirect(302))));
+    }
+
+    #[test]
+    fn only_a_refusal_means_the_port_is_free() {
+        use std::io::{Error, ErrorKind};
+        assert!(connect_means_answered(Some(Ok(()))));
+        assert!(connect_means_answered(None), "a timeout may be a busy server");
+        assert!(connect_means_answered(Some(Err(Error::from(ErrorKind::TimedOut)))));
+        assert!(!connect_means_answered(Some(Err(Error::from(ErrorKind::ConnectionRefused)))));
+    }
+
+    #[test]
+    fn the_probe_limit_covers_windows_slow_refusal() {
+        // Windows reports a refused loopback connect after ~2.2 s (measured); the limit must outlast it there.
+        if cfg!(windows) {
+            assert!(PORT_PROBE_LIMIT >= Duration::from_millis(4000));
+        }
+        assert!(PORT_PROBE_LIMIT >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_reads_as_free_and_a_listener_as_present() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port_answers("127.0.0.1", port).await);
+        drop(listener);
+        assert!(!port_answers("127.0.0.1", port).await);
+        assert!(!port_answers("127.0.0.1", 0).await);
     }
 }

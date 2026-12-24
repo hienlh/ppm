@@ -33,6 +33,16 @@ pub(crate) fn command(program: impl AsRef<OsStr>) -> std::process::Command {
     cmd
 }
 
+/// Makes a command built elsewhere (a `tokio` command's `as_std_mut()`, one handed in) open no window on Windows.
+pub(crate) fn hide(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// A `tokio::process::Command` that opens no window on Windows.
 pub(crate) fn tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     #[allow(unused_mut)]
