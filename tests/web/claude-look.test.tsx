@@ -154,6 +154,24 @@ describe("the bordered card", () => {
   });
 });
 
+describe("the icon the old look wrote inside a card's line", () => {
+  const cases: [string, unknown][] = [
+    ["TodoWrite", { todos: [] }], ["TaskCreate", { subject: "x" }], ["TaskUpdate", { taskId: "1", status: "completed" }],
+    ["TaskStop", { taskId: "1" }], ["ScheduleWakeup", { delaySeconds: 60 }], ["ImageGen", { prompt: "a cat" }], ["ToolSearch", { query: "x" }],
+  ];
+  for (const [tool, input] of cases) {
+    it(`is there for ${tool}`, async () => {
+      view = await mount(<ToolCard tool={use(tool, input)} completed />);
+      expect(ref().querySelector(".truncate svg")).not.toBeNull();
+    });
+  }
+
+  it("is there for an agent nested in an agent's window", async () => {
+    view = await mount(<ToolCard tool={use("Agent", { description: "Find callers" })} variant="window" completed />);
+    expect(ref().querySelector(".truncate svg")).not.toBeNull();
+  });
+});
+
 describe("the terminal block and the row", () => {
   it("keep the AI-approved mark", async () => {
     for (const tool of [bash, mcp]) {
