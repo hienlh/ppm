@@ -173,7 +173,15 @@ E2E (Playwright, HIEN-PC, desktop + 390px, server PPM nháp với `PPM_RS_HOME` 
 6. Web: nút, menu/sheet, mục Snoozed, toast, store.
 7. Test Rust (Mac), unit web, e2e; review chéo bằng model khác.
 
-## Câu cần anh quyết
+## Đã chốt (QL, 24/12 15:29 UK, theo đề xuất)
+- Tên nút PPM "Snooze"; Telegram "⏰ Later".
+- Thẻ mới thay thẻ đang hẹn: hiện ngay.
+- "Mốc hay bấm lên đầu": để sau (thứ tự cố định).
+- Hẹn rơi vào giờ yên lặng: giữ tới hết giờ yên lặng; urgent vẫn rung.
+- Approval có hạn: cho hẹn quá hạn sau khi hỏi lại một lần.
+- Còn chờ anh: câu 1 (danh sách mốc) và duyệt mẫu.
+
+## Câu cần anh quyết (bản gốc)
 1. Danh sách mốc: 1 giờ, 3 giờ, tối nay 19:00, sáng mai 09:00, sáng thứ Hai 09:00, chọn ngày giờ. Giữ vậy hay đổi giờ (ví dụ tối 20:00, sáng 08:00)?
 2. Tên nút trên PPM: "Snooze" (cùng chữ với task) hay "Remind later"? Telegram: "⏰ Later".
 3. Manager thay một thẻ đang hẹn bằng thẻ mới: thẻ mới hiện ngay (đề xuất) hay hẹn tiếp tới cùng giờ?
