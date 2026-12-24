@@ -2,7 +2,7 @@
 // models, prewarm, slash cache, debug, account, cancel, side question, the transcript's images and uploads.
 import { mkdirSync, existsSync, appendFileSync, readFileSync, writeFileSync, statSync, utimesSync } from "node:fs";
 import { basename } from "node:path";
-import { compare, compareIds, compareSides, call, check, finish, turn, maskPaths, HOMES } from "/contracts/basic-lib.mjs";
+import { compare, compareIds, compareSides, call, check, finish, turn, maskPaths, HOMES, byModel } from "/contracts/basic-lib.mjs";
 
 const roots = { ts: "/scratch/basic-chat/ts/proj", rs: "/scratch/basic-chat/rs/proj" };
 const others = { ts: "/scratch/basic-chat/ts/other", rs: "/scratch/basic-chat/rs/other" };
@@ -40,7 +40,7 @@ await compare("prewarm with a provider that does not exist", c + "/prewarm", "PO
 await compare("prewarm with invalid json", c + "/prewarm", "POST", raw("{"));
 await compare("prewarm with no body", c + "/prewarm", "POST");
 await compare("prewarm in an unknown project", "/api/project/nope/chat/prewarm", "POST", {}, { normalize: statusOnly });
-await compare("claude models", c + "/providers/claude/models");
+await compare("claude models", c + "/providers/claude/models", "GET", undefined, { normalize: byModel });
 await compare("an unknown provider's models", c + "/providers/nope/models");
 await compare("codex models", c + "/providers/codex/models", "GET", undefined, { normalize: statusOnly });
 await compare("models in an unknown project", "/api/project/nope/chat/providers/claude/models");

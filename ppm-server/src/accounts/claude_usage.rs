@@ -565,7 +565,9 @@ pub(super) async fn all(State(s): State<Server>, Query(q): Query<HashMap<String,
     }
     let home = s.home.clone();
     api::db(s,move|db|{let mut rows=Vec::new();for a in store::all(db,"claude")?{let id=a["id"].as_str().unwrap_or("");let t=store::tokens(db,&home,"claude",id)?.unwrap_or_default();
-    let mut row=json!({"accountId":id,"accountLabel":a["label"],"accountStatus":a["status"],"isOAuth":t["accessToken"].as_str().is_some_and(|v|v.starts_with("sk-ant-oat")),"usage":latest(db,id)?});
+    let usage=latest(db,id)?;
+    let mut row=json!({"accountId":id,"accountLabel":a["label"],"accountStatus":a["status"],"isOAuth":t["accessToken"].as_str().is_some_and(|v|v.starts_with("sk-ant-oat")),"usage":usage});
+    if let Some(state)=super::usage_caps::pacing_state_of_usage(&row["usage"],chrono::Utc::now().timestamp_millis()){row["usage"]["dailyGuard"]=super::daily_guard::usage_json(super::daily_guard::enabled("claude",&a),&state)}
     if let Some(e)=read_error(id){row["usageError"]=e}
     rows.push(row);}Ok(api::ok(json!(rows)))}).await
 }

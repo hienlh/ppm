@@ -42,6 +42,7 @@ export function ClaudeAccountsSection() {
   const [refreshingUsageId, setRefreshingUsageId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [guardTogglingId, setGuardTogglingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; display: string } | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ id: string; current: string } | null>(null);
   const [capsTarget, setCapsTarget] = useState<{ id: string; name: string; caps?: UsageCaps; windows: CapWindow[] } | null>(null);
@@ -61,6 +62,17 @@ export function ClaudeAccountsSection() {
     try { await refreshAccountUsage(id); }
     catch (e) { setMessage((e as Error).message); }
     finally { await reload(); setRefreshingUsageId(null); }
+  }
+
+  async function handleDailyGuardToggle(id: string, enabled: boolean) {
+    setGuardTogglingId(id);
+    try {
+      await patchAccount(id, { dailyGuardEnabled: !enabled });
+    } catch (e) {
+      setMessage((e as Error).message);
+    }
+    setGuardTogglingId(null);
+    void reload();
   }
 
   async function handleToggle(id: string, status: string) {
@@ -163,6 +175,9 @@ export function ClaudeAccountsSection() {
                 onRefreshUsage={entry.isOAuth ? () => void handleRefreshUsage(entry.accountId) : undefined}
                 refreshingUsage={refreshingUsageId === entry.accountId}
                 toggling={togglingId === entry.accountId}
+                dailyGuard={entry.usage.dailyGuard}
+                onDailyGuardToggle={() => void handleDailyGuardToggle(entry.accountId, !!entry.usage.dailyGuard?.enabled)}
+                dailyGuardToggling={guardTogglingId === entry.accountId}
                 onDelete={(id, display) => setDeleteTarget({ id, display })}
                 onRename={(id, current) => setRenameTarget({ id, current })}
                 onExport={(id) => { setExportPreselect(id); setDialog("export"); }}

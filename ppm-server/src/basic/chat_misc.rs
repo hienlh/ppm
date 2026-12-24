@@ -58,7 +58,7 @@ async fn models(State(s): State<Server>, Path((name, provider)): Path<(String, S
         return Err(not_found(format!("Provider \"{provider}\" not found")));
     }
     if provider == "claude" {
-        return Ok(ok(serde_json::from_str(include_str!("claude-models.json")).unwrap_or(Value::Null)));
+        return Ok(ok(json!(crate::chat::claude_models::list(&s.home))));
     }
     if provider == "cursor" {
         return Ok(ok(json!(crate::cursor::list_models().await)));
@@ -207,6 +207,28 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
+/// Why a manual switch of chat `id` onto `record` is refused for its usage caps, if it is. A Fable chat's turns also
+/// count the account's Fable weekly cap, so the switch counts it too.
+fn switch_cap_refusal(c: &Connection, provider: &str, id: &str, record: &Value) -> rusqlite::Result<Option<Failure>> {
+    use crate::accounts::usage_caps as caps;
+    let model = crate::chat::session_picks::stored(c, id)?.0;
+    let now = chrono::Utc::now().timestamp_millis();
+    let (block, label) = if provider == "antigravity" {
+        // Antigravity's caps are per quota group: the one the chat's model draws on.
+        let group = caps::agy_group_of_model(model.as_deref()).unwrap_or(caps::AGY_GEMINI);
+        (caps::agy_block_for(c, record, model.as_deref(), now), format!("{} ({})", caps::label_of(record), caps::agy_group_label(group)))
+    } else {
+        (caps::block_for(c, provider, record, now, provider == "claude" && caps::is_fable_model(model.as_deref())), caps::label_of(record))
+    };
+    let Some(b) = block else { return Ok(None) };
+    let why = if b.early {
+        format!("{label} is close to its {}% {} cap and likely to reach it before the next usage reading", b.cap, b.window.label())
+    } else {
+        format!("{label} is at its {}% {} cap", b.cap, b.window.label())
+    };
+    Ok(Some(Failure(caps::REFUSAL_STATUS, why)))
+}
+
 async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
     let body = lenient(&body);
     if body.is_null() {
@@ -229,17 +251,14 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
             if &current["account"]["id"]!=expected { return Err(bad("The chat's account changed while approval waited")); }
         }
         // A switch onto an account at its own usage cap is refused: the chat's next turn would only move it away again.
-        if let Some(record)=crate::accounts::store::account(c,provider,account_id)? {
+        let record=if provider=="antigravity" {crate::antigravity::get_account(c,account_id)?} else {crate::accounts::store::account(c,provider,account_id)?};
+        if let Some(record)=record {
             if record["reauthRequired"]==true { return Err(bad("That account needs to sign in again.")); }
             if provider=="codex" && crate::accounts::codex_credit_hold::active(&record,chrono::Utc::now().timestamp()) { // provider-lint: allow(credit depletion metadata is Codex-specific; other providers still receive the common cap check)
                 return Err(bad("That account is held because its credits are depleted."));
             }
-            let caps=crate::accounts::usage_caps::block_for(c,provider,&record,chrono::Utc::now().timestamp_millis(),false);
-            if let Some(b)=caps {
-                let label=crate::accounts::usage_caps::label_of(&record);
-                let why=if b.early {format!("{label} is close to its {}% {} cap and likely to reach it before the next usage reading",b.cap,b.window.label())}
-                    else {format!("{label} is at its {}% {} cap",b.cap,b.window.label())};
-                return Err(Failure(crate::accounts::usage_caps::REFUSAL_STATUS,why));
+            if let Some(refusal)=switch_cap_refusal(c,provider,&id,&record)? {
+                return Err(refusal);
             }
         }
         crate::accounts::bind(c,&id,provider,account_id)?;
@@ -877,6 +896,31 @@ mod tests {
         }
         assert!(call("demo",json!({"accountId":"a"})).await.unwrap_err().1.contains("95%"));
         assert!(call("demo",json!({"accountId":"absent"})).await.is_err());
+    }
+
+    /// A manual switch counts the Fable cap only for a chat on a Fable model: such a chat could otherwise be moved onto an
+    /// account its next turn would leave at once.
+    #[tokio::test]
+    async fn a_fable_chat_is_not_switched_onto_an_account_at_its_fable_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        crate::accounts::seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        let db = server._db_anchor.lock().unwrap();
+        let usage = json!({"session":{"utilization":0.1},"weekly":{"utilization":0.3},"weeklyScoped":[{"label":"Fable","utilization":0.95}]});
+        db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params!["a2", usage.to_string()]).unwrap();
+        let mut record = crate::accounts::store::account(&db, "claude", "a2").unwrap().unwrap();
+        record["usageCaps"] = json!({"fable": 90});
+        crate::accounts::store::update(&db, "claude", &record).unwrap();
+        crate::chat::session_picks::store_model(&db, "s-opus", "claude-opus-5-5").unwrap();
+        crate::chat::session_picks::store_model(&db, "s-fable", "claude-fable-5-2").unwrap();
+        assert!(switch_cap_refusal(&db, "claude", "s-opus", &record).unwrap().is_none(), "an Opus chat does not spend the Fable limit");
+        assert!(switch_cap_refusal(&db, "claude", "s-unpicked", &record).unwrap().is_none(), "a chat with no stored model is not a Fable chat");
+        let refused = switch_cap_refusal(&db, "claude", "s-fable", &record).unwrap().expect("a Fable chat is refused");
+        assert_eq!(refused.0, StatusCode::CONFLICT);
+        assert!(refused.1.contains("Fable weekly cap"), "{}", refused.1);
+        // The same account under a plain weekly cap holds every chat, Fable or not.
+        record["usageCaps"] = json!({"weekly": 25});
+        assert!(switch_cap_refusal(&db, "claude", "s-opus", &record).unwrap().is_some());
     }
 
     #[test]

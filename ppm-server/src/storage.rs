@@ -19,7 +19,9 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // `once::MERGED_SCHEMA_FIRST` (20), above the 0.28 line's 12 and `rust-rewrite`'s 13, whose numbers 5 to 12 meant
 // different changes; data migrations are decided by name in `once`, never by comparing this number.
 // 21: the learn and overnight tables (`run_outcomes`, `learn_*`, `overnight_*`, ppm/154, ppm/162).
-pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST + 1;
+// 22: `antigravity_accounts.usage_caps` (per-account usage caps for Antigravity, ppm/227) and
+//     `antigravity_accounts.daily_guard_enabled` (the Daily guard for Antigravity, ppm/232).
+pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST + 2;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -676,6 +678,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     }
     once::ensure_table(&db)?;
     run_once_migrations(&db, line)?;
+    crate::antigravity::ensure_accounts_table(&db)?;
     if version < SCHEMA_VERSION {
         db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
     }
@@ -877,6 +880,52 @@ mod tests {
         assert_eq!(plain(p(r"\\?\Volume{1234}\x")), p(r"\\?\Volume{1234}\x"));
         assert_eq!(plain(p(r"\\?\C:\a\..\b")), p(r"\\?\C:\a\..\b"));
         assert_eq!(plain(p("/home/pc")), p("/home/pc"));
+    }
+
+    /// Antigravity's usage caps are a column of its accounts table: a `rust-rewrite` database at 11 had no such column,
+    /// so it gets it at its next open, with its accounts kept.
+    #[test]
+    fn a_version_11_database_gains_antigravity_usage_caps_and_keeps_its_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let has_column = |c: &rusqlite::Connection| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('antigravity_accounts') WHERE name='usage_caps')", [], |r| r.get(0)).unwrap()
+        };
+        {
+            let db = super::open(dir.path()).unwrap().detach();
+            assert!(has_column(&db), "a new database has the column");
+            db.execute("INSERT INTO antigravity_accounts(id,label,home) VALUES('a1','Lan','/homes/a1')", []).unwrap();
+            db.execute_batch("ALTER TABLE antigravity_accounts DROP COLUMN usage_caps;").unwrap();
+            super::once::make_pre_merge(&db, 11, true);
+            assert!(!has_column(&db));
+        }
+        let db = super::open(dir.path()).unwrap().detach();
+        assert!(has_column(&db), "a version 11 database gets the column at its next open");
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
+        assert_eq!(db.query_row("SELECT label FROM antigravity_accounts WHERE id='a1'", [], |r| r.get::<_, String>(0)).unwrap(), "Lan");
+        assert!(db.query_row("SELECT usage_caps IS NULL FROM antigravity_accounts WHERE id='a1'", [], |r| r.get::<_, bool>(0)).unwrap());
+    }
+
+    /// The Daily guard switch (ppm/232) is a column too: a `rust-rewrite` database at 12 gets it at its next open, its
+    /// accounts kept and the guard off (NULL) for each of them.
+    #[test]
+    fn a_version_12_database_gains_the_antigravity_daily_guard_switch_and_keeps_its_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let has_column = |c: &rusqlite::Connection| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('antigravity_accounts') WHERE name='daily_guard_enabled')", [], |r| r.get(0)).unwrap()
+        };
+        {
+            let db = super::open(dir.path()).unwrap().detach();
+            assert!(has_column(&db), "a new database has the column");
+            db.execute("INSERT INTO antigravity_accounts(id,label,home) VALUES('a1','Lan','/homes/a1')", []).unwrap();
+            db.execute_batch("ALTER TABLE antigravity_accounts DROP COLUMN daily_guard_enabled;").unwrap();
+            super::once::make_pre_merge(&db, 12, true);
+            assert!(!has_column(&db));
+        }
+        let db = super::open(dir.path()).unwrap().detach();
+        assert!(has_column(&db), "a version 12 database gets the column at its next open");
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
+        assert_eq!(db.query_row("SELECT label FROM antigravity_accounts WHERE id='a1'", [], |r| r.get::<_, String>(0)).unwrap(), "Lan");
+        assert!(db.query_row("SELECT daily_guard_enabled IS NULL FROM antigravity_accounts WHERE id='a1'", [], |r| r.get::<_, bool>(0)).unwrap());
     }
 
     #[test]

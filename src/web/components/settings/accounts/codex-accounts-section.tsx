@@ -8,7 +8,6 @@
 
 import { useState } from "react";
 import {
-  CircleHelp,
   Download,
   KeyRound,
   Loader2,
@@ -30,14 +29,14 @@ import { CodexSignInAgainDialog } from "./codex-sign-in-again-dialog";
 import { CodexResetCreditButton } from "./codex-reset-credit-button";
 import { AccountHint } from "./account-hint";
 import { codexPlanLabel } from "../../../../shared/codex-plan-label.ts";
-import { dailyGuardState } from "../../../../shared/codex-daily-guard.ts";
+import { DailyGuardRow } from "./daily-guard-row.tsx";
 import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
-import type { CapWindow } from "../../../../shared/account-usage-caps";
+import { DAILY_WINDOWS, type CapWindow } from "../../../../shared/account-usage-caps";
 
 /** A Codex account's cap windows: a plan with only a weekly quota has no 5-hour cap to set. */
 function codexCapWindows(u: { session?: unknown; weekly?: unknown }): CapWindow[] {
-  return u.session == null && u.weekly != null ? ["weekly"] : ["session", "weekly"];
+  return u.session == null && u.weekly != null ? ["weekly", ...DAILY_WINDOWS] : ["session", "weekly", ...DAILY_WINDOWS];
 }
 
 /** Codex multi-account management, separate from Claude accounts because codex auth is owned
@@ -158,63 +157,8 @@ export function CodexAccountsSection() {
                     windows={codexCapWindows(u)}
                     onEdit={() => setCapsFor({ account: a, windows: codexCapWindows(u) })}
                   />
-                  {u.session == null && (() => {
-                    const guard = dailyGuardState(u.weekly);
-                    return guard ? (
-                      <div className={`flex min-h-12 items-center justify-between gap-3 rounded-md border px-2.5 py-1.5 ${
-                        a.dailyGuardEnabled && guard.blocked ? "border-error/40 bg-error/5" : "border-border/50 bg-surface/40"
-                      }`}>
-                        <div className="min-w-0 space-y-0.5">
-                          <div className={`flex items-center gap-1.5 text-xs font-medium ${a.dailyGuardEnabled && guard.blocked ? "text-error" : "text-text-secondary"}`}>
-                            <span>Daily guard</span>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <button type="button" aria-label="About Daily guard" className="text-text-subtle hover:text-text-primary cursor-help">
-                                  <CircleHelp className="size-3.5" />
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent side="top" className="max-w-64 text-xs leading-relaxed">
-                                Spreads the weekly quota across five weekdays, adding 20% per weekday. Weekend slots keep the previous cap; unused allowance carries forward. Daily slots start at the reset time and use UTC weekdays. Turn it off any time to use the remaining quota freely.
-                              </TooltipContent>
-                            </Tooltip>
-                          </div>
-                          <p className={`text-[10px] tabular-nums ${a.dailyGuardEnabled && guard.blocked ? "text-error" : "text-text-subtle"}`}>
-                            {a.dailyGuardEnabled && guard.blocked
-                              ? `${Math.round(guard.used * 100)}% used / ${Math.round(guard.cap * 100)}% daily cap. New turns paused.`
-                              : `Weekday ${guard.day}/5, ${Math.round(guard.cap * 100)}% daily cap`}
-                          </p>
-                        </div>
-                        <span className="hidden" title={`Weekday ${guard.day}/5: hold weekly usage at or below ${Math.round(guard.cap * 100)}% to last until reset.`}>
-                          Daily guard {a.dailyGuardEnabled ? `· Weekday ${guard.day}/5 cap ${Math.round(guard.cap * 100)}%` : ""}
-                        </span>
-                        <Switch
-                          checked={!!a.dailyGuardEnabled}
-                          onCheckedChange={() => void c.toggleDailyGuard(a.id, !!a.dailyGuardEnabled)}
-                          disabled={c.toggling.has(a.id)}
-                          aria-label={a.dailyGuardEnabled ? "Disable Daily guard" : "Enable Daily guard"}
-                          className="cursor-pointer shrink-0"
-                        />
-                      </div>
-                    ) : null;
-                  })()}
-                  {u.session != null && dailyGuardState(u.weekly) && (
-                    <div className="flex min-h-12 items-center justify-between gap-3 rounded-md border border-border/50 bg-surface/40 px-2.5 py-1.5">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="text-xs font-medium text-text-secondary">Pace the week</div>
-                        <p className="text-[10px] text-text-subtle">
-                          {a.paceWithSession
-                            ? "The Daily guard also holds the week beside this account's 5-hour window."
-                            : "This account has a 5-hour window, so the Daily guard does nothing for it. Turn this on to pace the week as well."}
-                        </p>
-                      </div>
-                      <Switch
-                        checked={!!a.paceWithSession}
-                        onCheckedChange={() => void c.togglePaceWithSession(a.id, !!a.paceWithSession)}
-                        disabled={c.toggling.has(a.id)}
-                        aria-label={a.paceWithSession ? "Stop pacing the week" : "Pace the week beside the 5-hour window"}
-                        className="cursor-pointer shrink-0"
-                      />
-                    </div>
+                  {u.dailyGuard && (
+                    <DailyGuardRow guard={u.dailyGuard} onToggle={() => void c.toggleDailyGuard(a.id, u.dailyGuard!.enabled)} toggling={c.toggling.has(a.id)} />
                   )}
                   {/* Last and pushed down, so the sections of cards side by side line up. */}
                   <div className="mt-auto">

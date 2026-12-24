@@ -27,6 +27,16 @@ import type { UsageInfo } from "../../../../types/chat";
 import { formatLastUpdated } from "./account-usage-format";
 import { currentAntigravityUsage, isAntigravityUsageStale } from "@/lib/antigravity-usage-view";
 import { AntigravityBucketRows } from "./antigravity-bucket-rows";
+import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
+import { DailyGuardRow } from "./daily-guard-row.tsx";
+import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
+import {
+  AGY_GROUPS, AGY_GROUP_LABEL, DAILY_WINDOWS,
+  type AgyCapState, type AgyGroup, type AgyUsageCaps, type CapWindow,
+} from "../../../../shared/account-usage-caps";
+
+/** An Antigravity group's cap windows: no Fable figure exists there. */
+const AGY_CAP_WINDOWS: CapWindow[] = ["session", "weekly", ...DAILY_WINDOWS];
 import {
   AccountCardRow,
   AccountCardShell,
@@ -44,6 +54,8 @@ export interface AntigravityAccount {
   home: string;
   status: "active" | "disabled";
   addedAt: string;
+  usageCaps?: AgyUsageCaps;
+  capState?: AgyCapState;
 }
 
 const STRATEGIES: { value: AntigravityStrategy; label: string; hint: string }[] = [
@@ -62,6 +74,8 @@ export function AntigravityAccountsSection() {
   const [toggling, setToggling] = useState<Set<string>>(new Set());
 
   const [dialog, setDialog] = useState<"add" | "rotation" | null>(null);
+  /** The account and model group whose caps are being edited. */
+  const [capsFor, setCapsFor] = useState<{ account: AntigravityAccount; group: AgyGroup } | null>(null);
   const [reloginAccount, setReloginAccount] = useState<AntigravityAccount | null>(null);
   const [label, setLabel] = useState("");
   const [loginFlow, setLoginFlow] = useState<{ id: string; authUrl: string } | null>(null);
@@ -268,6 +282,23 @@ export function AntigravityAccountsSection() {
     }
   }, []);
 
+  const toggleDailyGuard = useCallback(async (id: string, enabled: boolean) => {
+    setToggling((prev) => new Set(prev).add(id));
+    setErr(null);
+    try {
+      await api.patch(`/api/antigravity-accounts/${id}`, { dailyGuardEnabled: !enabled });
+      await load();
+    } catch (e) {
+      setErr((e as Error).message || "Could not change Daily guard");
+    } finally {
+      setToggling((prev) => {
+        const copy = new Set(prev);
+        copy.delete(id);
+        return copy;
+      });
+    }
+  }, [load]);
+
   const removeAccount = useCallback(async (id: string) => {
     setErr(null);
     try {
@@ -428,6 +459,29 @@ export function AntigravityAccountsSection() {
                   <div className="space-y-2 pt-1">
                     <AntigravityBucketRows usage={u} showUnread />
                   </div>
+                  <div className="space-y-2 pt-1" data-testid="agy-usage-caps">
+                    {AGY_GROUPS.map((g) => (
+                      <div key={g} className="space-y-1" data-testid={"agy-caps-" + g}>
+                        <div className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
+                          {AGY_GROUP_LABEL[g]}
+                          <CapReachedChip state={a.capState?.groups?.[g]} />
+                        </div>
+                        <AccountUsageCapsRow
+                          caps={a.usageCaps?.groups?.[g]}
+                          state={a.capState?.groups?.[g]}
+                          windows={AGY_CAP_WINDOWS}
+                          onEdit={() => setCapsFor({ account: a, group: g })}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  {usages[a.id]?.dailyGuard && (
+                    <DailyGuardRow
+                      guard={usages[a.id]!.dailyGuard!}
+                      onToggle={() => void toggleDailyGuard(a.id, usages[a.id]!.dailyGuard!.enabled)}
+                      toggling={toggling.has(a.id)}
+                    />
+                  )}
                   {u.lastFetchedAt && isAntigravityUsageStale(u.lastFetchedAt) && (
                     <p className="text-[10px] text-warning">
                       Last read {formatLastUpdated(Date.parse(u.lastFetchedAt))}. Neither agy nor the Antigravity app has answered since.
@@ -439,6 +493,21 @@ export function AntigravityAccountsSection() {
           </AccountCardRow>
         )}
       </section>
+
+      {capsFor && (
+        <AccountUsageCapsDialog
+          accountName={capsFor.account.label + " · " + AGY_GROUP_LABEL[capsFor.group]}
+          caps={capsFor.account.usageCaps?.groups?.[capsFor.group]}
+          windows={AGY_CAP_WINDOWS}
+          onSave={async (caps) => {
+            await api.patch("/api/antigravity-accounts/" + capsFor.account.id, { usageCaps: { groups: { [capsFor.group]: caps } } });
+            setCapsFor(null);
+            setMsg("Usage caps saved for " + capsFor.account.label + ".");
+            void load();
+          }}
+          onCancel={() => setCapsFor(null)}
+        />
+      )}
 
       {/* Add / Re-login Antigravity Account Dialog */}
       <Dialog

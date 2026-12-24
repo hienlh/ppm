@@ -1,4 +1,4 @@
-import type { CapState, UsageCaps } from "../../shared/account-usage-caps";
+import type { CapState, UsageCaps, UsageCapsPatch } from "../../shared/account-usage-caps";
 import { api } from "./api-client";
 import { clearChatPreparationCache } from "./chat-preparation-cache";
 import { writeChatPreparationSettings } from "./chat-preference-local-cache";
@@ -39,6 +39,8 @@ export interface AccountInfo {
   email: string | null;
   expiresAt: number | null;
   status: "active" | "cooldown" | "disabled";
+  /** The Daily guard switch (off unless turned on). */
+  dailyGuardEnabled?: boolean;
   cooldownUntil: number | null;
   priority: number;
   totalRequests: number;
@@ -126,7 +128,7 @@ export function deleteAccount(id: string): Promise<void> {
   return api.del(`/api/accounts/${id}`);
 }
 
-export function patchAccount(id: string, updates: { status?: string; label?: string; usageCaps?: UsageCaps }): Promise<AccountInfo | null> {
+export function patchAccount(id: string, updates: { status?: string; label?: string; usageCaps?: UsageCapsPatch; dailyGuardEnabled?: boolean }): Promise<AccountInfo | null> {
   return api.patch<AccountInfo | null>(`/api/accounts/${id}`, updates);
 }
 
@@ -153,6 +155,8 @@ export interface AccountUsageEntry {
     weeklyScoped?: import("../../types/chat").ScopedLimitBucket[];
     /** Free limit resets the account holds. */
     limitResets?: import("../../types/chat").ClaudeLimitResets;
+    /** The server's reading of the Daily guard; absent when no weekly window is running. */
+    dailyGuard?: import("../../shared/daily-guard.ts").DailyGuardUsage;
     /**
      * `"rateLimitHeaders"`: read from a one-token message's rate-limit headers, because the token
      * (a 1-year `claude setup-token` one) may not read the usage endpoint. Only the 5-hour and

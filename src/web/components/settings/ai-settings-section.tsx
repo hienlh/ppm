@@ -22,6 +22,7 @@ import { antigravityEffortOptions, antigravityModelSupportsXhigh, effortNotice, 
 import { autoModelLabel, modelDisplayName } from "@/lib/model-display-name";
 import type { EffortStatus } from "../../../shared/effort-status";
 import type { ModelOption } from "../../../types/chat";
+import { DEFAULT_CLAUDE_MODEL } from "../../../types/claude-models";
 import { LOG_ONLY_IDLE_MINUTES, leftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../../../shared/leftover-processes";
 import { MemoryGuardSettingsFields } from "./memory-guard-settings";
 import { ChatWakeSettingsFields } from "./chat-wake-settings";
@@ -189,7 +190,7 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
     : (config?.effort ?? "high");
 
   const sdkModel = isSdkProvider
-    ? models.find((m) => m.value === (config?.model ?? models[0]?.value))
+    ? models.find((m) => m.value === (config?.model ?? DEFAULT_CLAUDE_MODEL))
     : undefined;
   const sdkEfforts = effortOptionsForModel(activeTab, sdkModel);
   const sdkEffortValue = activeTab === "codex"
@@ -433,7 +434,7 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
           <div className={fieldGap}>
             <Label htmlFor="ai-model" className={compact ? labelSize : undefined}>Model</Label>
             <Select
-              value={isSdkProvider ? (config?.model ?? models[0]?.value) : (config?.model || "__default__")}
+              value={isSdkProvider ? (config?.model ?? DEFAULT_CLAUDE_MODEL) : (config?.model || "__default__")}
               onValueChange={(v) => {
                 const nextModel = v === "__default__" ? undefined : v;
                 if (activeTab === "antigravity" && (config?.effort === "xhigh" || config?.effort === "max")) {

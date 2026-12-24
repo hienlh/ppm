@@ -1332,14 +1332,36 @@ impl Chats {
             h.notify_approval(card, ticket);
         }
     }
+    /// Whether the chat's app-server is still held (`preview.warm`): its next turn is checked against its own account
+    /// (`codex_turn_guard`) rather than picking one afresh.
+    #[cfg(test)]
+    pub(crate) fn set_warm_for_test(&self, project:&str,id:&str,warm:bool) {
+        let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned().expect("a test handle");
+        handle.preview.lock().unwrap().warm=warm;
+    }
+    /// Whether the chat's provider process is still warm (its next turn reuses it and keeps its account; ppm/232).
+    pub(crate) fn is_warm(&self, project:&str,id:&str)->bool {
+        let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
+        handle.is_some_and(|h|h.preview.lock().unwrap().warm)
+    }
     pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         let Some(handle)=handle else{return json!({"phase":"idle"})};
         let state=handle.state.lock().unwrap();
         let preview=handle.preview.lock().unwrap();
         let pending=&state["pendingApproval"];
-        json!({"phase":state["phase"],"model":preview.model,"accountStatus":state["accountStatus"],"turnStop":state["turnStop"],"queueCount":state["queue"].as_array().map_or(0,Vec::len),"updatedAt":if state["phase"]=="idle"{preview.ended.clone()}else{Some(jiff::Timestamp::now().to_string())},
-               "lastAssistantText":preview.last,"waitingFor":if pending.is_null(){None}else if pending["tool"]=="AskUserQuestion"{Some("question")}else{Some("approval")}})
+        let mut status=json!({"phase":state["phase"],"model":preview.model,"accountStatus":state["accountStatus"],"turnStop":state["turnStop"],"queueCount":state["queue"].as_array().map_or(0,Vec::len),"updatedAt":if state["phase"]=="idle"{preview.ended.clone()}else{Some(jiff::Timestamp::now().to_string())},
+               "lastAssistantText":preview.last,"waitingFor":if pending.is_null(){None}else if pending["tool"]=="AskUserQuestion"{Some("question")}else{Some("approval")},
+               "receivedAt":preview.received_ms});
+        // ppm/232: the newest turn's stop, once idle and only if it is newer than the message last handed to this chat:
+        // `turnStop` stays set until the next turn starts, so an older one would read as this message's.
+        if state["phase"]=="idle" {
+            let stop=&state["turnStop"];
+            if let (Some(message),Some(at))=(stop["message"].as_str().filter(|m|!m.trim().is_empty()),stop["at"].as_i64()) {
+                if at>preview.received_ms.unwrap_or(0) {status["lastError"]=json!({"message":message,"at":crate::session_trace::iso_ms(at)});}
+            }
+        }
+        status
     }
     /// A Design chat's answer to `client_message_id`, matching TS `designAnswerReply`: returns `None`
     /// unless the last completed (non-cancelled) turn took that message and wrote non-empty text.
@@ -2141,6 +2163,8 @@ struct Preview {
     running_since: Option<i64>,
     /// When the chat last became idle (ms since epoch); cleared when a turn starts.
     quiet_since: Option<i64>,
+    /// When a session tool last handed this chat a message (ms since epoch), set before the actor takes it (ppm/232).
+    received_ms: Option<i64>,
     stream_start: Option<i64>,
     model: Option<String>,
     ended: Option<String>,
@@ -4282,6 +4306,9 @@ pub(crate) async fn send_project_turn_with_mode(
 
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
     let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,OpenPolicy::ExistingProject { allow_design: true }).await?;
+    // ppm/232: when this message reached the chat, written before `submit` returns. The actor takes the message later,
+    // so a status read right after the send must already know a stop older than this is not the message's.
+    handle.preview.lock().unwrap().received_ms=Some(crate::notifications::now_ms());
     s.collab_unread.add(sender,&id,delivery);
     let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"priority":"next","_collabExpectedMode":expected_mode,"_queuedBy":sender})).map_err(|e|api::bad(e.to_string()));
     if result.is_err(){s.collab_unread.taken(delivery)} else {
@@ -6580,6 +6607,15 @@ impl Turn {
             }))
         }).await.ok().flatten()
     }
+    /// Whether the Antigravity account this chat is bound to is at a usage cap of the group a turn on `model` draws on.
+    async fn agy_account_capped(&self,model:Option<&str>)->bool {
+        let id=self.id.clone();let model=model.map(str::to_owned);
+        api::db(self.server.clone(),move|db|{
+            let account:Option<String>=rusqlite::OptionalExtension::optional(db.query_row("SELECT account FROM managed_session_accounts WHERE provider='antigravity' AND session=?1",[&id],|r|r.get::<_,String>(0)))?;
+            let now=chrono::Utc::now().timestamp_millis();
+            Ok(account.and_then(|a|crate::antigravity::get_account(db,&a).ok().flatten()).is_some_and(|record|crate::accounts::usage_caps::agy_block_for(db,&record,model.as_deref(),now).is_some()))
+        }).await.unwrap_or(false)
+    }
     async fn record_provider_stop(&self,message:&str,subtype:Option<&str>)->io::Result<()> {
         let mut stop=json!({"message":message,"at":jiff::Timestamp::now().as_millisecond()});
         if let Some(subtype)=subtype {stop["subtype"]=json!(subtype);}
@@ -7030,6 +7066,7 @@ impl Turn {
         if !reused {
         let init = conn.initialize_with(hooks_init.clone()).await?;
         self.preview.lock().unwrap().cli_models = init["models"].clone();
+        super::claude_models::remember(&self.server.home, &init["models"]);
         }
         // The CLI is in this turn's mode from here until `set_permission_mode` moves it: its hooks and approval answers read
         // that per call, and so does the shell capture (through the flag).
@@ -7334,6 +7371,7 @@ impl Turn {
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     let init = conn.initialize_with(hooks_init.clone()).await?;
                     self.preview.lock().unwrap().cli_models = init["models"].clone();
+                    super::claude_models::remember(&self.server.home, &init["models"]);
                     conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), live_bypass.clone()));
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
@@ -10409,16 +10447,38 @@ impl Turn {
             }
         }
 
+        // The model this turn runs on names the quota group whose usage caps apply (the message's, else the chat's own).
+        let turn_model: Option<String> = {
+            let given = super::session_picks::given_model(&msg["model"]).map(str::to_owned);
+            let id = self.id.clone();
+            api::db(self.server.clone(), move |db| Ok(given.or(super::session_picks::stored(db, &id)?.0))).await.ok().flatten()
+        };
+        // A warm `agy acp` keeps its account until it closes, so a cap reached since is checked here, at the turn's start:
+        // the process is closed and the account chosen again (an account that holds this chat's history refuses instead).
+        if self.acp.is_some() && self.agy_account_capped(turn_model.as_deref()).await {
+            if let Some(mut live) = self.acp.take() {
+                live.client.close().await;
+            }
+        }
+
         // Open a fresh `agy acp` process if none is warm.
         if self.acp.is_none() {
             let target_id = known_acp_id.clone().unwrap_or_else(|| self.id.clone());
             let existing = find_transcript_path(&target_id, &brain_dirs);
-            let account = crate::antigravity::resolve_account_for_session(
+            let account = match crate::antigravity::resolve_account_for_session(
                 &self.server,
                 &self.id,
                 existing.as_ref().map(|e| e.brain_dir.as_path()),
+                turn_model.as_deref(),
             )
-            .await;
+            .await
+            {
+                Ok(account) => account,
+                Err(message) => {
+                    let session = self.id.clone();
+                    return self.refuse_capped(message, session).await;
+                }
+            };
             if let Some(ref acc) = account {
                 self.emit(json!({
                     "type": "account_info",

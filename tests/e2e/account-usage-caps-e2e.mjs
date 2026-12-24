@@ -1,6 +1,6 @@
 // End-to-end check of per-account usage caps in Settings → Accounts, against a scratch ppm-rs server: a borrowed
 // Claude account whose weekly use (96%) is over the 95% cap it is given through the real PATCH route shows "Cap reached"
-// with the cap drawn on its bar, the other account does not, a cap outside 1–100 is refused, and the caps dialog opens
+// with the cap drawn on its bar, the other account does not, a cap outside 1–100 is refused, the per-day caps and an Antigravity account's per-model-group caps go through the same route and dialog, and the caps dialog opens
 // as a dialog on a desktop and a bottom sheet on a 390px phone. Pictures go to the out dir.
 //
 //   PPM_RS_BINARY=<ppm-server> PPM_RS_WEB=<web build> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> \
@@ -99,6 +99,37 @@ const listed = (await call("GET", "/api/accounts"))[1].data;
 assert.equal(listed.find((a) => a.id === "minh").capState.blocked, null, "Minh has no cap and is not held back");
 console.log("[api] caps saved, validated, and Lan is held back at its weekly cap");
 
+// The per-day caps: 100 is "off" for the weekly one and a stored cap for the 5-hour one (1–1000), and null removes either.
+[status, body] = await call("PATCH", "/api/accounts/minh", { usageCaps: { dailyWeek: 20, daily5h: 100 } });
+assert.equal(status, 200, JSON.stringify(body));
+assert.deepEqual(body.data.usageCaps, { dailyWeek: 20, daily5h: 100 });
+assert.ok("dailyUsed" in body.data.capState, "the card has the day's figures");
+[status] = await call("PATCH", "/api/accounts/minh", { usageCaps: { dailyWeek: 101 } });
+assert.equal(status, 400, "dailyWeek tops out at 100");
+[status] = await call("PATCH", "/api/accounts/minh", { usageCaps: { daily5h: 1001 } });
+assert.equal(status, 400, "daily5h tops out at 1000");
+[status, body] = await call("PATCH", "/api/accounts/minh", { usageCaps: { dailyWeek: 100, daily5h: null } });
+assert.equal(status, 200, JSON.stringify(body));
+assert.equal(body.data.usageCaps, undefined, "both daily caps are off again");
+console.log("[api] daily caps saved, validated and removed");
+
+// An Antigravity account takes caps per model group; it is saved with the account.
+sql(`INSERT INTO antigravity_accounts(id,label,home,status) VALUES('ag1','Gem (borrowed)','/nonexistent/ag1','active')`);
+[status, body] = await call("PATCH", "/api/antigravity-accounts/ag1", { usageCaps: { groups: { claudeGpt: { weekly: 50, daily5h: 200 } } } });
+assert.equal(status, 200, JSON.stringify(body));
+assert.deepEqual(body.data.usageCaps, { groups: { claudeGpt: { weekly: 50, daily5h: 200 } } });
+[status] = await call("PATCH", "/api/antigravity-accounts/ag1", { usageCaps: { groups: { cursor: { weekly: 50 } } } });
+assert.equal(status, 400, "an unknown model group is refused");
+[status] = await call("PATCH", "/api/antigravity-accounts/ag1", { usageCaps: { groups: { gemini: { fable: 50 } } } });
+assert.equal(status, 400, "agy has no Fable window");
+// The machine's own sign-in (`default`) takes caps like any other account. A scratch home has none until something
+// detects it, so seed it; its caps are written the way the page writes them.
+sql(`INSERT INTO antigravity_accounts(id,label,home,status) VALUES('default','Google','','active')`);
+[status, body] = await call("PATCH", "/api/antigravity-accounts/default", { usageCaps: { groups: { gemini: { weekly: 80, dailyWeek: 25 } } } });
+assert.equal(status, 200, JSON.stringify(body));
+assert.deepEqual(body.data.usageCaps, { groups: { gemini: { weekly: 80, dailyWeek: 25 } } });
+console.log("[api] Antigravity group caps saved and validated");
+
 const browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
 for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["phone-390", { width: 390, height: 844 }]]) {
   const ctx = await browser.newContext({ viewport, deviceScaleFactor: 2 });
@@ -151,6 +182,42 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   await call("PATCH", "/api/accounts/lan", { usageCaps: { weekly: 95 } });
   await ctx.close();
   console.log(`[ok] ${device}`);
+}
+{
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  await ctx.addInitScript((t) => {
+    try {
+      localStorage.setItem("ppm-auth-token", t);
+      localStorage.setItem("ppm-onboarding-v1", JSON.stringify({ version: 1, status: "dismissed", familiarity: null, goal: null, currentStep: null, completed: [], skipped: [], projectName: null, sessionId: null }));
+    } catch { /* opaque origin */ }
+  }, token);
+  const page = await ctx.newPage();
+  page.on("pageerror", (e) => console.log("[page error]", e.message));
+  await page.goto(`/?openSettings=accounts`);
+  await page.getByTestId("accounts-tab-antigravity").click();
+  const ag = page.locator('[data-testid="account-card"][data-account-id="ag1"]');
+  await ag.waitFor({ timeout: 20_000 });
+  const gpt = ag.locator('[data-testid="agy-caps-claudeGpt"]');
+  assert.match(await gpt.innerText(), /Usage caps Weekly 50% · 5-hour per day 200%/);
+  assert.match(await ag.locator('[data-testid="agy-caps-gemini"]').innerText(), /No usage caps/);
+  await ag.scrollIntoViewIfNeeded();
+  await ag.screenshot({ path: join(out, "accounts-card-antigravity-caps-desktop.png") });
+  // Edit the Gemini group's caps through the dialog: only that group changes.
+  await ag.locator('[data-testid="agy-caps-gemini"]').getByRole("button", { name: "Set caps" }).click();
+  const dialog = page.locator('[data-testid="account-usage-caps-dialog"]');
+  await dialog.waitFor({ timeout: 10_000 });
+  await dialog.getByRole("button", { name: "80%" }).nth(1).click();
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await dialog.waitFor({ state: "detached", timeout: 10_000 });
+  const saved = (await call("GET", "/api/antigravity-accounts"))[1].data.accounts.find((a) => a.id === "ag1");
+  assert.deepEqual(saved.usageCaps, { groups: { claudeGpt: { weekly: 50, daily5h: 200 }, gemini: { weekly: 80 } } });
+  // The machine's own sign-in shows the same caps controls, and what the API stored for it.
+  const own = page.locator('[data-testid="account-card"][data-account-id="default"]');
+  await own.waitFor({ timeout: 20_000 });
+  assert.match(await own.locator('[data-testid="agy-caps-gemini"]').innerText(), /Usage caps Weekly 80% · Weekly per day 25%/);
+  assert.match(await own.locator('[data-testid="agy-caps-claudeGpt"]').innerText(), /No usage caps/);
+  await ctx.close();
+  console.log("[ok] antigravity group caps");
 }
 await browser.close();
 console.log("account usage caps e2e: all checks passed");

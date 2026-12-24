@@ -11,7 +11,7 @@ import { Gauge } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import {
-  capChipText, capHeldBackText, capSummary, capUncheckedLines, type CapState, type CapWindow, type UsageCaps,
+  capChipText, capHeldBackText, capSummary, capTodayText, capUncheckedLines, type CapState, type CapWindow, type UsageCaps,
 } from "../../../../shared/account-usage-caps";
 import { AccountHint } from "./account-hint";
 
@@ -58,6 +58,7 @@ export function AccountUsageCapsRow({ caps, state, windows, onEdit }: {
   const block = state?.blocked ?? state?.fableBlocked ?? null;
   const unchecked = capUncheckedLines(state);
   const summary = capSummary(caps, windows);
+  const todayText = capTodayText(state);
   if (!block && unchecked.length === 0 && !onEdit) return null;
   return (
     <div className="space-y-1" data-testid="account-usage-caps">
@@ -71,6 +72,9 @@ export function AccountUsageCapsRow({ caps, state, windows, onEdit }: {
           {line}
         </p>
       ))}
+      {todayText && (
+        <p className="text-xs text-text-secondary" data-testid="cap-daily-used">{todayText}</p>
+      )}
       {onEdit && (
         <div className="flex min-w-0 items-center gap-2">
           <Gauge className="size-3.5 shrink-0 text-text-subtle" aria-hidden />

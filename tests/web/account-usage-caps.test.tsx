@@ -125,9 +125,9 @@ describe("account card", () => {
     ]);
     expect(caps.capUncheckedLines({ blocked: null, fableBlocked: null })).toEqual([]);
     // A Fable cap stays editable once the reading has no Fable bar.
-    expect(caps.claudeCapWindows({}, { fable: 90 })).toEqual(["session", "weekly", "fable"]);
-    expect(caps.claudeCapWindows({ weeklyScoped: [{ label: "Fable" }] }, {})).toEqual(["session", "weekly", "fable"]);
-    expect(caps.claudeCapWindows({}, {})).toEqual(["session", "weekly"]);
+    expect(caps.claudeCapWindows({}, { fable: 90 })).toEqual(["session", "weekly", "fable", "dailyWeek", "daily5h"]);
+    expect(caps.claudeCapWindows({ weeklyScoped: [{ label: "Fable" }] }, {})).toEqual(["session", "weekly", "fable", "dailyWeek", "daily5h"]);
+    expect(caps.claudeCapWindows({}, {})).toEqual(["session", "weekly", "dailyWeek", "daily5h"]);
     const { container, unmount } = await mount(
       <div>
         <CapReachedChip state={state} />
@@ -201,6 +201,66 @@ describe("caps dialog", () => {
     expect(save().disabled).toBe(true);
     expect(form.textContent).toContain("Enter a whole number from 1 to 100");
     await unmount();
+    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+  });
+});
+
+describe("daily caps", () => {
+  it("treats 100 as off for dailyWeek but as a real cap for daily5h, which may reach 1000", () => {
+    expect(caps.isCapSet({ dailyWeek: 100 }, "dailyWeek")).toBe(false);
+    expect(caps.isCapSet({ dailyWeek: 20 }, "dailyWeek")).toBe(true);
+    expect(caps.isCapSet({ daily5h: 100 }, "daily5h")).toBe(true);
+    expect(caps.isCapSet({ daily5h: 250 }, "daily5h")).toBe(true);
+    expect(caps.isCapSet({}, "daily5h")).toBe(false);
+    expect(caps.isCapSet({ daily5h: 1001 }, "daily5h")).toBe(false);
+    expect(caps.hasAnyCap({ daily5h: 100 })).toBe(true);
+    expect(caps.capInputError("250", "daily5h")).toBe("");
+    expect(caps.capInputError("", "daily5h")).toBe("");
+    expect(caps.capInputError("1001", "daily5h")).toBe("Enter a whole number from 1 to 1000");
+    expect(caps.capInputError("250", "dailyWeek")).toBe("Enter a whole number from 1 to 100");
+    expect(caps.capInputError("", "dailyWeek")).not.toBe("");
+    expect(caps.capPatchValue("", "daily5h")).toBeNull();
+    expect(caps.capPatchValue(" 150 ", "daily5h")).toBe(150);
+    expect(caps.capSummary({ dailyWeek: 20, daily5h: 100 }, ["session", "dailyWeek", "daily5h"])).toBe("Weekly per day 20% · 5-hour per day 100%");
+  });
+
+  it("says what today has spent against each daily cap", () => {
+    expect(caps.capTodayText({ blocked: null, fableBlocked: null, dailyUsed: { dailyWeek: 12.5, daily5h: 140 } })).toBe("Today: 12.5% of weekly · 140% of 5-hour");
+    expect(caps.capTodayText({ blocked: null, fableBlocked: null, dailyUsed: { dailyWeek: null, daily5h: null } })).toBeNull();
+    expect(caps.capTodayText({ blocked: null, fableBlocked: null })).toBeNull();
+  });
+
+  it("sends null for an empty daily5h field and the typed numbers for the rest", async () => {
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    const sent: unknown[] = [];
+    const { unmount } = await mount(
+      <AccountUsageCapsDialog accountName="Lan" caps={{ dailyWeek: 20 }} windows={["weekly", "dailyWeek", "daily5h"]}
+        onSave={async (c) => { sent.push(c); }} onCancel={() => {}} />,
+    );
+    const form = document.querySelector('[data-testid="account-usage-caps-dialog"]') as HTMLFormElement;
+    expect((form.querySelector("#cap-daily5h") as HTMLInputElement).value).toBe("");
+    expect((form.querySelector("#cap-dailyWeek") as HTMLInputElement).value).toBe("20");
+    const save = () => Array.from(form.querySelectorAll("button")).find((b) => b.textContent?.includes("Save"))!;
+    await act(async () => { save().click(); });
+    expect(sent).toEqual([{ weekly: 100, dailyWeek: 20, daily5h: null }]);
+    await unmount();
+    // The dialog stays "saving" until its parent closes it, so a second save needs a fresh one.
+    const again = await mount(
+      <AccountUsageCapsDialog accountName="Lan" caps={{ daily5h: 100 }} windows={["daily5h"]}
+        onSave={async (c) => { sent.push(c); }} onCancel={() => {}} />,
+    );
+    const form2 = document.querySelector('[data-testid="account-usage-caps-dialog"]') as HTMLFormElement;
+    expect((form2.querySelector("#cap-daily5h") as HTMLInputElement).value).toBe("100");
+    const five = form2.querySelector("#cap-daily5h") as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(five, "250");
+      five.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const save2 = Array.from(form2.querySelectorAll("button")).find((b) => b.textContent?.includes("Save"))!;
+    await act(async () => { save2.click(); });
+    expect(sent[1]).toEqual({ daily5h: 250 });
+    await again.unmount();
     Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
   });
 });

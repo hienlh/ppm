@@ -883,6 +883,59 @@ pub(crate) fn read_turn_status_for_trace(db: &Connection, trace_id: &str) -> rus
     })
 }
 
+/// How a chat's newest turn failed, as its trace says (ppm/232): the words of the `run_failed` or `error` that ended it.
+pub(crate) struct TraceLastError {
+    pub message: String,
+    /// When it was written, ms since the epoch.
+    pub at: i64,
+}
+
+/// The failure that ended the newest turn of the chat under any of `trace_ids`, `None` when that turn ended well, was
+/// cancelled or has not ended. Reads back from the newest end to the user message that opened the turn: a `done` that
+/// is no error ends the search, and one that is an error (`error_*`) hands over to the `error` before it.
+pub(crate) fn last_error_for_traces(db: &Connection, trace_ids: &[&str]) -> rusqlite::Result<Option<TraceLastError>> {
+    const TOP: &str = "json_extract(payload_json, '$.parentToolUseId') IS NULL";
+    let mut best: Option<TraceLastError> = None;
+    let mut seen = Vec::new();
+    for &trace_id in trace_ids {
+        if trace_id.is_empty() || seen.contains(&trace_id) {
+            continue;
+        }
+        seen.push(trace_id);
+        let mut stmt = db.prepare(&format!(
+            "SELECT type, ts, json_extract(payload_json, '$.message'), json_extract(payload_json, '$.resultSubtype')
+               FROM session_events
+              WHERE trace_id = ?1 AND type IN ('user_message', 'done', 'error', 'run_failed', 'turn_aborted') AND {TOP}
+              ORDER BY seq DESC LIMIT 12"
+        ))?;
+        let rows = stmt.query_map([trace_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+        })?;
+        for row in rows {
+            let (kind, ts, message, subtype) = row?;
+            match kind.as_str() {
+                "user_message" | "turn_aborted" => break,
+                "done" if !subtype.as_deref().is_some_and(|t| t.starts_with("error")) => break,
+                "done" => {}
+                _ => {
+                    if let Some(message) = message.filter(|m| !m.trim().is_empty()) {
+                        if best.as_ref().is_none_or(|b| ts > b.at) {
+                            best = Some(TraceLastError { message, at: ts });
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// A trace time in ms as both the chat list and `session_status` write it (`2026-12-15T06:54:35.770Z`).
+pub(crate) fn iso_ms(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
 /// Every chat whose turn ended at or after `since_ms`, newest first (`turn-ends-query.ts::turnEndsSince`).
 pub(crate) fn turn_ends_since(
     home: &FsPath,
@@ -2541,4 +2594,46 @@ mod tests {
         assert!(st.last_user_message_at.unwrap() >= st.last_answer_at.unwrap());
     }
 
+
+    /// ppm/232: how a chat's newest turn failed is read back from its trace, and only that turn's.
+    #[test]
+    fn the_last_error_is_the_newest_turns_and_only_when_it_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).unwrap();
+        let mut seq = 0;
+        let mut put = |trace: &str, ts: i64, kind: &str, payload: serde_json::Value| {
+            seq += 1;
+            db.execute(
+                "INSERT INTO session_events (trace_id, seq, turn_id, ts, source, origin, provider_id, ref_id, type, payload_json) VALUES (?1, ?2, NULL, ?3, 'server', 'session', 'codex', NULL, ?4, ?5)",
+                params![trace, seq, ts, kind, payload.to_string()],
+            )
+            .unwrap();
+        };
+        // The 21/12 case: a message, then the run fails before anything starts.
+        put("a", 10, "user_message", json!({"text": "review"}));
+        put("a", 12, "run_failed", json!({"message": "Daily guard reached"}));
+        // A refusal on a live chat: error, then a done that is an error.
+        put("b", 10, "user_message", json!({}));
+        put("b", 11, "error", json!({"message": "Daily guard reached"}));
+        put("b", 12, "done", json!({"resultSubtype": "error_during_execution"}));
+        // A turn that failed, then a new message: the old failure is no longer the newest turn's.
+        put("c", 10, "user_message", json!({}));
+        put("c", 11, "run_failed", json!({"message": "old"}));
+        put("c", 20, "user_message", json!({}));
+        // A turn that ended well after an error on the way, and one that was cancelled.
+        put("d", 10, "user_message", json!({}));
+        put("d", 11, "error", json!({"message": "retrying"}));
+        put("d", 12, "done", json!({"resultSubtype": "success"}));
+        put("e", 10, "user_message", json!({}));
+        put("e", 11, "run_failed", json!({"message": "x"}));
+        put("e", 12, "turn_aborted", json!({}));
+        let read = |ids: &[&str]| last_error_for_traces(&db, ids).unwrap().map(|e| (e.message, e.at));
+        assert_eq!(read(&["a"]), Some(("Daily guard reached".into(), 12)));
+        assert_eq!(read(&["b"]), Some(("Daily guard reached".into(), 11)));
+        assert_eq!(read(&["c"]), None);
+        assert_eq!(read(&["d"]), None);
+        assert_eq!(read(&["e"]), None);
+        assert_eq!(read(&["nobody", ""]), None);
+        assert_eq!(read(&["c", "a"]).map(|e| e.1), Some(12), "either id of a chat may hold the trace");
+    }
 }

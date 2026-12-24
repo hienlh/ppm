@@ -60,6 +60,9 @@ const viewOf = (normalize, keep, side) => (r) => {
   return normalize(view);
 };
 
+/** A model list in any order: ppm-rs orders Claude's by family. */
+export const byModel = (r) => (Array.isArray(r.body?.data) ? { ...r, body: { ...r.body, data: [...r.body.data].sort((a, b) => String(a.value).localeCompare(String(b.value))) } } : r);
+
 /** Same request to both; the normalised {status, type, body} (plus chosen headers) must be equal. */
 export async function compare(label, path, method = "GET", body, opts = {}) {
   const { normalize = (x) => x, headers: keep = [], expectStatus, ...rest } = opts;
