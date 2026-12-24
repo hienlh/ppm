@@ -920,3 +920,5 @@ QL chốt 25/12 06:12 (giao đợt 4c, chat 453379c1, nhánh `merge/ppm396-w4c` 
 Test Rust nên chạy: `assistant::settings_overnight` (cả `raise_tests`), `assistant::settings_autostart`, `overnight::settings`, `overnight::route_tests`, `overnight::e2e_tests`, `assistant::settings_entries`.
 
 | 25/12 06:20 | Gộp đợt 4c (`merge/ppm396-w4c` @9cee99e7e) | merge --no-ff; chỉ merge log xung đột (hợp). Overnight một thẻ `raise.rs` (11 kiểu nâng → pending + thẻ ghi cũ → mới; mọi đường lọt bị chặn; hạ Direct). Chặt hơn brief ở 3 kiểu: No limits, tắt nhóm nguy hiểm (vẫn bắt gõ tên dự án trong Settings) và thêm provider (route chỉ nhận claude) bị từ chối hẳn. Autostart: hàng chỉ đọc `general.autostart` ("đã đăng ký", đọc 2 file), mọi lệnh đổi bị từ chối kèm `ppm autostart`; deviation đã ghi |
+
+QL 25/12 06:20: giữ như hiện tại: No limits / tắt nhóm nguy hiểm từ Assistant bị từ chối hẳn (vẫn gõ tên dự án trong Settings); thêm provider ngoài claude bị từ chối.
