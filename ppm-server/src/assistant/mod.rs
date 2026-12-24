@@ -23,6 +23,7 @@ pub(crate) mod terminal_type_tool;
 pub(crate) mod system_tools;
 pub(crate) mod codex_quota_tools;
 pub(crate) mod background_work_tool;
+pub(crate) mod heavy_queue_tool;
 pub(crate) mod tunnel_tools;
 pub(crate) mod chat_read_tools;
 pub(crate) mod chat_tools;

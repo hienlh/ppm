@@ -104,6 +104,7 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-assistant__codex_quota_status",
         "mcp__ppm-assistant__codex_usage_curve",
         "mcp__ppm-assistant__background_work",
+        "mcp__ppm-assistant__heavy_queue",
         // PROJECT_TOOLS
         "mcp__ppm-assistant__project_update",
         "mcp__ppm-assistant__project_remove",

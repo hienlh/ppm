@@ -55,7 +55,12 @@ Nhánh `feat/ppm467-heavy-queue` (từ `b2d536b9a`), worktree `D:\ppm-wt\ppm467-
 - Tool Assistant: dạng trả lời, scrub, giới hạn 32 KiB; bậc setting.
 - Bộ lọc: `memory_guard`, `assistant::system_tools`, `assistant::settings_ai_more`; báo số test mỗi bộ lọc.
 
-## Câu hỏi cho QL
+## Quyết định của QL (24/12 20:11)
+1. Trần song song mặc định **1** (luật anh đã chốt). Setting `ai.heavy_max_parallel`: giảm = direct, tăng = card. Báo cáo cuối ghi cái giá: whisper dài chặn test khác (bị từ chối sau 5 phút).
+2. Bảng GB như trên. Log mỗi lần nhả chỗ: ước lượng + commit đo được lúc đỉnh (mức trống thấp nhất trong lúc lease sống).
+3. Gate cho Codex khi machine guard bật: đồng ý.
+
+## Câu hỏi cho QL (đã trả lời ở trên)
 1. Hiện gate cho **một việc nặng mỗi lúc** trên máy. Giữ chỗ theo GB cho phép chạy song song khi đủ RAM (vd. vitest 4 GB cạnh whisper chạy cả giờ). Đề xuất: trần song song mặc định **2** + kiểm GB; setting `ai.heavy_max_parallel` (giảm = direct, tăng/0 = card). Hay giữ trần 1 như luật "one heavy job at a time"? (Với trần 1, whisper chạy dài sẽ khiến mọi test khác bị từ chối sau 5 phút.)
 2. Bảng ước lượng GB ở mục 1 có ổn không, hay QL muốn số khác cho tsc Nxsys FE (~1960 file)?
 3. Gate cho cả Codex (chỉ khi lệnh Codex về PPM, tức machine guard bật — mặc định bật). Đồng ý?

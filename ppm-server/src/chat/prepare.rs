@@ -477,6 +477,11 @@ fn apply_changes(
             "machine_guard" => {
                 crate::machine_guard::GuardSettings::validate_patch(&item).map_err(api::bad)?;
             }
+            "heavy_max_parallel" => {
+                if crate::memory_guard::heavy_queue::valid_heavy_max_parallel(&item).is_none() {
+                    return Err(api::bad("heavy_max_parallel must be a whole number of jobs from 1 to 8"));
+                }
+            }
             "chat_memory_max_gb" => {
                 if crate::chat_session_processes::memory::valid_chat_memory_max_gb(&item).is_none() {
                     return Err(api::bad(
