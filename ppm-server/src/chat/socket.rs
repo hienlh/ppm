@@ -10384,8 +10384,10 @@ impl Turn {
                                 done["usage"]=value;
                             }
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                            if stopped {self.stopped_idle();} else {self.claude_done(done);}
+                            // Warm before the idle phase goes out: a mode picked the moment the chat shows idle must find a chat
+                            // that keeps its subprocess for the next turn, or it is dropped (ppm/189).
                             self.preview.lock().unwrap().warm = true;
+                            if stopped {self.stopped_idle();} else {self.claude_done(done);}
                             // The turn that kept the old policy is over, whichever way it ended: the mode a stop was asked for is in
                             // force now (`mode_applied`). A turn really interrupted for it is continued in it, unless the user's own
                             // message is queued behind it (that one continues the chat, in the new mode).
