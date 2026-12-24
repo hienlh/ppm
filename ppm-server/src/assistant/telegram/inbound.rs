@@ -90,6 +90,8 @@ pub enum Action {
     Team(TeamPress),
     /// The next-message suggestion under an Assistant answer (`suggestion_button.rs`).
     Suggestion(SuggestionPress),
+    /// One reply of the next-step box under an Assistant answer (`suggestion_button.rs`); `suggestion_id` is the box's.
+    NextStep(SuggestionPress),
 }
 
 /// The PPM Tasks pieces wired into the Telegram inbound router.
@@ -1565,14 +1567,17 @@ impl Inbound {
             return;
         }
         if let Action::Suggestion(press) = &action {
-            return self.press_suggestion(chat, press, &group, cq).await;
+            return self.press_suggestion(chat, press, &group, cq, false).await;
+        }
+        if let Action::NextStep(press) = &action {
+            return self.press_suggestion(chat, press, &group, cq, true).await;
         }
         self.deps.codes.drop_group(&group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Report { .. } | Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) | Action::Suggestion(_) => {}
+            Action::Report { .. } | Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) | Action::Suggestion(_) | Action::NextStep(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -1628,23 +1633,26 @@ impl Inbound {
         }
     }
 
-    /// The next-message suggestion under an answer: sent as if typed here, unless the chat moved on since it was offered.
-    /// Either way its button goes (only its row: the answer keeps any other).
-    async fn press_suggestion(&self, chat: &str, press: &SuggestionPress, group: &str, cq: &Value) {
+    /// The next-message suggestion under an answer, or one reply of its next-step box (`next_step`): sent as if typed
+    /// here, unless the chat moved on since it was offered. Either way its row goes (the answer keeps any other).
+    async fn press_suggestion(&self, chat: &str, press: &SuggestionPress, group: &str, cq: &Value, next_step: bool) {
         let id = cq["id"].as_str().unwrap_or_default();
         self.deps.codes.drop_group(group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             let rest = without_button(cq["message"]["reply_markup"]["inline_keyboard"].as_array(), cq["data"].as_str());
             self.deps.queue.enqueue(chat, markup_task(chat, message_id, rest, "remove suggestion button", true));
         }
-        let service = self.suggestions.get().cloned();
+        let suggestions = self.suggestions.get().cloned();
+        // A box reply is judged against the box shown now; the rest of the rule is the suggestion's.
+        let service: Option<Arc<dyn PressService>> =
+            if next_step { Some(Arc::new(NextStepPress { suggestions: suggestions.clone() })) } else { suggestions };
         let bound = self.deps.backend.bound(chat).map(|b| b.session_id);
         let live = ports::get().and_then(|p| p.control.live_state(&press.session_id));
         if suggestion_stale(press, bound.as_deref(), service.as_deref(), live.as_ref()) {
             let _ = self.deps.client.answer_callback_query(id, Some(SUGGESTION_OUT_OF_DATE)).await;
             return;
         }
-        if let Some(service) = &service {
+        if let (Some(service), false) = (&service, next_step) {
             service.used(&press.suggestion_id);
         }
         let _ = self.deps.client.answer_callback_query(id, Some(SUGGESTION_SENT)).await;
@@ -1728,6 +1736,22 @@ impl Inbound {
     }
 }
 
+
+/// What a pressed next-step reply reads: the box shown now (`next_step::live`), and the suggestions' own rule for a chat
+/// a provider renamed. A box press counts for nothing in the suggestions' back-off.
+struct NextStepPress {
+    suggestions: Option<Arc<dyn PressService>>,
+}
+
+impl PressService for NextStepPress {
+    fn current_id(&self, session_id: &str) -> Option<String> {
+        crate::next_step::live::service()?.current(session_id).map(|b| b.id)
+    }
+    fn used(&self, _: &str) {}
+    fn same_session(&self, a: &str, b: &str) -> bool {
+        self.suggestions.as_ref().is_some_and(|s| s.same_session(a, b))
+    }
+}
 #[cfg(test)]
 pub mod tests {
     use super::super::{

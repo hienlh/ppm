@@ -225,6 +225,13 @@ fn suggestion_buttons(s: &Server, queue: SendQueue, codes: Arc<Codes<super::inbo
                 svc.off_news(id);
             }
         }),
+        next_current: Arc::new(|sid| crate::next_step::live::service().and_then(|svc| svc.current(sid))),
+        next_subscribe: Arc::new(|| crate::next_step::live::service().map(|svc| svc.subscribe())),
+        next_on: {
+            let s = s.clone();
+            // Read off the async workers' hot path is fine here: one small SQLite read per box shown.
+            Arc::new(move |source| crate::next_step::live::telegram_on(&s, source))
+        },
     })
 }
 
