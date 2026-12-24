@@ -103,3 +103,27 @@ Brief các đợt 2–6 phải có hai luật này và tự lập bảng như tr
 | Lúc (giờ VN) | Tip rr | Commit mới | Ghi chú |
 |---|---|---|---|
 | 25/12 00:38 | `ce884da84` | 0 | QL đã nhắn Thăng nhờ tạm dừng (17:37 UK), chưa trả lời |
+| 25/12 01:39 | `47c59f516` | **84** (61 commit thường + 23 merge), fast-forward từ `ce884da84` | Thăng báo đây là đợt đẩy cuối rồi dừng. **Chưa gộp gì**: chờ QL đọc ước lượng bên dưới |
+
+### 84 commit mới (`ce884da84..47c59f516`): phân loại, chưa gộp
+
+Mọi commit thường đều có nhãn ppm/NNN. Merge `829c6cff8 "Merge branch 'main'"` chỉ là nhánh chính của rr (cha `e7b37ab46`), không kéo code TS.
+
+**Schema:** không commit nào đổi `SCHEMA_VERSION` (bên Thăng vẫn 13), không có DDL mới ngoài fixture test. Cách nhận diện "> 12 → DB Thăng, ≥ 20 → DB gộp" vẫn đúng; nhánh gộp ở 21 nên máy Thăng không bị lùi.
+
+| Nhóm | Commit (ppm/…) | File | File có nguy cơ xung đột* | Dòng thêm | Thuộc đợt | Giờ thêm |
+|---|---|---|---|---|---|---|
+| Giao diện tool/chat mới: mọi tool và agent call thành một dòng trong một khung, **bỏ hai kiểu cũ** (kể cả dòng gọn của ppm/152 vừa gộp); kiểu "Claude Code" quay lại thành lựa chọn; "Thought for Ns"; khối code có thanh tiêu đề; Wrap giữ dòng đang đọc | 289, 313, 319, 286, 298 (21) | 106 | 26 | +7,6k | **Đợt 1b mới** (sau check đợt 0+1, trước đợt 4/5); chồng ppm/152 | 5–7 |
+| Lõi chat: tin của session Claude Code khác, chế độ quyền giữ khi tin chờ, hạ quyền có hiệu lực ngay, Antigravity dừng vì đổi chế độ, khởi động lại thấy việc nền, Design chat Bypass thật + hard limit luôn hỏi, CLI thoát nói lý do, Codex resume/fork/edit, vault làm sạch transcript Codex | 285, 295, 297, 300, 288, 303, 287, 291, 292, 304 (20) | 36 | 17 | +4,5k | Đợt 5 | 4–5 |
+| Khoá dự án Windows: `project_key.rs` sửa lại hàng TS khoá theo thư mục viết thường (tasks, journal, rules, memory), **chạy mỗi lần khởi động**, có backup; tên dự án theo thư mục | 284, 294, 282 (10) | 47 | 20 | +2,2k | Đợt 4 | 3 |
+| Trình duyệt AI không mất khi trang treo; tab cũ sau redeploy được bảo tải lại; hộp Permissions nói đúng Bypass hỏi gì | 271, 290, 293 (8) | 17 | 8 | +1,0k | Đợt 7 | 1,5 |
+| Next-step giữ hộp tới cuối lượt; decision set không có "Send all" khi không thẻ nào nhận | 315, 213 (3) | 17 | 6 | +0,5k | 315 → đợt 4; 213 → đợt 1b | 1 |
+| Listen báo trình duyệt không có giọng, mở Settings → Voice Input | 211 (1) | 2 | 0 | +0,1k | Đợt 2 | 0,5 |
+
+\* "Nguy cơ" = file bên mình cũng đã sửa (train từ gốc chung, hoặc đợt 0/1 đã gộp): 65/209 file. 28 file chạm đúng chỗ đợt 0/1 vừa gộp (`chat/socket.rs`, `main.rs`, `api.rs`, `tab_tools/*`, `use-chat.ts`, `chat-tab.tsx`, `message-list.tsx`, `tool-cards.tsx`, `tool-row.ts`, `settings-store.ts`, `globals.css`…).
+
+**Tổng thêm: ~15–18 giờ** → kế hoạch còn ~63–76 giờ (trước là 48–58).
+
+Chỗ cần chọn bên khi gộp (chưa quyết):
+1. **ppm/284 vs `normalize_project_keys` bên mình**: cùng sửa một lỗi (khoá dự án viết thường từ TS trên Windows). Bản Thăng rộng hơn (tasks, journal, rules, memory, gộp trang) và chạy mỗi lần khởi động; bản mình là migration một lần (cờ `normalize_project_keys`) và cố ý **giữ viết thường** ở `approval_rules`, `approval_pattern_tallies`. Đề xuất: lấy bản Thăng, bỏ cờ của mình, nhưng phải giữ hai bảng viết thường đó. Đợt 4 kiểm.
+2. **ppm/289 bỏ kiểu dòng tool cũ** (gồm dòng gọn ppm/152): là thay đổi giao diện chat. Hỏi QL/anh đã duyệt chưa (xem câu hỏi gửi QL).
