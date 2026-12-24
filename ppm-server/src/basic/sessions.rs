@@ -667,7 +667,6 @@ async fn finish_delete_side_effects(
 ) {
     for sid in deleted_ids {
         events.chats.delete_session(project, sid).await;
-        crate::speech::tts::index::delete(&events.home, sid);
         events
             .vault
             .broker
@@ -1018,7 +1017,6 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
     .await?;
     for sid in &deleted_ids {
         events.chats.delete_session(&project, sid).await;
-        crate::speech::tts::index::delete(&events.home, sid);
         events
             .vault
             .broker

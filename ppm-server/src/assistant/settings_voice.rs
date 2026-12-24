@@ -92,7 +92,7 @@ pub(super) fn voice_more_rows(db: &rusqlite::Connection) -> Vec<super::settings_
                 ),
         );
     }
-    let reply = |db: &rusqlite::Connection| crate::speech::tts::reply_settings::normalize(&crate::notifications::read(db, "voice_reply").unwrap_or(Value::Null));
+    let reply = |db: &rusqlite::Connection| crate::speech::tts::settings::read(db);
     let put_reply = |field: &'static str| move |_: &rusqlite::Connection, v: &Value| put("/api/speech/voice-reply-settings", json!({ field: v }));
     out.push(Base::direct("voice.reply.enabled", VOICE, "Voice Input → Read answers aloud", Spec::Boolean).with(move |db| json!(reply(db)["enabled"] == true), put_reply("enabled")));
     out.push(
@@ -101,6 +101,23 @@ pub(super) fn voice_more_rows(db: &rusqlite::Connection) -> Vec<super::settings_
             labels: &[("voice", "A voice message"), ("always", "Every message")],
         })
         .with(move |db| reply(db)["when"].clone(), put_reply("when")),
+    );
+    out.push(
+        Base::direct("voice.reply.engine", VOICE, "Voice Input → Which voice reads", Spec::Enum {
+            values: vec!["browser".into(), "host".into()],
+            labels: &[("browser", "The browser's own voice"), ("host", "The PPM voice on this machine")],
+        })
+        .with(move |db| reply(db)["engine"].clone(), put_reply("engine"))
+        .when(|_, new| new == "host", "The PPM voice then reads every answer, and each one costs a short Haiku call and a speech process on this machine")
+        .noted("browser: the page reads an answer with the browser's voice (a Telegram turn still gets a voice note from the PPM voice, if installed). host: the PPM voice reads every answer."),
+    );
+    out.push(
+        Base::direct("voice.reply.model", VOICE, "Voice Input → PPM voice model", Spec::Enum {
+            values: crate::speech::tts::catalog::MODELS.iter().map(|m| m.id.to_owned()).collect(),
+            labels: &[("supertonic-3", "Supertonic 3"), ("vieneu-v3-turbo", "VieNeu-TTS v3 Turbo"), ("vieneu-v3-turbo-int8", "VieNeu-TTS v3 Turbo (int8)"), ("korva-tts", "KorvaTTS")],
+        })
+        .with(move |db| reply(db).get("model").cloned().unwrap_or(json!("supertonic-3")), put_reply("model"))
+        .noted("Only an installed model reads; installing one is Settings → Voice Input."),
     );
     out.push(Base::direct("voice.reply.voice", VOICE, "Voice Input → Voice (0 to 9)", Spec::Int { min: 0, max: 9, unit: None }).with(move |db| reply(db)["sid"].clone(), put_reply("sid")));
     out.push(
@@ -151,6 +168,13 @@ mod rows_tests {
         assert_eq!((entry(&db, "voice.reply.when").write)(&db, &json!("always")).path, "/api/speech/voice-reply-settings");
         assert_eq!((entry(&db, "voice.reply.enabled").read)(&db), json!(false));
         assert_eq!(change_tier(&entry(&db, "voice.reply.enabled"), &json!(false), &json!(true)), Tier::Direct);
+        // Which voice reads: the browser's is the default; asking the PPM voice to read every answer costs a Haiku call each.
+        let engine = entry(&db, "voice.reply.engine");
+        assert_eq!((engine.read)(&db), json!("browser"));
+        assert_eq!((engine.write)(&db, &json!("host")).path, "/api/speech/voice-reply-settings");
+        assert_eq!(change_tier(&engine, &json!("browser"), &json!("host")), Tier::Card);
+        assert_eq!(change_tier(&engine, &json!("host"), &json!("browser")), Tier::Direct);
+        assert_eq!((entry(&db, "voice.reply.model").read)(&db), json!("supertonic-3"));
     }
 
     #[test]
