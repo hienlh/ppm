@@ -4,7 +4,6 @@ use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
 };
 use url::{Host, Url};
 
@@ -100,7 +99,7 @@ fn target(raw: &str) -> Result<Url, Failure> {
 
 async fn get(url: &Url) -> std::io::Result<(u16, String)> {
     // Pass the login code through a pipe. Ignore user curl configuration and proxies, and never follow a redirect.
-    let mut child = Command::new("curl")
+    let mut child = crate::hidden_spawn::tokio_command("curl")
         .args([
             "-q",
             "--silent",

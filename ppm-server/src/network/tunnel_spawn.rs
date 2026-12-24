@@ -109,7 +109,7 @@ pub async fn probe_tunnel_url(url: &str) -> bool {
     if escaped.contains(['\r', '\n', '\0']) {
         return false;
     }
-    let Ok(mut child) = Command::new("curl")
+    let Ok(mut child) = crate::hidden_spawn::tokio_command("curl")
         .args([
             "-q",
             "--silent",

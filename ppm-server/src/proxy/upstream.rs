@@ -20,7 +20,6 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 const BACKOFF_BASE_SECS: i64 = 60;
 const AUTH_BACKOFF_BASE_SECS: i64 = 300;
@@ -229,7 +228,7 @@ pub(super) async fn forward_direct(
 
     let idle_secs = stream_idle_secs();
     let (idle, hard_cap) = (idle_secs.to_string(), STREAM_HARD_CAP_SECS.to_string());
-    let mut child = match Command::new("curl")
+    let mut child = match crate::hidden_spawn::tokio_command("curl")
         .args([
             "-q",
             "--silent",

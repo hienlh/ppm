@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 pub const DEFAULT_FIELDS: &str = "summary,status,priority,assignee,description,updated,created";
 
@@ -154,7 +153,7 @@ async fn jira_fetch(
         body_file = Some(f);
     }
 
-    let mut child = Command::new("curl")
+    let mut child = crate::hidden_spawn::tokio_command("curl")
         .args([
             "-q",
             "--silent",
