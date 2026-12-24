@@ -202,9 +202,29 @@ pub(crate) fn turn_part(earlier: &[Totals], now: Totals) -> Totals {
 }
 
 /// Every turn's part of a chat's totals, oldest first (`turn_part` of each row against the rows before it).
-#[allow(dead_code)] // The usage list's per-turn figures (ppm/168) read it; the scorecard reads `turn_part`.
 pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
     (0..rows.len()).map(|k| turn_part(&rows[..k], rows[k])).collect()
+}
+
+/// Whether a chat's `turn_usage` rows hold running totals, decided by the chat's provider and never by a row's model name
+/// (a Claude chat can run any model; a Codex chat imported from the TS server holds `gpt-…` rows). Only Claude's
+/// `modelUsage` and `total_cost_usd` count the chat's whole life; every other provider's rows hold each turn's own figures,
+/// and a part taken from those would subtract one turn from another. A chat the database cannot place is not read as
+/// Claude's (`UNKNOWN_PROVIDER` rule of `basic::sessions`).
+pub(crate) fn runs_totals(provider: Option<&str>) -> bool {
+    // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
+    provider == Some("claude")
+}
+
+/// `runs_totals` for the chat `session` names (its row id or its provider's own id).
+pub(crate) fn session_runs_totals(c: &Connection, session: &str) -> bool {
+    runs_totals(super::sessions::chat_provider(c, session))
+}
+
+/// Every row's own part, oldest first: a chat of a provider that keeps running totals (`running`) has each row read against
+/// the rows before it (`turn_part`); any other chat's rows already are the turn's own.
+pub(crate) fn own_parts(running: bool, rows: &[Totals]) -> Vec<Totals> {
+    if running { turn_parts(rows) } else { rows.to_vec() }
 }
 
 /// The totals `session`'s turns had reached before the turn that ran from `started_ms` to `ended_ms` and reported
@@ -312,6 +332,27 @@ async fn list(State(s): State<Server>, Path((name, id)): Path<(String, String)>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chat's provider decides whether its rows are running totals, never a row's model name: a Claude chat's rows
+    /// are read against the ones before, a Codex chat's (and an unknown chat's) are each turn's own.
+    #[test]
+    fn running_totals_are_decided_by_the_chats_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        for (id, provider) in [("cl", "claude"), ("cx", "codex")] {
+            db.execute("INSERT INTO chat_sessions(id, project, title, created) VALUES(?1, NULL, 't', '2026-12-01')", [id]).unwrap();
+            if provider == "codex" {
+                db.execute("INSERT INTO codex_sessions(id, thread_id) VALUES(?1, ?2)", [id, &format!("thread-{id}")]).unwrap();
+            }
+        }
+        assert!(session_runs_totals(&db, "cl"));
+        assert!(!session_runs_totals(&db, "cx"));
+        assert!(!session_runs_totals(&db, "thread-cx"), "by the provider's own id too");
+        assert!(!session_runs_totals(&db, "nobody"), "a chat the database cannot place is not Claude's");
+        let rows = [Totals { cost: 1.0, input: 100.0, ..Default::default() }, Totals { cost: 1.5, input: 130.0, ..Default::default() }];
+        assert_eq!(own_parts(true, &rows)[1], Totals { cost: 0.5, input: 30.0, ..Default::default() });
+        assert_eq!(own_parts(false, &rows), rows.to_vec());
+    }
 
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
