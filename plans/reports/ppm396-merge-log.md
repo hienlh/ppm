@@ -492,3 +492,7 @@ Test Rust nên chạy: `ops::release_upgrade`, `accounts::oauth::refresh_failure
 | 25/12 05:17 | Gộp nửa 1 của đợt 7a (`merge/ppm396-w7a` @6fd87c19f) | merge --no-ff; chỉ merge log xung đột (giải kiểu hợp). Đợt 7a làm tiếp nửa 2 trên cùng nhánh, sẽ gộp lần nữa |
 
 Ref TS của `run-p1.sh`: `a6dbd9485`, `2541da621`, `b22b8718a`, `76b70b9d1` không có ở repo local HIEN-PC, origin, fork Thăng, và cả `~/Projects/ppm` trên Mac (kiểm 25/12 05:17). → Hỏi QL: nhờ Thăng đẩy hai nhánh TS đó, hay ghi 4 suite (p5-accounts, p10-account-switch, basic-chat, basic-settings-access) là deviation Rust-only.
+
+QL quyết 25/12 05:16 (giao đợt 7a nửa 2):
+1. Viewer hỏng chữ ký khi nâng cấp: bỏ viewer, nâng cấp phần còn lại, giữ viewer cũ. Bắt buộc: log WARN có tên file hỏng; thông báo sau nâng cấp "Console viewer not updated: signature check failed; it keeps the previous version"; lần nâng cấp sau thử lại; test cho cả ba.
+2. `run-p1.sh`: 4 suite p5-accounts, p10-account-switch, basic-chat, basic-settings-access ghi deviation Rust-only (ref TS không có ở đâu; TS main không có Daily guard Claude/Antigravity hay model từ CLI). Không nhắn Thăng.
