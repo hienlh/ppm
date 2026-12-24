@@ -161,10 +161,11 @@ mod tests {
         assert_eq!(setting(&db, "voice_message").unwrap(), json!({"language": "vi"}));
     }
 
-    /// A `rust-rewrite` database (its marker table, at one of its own versions) ran with `vi` recordings, fixed 15/10 GB
-    /// memory floors and no Nxsys rule: it keeps the first two and is not given the third.
+    /// A `rust-rewrite` database (its marker table, at one of its own versions) ran with `vi` recordings and fixed 15/10 GB
+    /// memory floors, and keeps them. It never had the Nxsys rule, and is given the flag as an existing 0.28-line
+    /// database is: the rule is the user's own, the same on every machine.
     #[test]
-    fn a_rust_rewrite_database_keeps_vietnamese_and_its_floors_but_gets_no_business_only_rule() {
+    fn a_rust_rewrite_database_keeps_vietnamese_and_its_floors_and_gets_business_only_nxsys() {
         for version in [10, 13] {
             let dir = tempfile::tempdir().unwrap();
             {
@@ -176,7 +177,7 @@ mod tests {
             let db = open_known(dir.path(), None).unwrap();
             assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
             assert_eq!(setting(&db, "voice_message").unwrap()["language"], json!("vi"), "version {version}");
-            assert!(extra(&db, "Nxsys").is_none(), "version {version}: no Business-only flag");
+            assert_eq!(extra(&db, "Nxsys").unwrap()["codexBusinessOnly"], json!(true), "version {version}");
             let ai = setting(&db, "ai").unwrap();
             assert_eq!((ai["memory_warn_free_gb"].as_f64(), ai["memory_block_free_gb"].as_f64()), (Some(15.0), Some(10.0)));
         }

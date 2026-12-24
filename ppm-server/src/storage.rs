@@ -709,9 +709,9 @@ fn run_once_migrations(db: &Connection, line: once::Line) -> Result<()> {
     once::decide(db, "keep_voice_language", applies, || -> Result<()> {
         Ok(keep_language_and_business_only::keep_voice_language(db)?)
     })?;
-    // Second half: Nxsys projects stay Business-only. `rust-rewrite` never had the built-in Nxsys rule, so its databases
-    // keep what they ran on: no restriction.
-    let applies = match line { Line028(v) => keep_language_and_business_only::applies(v), Rewrite | Merged => false };
+    // Second half: Nxsys projects stay Business-only. `rust-rewrite` never had the built-in Nxsys rule, but the rule is
+    // the user's own, so a database from it is given the flag as every existing 0.28-line database was.
+    let applies = match line { Line028(v) => keep_language_and_business_only::applies(v), Rewrite => true, Merged => false };
     once::decide(db, "keep_business_only", applies, || -> Result<()> { Ok(keep_language_and_business_only::keep_business_only(db)?) })?;
     Ok(())
 }
