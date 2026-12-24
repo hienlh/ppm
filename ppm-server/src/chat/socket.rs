@@ -8969,6 +8969,25 @@ fn note_task_end(p:&mut Preview,f:&Value){
         super::background_wake::note(&mut p.task_ends,end);
     }
 }
+/// The mode an Antigravity turn runs in: the message's, else the chat's stored one (or its project's for a new chat), else
+/// the provider's default. Never the mode `agy` last ran in: it stays up between turns, and a change made since (a
+/// lowering from Bypass above all) is only stored, so a message that names no mode (another chat's, a schedule's, PPM's
+/// own continue) would run on in the old one (ppm/190).
+fn antigravity_turn_mode(message: Option<&str>, stored: Option<String>, configured: Option<String>) -> Option<String> {
+    message.map(str::to_owned).or(stored).or(configured)
+}
+
+#[cfg(test)]
+#[test]
+fn an_antigravity_turn_that_names_no_mode_runs_in_the_chats_own() {
+    // Lowered from Bypass while `agy` was up: the stored mode, not the one it last ran in.
+    assert_eq!(antigravity_turn_mode(None, Some("default".into()), Some("bypassPermissions".into())).as_deref(), Some("default"));
+    // A message's own mode wins.
+    assert_eq!(antigravity_turn_mode(Some("plan"), Some("default".into()), None).as_deref(), Some("plan"));
+    // Nothing stored: the provider's default.
+    assert_eq!(antigravity_turn_mode(None, None, Some("bypassPermissions".into())).as_deref(), Some("bypassPermissions"));
+}
+
 /// The end of a CLI's output is no error when PPM ended its SDK host on purpose and the turn had been answered: only
 /// background work, or the CLI's own follow-up turn that has not written yet, was left to read.
 fn ends_without_error(host_ended_on_purpose:bool,answered:bool,background_followup_active:bool)->bool{
@@ -11072,12 +11091,7 @@ impl Turn {
 
         let (acp_session_id, active_model, rpc) = {
             let live = self.acp.as_mut().unwrap();
-            let chosen_perm = msg["permissionMode"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| live.permission_mode.clone())
-                .or(stored_perm)
-                .or(cfg_perm);
+            let chosen_perm = antigravity_turn_mode(msg["permissionMode"].as_str(), stored_perm, cfg_perm);
             self.preview.lock().unwrap().live_mode = chosen_perm.as_deref().map(|m| live_mode_of(&self.project, m));
             live.permission_mode = chosen_perm;
 
