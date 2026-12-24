@@ -474,10 +474,11 @@ fn hit_if(cond: bool, kind: HeavyKind) -> Option<Hit> {
 
 /// The heavier of two hits, by estimate (the first on a tie).
 pub(crate) fn heavier_hit(a: Option<Hit>, b: Option<Hit>) -> Option<Hit> {
-    match (&a, &b) {
-        (Some(x), Some(y)) if y.kind.estimate_gb() > x.kind.estimate_gb() => b,
-        (Some(_), _) => a,
-        (None, _) => b,
+    let b_heavier = matches!((&a, &b), (Some(x), Some(y)) if y.kind.estimate_gb() > x.kind.estimate_gb());
+    if b_heavier || a.is_none() {
+        b
+    } else {
+        a
     }
 }
 
