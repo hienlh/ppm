@@ -1,19 +1,22 @@
 //! Settings → Overnight, per project, for the PPM Assistant: every field is readable; a write sends the project's whole
 //! settings with one field changed to `PUT /api/overnight/projects/<name>/settings`, the pane's own route.
 //!
-//! Protection follows `overnight::settings::loosenings`, the route's own rule. A change that lets the nights do more
-//! (switching Overnight on, a higher level, more items or chats, a bigger budget, a smaller morning reserve, a longer
-//! night, an entry taken off the dangerous list) asks with a card, and then the route itself does not apply it: it raises
-//! Overnight's own card (`overnight::raise`), applied only when a person presses Allow there, so `settings_set` answers
-//! `pending` and records nothing yet. A change that makes them do less is direct. No limits and switching a dangerous
-//! category off need the project's name typed in Settings, so they are refused here with the link.
+//! Protection: every write is direct here, because Overnight guards itself and gets one card, its own. A change that lets
+//! the nights do more (switching Overnight on, a higher level, more items or chats, a bigger budget, a smaller morning
+//! reserve, a longer night, an entry taken off the dangerous list: `overnight::settings::loosenings`) is never applied by
+//! the route: it keeps the settings and raises Overnight's own card (`overnight::raise`), which names the project and
+//! each raised field's old and new value and is applied only when a person presses Allow there. `settings_set` then
+//! answers `pending` and records nothing. A change that makes the nights do less is saved at once. No limits and
+//! switching a dangerous category off need the project's name typed in Settings, so they are refused here with the link,
+//! and `settings_route` refuses a body that carries `confirm`.
 use super::settings_catalog::{Entry, Spec};
 use super::settings_entries::{put, Base};
-use crate::overnight::settings::{loosenings, Settings};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
 const PANE: &str = "overnight";
+/// Said with every Overnight value: a raise waits for Overnight's own card.
+const RAISE_NOTE: &str = "A change that lets the nights do more is not made here: Overnight raises its own card, and only the user's Allow on it applies the change.";
 const TYPED: &str = "needs the project's name typed in Settings → Overnight: hand the user the link, never send it yourself";
 
 fn settings_path(project: &str) -> String {
@@ -34,21 +37,6 @@ fn snake(field: &str) -> String {
 fn pointer(field: &str) -> String {
     format!("/{}", field.replace('.', "/"))
 }
-/// Whether moving this one field from `before` to `after` lets a night do more, judged on otherwise default settings.
-/// A value that does not make valid settings asks (fails closed).
-fn loosens(field: &str, before: &Value, after: &Value) -> bool {
-    let with = |v: &Value| {
-        let mut s = serde_json::to_value(Settings::default()).unwrap_or_else(|_| json!({}));
-        if let Some(slot) = s.pointer_mut(&pointer(field)) {
-            *slot = v.clone();
-        }
-        serde_json::from_value::<Settings>(s).ok()
-    };
-    match (with(before), with(after)) {
-        (Some(old), Some(new)) => !loosenings(&old, &new).is_empty(),
-        _ => true,
-    }
-}
 
 fn row(project: &str, field: &'static str, label: &str, spec: Spec) -> Entry {
     let key = format!("overnight.projects.{project}.{}", snake(field));
@@ -64,8 +52,7 @@ fn row(project: &str, field: &'static str, label: &str, spec: Spec) -> Entry {
                 put(&settings_path(&write_p), body)
             },
         )
-        .when(move |before, after| loosens(field, before, after), "when it lets the nights do more")
-        .reason("It lets the nights do more; Overnight then asks again on its own card, which only a person's Allow applies")
+        .noted(RAISE_NOTE)
 }
 
 pub(super) fn overnight_rows(db: &Connection) -> Vec<Entry> {
@@ -122,3 +109,7 @@ pub(crate) fn body_refusal(path: &str, body: &Value) -> Option<&'static str> {
 #[cfg(test)]
 #[path = "settings_overnight_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "settings_overnight_raise_tests.rs"]
+mod raise_tests;
