@@ -37,7 +37,7 @@ import { READER_HELD_EVENT } from "@/components/shared/code-block-keep-line";
 import { HistoryWindowPendingPrompts } from "./history-window-pending-prompts";
 import { lastLocalSendId, pendingAsyncQuestion } from "@/lib/history-window-live-signals";
 import { ChatHistoryWindow, type HistoryWindowHandle, type MergeAnchor } from "./chat-history-window";
-import { attrSelector, restoreRow, rowContentTop } from "./scroll-row-anchor";
+import { attrSelector, restoreRow } from "./scroll-row-anchor";
 import { useHistoryWindow } from "@/hooks/use-history-window";
 import { useScrollAnchorPin, type AnchorPinHandle } from "@/hooks/use-scroll-anchor-pin";
 import { rowKind, watchScrollJumps, type ScrollJumpContext } from "@/lib/scroll-jump-log";
@@ -154,7 +154,7 @@ function PreCompactSkeleton() {
 
 /** A row's distance from the top of the scroller's content, whatever the scroll position. */
 function contentTop(scroller: HTMLElement, row: HTMLElement): number {
-  return rowContentTop(row) - scroller.getBoundingClientRect().top + scroller.scrollTop;
+  return row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
 }
 
 /** The topmost row of the scroller and its `contentTop`, or null when no row is drawn. */
