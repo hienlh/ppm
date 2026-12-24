@@ -217,7 +217,9 @@ async fn run(
                 Idle::Command(ask) => ask,
                 // A spare has run no turn of a chat, so there is nothing to show a suggestion in.
                 Idle::Tick | Idle::Frame(_) => continue,
-                Idle::Gone(why) => {
+                // Nobody's chat yet: a turn another session opened on it has nowhere to be shown.
+                step @ (Idle::Gone(_) | Idle::OwnTurn) => {
+                    let why = if let Idle::Gone(why) = step { why } else { "idle_output" };
                     spares.forget(&spawned);
                     parked.close(session, why);
                     return;
