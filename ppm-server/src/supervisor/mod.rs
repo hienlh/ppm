@@ -2930,12 +2930,22 @@ impl Supervisor {
             }
             self.cloud_ws.connect_cloud(&self);
             self.cloud_ws.start_monitor(&self);
-            let initial_reason = initial_start_reason(
+            let mut initial_reason = initial_start_reason(
                 is_upgrade,
                 uptime_s,
                 &mut || self.take_request(),
                 None,
             );
+            // What the swap that put this build in place left for the person (a viewer package that failed its check):
+            // carried in the start detail, which the restart news tells.
+            if let Some(notice) = crate::ops::release_upgrade::release_folder(&self.exe_path)
+                .and_then(|dir| crate::ops::release_upgrade::take_notice(&dir, &self.home))
+            {
+                initial_reason.detail = Some(match initial_reason.detail.take() {
+                    Some(d) => format!("{d}; {notice}"),
+                    None => notice,
+                });
+            }
             self.clone().server_loop(initial_reason).await;
         }
 

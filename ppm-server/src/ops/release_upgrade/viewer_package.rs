@@ -101,7 +101,7 @@ fn verify_with(ui: &Path, keys: &[PublicKey]) -> Result<String, String> {
     let text = std::str::from_utf8(&signature).map_err(|_| "the signature is not text".to_owned())?;
     let sig = Signature::decode(text).map_err(|e| format!("the signature cannot be read: {e}"))?;
     if !keys.iter().any(|k| k.verify(&manifest, &sig, false).is_ok()) {
-        return Err("the viewer's manifest is not signed by a Console Host release key".into());
+        return Err(format!("{MANIFEST} is not signed by a Console Host release key ({SIGNATURE} does not match it)"));
     }
     let m: Manifest = serde_json::from_slice(&manifest).map_err(|e| format!("{MANIFEST}: {e}"))?;
     if m.name != PACKAGE_NAME {
