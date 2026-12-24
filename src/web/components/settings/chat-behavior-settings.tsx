@@ -1,6 +1,7 @@
 /**
- * How the chat behaves on this device: the switches PPM took from Claude Code's new look.
- * Device-local, like word wrap: a phone has no Escape key worth trusting.
+ * How the chat behaves: the switches PPM took from Claude Code's new look. Escape stops a turn is
+ * device-local, like word wrap (a phone has no Escape key worth trusting); "Tool calls in chat" is a
+ * UI pref kept on the server, the same on every device and readable by the PPM Assistant.
  */
 import { MessageSquare } from "@/lib/icons";
 import { Button } from "@/components/ui/button";

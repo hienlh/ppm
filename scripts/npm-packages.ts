@@ -469,6 +469,8 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     if (os === "win32") {
       // The Console Host's signed viewer page, as TS's release carries it (`console-host/ui`): an administrator
       // installs it with the service's `update.ps1 -Ui`. Vendored from the TS pin (`native/ppm-console-host/ui-pin.json`).
+      // An in-app upgrade of a release folder swaps it with the other parts after checking its signature
+      // (`ppm-server/src/ops/release_upgrade/viewer_package.rs`).
       requireFile(join(repo, "native/ppm-console-host/ui/manifest.json.minisig"), "native/ppm-console-host/ui/manifest.json.minisig");
       cpSync(join(repo, "native/ppm-console-host/ui"), join(dir, "console-host", "ui"), { recursive: true });
       files.push("console-host");

@@ -264,6 +264,8 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
             matches!(v.as_str(), Some("flat" | "tree"))
         }
         "editorTabStyle" => matches!(v.as_str(), Some("default" | "boxed" | "pill")),
+        // "Tool calls in chat" (Settings → Chat): Blocks (`card`) or the Claude Code look (`terminal`).
+        "shellCommandStyle" => matches!(v.as_str(), Some("card" | "terminal")),
         "sidebarActiveTab" => v.is_string(),
         "sidebarTabOrder" => v
             .as_array()
@@ -774,6 +776,27 @@ mod ui_prefs_tests {
         assert_eq!(valid_ui_pref("railPlacements", &json!(["journal"])), Some(false));
         let many: serde_json::Map<String, Value> = (0..201).map(|i| (format!("ext:v{i}"), json!("more"))).collect();
         assert_eq!(valid_ui_pref("railPlacements", &Value::Object(many)), Some(false));
+    }
+
+    #[test]
+    fn tool_call_look_validation() {
+        assert_eq!(valid_ui_pref("shellCommandStyle", &json!("card")), Some(true));
+        assert_eq!(valid_ui_pref("shellCommandStyle", &json!("terminal")), Some(true));
+        assert_eq!(valid_ui_pref("shellCommandStyle", &json!("rows")), Some(false));
+        assert_eq!(valid_ui_pref("shellCommandStyle", &json!(true)), Some(false));
+    }
+
+    /// "Tool calls in chat" is kept with the other UI prefs, so every device and the Assistant read one value.
+    #[tokio::test]
+    async fn the_tool_call_look_is_stored_and_a_bad_one_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let answer = put(&server, json!({"shellCommandStyle": "terminal"})).await;
+        assert_eq!(answer["data"]["shellCommandStyle"], "terminal");
+        let refused = prefs(State(server.clone()), axum::body::Bytes::from(json!({"shellCommandStyle": "rows"}).to_string())).await;
+        assert!(refused.is_err(), "an unknown look is refused");
+        let answer = put(&server, json!({"wordWrap": true})).await;
+        assert_eq!(answer["data"]["shellCommandStyle"], "terminal", "kept when another pref is written");
     }
 
     #[tokio::test]

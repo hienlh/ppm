@@ -24,13 +24,14 @@ import { remoteDesktopToolSummary } from "./ppm-tool-summaries-remote-desktop";
 import { aiMessageToolSummary } from "./ppm-tool-summaries-ai-messages";
 import { referencesToolSummary } from "./ppm-tool-summaries-references";
 import { memoryToolSummary } from "./ppm-tool-summaries-memory";
+import { specToolSummary } from "./ppm-tool-summaries-specs";
 import { tabToolResultText } from "./tab-tool-call";
 import { isObj, jsonAnswer, oneLine, str, type Args, type PpmToolContext, type PpmToolSummary } from "./ppm-tool-summary-types";
 
 export type { PpmToolSummary, PpmToolSessionLink } from "./ppm-tool-summary-types";
 
 /** Which PPM server a tool belongs to. */
-export type PpmToolServer = "sessions" | "tabs" | "db" | "assistant" | "design";
+export type PpmToolServer = "sessions" | "tabs" | "db" | "assistant" | "design" | "specs";
 
 /** Each server under Claude's name (hyphen) and Codex's (underscore: a hyphen is not safe in its config key). */
 const SERVERS: Record<string, PpmToolServer> = {
@@ -39,6 +40,8 @@ const SERVERS: Record<string, PpmToolServer> = {
   "ppm-db": "db", ppm_db: "db",
   "ppm-assistant": "assistant", ppm_assistant: "assistant",
   "ppm-design": "design", ppm_design: "design",
+  // Spec mode's steps (`ppm-server/src/specs/mcp.rs`).
+  "ppm-specs": "specs", ppm_specs: "specs",
 };
 
 /** Claude: `mcp__ppm-sessions__ppm_task_create`. Codex: `ppm_sessions:ppm_task_create`. */
@@ -96,7 +99,7 @@ export const PPM_TOOLS_NAMED_ONLY: Readonly<Record<string, string>> = {
 /** Whether a PPM tool has a line of its own read from its input and output. */
 export function ppmToolHasOwnLine(tool: string): boolean {
   const ctx: PpmToolContext = { tool, args: {}, text: "", isError: false, ok: false };
-  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx) ?? memoryToolSummary(ctx)) !== null;
+  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx) ?? memoryToolSummary(ctx) ?? specToolSummary(ctx)) !== null;
 }
 
 /** Where the call stands. */
@@ -119,6 +122,7 @@ export function ppmToolSummary(toolName: string, input: unknown, state: PpmToolS
     const ctx: PpmToolContext = {
       tool: name.tool, args: ppmToolArgs(input), text, isError: state.isError, ok: state.output !== undefined && !state.isError,
     };
+    if (name.server === "specs") return specToolSummary(ctx) ?? genericSummary(ctx);
     return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx) ?? memoryToolSummary(ctx) ?? genericSummary(ctx);
   } catch {
     return { label: humanizeToolName(name.tool) };
@@ -140,7 +144,7 @@ export function ppmToolIcon(toolName: string): PpmToolIcon | null {
   if (t.startsWith("org_")) return "org";
   if (t === "session_set_mode" || t === "session_set_model") return "mode";
   if (t.startsWith("journal_") || t === "work_stats" || t === "usage_breakdown") return "journal";
-  if (t.startsWith("manager_spec_")) return "spec";
+  if (t.startsWith("manager_spec_") || name.server === "specs") return "spec";
   if (name.server === "design" || t.startsWith("design_")) return "design";
   if (name.server === "assistant") return "assistant";
   return "tool";

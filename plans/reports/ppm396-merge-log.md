@@ -439,3 +439,56 @@ QL 25/12 04:49: ảnh 390px đợt 1b đúng. Đợt 7: thẻ ppm-specs + đưa 
 | 25/12 05:01 | Mac `ppm396-3a81d5ba3-check2` (cargo check @3a81d5ba3, thêm đợt 1b) | đang chạy, lane a |
 | 25/12 05:10 | Mac `ppm396-3a81d5ba3-check2` (cargo check @3a81d5ba3: đợt 0,1,1b,2,3,6) | **XANH** (101 s, exit 0). Chưa biên dịch code test |
 | 25/12 05:11 | Mac `ppm396-3a81d5ba3-test1` (cargo test, filter `storage::`, `keep_running_choices`, `keep_language_and_business_only`, `once::`) | đang chạy, lane a |
+
+
+## Đợt 7a — commit rr còn lại (ngoài chat/Assistant) + việc chung (nhánh `merge/ppm396-w7a`, gốc `2202561cf`, chưa biên dịch Rust)
+
+### Việc 2 — QL giao (xong trước)
+
+| Việc | Commit ở đây | Chọn / cách làm |
+|---|---|---|
+| a. `console-host/ui` vào nâng cấp trong app | `a4e2828ee` | `release_upgrade::parts()` thành 5 phần: thêm `console-host` (**tuỳ chọn**, mọi OS để test chạy được trên Mac; gói không phải win32 không có nên bỏ qua). Lúc stage (`stage()`), viewer kiểm **như Console Host kiểm khi `update.ps1 -Ui`**: chữ ký minisign trên `manifest.json` bằng khoá phát hành của Console Host (chép `native/ppm-console-host/protocol/release-keys.txt` của dịch vụ vào `ops/release_upgrade/console-host-release-keys.txt`), đọc trước mọi thứ; rồi tên gói `ppm-console-ui`, kích thước + SHA-256 từng file, không file lạ, giới hạn 64 file/8 MB/32 MB như dịch vụ. Viewer hỏng → **bỏ khỏi stage, thư mục giữ viewer cũ**, phần còn lại vẫn nâng cấp (log WARN). Đổi khối: viewer nằm trong `exchange` all-or-none (lỗi giữa chừng trả mọi phần, kể cả viewer). Bản không có viewer (bản cũ, nền khác, quay về bản trước chưa có) → giữ viewer đang có. Thêm dep `minisign-verify = "0.3"` (Console Host dùng đúng crate này). Test: `release_upgrade/tests.rs` (5 test mới: phần tuỳ chọn, đổi cùng các phần, bản không viewer giữ cái cũ, lỗi ở viewer trả lại hết, thư mục chưa có viewer nhận viewer), `viewer_package/tests.rs` (gói thật trong repo qua kiểm; sửa manifest → sai chữ ký; sửa file / thêm file / mất chữ ký → từ chối; stage giữ gói tốt, bỏ gói hỏng). Đã kiểm chữ ký gói thật bằng Node (Ed25519 + BLAKE2b, khoá `0EE97E853C42DBBA`): **khớp**. Kịch bản VM `tests/windows-vm/release-upgrade/viewer-swap.ps1` (chưa chạy): A giữ một file viewer mở không share → swap trả lại cả thư mục, không nợ move; B swap thường → viewer bản kia vào, viewer cũ theo bản trước; C quay về bản không viewer → giữ viewer đang có. Dùng `ppm upgrade --rollback` (cùng `exchange`, không cần registry) |
+| b. Thẻ cho tool `ppm-specs` | `e7005574a` | Reader mới `src/web/lib/ppm-tool-summaries-specs.ts` đọc chữ thật của `specs/mcp.rs` (và `formatSpecStatus`): `spec_status` (tên spec · phase, badge "n/m tasks done"), `spec_create` (tiêu đề · thư mục), `spec_submit` (Submitted/Approved <phase>), `spec_open_design` (designs/<slug>), `task_start` (task · bước kế), `task_done`, `task_red`/`task_green` (số fail/pass, suite), `suite_check`, `spec_run_sessions`; lỗi = dòng đầu. `SERVERS` thêm `ppm-specs`/`ppm_specs` (server `specs`), icon `spec`, dispatch chỉ khi server là `specs` (tên `task_*` không đụng tool server khác). Test phủ thẻ nhánh Rust thêm `specs` (đọc `CLAUDE_SPEC_TOOLS` trong `chat/allowed_tools.rs`, kiểm đủ 10). Không có nút mở (spec không phải task/chat) |
+| c. "Tool calls in chat" lên ui-prefs | `b00cf87ee` | `api.rs valid_ui_pref`: `shellCommandStyle` ∈ `card`\|`terminal` + 2 test (kiểm giá trị, lưu/đọc lại/từ chối giá trị lạ). Web: `setShellCommandStyle` ghi qua `persistUiPref`; `applyServerUiPrefs` nhận giá trị server; **chuyển**: server chưa có mà máy đã chọn (localStorage cũ) → đẩy lên một lần (`toolCallLookFromServer`). Hai máy cùng có giá trị cũ khác nhau: máy nạp trước thắng, máy sau nhận giá trị server |
+| d. Luật 2 (chỉ ghi bảng) | — | Xem bảng luật 2 dưới. `overnight_propose` **không** thêm vào `chat/tool-names.json`: cổng của nó là `is_manager && !is_assistant` (`specs/mcp.rs` `SessionToolGate`, như `manager_spec_*`), không đọc `ai.ppm_tools.*`; thêm tên vào đó chỉ sinh một công tắc không ai đọc. Bật/tắt đêm là setting Overnight `enabled` theo dự án |
+| e1. curl trần ở `speech/install.rs` | `491e71413` | curl, bộ giải nén (tar/powershell) và `whisper-cli --help` đều qua `hidden_spawn::tokio_command`; bỏ `use tokio::process::Command` |
+| e2. OAuth refresh thử lại 429/5xx | `d6274cc34` (cherry-pick rr `db7537c79`, phải có trước), `a5739bf4b` (port phần `accounts/oauth.rs` của rr `bf501e883`) | `db7537c79` xung đột: vòng quét usage giữ `record_skip` + cooldown theo id của mình, thêm dòng log khi gia hạn hỏng; `grant()` giữ `TEST_GRANT_URL` theo task (test usage-recovery của mình) và lùi về `TEST_TOKEN_URL` của rr. `bf501e883`: `post_refresh_grant` 3 lần, chờ 2 s rồi 6 s; từ chối (400) hỏi 1 lần. ts-sync: 2 dòng ppm/125 (thay dòng "không retry" của rr `46b130e5b`) |
+| e3. Cap Antigravity khi đổi tài khoản tay | `979a56a1b` | **Không phải đụng `chat/`**: `basic/chat_misc.rs` thêm `provider_of` (đọc `basic::sessions::row_provider` theo hàng chat, hàng chỉ-Assistant theo `assistant_sessions`), thay `known(..).codex`. Chat Antigravity giờ tra/kiểm cap nhóm/bind trong tài khoản Antigravity (trước đó còn không đổi được). Test `an_antigravity_chat_is_switched_onto_an_antigravity_account` |
+| e4. Ref TS của `run-p1.sh` | — (không sửa) | `a6dbd9485` (p5-accounts, p10-account-switch), `2541da621` (basic-chat, basic-settings-access) **không có** ở repo `C:\Users\PC\ppm`, `origin` (hienlh/ppm) hay `fork` (thangho98/ppm, không nhánh `p232`/`p235` nào); cả pin mặc định `b22b8718a`, `76b70b9d1` cũng không có ở repo local → mọi ref contract đọc từ `~/Projects/ppm` của máy chạy. TS main (`457f8685c`) chỉ có Daily guard Codex, không có Daily guard Claude/Antigravity hay model Opus 5.6/`cli-models` → **không có ref thay thế** chứa đủ hai tính năng. Đề xuất: (1) kiểm trên Mac `git -C ~/Projects/ppm cat-file -t a6dbd9485 2541da621 b22b8718a`; (2) thiếu thì nhờ Thăng đẩy `fix/p232-ts-daily-guard`, `feat/p235-ts-models` lên fork; (3) nếu không có, bốn suite đó tạm ghi deviation "Rust-only: daily guard Claude/Antigravity, model từ CLI" và chạy với pin `76b70b9d1`/`b22b8718`, chấp nhận đỏ ở các trường đó |
+
+### Đợt 7a — luật 1 (thẻ)
+| Tool | Thẻ | Trạng thái |
+|---|---|---|
+| 10 tool `ppm-specs` (có từ trước, chưa thẻ) | `ppm-tool-summaries-specs.ts` | Có; `ppm-tool-card-coverage` (nhánh Rust) giờ tính `ppm-specs`: **351 pass** cùng test reader |
+
+### Đợt 7a — luật 2 (Assistant) — mức QL đã chốt; **không sửa `assistant/**`** (đợt 4 đang sửa) → đợt 4 xong thì làm
+| Tính năng / setting | Assistant hiện có? | Việc sau đợt 4 | Mức bảo vệ |
+|---|---|---|---|
+| `railPlacements`, `railClassic` (ui-prefs, server kiểm) | Không trong `UI_PREF_WRITES` | Thêm vào `assistant/settings_misc.rs` | Direct |
+| `shellCommandStyle` "Tool calls in chat" (giờ là ui-prefs, server kiểm `card`\|`terminal`) | Không | Thêm hàng Direct cạnh `railClassic` | Direct (chỉ đổi giao diện) |
+| `update_channel` (`stable`/`beta`) | Không (chỉ CLI, Settings → General) | Thêm entry đọc/đổi | Sang `beta` = **Card**; về `stable` = Direct |
+| Autostart (`ppm autostart enable/disable`) | Chỉ trong `cli_reference` | Thêm đọc (status) + đổi | Bật = **Card**; tắt = Direct |
+| Học từ lượt chạy `learn.*` (`reflector`, `scorecard`, `daily_usd`, `model`, `effects`, `daily_card`, `auto_save`, `archive_offers`, `auto_archive`) | Không | Thêm entry `learn.*` | Tốn tiền / ghi không người trông (`reflector`, `auto_save`, `auto_archive`, tăng `daily_usd`) = **Card**; tắt/giảm = Direct |
+| Qua đêm theo dự án (`enabled`, `autonomy`, giờ, `max_items`, `max_children`, `providers`, danh sách nguy hiểm) | Không | Entry đọc được; mọi thay đổi cho đêm làm **nhiều hơn** qua thẻ như `overnight/raise.rs` | Nâng = **Card** (bắt buộc), hạ = Direct |
+| `overnight_propose` | Không cần công tắc (cổng = chat quản lý) | — | — |
+| Cài / gỡ model giọng (`settings_install` component `tts:<model>`, kèm đồng ý giấy phép) | Không (chỉ `whisper`) | Thêm component | Cài = **Card** (0,3–2 GB, giấy phép); gỡ = Direct |
+
+### Kiểm TS (HIEN-PC, 25/12 05:20–06:30 giờ VN, commit trống 16–17 GB, không tsc khác)
+- `bun install --frozen-lockfile` (worktree, qua `ak host gate`, C: 19–20 GB).
+- `tests/unit/web/ppm-tool-summaries-specs.test.ts` + `ppm-tool-card-coverage.test.ts`: **351 pass, 0 fail**.
+- `tests/web/tool-call-look-ui-pref.test.ts` + `rail-badges.test.tsx`: **12 pass, 0 fail**.
+- `tsc --noEmit -p tsconfig.json` (heap 4096): **0 lỗi**.
+
+### Rủi ro biên dịch (việc 2; ưu tiên chỗ dễ lỗi)
+1. `Cargo.toml` thêm `minisign-verify = "0.3"` → `Cargo.lock` phải sinh lại (cùng lượt với dep đợt 2). API dùng: `PublicKey::from_base64`, `Signature::decode`, `pk.verify(&[u8], &sig, false)`.
+2. `ops/release_upgrade.rs`: `parts()` trả `[&str; 5]` (mọi chỗ gọi: `for part in parts()`, `parts()[0]`, `parts().into_iter().filter(..)`); `mod viewer_package;`; `log_warn!` (macro không `crate::`) trong closure `spawn_blocking`. `tests.rs`: `let [exe, walk, app, web, _viewer] = parts();`, gọi `previous`, `optional`, `viewer_package::PART` qua `use super::*`.
+3. `ops/release_upgrade/viewer_package.rs`: `include_str!("console-host-release-keys.txt")` (cùng thư mục); test đọc `env!("CARGO_MANIFEST_DIR")/../native/ppm-console-host/ui` — **checkout Windows có `core.autocrlf` sẽ làm hỏng chữ ký** (file hiện là LF ở index).
+4. `accounts/oauth.rs`: `token_url()` (cfg test/không test), `post_refresh_grant` (`log_warn!` dùng `retry_in.unwrap()`), test dùng `Mutex`, `Arc`, `store::update`, `s._db_anchor`; `accounts.rs` vòng quét: `log_info!` + `record_skip`.
+5. `basic/chat_misc.rs`: `provider_of` (`.optional()`, `row_provider`), test chèn `antigravity_sessions(id,acp_id)`, `antigravity_accounts(id,label,home,status)`.
+6. `api.rs`: test `the_tool_call_look_is_stored_and_a_bad_one_refused` gọi `prefs(State(..), Bytes)` trực tiếp, `is_err()`.
+7. `speech/install.rs`: `hidden_spawn::tokio_command(program)` với `program: &str`, `(path)` với `&Path`.
+Test Rust nên chạy: `ops::release_upgrade`, `accounts::oauth::refresh_failure_tests`, `accounts::usage_recovery_tests`, `basic::chat_misc::tests`, `api::tests::tool_call_look`, `api::tests::the_tool_call_look`, `speech::install`.
+
+| 25/12 05:17 | Gộp nửa 1 của đợt 7a (`merge/ppm396-w7a` @6fd87c19f) | merge --no-ff; chỉ merge log xung đột (giải kiểu hợp). Đợt 7a làm tiếp nửa 2 trên cùng nhánh, sẽ gộp lần nữa |
+
+Ref TS của `run-p1.sh`: `a6dbd9485`, `2541da621`, `b22b8718a`, `76b70b9d1` không có ở repo local HIEN-PC, origin, fork Thăng, và cả `~/Projects/ppm` trên Mac (kiểm 25/12 05:17). → Hỏi QL: nhờ Thăng đẩy hai nhánh TS đó, hay ghi 4 suite (p5-accounts, p10-account-switch, basic-chat, basic-settings-access) là deviation Rust-only.

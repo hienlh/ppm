@@ -7,8 +7,8 @@
  *
  * The tools come from the lists the Rust server pre-approves for its chats (`ppm-server/src/chat/allowed_tools.rs`),
  * so a tool added there is checked here without anyone remembering to list it. A tool of the PPM Assistant's own
- * server only needs a readable name. `ppm-specs` (Spec mode's steps) and `ppm-ext` are not among the servers the rule
- * names and are left out.
+ * server only needs a readable name. `ppm-specs` (Spec mode's steps, `CLAUDE_SPEC_TOOLS`) is checked too, so a new
+ * Spec mode step without a line fails here. `ppm-ext` (extensions' own tools) is left out.
  */
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -25,7 +25,7 @@ const { vaultToolOf } = await import("../../../src/web/lib/vault-tool-call");
 const { dbToolOf } = await import("../../../src/web/lib/db-tool-call");
 
 const SOURCE = readFileSync(new URL("../../../ppm-server/src/chat/allowed_tools.rs", import.meta.url), "utf8");
-const SERVERS = ["sessions", "tabs", "db", "design", "assistant"] as const;
+const SERVERS = ["sessions", "tabs", "db", "design", "assistant", "specs"] as const;
 const TOOLS = [...new Set([...SOURCE.matchAll(/"mcp__ppm-([a-z]+)__([a-z0-9_]+)"/g)].map((m) => `${m[1]}/${m[2]}`))]
   .map((key) => { const [server, tool] = key.split("/") as [string, string]; return { server, tool }; })
   // `_spoof` and the like are fixtures of the Rust tests, not tools.
@@ -35,7 +35,7 @@ const names = (server: string, tool: string) => [`mcp__ppm-${server}__${tool}`, 
 const inputFor = (name: string, server: string, tool: string, args: Record<string, unknown>) =>
   name.startsWith("mcp__") ? args : { server: `ppm_${server}`, tool, arguments: args };
 
-const FIX = "Add its line to src/web/lib/ppm-tool-summaries-tasks.ts or ppm-tool-summaries-sessions.ts "
+const FIX = "Add its line to src/web/lib/ppm-tool-summaries-tasks.ts or ppm-tool-summaries-sessions.ts (ppm-specs: ppm-tool-summaries-specs.ts) "
   + "(or give it a card of its own, routed in src/web/components/chat/tool-cards.tsx); if a readable name is "
   + "really enough, list it with the reason in PPM_TOOLS_NAMED_ONLY in src/web/lib/ppm-tool-call.ts.";
 
@@ -47,6 +47,7 @@ it("reads the Rust server's tool lists", () => {
   for (const server of ["sessions", "tabs", "db"]) expect(TOOLS.some((t) => t.server === server)).toBe(true);
   expect(TOOLS.some((t) => t.tool === "overnight_propose")).toBe(true);
   expect(TOOLS.some((t) => t.tool === "find_references")).toBe(true);
+  expect(TOOLS.filter((t) => t.server === "specs").length, "the ten Spec mode steps").toBeGreaterThanOrEqual(10);
 });
 
 describe("every PPM tool has a readable name and a line of its own", () => {

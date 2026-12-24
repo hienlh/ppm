@@ -127,11 +127,24 @@ pub(super) async fn profile(token: &str) -> Result<http::Reply, String> {
     )
     .await
 }
+const TOKEN_URL: &str = "https://api.anthropic.com/v1/oauth/token";
+/// A test points the token endpoint at a local stub; production always asks Anthropic.
+#[cfg(test)]
+static TEST_TOKEN_URL: Mutex<Option<String>> = Mutex::new(None);
+#[cfg(test)]
+fn token_url() -> String {
+    TEST_TOKEN_URL.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| TOKEN_URL.into())
+}
+#[cfg(not(test))]
+fn token_url() -> String {
+    TOKEN_URL.into()
+}
 async fn grant(body: Value) -> Result<http::Reply, api::Failure> {
+    // A test points the endpoint at a stub for one task (`TEST_GRANT_URL`) or for the process (`TEST_TOKEN_URL`).
     #[cfg(test)]
-    let endpoint = TEST_GRANT_URL.try_with(Clone::clone).unwrap_or_else(|_| "https://api.anthropic.com/v1/oauth/token".into());
+    let endpoint = TEST_GRANT_URL.try_with(Clone::clone).unwrap_or_else(|_| token_url());
     #[cfg(not(test))]
-    let endpoint = "https://api.anthropic.com/v1/oauth/token";
+    let endpoint = token_url();
     http::send(
         "POST",
         &endpoint,
@@ -146,6 +159,34 @@ async fn grant(body: Value) -> Result<http::Reply, api::Failure> {
 
 #[cfg(test)]
 tokio::task_local! { pub(crate) static TEST_GRANT_URL: String; }
+/// Waits before the second and third try of a refresh (TS `postRefreshGrant`: `[2_000, 6_000]`, three 15 s attempts).
+const REFRESH_BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(6)];
+fn refresh_backoff() -> [Duration; 2] {
+    // A test must not sleep 8 s per case; the real schedule is pinned by its own test.
+    if cfg!(test) { [Duration::from_millis(1); 2] } else { REFRESH_BACKOFF }
+}
+/// POSTs the refresh grant, retrying 429, 5xx and a failure to get any answer after `backoff` (TS
+/// `postRefreshGrant`, ppm/125). A refresh runs at the point of use, inside the window before the token is needed, so
+/// one network blip or rate limit that spends the only attempt costs the turn: the 5-minute sweep is too late. These
+/// leave the refresh token intact, so asking again is safe. The last answer is returned whatever it is.
+async fn post_refresh_grant(body: &Value, label: &str, secrets: &[&str], backoff: &[Duration]) -> Result<http::Reply, api::Failure> {
+    let mut attempt = 0;
+    loop {
+        let retry_in = backoff.get(attempt).copied();
+        attempt += 1;
+        match grant(body.clone()).await {
+            Ok(r) if retry_in.is_some() && (r.status == 429 || r.status >= 500) => {
+                log_warn!("accounts", "Transient {} refreshing {label} — retrying in {}ms", r.status, retry_in.unwrap().as_millis());
+            }
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                let Some(wait) = retry_in else { return Err(e) };
+                log_warn!("accounts", "Network error refreshing {label} ({}) — retrying in {}ms", scrub(&e.1, secrets), wait.as_millis());
+            }
+        }
+        tokio::time::sleep(retry_in.unwrap()).await;
+    }
+}
 async fn complete(
     s: Server,
     code: &str,
@@ -264,6 +305,29 @@ pub(super) async fn callback(
     };
     redirect(format!("{host}/#/settings/accounts?{query}"))
 }
+/// TS `rejected`: the OAuth server turned the refresh token itself down, which only a new sign-in repairs.
+fn is_rejection(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    text.contains("invalid_grant") || text.contains("invalid_request")
+}
+/// `text` with every given secret and every `sk-ant-…` run blotted out. The OAuth error body names no token, but a log
+/// line is the wrong place to find out it sometimes does.
+fn scrub(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        out = out.replace(secret, "[redacted]");
+    }
+    static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| regex::Regex::new(r"sk-ant-[A-Za-z0-9_-]*").unwrap())
+        .replace_all(&out, "[redacted]")
+        .into_owned()
+}
+/// `<status> <first 300 characters of the body>`, as the TS log line has it. Scrubbed before it is cut, so a secret
+/// straddling the cut cannot slip past the pattern.
+fn failure_detail(status: u16, body: &[u8], secrets: &[&str]) -> String {
+    let body = scrub(&String::from_utf8_lossy(body), secrets);
+    format!("{status} {}", body.chars().take(300).collect::<String>())
+}
 pub(crate) async fn refresh(s: Server, id: String, force: bool) -> Result<(), api::Failure> {
     refresh_if_current(s, id, force, None).await
 }
@@ -301,14 +365,44 @@ pub(super) async fn refresh_if_current(s: Server, id: String, force: bool, rejec
     if !force && a["expiresAt"].as_i64().is_some_and(|v| v - now > 60) {
         return Ok(());
     }
-    let r =
-        grant(json!({"grant_type":"refresh_token","client_id":CLIENT,"refresh_token":old})).await?;
+    let label = a["label"].as_str().unwrap_or(&id).to_owned();
+    let body = json!({"grant_type":"refresh_token","client_id":CLIENT,"refresh_token":old});
+    let r = match post_refresh_grant(&body, &label, &[old], &refresh_backoff()).await {
+        Ok(r) => r,
+        Err(e) => {
+            // Not a verdict on the grant (no answer in three tries), so nothing is marked; the sweep tries again.
+            log_warn!("accounts", "Refresh failed for {label} ({id}): {}", scrub(&e.1, &[old]));
+            return Err(e);
+        }
+    };
     if !(200..300).contains(&r.status) {
-        return Err(api::bad(format!(
-            "Token refresh failed for account {id}: {} {}",
-            r.status,
-            String::from_utf8_lossy(&r.body)
-        )));
+        let detail = failure_detail(r.status, &r.body, &[old]);
+        if is_rejection(&r.body) {
+            // TS `_doRefreshAccessToken`: another process may have rotated the token between our read and this call,
+            // which makes this rejection stale. The expiry we read tells: only a rejection that still stands is final.
+            let (before, lookup) = (a["expiresAt"].as_i64(), id.clone());
+            let marked = api::db(s.clone(), move |db| {
+                let Some(mut current) = store::account(db, "claude", &lookup)? else { return Ok(false) };
+                if current["expiresAt"].as_i64().filter(|e| *e != 0).is_some_and(|e| Some(e) != before) {
+                    return Ok(false);
+                }
+                // The refresh token stays: it is usually rotated elsewhere rather than dead, and a re-import can recover it.
+                current["reauthRequired"] = json!(true);
+                store::update(db, "claude", &current)?;
+                Ok(true)
+            })
+            .await?;
+            if marked {
+                log_error!("accounts", "account {label} ({id}) refresh token rejected — sign-in required ({detail}; token kept for recovery)");
+            } else {
+                log_debug!("accounts", "Refresh for {label} ({id}) failed with a rejection but the stored token changed — another session refreshed it");
+                return Ok(());
+            }
+        } else {
+            // 429, 5xx or another refusal: the grant itself stands.
+            log_warn!("accounts", "Refresh failed for {label} ({id}): {detail}");
+        }
+        return Err(api::bad(format!("Token refresh failed for account {id}: {detail}")));
     }
     let response: Value = serde_json::from_slice(&r.body)?;
     t["accessToken"] = response
@@ -338,4 +432,266 @@ pub(super) async fn refresh_if_current(s: Server, id: String, force: bool, rejec
 pub(super) async fn refresh_route(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     refresh(s, id, false).await?;
     Ok(api::ok(json!({"refreshed":true})))
+}
+
+#[cfg(test)]
+mod refresh_failure_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const OLD_REFRESH: &str = "sk-ant-ort01-refresh-old";
+    const REJECTED: &str = r#"{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}"#;
+    const GRANTED: &str = r#"{"access_token":"sk-ant-oat01-new","refresh_token":"sk-ant-ort01-refresh-new","expires_in":3600}"#;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    /// Holds the token endpoint for one test (they share one process-wide address) and puts it back.
+    struct Endpoint(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    impl Endpoint {
+        fn hold() -> Self {
+            Self(SERIAL.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+        fn point_at(&self, url: &str) {
+            *TEST_TOKEN_URL.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.into());
+        }
+    }
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            *TEST_TOKEN_URL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// A token endpoint that answers every request with `status` and `body`, counting them; `before` runs as each arrives.
+    async fn stub(status: u16, body: &'static str, before: impl Fn() + Send + 'static) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/oauth/token", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut request = [0u8; 4096];
+                let _ = sock.read(&mut request).await;
+                counted.fetch_add(1, Ordering::SeqCst);
+                before();
+                let reply = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    fn seed(s: &Server, id: &str, reauth: bool, expires_at: i64) {
+        let record = json!({"id":id,"label":format!("label-{id}"),"email":null,"expiresAt":expires_at,"status":"active","cooldownUntil":null,
+            "priority":0,"totalRequests":0,"lastUsedAt":null,"createdAt":0,"reauthRequired":reauth});
+        let db = s._db_anchor.lock().unwrap();
+        store::save(&db, &s.home, "claude", &record, &json!({"accessToken":"sk-ant-oat01-old","refreshToken":OLD_REFRESH})).unwrap();
+    }
+    fn read(s: &Server, id: &str) -> (Value, Value) {
+        let db = s._db_anchor.lock().unwrap();
+        (store::account(&db, "claude", id).unwrap().unwrap(), store::tokens(&db, &s.home, "claude", id).unwrap().unwrap())
+    }
+    fn lapsed() -> i64 {
+        chrono::Utc::now().timestamp() - 100
+    }
+
+    /// TS: `invalid_grant` ends the refresh-token family, so the account is marked for a new sign-in, and the token is
+    /// kept, because on a multi-device setup it is usually rotated elsewhere rather than dead.
+    #[tokio::test]
+    async fn a_rejected_refresh_token_marks_the_account_and_keeps_the_token() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", false, lapsed());
+        let (url, hits) = stub(400, REJECTED, || {}).await;
+        endpoint.point_at(&url);
+
+        let failure = refresh(server.clone(), "a1".into(), false).await.unwrap_err();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let (account, tokens) = read(&server, "a1");
+        assert_eq!(account["reauthRequired"], true);
+        assert_eq!(tokens["refreshToken"], OLD_REFRESH, "the refresh token must stay for recovery");
+        assert_eq!(tokens["accessToken"], "sk-ant-oat01-old");
+        assert!(failure.1.contains("400") && failure.1.contains("invalid_grant"), "{}", failure.1);
+        assert!(!failure.1.contains(OLD_REFRESH));
+    }
+
+    /// TS: a rejection another process already recovered from (the stored expiry moved since we read it) is stale.
+    #[tokio::test]
+    async fn a_rejection_after_another_process_rotated_the_token_is_not_final() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", false, lapsed());
+        let elsewhere = server.clone();
+        let (url, _) = stub(400, REJECTED, move || {
+            let db = elsewhere._db_anchor.lock().unwrap();
+            let mut a = store::account(&db, "claude", "a1").unwrap().unwrap();
+            a["expiresAt"] = json!(chrono::Utc::now().timestamp() + 3600);
+            store::update(&db, "claude", &a).unwrap();
+        })
+        .await;
+        endpoint.point_at(&url);
+
+        assert!(refresh(server.clone(), "a1".into(), false).await.is_ok());
+
+        assert_eq!(read(&server, "a1").0["reauthRequired"], false);
+    }
+
+    /// TS: 429, 5xx and any other refusal leave the grant standing, so nothing is marked.
+    #[tokio::test]
+    async fn a_refusal_that_is_not_a_rejection_marks_nothing() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", false, lapsed());
+        for (status, body) in [(429, r#"{"error":{"type":"rate_limit_error"}}"#), (503, "upstream down"), (400, r#"{"error":"invalid_client"}"#)] {
+            let (url, hits) = stub(status, body, || {}).await;
+            endpoint.point_at(&url);
+            let failure = refresh(server.clone(), "a1".into(), false).await.unwrap_err();
+            // 429 and 5xx are asked three times (ppm/125); any other refusal once.
+            assert_eq!(hits.load(Ordering::SeqCst), if status == 400 { 1 } else { 3 }, "{status}");
+            assert!(failure.1.contains(&status.to_string()), "{}", failure.1);
+            assert_eq!(read(&server, "a1").0["reauthRequired"], false, "{status} must not mark the account");
+        }
+    }
+
+    /// ppm/125, TS `postRefreshGrant`: the schedule is 2 s then 6 s, three attempts.
+    #[test]
+    fn the_refresh_is_asked_three_times_two_seconds_then_six_apart() {
+        assert_eq!(REFRESH_BACKOFF, [Duration::from_secs(2), Duration::from_secs(6)]);
+    }
+
+    /// A 429 or 5xx that passes on the second try is a refresh that worked, and nothing is marked.
+    #[tokio::test]
+    async fn a_transient_refusal_that_clears_is_retried_and_succeeds() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", false, lapsed());
+        for first in [429u16, 503] {
+            // Answers `first` once, then the grant.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            endpoint.point_at(&format!("http://{}/v1/oauth/token", listener.local_addr().unwrap()));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { return };
+                    let mut request = [0u8; 4096];
+                    let _ = sock.read(&mut request).await;
+                    let (status, body) = if counted.fetch_add(1, Ordering::SeqCst) == 0 { (first, "slow down") } else { (200, GRANTED) };
+                    let reply = format!(
+                        "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                }
+            });
+            refresh(server.clone(), "a1".into(), true).await.unwrap();
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{first}");
+            let (account, tokens) = read(&server, "a1");
+            assert_eq!(tokens["accessToken"], "sk-ant-oat01-new");
+            assert_eq!(account["reauthRequired"], false);
+        }
+    }
+
+    /// A rejection is a verdict, not a blip: asked once.
+    #[tokio::test]
+    async fn a_rejection_is_not_retried() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", false, lapsed());
+        let (url, hits) = stub(400, REJECTED, || {}).await;
+        endpoint.point_at(&url);
+        assert!(refresh(server.clone(), "a1".into(), false).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(read(&server, "a1").0["reauthRequired"], true);
+    }
+
+    /// No answer at all is no verdict either.
+    #[tokio::test]
+    async fn no_answer_from_the_token_endpoint_marks_nothing() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", false, lapsed());
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        endpoint.point_at(&format!("http://{}/v1/oauth/token", closed.local_addr().unwrap()));
+        drop(closed);
+
+        assert!(refresh(server.clone(), "a1".into(), false).await.is_err());
+
+        assert_eq!(read(&server, "a1").0["reauthRequired"], false);
+    }
+
+    /// A new sign-in (or a refresh that works) puts the account back in play.
+    #[tokio::test]
+    async fn a_successful_refresh_clears_the_mark() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", true, lapsed());
+        let (url, _) = stub(200, GRANTED, || {}).await;
+        endpoint.point_at(&url);
+
+        refresh(server.clone(), "a1".into(), false).await.unwrap();
+
+        let (account, tokens) = read(&server, "a1");
+        assert_eq!(account["reauthRequired"], false);
+        assert!(account["expiresAt"].as_i64().unwrap() > chrono::Utc::now().timestamp() + 3000);
+        assert_eq!(tokens["accessToken"], "sk-ant-oat01-new");
+        assert_eq!(tokens["refreshToken"], "sk-ant-ort01-refresh-new");
+    }
+
+    /// The usage sweep skips an account that needs a new sign-in, and an account the OAuth server rejects is asked
+    /// once, not every five minutes for days (TS logged 17,510 attempts on one install before it recorded this).
+    #[tokio::test]
+    async fn the_sweep_asks_a_rejected_account_once_and_skips_one_that_needs_signing_in() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "marked", true, lapsed());
+        seed(&server, "fresh-rejection", false, lapsed());
+        let (url, hits) = stub(400, REJECTED, || {}).await;
+        endpoint.point_at(&url);
+
+        super::super::sweep_claude_accounts(&server).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the account not yet marked is asked");
+        assert_eq!(read(&server, "fresh-rejection").0["reauthRequired"], true);
+        assert_eq!(read(&server, "marked").0["reauthRequired"], true);
+
+        super::super::sweep_claude_accounts(&server).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "a marked account is not asked again");
+    }
+
+    #[test]
+    fn only_invalid_grant_and_invalid_request_are_rejections() {
+        assert!(is_rejection(br#"{"error":"invalid_grant"}"#));
+        assert!(is_rejection(br#"{"error":"invalid_request","error_description":"x"}"#));
+        assert!(!is_rejection(br#"{"error":"invalid_client"}"#));
+        assert!(!is_rejection(b"rate limited"));
+        assert!(!is_rejection(b""));
+    }
+
+    #[test]
+    fn a_failure_line_never_holds_a_token_and_is_cut_to_300_characters() {
+        let line = failure_detail(400, br#"{"error":"invalid_grant","hint":"sk-ant-ort01-abc_DEF-123 and mine-secret"}"#, &["mine-secret"]);
+        assert_eq!(line, r#"400 {"error":"invalid_grant","hint":"[redacted] and [redacted]"}"#);
+
+        // The secret straddles character 300: redacting after the cut would leave its first half in the log.
+        let body = format!("{}{}", "x".repeat(290), "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz");
+        let line = failure_detail(500, body.as_bytes(), &[]);
+        assert!(!line.contains("sk-ant"), "{line}");
+        assert_eq!(line, format!("500 {}[redacted]", "x".repeat(290)));
+
+        let long = "y".repeat(1000);
+        assert_eq!(failure_detail(502, long.as_bytes(), &[]).chars().count(), "502 ".len() + 300);
+        assert_eq!(failure_detail(204, b"", &[]), "204 ");
+    }
 }
