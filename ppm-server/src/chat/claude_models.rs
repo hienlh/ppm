@@ -368,9 +368,10 @@ mod tests {
     }
 
     /// The table's rows by family, each family in the table's own order: what the picker shows before any CLI answer.
+    /// (This branch's table already leads each family with its newest model, so it matches the answered order.)
     const BY_FAMILY: [&str; 15] = [
         "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
-        "claude-opus-5-5", "claude-opus-5-6", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+        "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
         "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
         "claude-haiku-5-5", "claude-haiku-4-5",
     ];
@@ -469,7 +470,7 @@ mod tests {
         remember(h.path(), &json!([{"value": "claude-opus-5-7"}, {"value": "claude-opus-5-8"}, {"value": "claude-mystery-1"}]));
         let all = values(h.path());
         let at = |id: &str| all.iter().position(|v| v == id).unwrap();
-        assert_eq!((at("claude-opus-5-7"), at("claude-opus-5-8"), at("claude-opus-5-5")), (3, 4, 5), "CLI order first, then the table's opus rows");
+        assert_eq!((at("claude-opus-5-7"), at("claude-opus-5-8"), at("claude-opus-5-6"), at("claude-opus-5-5")), (3, 4, 5, 6), "CLI order first, then the table's opus rows");
         assert_eq!(at("claude-mystery-1"), all.len() - 1, "a family PPM does not know goes last");
         each_row_once(h.path());
     }
@@ -486,7 +487,7 @@ mod tests {
         let h = home();
         std::fs::write(h.path().join(FILE), r#"{"models":[],"order":["claude-ghost-9","bad id","claude-sonnet-5-6","claude-sonnet-5-6",7,"claude-haiku-4-5"]}"#).unwrap();
         let all = values(h.path());
-        assert_eq!((all[3].as_str(), all[9].as_str(), all[13].as_str()), ("claude-opus-5-5", "claude-sonnet-5-6", "claude-haiku-4-5"));
+        assert_eq!((all[3].as_str(), all[9].as_str(), all[13].as_str()), ("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-4-5"));
         each_row_once(h.path());
     }
 
@@ -495,7 +496,7 @@ mod tests {
         let h = home();
         std::fs::write(h.path().join(FILE), r#"{"models":[{"value":"claude-opus-5-7","label":"Opus 5.7","supportedEfforts":["low"]}]}"#).unwrap();
         let all = values(h.path());
-        assert_eq!((all[3].as_str(), all[4].as_str()), ("claude-opus-5-5", "claude-opus-5-7"), "after the family's first table row");
+        assert_eq!((all[3].as_str(), all[4].as_str()), ("claude-opus-5-6", "claude-opus-5-7"), "after the family's first table row");
         assert!(remember(h.path(), &cli_354()));
         assert_eq!(values(h.path())[3], "claude-opus-5-6");
         each_row_once(h.path());
