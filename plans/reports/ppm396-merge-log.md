@@ -432,3 +432,6 @@ Không tool MCP mới. Thêm dòng riêng cho `memory_search/read/write/forget` 
 | 25/12 04:50 | Gộp đợt 1b (`merge/ppm396-w1b`, tip a75aa0c17) | merge --no-ff `e49ce4282`; 3 file xung đột đều là phần thêm độc lập (deviations, merge log, `tests/contracts/basic-lib.mjs`), giữ cả hai |
 
 **Đính chính (25/12 04:50):** mục "Kiểm trên HIEN-PC sau đợt 1" ghi `ppm-tool-card-coverage` xanh là **sai**: file `tests/unit/web/ppm-tool-card-coverage.test.ts` không có trên nhánh Rust, `bun test` bỏ qua đường dẫn không tồn tại (19 file chạy, không phải 20). Đợt 1b đã viết bản cho nhánh này (đọc `chat/allowed_tools.rs`, 5 server): 306 pass. Mục luật 1 của đợt 1 giờ mới có bằng chứng thật.
+| 25/12 04:52 | Mở đợt 7a (chat 50207fb8, Opus 5.5, gốc 2202561cf) | đang chạy. Opus vì chạm đường nâng cấp có kiểm chữ ký (console-host/ui vào `release_upgrade::parts()`) và nhiều chỗ chọn bên. Không đụng `assistant/**` (đợt 4 đang sửa): hàng setting Assistant của luật 2 để **đợt 7b** (trưởng nhóm, sau khi đợt 4 gộp) |
+
+QL 25/12 04:49: ảnh 390px đợt 1b đúng. Đợt 7: thẻ ppm-specs + đưa tools/list của ppm-specs vào test phủ thẻ nhánh Rust; "Tool calls in chat" lên ui-prefs, Assistant Direct.
