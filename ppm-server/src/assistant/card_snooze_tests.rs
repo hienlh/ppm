@@ -208,6 +208,40 @@ fn snoozing_a_card_that_came_back_takes_it_off_the_top_again() {
 }
 
 #[test]
+fn an_urgent_card_its_manager_rewrites_comes_back_but_a_rewritten_decision_stays_snoozed() {
+    let mut db = memory_db();
+    let urgent = card(&db, 1, "urgent", json!({"rev": 1}), MIN);
+    let decision = card(&db, 2, "needs_decision", json!({"rev": 1}), MIN);
+    snooze(&mut db, &urgent, NOW + 3 * HOUR);
+    snooze(&mut db, &decision, NOW + 3 * HOUR);
+
+    // As `report_update` decides it from the card as rewritten.
+    assert!(card_snooze::wakes_on_update(&read(&db, &urgent)));
+    assert!(!card_snooze::wakes_on_update(&read(&db, &decision)));
+    let back = card_snooze::resurface_now(&db, &urgent, NOW + MIN).unwrap().expect("the urgent card comes back");
+    assert!(back["snoozedUntil"].is_null());
+    assert_eq!(back["resurfacedAt"], NOW + MIN);
+    assert_eq!(back["outbound"], "pending", "it rings again");
+    assert!(card_snooze::resurface_now(&db, &urgent, NOW + 2 * MIN).unwrap().is_none(), "once");
+    assert_eq!(ids(&list_waiting(&db, NOW + MIN, false).unwrap()), [urgent]);
+    assert_eq!(ids(&card_snooze::list_snoozed(&db).unwrap()), [decision]);
+}
+
+#[test]
+fn an_urgent_card_that_replaces_a_snoozed_one_waits_at_once_and_the_old_one_never_comes_back() {
+    let mut db = memory_db();
+    let old = card(&db, 1, "needs_decision", json!({}), HOUR);
+    snooze(&mut db, &old, NOW + 3 * HOUR);
+    // The manager files an urgent card that supersedes it: the old one is withdrawn, the new one is new.
+    let new = card(&db, 2, "urgent", json!({}), 0);
+    let withdrawn = json!({"by": "manager", "channel": "chat", "at": NOW, "withdrawn": {"reason": "superseded", "by": new.clone()}});
+    assert!(card_store::cas(&mut db, &old, "open", "dismissed", Some(&withdrawn), NOW).unwrap().ok);
+    assert_eq!(ids(&list_waiting(&db, NOW, false).unwrap()), [new]);
+    assert!(card_snooze::list_snoozed(&db).unwrap().is_empty());
+    assert!(card_snooze::resurface_due(&mut db, NOW + 4 * HOUR).unwrap().is_empty());
+}
+
+#[test]
 fn the_assistant_has_a_card_snooze_tool_it_may_call_without_asking() {
     let tools: Value = serde_json::from_str(include_str!("hub-tools.json")).unwrap();
     let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "card_snooze").expect("card_snooze is listed");

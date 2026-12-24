@@ -7,7 +7,7 @@ turn up small compile errors; fix them on the same branch.
 - New: `assistant/card_snooze.rs`, `card_snooze_choices.rs`, `card_snooze_service.rs`, `card_snooze_tool.rs`,
   `card_snooze_tests.rs`, `card_snooze_choices_tests.rs`, `assistant/telegram/card_snooze_buttons.rs`
 - Changed: `storage.rs` (migration), `assistant/schema.sql`, `assistant/mod.rs`, `cards.rs` (routes, render),
-  `card_store.rs` (cas clears the snooze), `report_cleanup.rs` (list filter, order, expiry), `managers.rs`,
+  `card_store.rs` (cas clears the snooze), `report_update.rs` (an urgent card rewritten while snoozed comes back), `report_cleanup.rs` (list filter, order, expiry), `managers.rs`,
   `card_outbound.rs` (snoozed/resurfaced/unsnoozed + 4 tests), `waiting_cards.rs` (+1 test), `startup.rs` (wake loop),
   `hub_tools.rs` (`chats_attention.snoozed`), `hub-tools.json` (`card_snooze`), `tool_policy.rs`, `mcp.rs`,
   `instructions/read-tools.md`, `telegram/card_relay.rs`, `telegram/backend.rs`, `telegram/inbound.rs`, `telegram/mod.rs`
@@ -15,7 +15,7 @@ turn up small compile errors; fix them on the same branch.
 ## Commands (own worktree, own CARGO_TARGET_DIR, RUST_MIN_STACK=16777216)
 1. `cargo build -p ppm-server`
 2. Each filter, reporting how many tests it ran (a filter that runs 0 tests is a failure):
-   - `cargo test -p ppm-server assistant::card_snooze_tests` (13)
+   - `cargo test -p ppm-server assistant::card_snooze_tests` (15)
    - `cargo test -p ppm-server assistant::card_snooze_choices_tests` (9)
    - `cargo test -p ppm-server assistant::card_snooze_tool` (1)
    - `cargo test -p ppm-server assistant::telegram::card_snooze_buttons` (4)

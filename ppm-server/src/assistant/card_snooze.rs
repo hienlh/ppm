@@ -181,17 +181,35 @@ pub fn resurface_due(db: &mut Connection, now: i64) -> rusqlite::Result<Vec<Valu
         .collect::<rusqlite::Result<_>>()?;
     let mut back = Vec::new();
     for id in ids {
-        let changed = tx.execute(
-            "UPDATE assistant_cards SET snoozed_until=NULL,resurfaced_at=?1,outbound='pending',updated_at=?1
-             WHERE id=?2 AND status='open' AND snoozed_until IS NOT NULL AND snoozed_until<=?1",
-            params![now, id],
-        )?;
-        if changed > 0 {
-            if let Some(card) = card_store::read(&tx, &id)? {
-                back.push(card);
-            }
+        if let Some(card) = resurface_in(&tx, &id, now, true)? {
+            back.push(card);
         }
     }
     tx.commit()?;
     Ok(back)
+}
+
+/// Brings one snoozed card back now, ringing as if its time had come (`outbound='pending'`); `None` when it is not
+/// snoozed or not open. For a card that must not stay hidden: an urgent card its manager rewrote.
+pub fn resurface_now(db: &Connection, id: &str, now: i64) -> rusqlite::Result<Option<Value>> {
+    resurface_in(db, id, now, false)
+}
+
+/// The compare-and-set behind both: only a card still open and still snoozed (and, for `due_only`, due) comes back.
+fn resurface_in(db: &Connection, id: &str, now: i64, due_only: bool) -> rusqlite::Result<Option<Value>> {
+    let changed = db.execute(
+        "UPDATE assistant_cards SET snoozed_until=NULL,resurfaced_at=?1,outbound='pending',updated_at=?1
+         WHERE id=?2 AND status='open' AND snoozed_until IS NOT NULL AND (?3=0 OR snoozed_until<=?1)",
+        params![now, id, due_only],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    card_store::read(db, id)
+}
+
+/// Whether a manager's rewrite of this card (`report_update`) brings it back from its snooze: an urgent card never
+/// stays hidden once its manager has something new to say about it. Other kinds stay snoozed, their copies updated.
+pub fn wakes_on_update(card: &Value) -> bool {
+    card["kind"] == "urgent" && card["snoozedUntil"].is_number()
 }

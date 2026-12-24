@@ -20,10 +20,12 @@ const ICONS: Record<string, typeof Clock> = { before_deadline: Clock, "1h": Cloc
 
 interface Offer { choices: SnoozeChoice[]; expiresAt: number | null; zone: string }
 
-export function CardSnoozeMenu({ card, sheet, onClose, onSnoozed, onError }: {
+export function CardSnoozeMenu({ card, sheet, floating, onClose, onSnoozed, onError }: {
   card: AssistantCard;
   /** A bottom sheet (a phone-width window) rather than a menu under the button. */
   sheet: boolean;
+  /** Opened from a card's right-click menu, with no button to sit under: a panel in the middle of the screen. */
+  floating?: boolean;
   onClose: () => void;
   onSnoozed: (card: AssistantCard) => void;
   onError: (message: string) => void;
@@ -128,11 +130,12 @@ export function CardSnoozeMenu({ card, sheet, onClose, onSnoozed, onError }: {
   if (sheet) {
     return <BottomSheet open onClose={onClose} className="flex max-h-[88%] flex-col"><div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3" data-snooze-sheet="">{body}</div></BottomSheet>;
   }
-  return (
-    <div ref={box} className="absolute right-0 top-full z-30 mt-1 w-[300px] max-w-[calc(100vw-24px)] rounded-xl border border-border bg-panel p-1 shadow-lg" data-snooze-menu="">
+  const panel = (
+    <div ref={box} className={cn("w-[300px] max-w-[calc(100vw-24px)] rounded-xl border border-border bg-panel p-1 shadow-lg", !floating && "absolute right-0 top-full z-30 mt-1")} data-snooze-menu="">
       {body}
     </div>
   );
+  return floating ? <div className="fixed inset-0 z-50 grid place-items-center bg-black/20" data-snooze-floating="">{panel}</div> : panel;
 }
 
 /** "Pick a date and time…": a date and a time in the user's zone, then Snooze. */

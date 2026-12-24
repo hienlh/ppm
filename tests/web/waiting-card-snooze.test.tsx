@@ -98,6 +98,24 @@ describe("which cards wait", () => {
   });
 });
 
+describe("the card's own menu", () => {
+  it("offers Snooze… on every card that waits, and not on one closed, snoozed already or a sign-in notice", async () => {
+    const { cardMenuItems } = await import("../../src/web/components/assistant/cards/card-menu");
+    const labels = (c: Card) => cardMenuItems(c, undefined, () => {}).map(i => i.label);
+    expect(labels(card("d", "needs_decision"))).toContain("Snooze…");
+    expect(labels(card("a", "approval", { payload: { requestId: "r" } }))).toContain("Snooze…");
+    expect(labels(card("r", "done"))).toContain("Snooze…");
+    expect(labels(card("x", "needs_decision", { status: "answered" }))).not.toContain("Snooze…");
+    expect(labels(card("s", "needs_decision", { snoozedUntil: NOW + HOUR }))).not.toContain("Snooze…");
+    expect(labels(card("m", "failed", { payload: { mcpServer: "linear" } }))).not.toContain("Snooze…");
+    // A caller with no snooze to open (an older surface) shows the menu as before.
+    expect(cardMenuItems(card("d", "needs_decision")).map(i => i.label)).not.toContain("Snooze…");
+    // Snooze comes before Dismiss.
+    const items = labels(card("d2", "needs_decision"));
+    expect(items.indexOf("Snooze…")).toBeLessThan(items.indexOf("Dismiss"));
+  });
+});
+
 describe("the words", () => {
   it("says when a snoozed card comes back, in the user's zone", () => {
     expect(snoozeBackText(NOW + HOUR, NOW, "Europe/London")).toBe("back at 16:30 today");
