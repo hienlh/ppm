@@ -363,3 +363,95 @@ Bỏ dấu hiệu: import `Command` không dùng đã xoá ở 5 file curl; `loo
 - Rust: chưa biên dịch. Không có tool MCP mới → không cần `ppm-tool-card-coverage`.
 
 File ngoài vùng đợt 6 mà đợt này chạm (để gộp hợp với các đợt khác): `main.rs` (ShutdownSignals), `assistant/startup.rs` (shutdown), `live_home_guard.rs` (`supervisor_runs`, `same` pub — đợt 4), `chat_session_processes.rs` (`is_ours` pub), `import/adopt.rs` (`system_home` pub), `network/{share_host,share_host_serve,supervisor_state,tunnel,tunnel_registry,named_tunnel,mod}.rs`, `design_share/address.rs`, `web_browser/settings.rs`, `files/system.rs` (`upload_temp`), `hidden_spawn.rs`, `test_fakes.rs`, curl ở `basic/theme_import.rs`, `jira/client.rs`, `loopback.rs`, `lsp/install.rs`, `memory/embedder.rs`, `network/tunnel_spawn.rs`, `notifications/http.rs`, `proxy/upstream.rs`, `remote_desktop/relay.rs`; `scripts/ppm-rs.service`, `src/shared/dev-build.ts`, `src/web/lib/api-share-host.ts`, `review-links-pane.tsx`, 2 file cli-reference.
+
+## Đợt 4 — Assistant, gợi ý, next-step, việc giao đi, khoá dự án Windows (nhánh `merge/ppm396-w4`, gốc `9e800ad93`, chưa biên dịch Rust)
+
+83 dòng đợt 4 trong `261225-ppm396-remaining-rr-commits.md`. Ở đây: `d75bd2cba..41d65f75b` (61 commit: 52 cherry-pick `-x`, 9 commit viết cho nhánh này). Commit có giải xung đột mang dòng `Merge (ppm/396): …` ghi chỗ chọn bên. Cách giải chung: bên mình thắng mọi thứ không thuộc tính năng; commit rr là bản chuyển song song của cùng batch TS mà bên mình đã có thì **bỏ** (ghi lý do), chỉ lấy test/ca còn thiếu.
+
+### Bảng chọn bên
+
+| Tính năng | Commit rr | Ở đây | Chọn / bỏ / lý do |
+|---|---|---|---|
+| Telegram: Ogg/FLAC/WAV đi dạng document | daed0d8d1 | d75bd2cba | Sạch; bên mình đang ở bản WIP 1b C, rr sửa tiếp |
+| `me` trong tasks, report_args, card_task_closure, open_for_user | 2ee4d87cd, ce11fbb0e, bf9cb406f, 13adf12e3 | **bỏ cả 4** | Bên mình đã chuyển cùng TS (member_name; `card_ref_list`/`normalize_report_args` trong `report_tools.rs`; `card_task_closure.rs`; `open_for_user` + `user_devices::TABS`). Test rr của open_for_user (16+5) thử nội bộ rr (device tracker, broker) → không lấy; bên mình 9+8 test. bf9cb406f còn đưa lại `stop_on_signals` (đợt 6 đã bỏ) |
+| Việc giao đi (QL #6) | 456d1052e (V0), cd406d0fa (V1), 754fbf12a, 53c69e9f5 | **332970686** (tay) | Giữ `tasks/child_alerts`, **không** thêm `tasks/child_check`. So từng ca test V1: chỉ thiếu "listener trễ (Lagged) thì bỏ wake chưa báo của chat không chạy, giữ của chat đang chạy" → đưa vào `wake_debts::lagged`, `ChatAlerts::lagged`, `Runner::on_lagged`, `AlertDeps::running` (mặc định = `busy`, LiveEnv đọc `l.running`), 2 test trong `child_alerts/tests.rs`. Hai ca rr còn lại ("went idle", stall sau failure) là của **V0** (bộ phân loại "chat con đứng/xong không kết quả", dữ liệu benchmark memory-wait) mà bên mình **cố ý không chạy** (`findings.rs`: "not raised by this server") → không đưa; xem câu hỏi mở. 53c69e9f5 (`HeaderIndex` chỉ phục vụ child_check) → bỏ |
+| Provider thật của chat (ppm/70) | 6f63323f2, e61843ea0, **802adbb86** (đợt 5), f8f0202f5, **3d47def4b** (đợt 7), 4b8eee4e9, ba347c0b1, b49c107da; **106096f27 bỏ** | 41d870abd..b32b479e1 + 047c8fe36 | **Đổi đợt**: 802adbb86, 3d47def4b kéo vào đợt 4 vì cả chuỗi đổi chữ ký `open_assistant(.., provider)` — tách đợt thì vỡ biên dịch giữa hai đợt. collab create/status, org members/view giữ bên mình (picks, waitingCard, lastError, promotable_chat, ranked children), chỉ đổi chỗ đoán provider sang `row_provider`/`recorded_provider`. `chat_misc::account` giữ bên mình + `Known.provider` → chặn cap Antigravity ở route đổi tài khoản tay **nay chạy** (câu hỏi 3 đợt 3). `sessions.rs` giữ `identity_ids`. `schedules` re-export `insert_provider_session`. 106096f27 (baseline provider-lint 113→4): **không lấy**, baseline phải sinh lại trên Mac |
+| OK chỉ khi thẻ có chat quản lý (ppm/121, 148) | e47efb9bc, 8720582dd, 2fd1b9b06 | de9b7a8c8, 4b7014da0, e01d2cad8 | `card_ok_shown`; `CardView.no_manager` (builder chỉ bên mình có → `false`); web: dòng "No manager chat…" bọc phần trả lời của decision set **bên mình** (multi-select, pinned, Overnight, confirm, follow-up), Open chat ẩn thay vì disable; `decision-set-no-manager.test.tsx` lấy lại. Child_check runner test bỏ |
+| Gợi ý tin nhắn (QL #7) | 1d1dbcd36, 9d9f4583e, 79193c029, c5d81c401 (ppm/153), 1a3a0855d | 9b93b68fb, 17b6ca768 | Gốc bên mình. `rules_tests.rs`: mọi ca đã có bản sinh đôi trong test từng module bên mình, trừ `person_text` → thêm vào `context_buffer` (9b93b68fb). ppm/153: `feedbackToSend` + `hiddenId`, giữ gợi ý riêng của Claude Code (`prompt_suggestion`); server log 2 lý do skip ở mức info. 79193c029 bỏ (timer bên mình theo token, đã theo rename). Test web composer/suggestion của rr thêm (bên mình chưa có) |
+| Thẻ: vòng trả lời J, card_move | d2a48de4d, 55c12fdaf, ba3a8bfef, fa36a97ad | **bỏ**; test web follow-up thread lấy (41d65f75b) | Bên mình đã có (`rounds_of`, `card-followup-thread.tsx`, `card_move.rs`, SQLite blocking) |
+| Duyệt lô D | 306b018d6, 49f056b26, d60039fe1, 811add40c, 0ec84ff68 | b49a4bce0, 7596c79a9, 6ad7a3e62, 4160a58ab, fde1051cd | Lượt không người trông từ chối mọi thẻ (TS 0136cd5d1, bên mình **chưa có**): lấy. Bước Smart giữ bên mình. `live_mode_tests.rs` bên mình không có → mất test cửa Antigravity. d60039fe1: lấy ca "trả lời chữ để thẻ deferred chờ"; ca thiết bị trả lời bỏ (cần device tracker rr) |
+| Codex models trong Settings (ppm/123) | 020043d9b | **bỏ** | Bên mình đã có `codex_models` |
+| Ghi thẻ một chỗ | 53943cd9a | a6d4b0d00 | Event cards qua `card_store::insert`; giữ 11 kind (lesson) và `read` bên mình |
+| Mirror Telegram không mở lượt rỗng | 7ea03d1d8 | **bỏ** | Bên mình đã có |
+| Trace follow-up, clientId Settings | 0fddcbf51, 0d7afbaf8 | acc3b7924, 8fca83197 | Sạch |
+| `ppm_status.remoteDesktop` (câu hỏi đợt 6) | 7fd80b2d1 | **f0b5d993b** | Code bên mình đã có (`remote_desktop_links.rs`). **Quyết: lấy** dòng "Asked for the Remote Desktop link" vào `read-tools.md` (TS có, Assistant cần biết trả lời từ `ppm_status`). Golden: biến thể tool ghi từ Rust → `RECORD_INSTRUCTION_GOLDEN=1 cargo test every_instruction_block` trên Mac |
+| Side panel + mở file thẻ trong tab | 5a1357403 | **bỏ** | Side panel trái quyết định một lối vào (3b4e8c003). "Read mở file thẻ trong tab editor" bên mình **đã có, mới hơn** (`card_files/open.rs`, `open-card-file.ts`, 6fa0969ca, c008786ab; test `card-file-open`, `card-file-media-view`) |
+| Stream Assistant không nhảy (ppm/161) | 6770ff15b, 865440d0d | 4f8b1088b, 33f506618 | Sạch (chạm `message-list.tsx`, 1b cũng chạm) |
+| **Hộp next-step** (ppm/155, 191, 280, 315) | 9e6379acf, 80b86e967, d43dcc9ec, 8aa2cc5b7, 96c5d3e0d, cb4227070, ce884da84, fe669e850 | 69fc0f4e8..4c51901a6 + **204d0ba6d, 008ca4ad6, 37d73872b** | Nối dây: danh sách tool = bên mình + `next_step` (sau `find_references`); `main.rs` khởi động `next_step::live`, **không** `suggestions::live`; route `/api/settings/next-step` thêm vào settings_config, route gợi ý vẫn ở `suggestions::runtime`; intro hộp + fallback đặt trước `open-for-user`. **204d0ba6d**: service/live/mod/prompt/tests viết lại trên runtime gợi ý bên mình (`suggestions::Port` qua `runtime::live_port`, `ContextBuffer`, `Budget` file riêng `next-step/budget.json`, `Targets`, gate) — lỗi one-shot bên mình không có usage nên không tính tiền lần lỗi. **008ca4ad6**: nút Telegram trên `suggestion_button.rs` bên mình (`wanted` + `sync`, hộp thắng gợi ý, bấm = `Action::NextStep` gửi nhãn, kiểm cũ bằng `NextStepPress`), 1 test. **37d73872b**: setting Assistant |
+| Session status chat đã đóng (ppm/167) | ecfc4ce15, 9f8878fc2, **c7ae2d7f9** (đợt 5), dc345e82e | 739c56247..2517e4762 | **Đổi đợt**: c7ae2d7f9 (danh sách chat lấy turn end từ trace) là điều kiện của dc345e82e → kéo vào. `session_trace.rs` giữ `last_error_for_traces`/`iso_ms` (ppm/232) + thêm `last_answer_for_traces`, `turn_ends_of` |
+| MCP sign-in là thông báo (ppm/259) | 4fd1a18a5 | **bỏ** | Bên mình đã có `mcp_sign_in_notice.rs` + web |
+| Ngôn ngữ trả lời (ppm/260) | e1045a94f, 7c5c413f9 | **bỏ** | Bên mình **đã có đủ** (học từ lời người dùng, `user-reply-language.json`, nhắc ở lượt không người trông: `shared_context/mod.rs` ~597-603, 906). Test rr (origin `&str`) không hợp chữ ký bên mình |
+| Thẻ 2 chat cùng request id (ppm/173) | 4a6822a88 | b79532b72 | Sạch |
+| Account and usage (ppm/180, 184) | bb3bce676, 399dd46f7, e36ad9c88, 58a947d38, ef78f1605 | ba678d4d6..861068f8c | `binding_usable` vào ở đây (đợt 3 để lại); `session_login` giữ luật cache hết hạn bên mình |
+| Rules hash, spec grant (ppm/269) | 33aaff6c5, ec9df2ae7, 70a64322a | **33aaff6c5 bỏ** (gốc từ bên mình 0a0f1d348), 495e38547, 1f495cf3d | ppm/269 có sẵn setting Assistant; chỉ thêm dòng deviations ppm/269 |
+| Model gợi ý dạng Select (ppm/193) | 65388f72b, a2dd0db82 | b886bfcfc, 81655f082 | Sạch |
+| Tên dự án theo thư mục (ppm/282) | 9c8edb18c | cc9937854 | Sạch. **2324a31a4** (tin cross-session, chat) → **đợt 5** |
+| **Khoá dự án Windows** (ppm/284, 294) | c8b1bd0c3, 97153e453, 7c41ce2ca, **011f4a6b8 bỏ**, c71348236, e39c3104f, 3a55dfef2 | 202f0933c..d2e004622 | Bản Thăng (`project_key.rs`, chạy mỗi lần khởi động, có snapshot). **Giữ `approval_rules`, `approval_rules_removed`, `approval_pattern_tallies` viết thường**: `remembered_approvals::project_key` vẫn hạ chữ trên Windows; `rekey` không chuyển các bảng này (`project_key::LOWER_CASED_KEY_TABLES`; bỏ `rows::APPROVAL_ROWS`, `move_approvals`); test `remembered_approvals_and_their_tallies_keep_the_lower_cased_key` + sửa 4 test rr theo luật này (không còn dấu khoá cũ ngoài 3 bảng; không snapshot thì chuyển 1 khoá; bước hỏng cuối là JSON settings). `normalize_project_keys` bên mình: cờ `once` **giữ tên**, `applies=false`, code + test bỏ; import TS gọi `project_key::rekey`; test danh sách tool Tasks re-key qua nó. 011f4a6b8 bỏ (resolve bên mình đã giữ ổ đĩa); c71348236: `fold_dots` + giữ cả `resolve_tests` bên mình |
+| Send all / phím (ppm/213) | 004cf9200, 8b37f34ef | — | **Đợt 1b đã lấy** (d7923b747, fa8654070) |
+| Hàng đợi lệnh nặng (ppm/157, QL #2) | 591fe9055, 34120f517, 9521aaaad, a8bd6b479, f03507c83 | — | **→ đợt 5** (heavy_gate) |
+| live_home_guard (báo trưởng nhóm 05:01) | — | 625a743f9 | Sửa y hệt 3a81d5ba3 trên nhánh gộp (`watchdog::is_live_recorded_pid`) để gộp sạch. `recorded_pid_is_live` của Thăng (Linux, pid dùng lại sau reboot) **không lấy** ở đây: đề xuất đợt 7 nếu muốn |
+| pair_limit, member_name, claude_fable, phần không-tính-năng của storage.rs | — | — | Bên mình. `with_resolved_parent`, `check_test_home` trong `resolve_data_home`, test đường thật macOS (`a_linked_folder_is_resolved…`) **đã có sẵn** trên nhánh này, trùng từng dòng |
+
+### Cột cập nhật cho `261225-ppm396-remaining-rr-commits.md` (dòng đợt 4)
+- **Lấy**: daed0d8d1, 6f63323f2, e61843ea0, f8f0202f5, 4b8eee4e9, ba347c0b1, b49c107da, e47efb9bc, 8720582dd, 306b018d6, 49f056b26, d60039fe1 (một phần), 811add40c (một phần), 0ec84ff68, 53943cd9a, 0fddcbf51, 0d7afbaf8, 2fd1b9b06, c5d81c401, 6770ff15b, 865440d0d, 9e6379acf, 80b86e967, d43dcc9ec, ecfc4ce15, 9f8878fc2, dc345e82e, 4a6822a88, bb3bce676, 399dd46f7, e36ad9c88, 58a947d38, ef78f1605, 8aa2cc5b7, 96c5d3e0d, 65388f72b, a2dd0db82, ec9df2ae7, 70a64322a, cb4227070, ce884da84, 9c8edb18c, c8b1bd0c3, 97153e453, 7c41ce2ca, c71348236, e39c3104f, 3a55dfef2, fe669e850.
+- **Lấy từ đợt khác (đổi đợt)**: 802adbb86 (5→4), 3d47def4b (7→4), c7ae2d7f9 (5→4).
+- **Chuyển tay một phần**: 754fbf12a → 332970686; 7fd80b2d1 (dòng read-tools) → f0b5d993b; test web của 1d1dbcd36/d2a48de4d/df7cd7b22.
+- **Bỏ (bên mình đã có / không hợp)**: 2ee4d87cd, ce11fbb0e, bf9cb406f, 13adf12e3, 456d1052e, cd406d0fa, 53c69e9f5, 1d1dbcd36, 9d9f4583e, d2a48de4d, 55c12fdaf, ba3a8bfef, fa36a97ad, 5a1357403, 020043d9b, df7cd7b22, 7ea03d1d8, 79193c029, 1a3a0855d, 4fd1a18a5, e1045a94f, 7c5c413f9, 33aaff6c5, 011f4a6b8, 106096f27 (đợt 7, baseline).
+- **Chuyển sang đợt khác**: 591fe9055, 34120f517, 9521aaaad, a8bd6b479, f03507c83, 2324a31a4 → đợt 5; 004cf9200, 8b37f34ef → đã ở đợt 1b.
+
+### Đợt 4 — luật 1 (thẻ)
+| Tool | Thẻ | Trạng thái |
+|---|---|---|
+| `next_step` (ppm-tabs) | `ppm-tool-summaries-next-step.ts`, nối ở `ppm-tool-call.ts` (cả 2 chỗ dispatch); dòng xám `quiet` ở `tool-cards.tsx` (cb4227070) | `tests/web/next-step.test.tsx` 19/19. Test phủ thẻ của 1b (2a2ecef51, mượn tạm, không commit): `next_step` **qua**; 14 lỗi còn lại là `memory_*`, `db_*` — thiếu sẵn ở gốc 9e800ad93, 1b sửa cùng test đó |
+
+### Đợt 4 — luật 2 (Assistant)
+| Tính năng / setting | Assistant | Mức bảo vệ |
+|---|---|---|
+| Công tắc tool `next_step` | `ai.ppm_tools.next_step` (sinh từ `tool-names.json`, đã thêm) | Bật = Card, tắt = Direct (sẵn có) |
+| Fallback next-step `ai.next_step_fallback.enabled`, `.daily_budget_usd` | **Đã thêm** (37d73872b, `settings_ai_more.rs`, ghi qua `PUT /api/settings/next-step`) + test | Bật / nâng trần = **Card** (tốn tiền không người trông); tắt / hạ = Direct |
+| Spec approvals của manager (ppm/269) | Có (rr thêm trong 70a64322a: `settings_assistant_more.rs`, catalog, entries) | Bật = Card (theo rr), chỉ từ trang PPM |
+| Model gợi ý (ppm/193) | `ai.next_message_suggestions.model` (sẵn có) | Direct |
+| Khoá dự án Windows, session status, usage dialog, ppm/121/148, lô D | Không phải setting | — |
+
+### Kiểm TS (HIEN-PC 25/12 ~05:20, commit trống 16 GB, không tsc khác)
+- `bun install --frozen-lockfile` (qua `ak host gate`): 1053 gói.
+- Test web từng file: next-step 19, assistant-stream-no-jump 5, account-usage-popup 19, next-message-suggestions-settings 7, next-message-suggestion 23, next-message-suggestion-composer 7, manager-spec-switch 7, folder-name 8, decision-set-no-manager 5, assistant-card-followup-thread 10, card-draft-link 6, card-draft-link-render 1 → **117 pass, 0 fail**.
+- `tsc --noEmit -p tsconfig.json` (heap 4096): **không báo lỗi**.
+- Rust: chưa biên dịch.
+
+### Rủi ro biên dịch (đợt 4; ưu tiên chỗ tự viết)
+1. `next_step/service.rs` (viết lại, 204d0ba6d): `suggestions::{ErrorCode, OneShotRequest, Port}`, `Targets::pick(&lookup, ..)` (closure → `&dyn Fn`), `target.provider.complete(..)` trong `tokio::select!` với `watch::Receiver::wait_for`, `estimate_usd(.., u64, u64)`, `GateInput.turn_origin: origin.as_deref()`, `Clock`/`NewId` type alias; `Service::new(port, fallback, budget, now, new_id)`.
+2. `next_step/tests.rs`: `Fake: Port` (sync `settings`, `session_facts`), `FakeProvider: OneShot` (`list_models -> BoxFut<Vec<Value>>`), `LiveFacts.provider_id: String`, Codex MCP vẫn `tool: "MCP"`.
+3. `next_step/live.rs`: `Budget::new(Arc<FileStore>, Clock)`, `BudgetStore::load`, `local_day`; `suggestions::runtime::live_port` (mới).
+4. `assistant/telegram/suggestion_button.rs` (008ca4ad6): `attached: HashMap<String,(AnswerPage,String)>`, `wanted`/`sync`, listener next-step trên `broadcast::Receiver` (`Handle::try_current`), `Action::Clone`; test mới dùng `buttons::Take::Ok`. `bridge.rs`: 3 trường `ButtonDeps` mới. `inbound.rs`: `Action::NextStep`, `press_suggestion(.., next_step)`, `NextStepPress: PressService`.
+5. `project_key*.rs` + `storage.rs`: bỏ `APPROVAL_ROWS`/`move_approvals` (import `rusqlite::Transaction` còn dùng?), `LOWER_CASED_KEY_TABLES` dùng trong tests; `once::decide(.., false, || Ok(()))`; `tasks/mcp_tools.rs` test `Transaction::new_unchecked(&db, ..)` trên `Db`.
+6. Chuỗi ppm/70: `open_assistant(.., &str)` ở 4 chỗ gọi; `known(..).provider`; `recorded_provider(..)?` trong closure `api::db` (collab/mod.rs, org/view.rs, `promotable_chat`); `schedules::insert_provider_session` re-export; `crate::schedules::providers::record_provider` trong test.
+7. `card_ok.rs`/`card_format.rs`: `no_manager` ở mọi `CardView { .. }` (đã thêm cho 5 chỗ chỉ bên mình có).
+8. `collab/mod.rs` status: `let mut phase` + `trace` dùng chung; `session_trace::{last_answer_for_traces, turn_ends_of}` (`HashMap` đã import); `chat/socket.rs::preview_line_of`.
+9. `database/mcp/approval.rs`: module test `unattended_tests` mới (`set_test_origin`, `test_watch`, `ask` 8 đối số: có).
+10. `basic/mod.rs`: `fold_dots` (unix: `PathBuf::from("/")`), 2 module test.
+11. `child_alerts`: `Ordered::retain` + `get_mut` trong `WakeDebts::lagged`; `AlertDeps::running` mặc định.
+12. Không biên dịch sẽ đỏ test (không phải lỗi build): **`provider_lint` baseline** (106096f27 không lấy) → `PPM_PROVIDER_LINT_PRINT=1 cargo test provider_lint` rồi chép baseline; **golden hướng dẫn** → `RECORD_INSTRUCTION_GOLDEN=1 cargo test every_instruction_block`.
+
+Test Rust nên chạy (lọc): `next_step::`, `tab_tools::next_step`, `assistant::telegram::suggestion_button`, `assistant::telegram::inbound`, `assistant::settings_ai_more`, `project_key::`, `tasks::mcp_tools::tests::manager_lists_every_task_tool`, `storage::`, `tasks::child_alerts`, `basic::sessions::provider_door_tests`, `chat::socket_internal_tests`, `chat::socket_smart_tests`, `collab::`, `org::`, `database::mcp::approval`, `assistant::card_ok`, `assistant::telegram::card_format`, `assistant::card_actions`, `assistant::card_store`, `collab::deferred`, `session_trace::`, `chat::usage`, `basic::usage_contributing`, `memory::fold_dirs`, `basic::tests`/`fold_dots_tests`, `suggestions::context_buffer`, `smart_approval::tests`, `assistant::managers_spec_grant_tests`, `provider_lint`.
+
+### Rủi ro khi trưởng nhóm gộp với đợt khác
+- **Đợt 1b**: `decision-set.tsx` (1b có `cardTakesAnswer` cho ppm/213; ở đây ppm/148 thêm `cardHasManager`) → khi gộp, `cardTakesAnswer` nên kèm `cardHasManager(card)`. `tool-cards.tsx`: cb4227070 thêm nhánh `ppmSummary?.quiet` ở `ToolCard` kiểu cũ — khung một dòng của 1b (ppm/289) phải vẽ được `quiet`. `tests/web/next-step.test.tsx`: bản rr tip (sau ppm/289) dùng `forgetToolChoices` và `[data-tool-status="error"]` — ở đây để `.text-error` theo khung cũ; sau gộp 1b đổi theo tip. `message-list.tsx` (6770ff15b), `chat-tab.tsx`, `use-chat.ts`, `message-input.tsx` (next-step, ppm/153).
+- **Đợt 5**: c31379061 (ppm/255, Codex MCP tên `<server>:<tool>`) phải đổi cùng lúc `next_step/answer_gate.rs::called_tool` (bỏ nhánh `"MCP"`) và test `codex_mcp` trong `next_step/tests.rs` về bản tip rr. `chat/socket.rs` ở đây có thay đổi của ppm/70, lượt không người trông (306b018d6), `preview_line_of`.
+- `live_home_guard.rs`: cùng dòng sửa với 3a81d5ba3 → gộp sạch.
+
+### Câu hỏi còn mở (đợt 4)
+1. **Bộ kiểm V0 "việc giao đi"** (chat con đứng / xong không kết quả → báo quản lý; bộ phân loại + dữ liệu benchmark của Thăng): bên mình chưa từng chạy (chỉ V1: lượt lỗi, chờ RAM, wake không trả lời; cộng stall/wait-chain riêng). Đưa V0 vào `child_alerts` là tính năng mới (~2,5k dòng + test). Có muốn làm ở đợt 7 không?
+2. Mất test cửa Antigravity/can_use_tool của lô D trong `live_mode_tests.rs` (file bên mình không có): viết lại ở đợt 5 khi gộp live_mode?
+3. `recorded_pid_is_live` của Thăng (Linux kiểm pid dùng lại sau reboot): lấy ở đợt 7?
+4. `docs/ts-sync.md`: các dòng D, ppm/153, next-step, ppm/260 của rr giữ bản mình, chưa viết dòng mới (đợt 7 gom).
