@@ -92,3 +92,9 @@ Luật 2: mọi tính năng hay setting mới từ nhánh Thăng có setting Ass
 | xlsx/csv, duyệt nhánh | Không có setting | — | — |
 
 Brief các đợt 2–6 phải có hai luật này và tự lập bảng như trên cho đợt mình.
+
+## Kiểm trên HIEN-PC sau đợt 1 (tip 5ade45365, 24/12 23:20)
+- `tsc --noEmit -p tsconfig.json`: **0 lỗi**.
+- Test web của đợt 1 (19 file thêm/sửa + `ppm-tool-card-coverage`): **166 pass, 0 fail**.
+- Toàn bộ `tests/web` + `tests/unit/web` trong một tiến trình: 684 pass, 4 fail, 2 lỗi "window is not defined". Bốn file hỏng (`card-reply-result-controls`, `miu-inline-waiting-cards`, `previous-card-section`) chạy riêng đều **xanh** → do trạng thái dùng chung giữa các file khi chạy gộp, không phải do gộp nhánh. Chưa so với nền 0.28.0 chạy gộp cùng kiểu.
+- Rust: chưa biên dịch (chờ Mac, lịch 21:25 UK).
