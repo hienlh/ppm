@@ -669,7 +669,7 @@ Chỗ chọn bên đáng nhớ:
 - `http_loopback.rs`: thời gian chờ cổng của rr (5 s Windows, 1 s nơi khác) thay 3 s mọi nơi của mình (`05b2c1f23`).
 - `main.rs`: giữ `stalled_027` + `live_home_guard` trước, rồi **bind cổng trước khi mở DB** (ppm/10), giữ `install_parts::start_if_needed` (`9f139cb18`).
 - `schedules/dispatch.rs`: bên mình có cùng kẽ hở ghi `turn_id` → port `attach_run` + test riêng (`7eef1430d`).
-- ppm/138 G19 (`211fa2514`, `…` follow-up): server chạy trong `<DATA_DIR>/work` rỗng, file app tìm từ exe; `autostart.rs` giữ JScript launcher/PT5M/PATH của mình; Task Scheduler **không** có `<WorkingDirectory>` (follow-up rr), thư mục tạo lại khi khởi động; contract `p15-autostart` so với TS sau 2 khác biệt ghi trong deviations.
+- ppm/138 G19 (`211fa2514`, follow-up `3b1a146b5`): server chạy trong `<DATA_DIR>/work` rỗng, file app tìm từ exe; `autostart.rs` giữ JScript launcher/PT5M/PATH của mình; Task Scheduler **không** có `<WorkingDirectory>` (follow-up rr), thư mục tạo lại khi khởi động; contract `p15-autostart` so với TS sau 2 khác biệt ghi trong deviations.
 - Console Windows: `platform::hide_console` của rr → `hidden_spawn::hide` (helper mới cạnh `command`/`tokio_command`, như đợt 6 chuyển ý).
 - `api.rs` `/ws/global`: giữ slot tab của mình + `global_frame`/`LagResync` của rr (ppm/161).
 - `remote_desktop/backend.rs`: nhánh X11/Wayland của mình chỉ khi không phải macOS, nhánh `darwin_input` của rr cho macOS (ppm/145 G4).
