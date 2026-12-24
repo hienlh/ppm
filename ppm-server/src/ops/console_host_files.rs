@@ -96,7 +96,13 @@ pub(crate) async fn save_to(s: Server, folder: &str, name: &str, body: axum::bod
 }
 
 /// `PUT /api/console-host/files?name=`: the whole route body, refusals included.
-pub(crate) async fn save_to_downloads(s: Server, raw_name: &str, body: axum::body::Body) -> axum::response::Response {
+/// `empty`: the request carries no body (TS refuses it after the name and the folder, before any write).
+pub(crate) async fn save_to_downloads(
+    s: Server,
+    raw_name: &str,
+    body: axum::body::Body,
+    empty: bool,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
     let Some(name) = safe_file_name(raw_name) else {
         return refusal(StatusCode::BAD_REQUEST, "A file name is required", "EINVAL");
@@ -104,8 +110,14 @@ pub(crate) async fn save_to_downloads(s: Server, raw_name: &str, body: axum::bod
     let Some(folder) = downloads_folder().await else {
         return refusal(StatusCode::CONFLICT, "This machine has no Downloads folder PPM can find", "ENOENT");
     };
+    if empty {
+        return refusal(StatusCode::BAD_REQUEST, "Missing request body", "EINVAL");
+    }
     match save_to(s, &folder, &name, body).await {
         Ok(saved) => (StatusCode::CREATED, crate::api::ok(saved)).into_response(),
+        // TS `fsErrorBody` keeps EISDIR for a folder of that name, where `/api/fs`'s `failure` answers EINVAL. A guard
+        // refusal stays `failure`'s 403 "Access denied" (EDENIED), as on every filesystem door (rust-rewrite ffa896c82).
+        Err(e) if e.0 == StatusCode::BAD_REQUEST && e.1.ends_with(" is a directory") => refusal(e.0, &e.1, "EISDIR"),
         Err(e) => crate::files::system::failure(e),
     }
 }

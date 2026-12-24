@@ -278,7 +278,11 @@ async fn files(
         return refused;
     }
     let name = q.get("name").map(String::as_str).unwrap_or("");
-    super::console_host_files::save_to_downloads(s, name, body).await
+    // Bun hands TS's handler no body at all for a request that carries none (`Content-Length: 0`, or neither it nor
+    // `Transfer-Encoding`), and `uploadFile` refuses that after the name and the folder (rust-rewrite ffa896c82).
+    let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).map(str::trim);
+    let empty = length == Some("0") || (length.is_none() && !headers.contains_key(header::TRANSFER_ENCODING));
+    super::console_host_files::save_to_downloads(s, name, body, empty).await
 }
 
 async fn path_used(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> Response {
