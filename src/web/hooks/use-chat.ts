@@ -44,6 +44,7 @@ import { applyChildToParent, slimHistoryEvents } from "@/lib/agent-step-summary"
 import { getChatClientId } from "@/lib/chat-client-id";
 import { CHAT_CLIENT_ID_PARAM } from "../../shared/chat-client-id";
 import { commitReplayedTurn, replayReplacedIds, type ReplayedTurn } from "@/lib/replay-active-turn";
+import { isStreamingAnswer, STREAMING_ANSWER_PREFIX } from "@/lib/streaming-answer";
 import { idleGreetingNeedsHistory } from "@/lib/idle-greeting-refetch";
 import { noteScrollJumpEvent } from "@/lib/scroll-jump-log";
 import { noteServerTime, serverNowIso } from "@/lib/server-clock";
@@ -425,13 +426,6 @@ export function useChat(
   const historyActivityRef = useRef(0);
   const historyReconciledRef = useRef(0);
   const turnFinalizedRef = useRef(false);
-  /**
-   * A turn began after the last one ended and has no message on screen yet, so the last assistant message belongs to
-   * an older turn and must not take this turn's text. Set when the phase leaves idle, cleared once this turn's answer
-   * is drawn. A turn the CLI opens by itself (its answer to a background task's end) has no user message in front of
-   * it, so without this its text replaced the answer above it.
-   */
-  const turnNeedsOwnMessageRef = useRef(false);
   const historyRequestRef = useRef<AbortController | null>(null);
   const queuedReplayMessagesRef = useRef<MessageEvent[]>([]);
   /** Highest streamed event sequence received from the server for this session. */
@@ -616,19 +610,19 @@ export function useChat(
     const content = streamingContentRef.current;
     const events = [...streamingEventsRef.current];
     const account = streamingAccountRef.current;
-    // Read and cleared out here, not in the updater: React may run an updater twice.
-    const ownMessage = turnNeedsOwnMessageRef.current;
-    turnNeedsOwnMessageRef.current = false;
     // startTransition marks streaming updates as low-priority so React
     // yields to user interactions (text selection, copy, scroll) first.
     startTransition(() => {
       setMessages((prev) => {
         const last = prev[prev.length - 1];
-        if (!ownMessage && last?.role === "assistant" && !last.id.startsWith("final-")) {
+        // Only the answer this stream is writing takes its text; an earlier turn's answer stays as it is.
+        if (last && isStreamingAnswer(last)) {
           return [...prev.slice(0, -1), { ...last, content, events, ...account }];
         }
+        // Nothing of this turn to draw yet (a background shell's output only): no empty answer.
+        if (!content && events.length === 0) return prev;
         return [...prev, {
-          id: `streaming-${Date.now()}`,
+          id: `${STREAMING_ANSWER_PREFIX}${Date.now()}`,
           role: "assistant" as const,
           content,
           events,
@@ -647,11 +641,16 @@ export function useChat(
     if (syncRafRef.current) { clearTimeout(syncRafRef.current); syncRafRef.current = 0; }
     const finalContent = streamingContentRef.current;
     const finalEvents = [...streamingEventsRef.current];
+    const account = streamingAccountRef.current;
     const finalizedId = `final-${Date.now()}-${randomId()}`;
     setMessages((prev) => {
       const last = prev[prev.length - 1];
-      if (last?.role !== "assistant") return prev;
-      return [...prev.slice(0, -1), { ...last, id: finalizedId, content: finalContent || last.content, events: finalEvents.length > 0 ? finalEvents : last.events }];
+      if (last && isStreamingAnswer(last)) {
+        return [...prev.slice(0, -1), { ...last, id: finalizedId, content: finalContent || last.content, events: finalEvents.length > 0 ? finalEvents : last.events }];
+      }
+      // What streamed was not drawn yet: an answer of its own, never folded into an earlier turn's.
+      if (!finalContent && finalEvents.length === 0) return prev;
+      return [...prev, { id: finalizedId, role: "assistant" as const, content: finalContent, events: finalEvents, timestamp: serverNowIso(), ...account }];
     });
     streamingContentRef.current = "";
     streamingEventsRef.current = [];
@@ -983,18 +982,21 @@ export function useChat(
           }
           break;
         }
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === "assistant") {
-            // Attach to the streaming assistant message. Dedupe identical consecutive
-            // errors (e.g. repeated 5xx) so a turn never accumulates duplicate blocks.
-            const evs = streamingEventsRef.current;
+        {
+          // The running turn has an answer (drawn or still to be drawn): the error joins it. Dedupe identical
+          // consecutive errors (e.g. repeated 5xx) so a turn never accumulates duplicate blocks. An earlier turn's
+          // answer never takes it: a usage cap that stops a turn the CLI opened by itself comes while the chat is idle.
+          const evs = streamingEventsRef.current;
+          if (streamingContentRef.current || evs.length > 0) {
             const lastErr = evs[evs.length - 1];
             const isDupErr = lastErr?.type === "error" && (lastErr as { message?: string }).message === ev.message;
-            const nextEvents = isDupErr ? evs : [...evs, ev as ChatEvent];
-            streamingEventsRef.current = nextEvents;
-            return [...prev.slice(0, -1), { ...last, events: nextEvents }];
+            if (!isDupErr) streamingEventsRef.current = [...evs, ev as ChatEvent];
+            syncMessages();
+            break;
           }
+        }
+        setMessages((prev) => {
+          const last = prev[prev.length - 1];
           // No assistant message in progress — render as a standalone system message.
           // Do NOT keep it in streamingEventsRef, or the `done` handler re-materializes
           // the same error as a duplicate assistant message.
@@ -1114,12 +1116,9 @@ export function useChat(
         turnFinalizedRef.current = !!finalContent || finalEvents.length > 0;
         const doneUuid = ev.lastMessageUuid as string | undefined;
         const doneUsage = ev.usage;
-        // A turn that ends before its text was drawn writes a message of its own (see `turnNeedsOwnMessageRef`).
-        const ownMessage = turnNeedsOwnMessageRef.current;
-        turnNeedsOwnMessageRef.current = false;
         setMessages((prev) => {
           const last = prev[prev.length - 1];
-          if (!ownMessage && last?.role === "assistant") {
+          if (last && isStreamingAnswer(last)) {
             return [...prev.slice(0, -1), {
               ...last,
               id: `final-${Date.now()}`,
@@ -1452,10 +1451,7 @@ export function useChat(
     if ((data as any).type === "phase_changed") {
       const p = (data as any).phase as SessionPhase;
       const wasActive = phaseRef.current !== "idle";
-      if (!wasActive && p !== "idle") {
-        turnFinalizedRef.current = false;
-        turnNeedsOwnMessageRef.current = true;
-      }
+      if (!wasActive && p !== "idle") turnFinalizedRef.current = false;
       if (p !== "idle") historyActivityRef.current++;
       // A new turn is running, so the last one's stop (and its suggestions) no longer describe the session.
       if (p !== "idle") { setTurnStop(null); setSuggestion(null); setPromptSuggestion(null); }
@@ -1618,11 +1614,10 @@ export function useChat(
       replayReplacedIdsRef.current = replayReplacedIds(messagesRef.current, userMessage, clientMessageId);
       replayErrorsRef.current = [];
 
-      // Reset streaming refs. The replayed turn's answer is the one the live frames after it carry on.
+      // Reset streaming refs
       streamingContentRef.current = "";
       streamingEventsRef.current = [];
       streamingAccountRef.current = null;
-      turnNeedsOwnMessageRef.current = false;
 
       // Process events in chunks via requestAnimationFrame to avoid blocking main thread
       isReplayingRef.current = true;
@@ -1721,7 +1716,6 @@ export function useChat(
     attemptRef.current?.select(sessionId);
     const historyReconciled = historyReconciledRef.current;
     turnFinalizedRef.current = false;
-    turnNeedsOwnMessageRef.current = false;
     historyActivityRef.current++;
     streamSeqRef.current = 0;
     resyncInFlightRef.current = false;
@@ -2101,29 +2095,27 @@ export function useChat(
     attemptRef.current?.fail();
     if (phaseRef.current === "idle") return;
     send(JSON.stringify({ type: "cancel" }));
+    // The Stop draws the turn's answer now: a flush still scheduled would only add an empty one after it.
+    if (syncRafRef.current) { clearTimeout(syncRafRef.current); syncRafRef.current = 0; }
     const finalContent = streamingContentRef.current;
     const finalEvents = [...streamingEventsRef.current];
-    // A turn stopped before its text was drawn keeps its text apart from the older answer above it.
-    const ownMessage = turnNeedsOwnMessageRef.current;
-    turnNeedsOwnMessageRef.current = false;
+    const account = streamingAccountRef.current;
     setMessages((prev) => {
       const last = prev[prev.length - 1];
-      if (ownMessage) {
+      // What streamed was not drawn yet: an answer of its own, with the account that served it.
+      if (!last || !isStreamingAnswer(last)) {
         if (!finalContent && finalEvents.length === 0) return prev;
-        return [...prev, { id: `final-${Date.now()}`, role: "assistant" as const, content: finalContent, events: finalEvents, timestamp: serverNowIso() }];
+        return [...prev, { id: `final-${Date.now()}`, role: "assistant" as const, content: finalContent, events: finalEvents, timestamp: serverNowIso(), ...account }];
       }
-      if (last?.role === "assistant") {
-        return [
-          ...prev.slice(0, -1),
-          {
-            ...last,
-            id: `final-${Date.now()}`,
-            content: finalContent || last.content,
-            events: finalEvents.length > 0 ? finalEvents : last.events,
-          },
-        ];
-      }
-      return prev;
+      return [
+        ...prev.slice(0, -1),
+        {
+          ...last,
+          id: `final-${Date.now()}`,
+          content: finalContent || last.content,
+          events: finalEvents.length > 0 ? finalEvents : last.events,
+        },
+      ];
     });
     streamingContentRef.current = "";
     streamingEventsRef.current = [];
