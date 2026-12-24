@@ -91,6 +91,7 @@ pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
     ];
     out.extend(machine_guard_rows());
     out.extend(suggestion_rows());
+    out.extend(next_step_rows());
     out.extend(provider_rows(db));
     out
 }
@@ -153,6 +154,34 @@ fn suggestion_rows() -> Vec<Entry> {
             .with(|db| suggestion(db, "telegram"), put_suggestion("telegram")),
         Base::direct("ai.next_message_suggestions.claude_native", PROVIDER, format!("{L}Use Claude's own suggestions"), Spec::Boolean)
             .with(|db| suggestion(db, "claude_native"), put_suggestion("claude_native")),
+    ]
+}
+
+/// The next-step box's fallback (ppm/155), as `GET /api/settings/next-step` resolves it.
+fn next_step_fallback(db: &Connection) -> crate::next_step::FallbackSettings {
+    crate::next_step::fallback_from_ai(&ai(db))
+}
+fn put_next_step(field: &'static str) -> impl Fn(&Connection, &Value) -> super::settings_catalog::WriteCall + Send + Sync {
+    move |_, v| put("/api/settings/next-step", json!({ field: v }))
+}
+
+/// The box's own switch is the tool's (`ai.ppm_tools.next_step`, from `chat/tool-names.json`); these are its fallback's.
+fn next_step_rows() -> Vec<Entry> {
+    const L: &str = "AI Provider → Next-step box → ";
+    vec![
+        Base::direct("ai.next_step_fallback.enabled", PROVIDER, format!("{L}Fill the box when the AI did not"), Spec::Boolean)
+            .with(|db| json!(next_step_fallback(db).enabled), put_next_step("fallback"))
+            .when(switched_on, "when it switches the fallback on")
+            .reason("It spends money with nobody watching, after turns that end on a question"),
+        Base::direct(
+            "ai.next_step_fallback.daily_budget_usd",
+            PROVIDER,
+            format!("{L}Fallback's daily cap"),
+            Spec::Decimal { min: crate::suggestions::settings::DAILY_BUDGET_USD.0, max: crate::suggestions::settings::DAILY_BUDGET_USD.1, unit: Some("USD"), unset: None },
+        )
+        .with(|db| json!(next_step_fallback(db).daily_budget_usd), put_next_step("daily_budget_usd"))
+        .when(|b, a| matches!((n(b), n(a)), (Some(b), Some(a)) if a > b), "when it raises the cap")
+        .reason("It lets the fallback spend more each day"),
     ]
 }
 
@@ -285,6 +314,16 @@ mod tests {
         assert_eq!(change_tier(&entry(&db, "ai.providers.claude.agent_teams"), &json!(false), &json!(true)), Tier::Card);
         assert_eq!(change_tier(&entry(&db, "ai.providers.claude.agent_teams"), &json!(true), &json!(false)), Tier::Direct);
         assert_eq!(change_tier(&entry(&db, "ai.next_message_suggestions.enabled"), &json!(false), &json!(true)), Tier::Card);
+        // The next-step box's fallback spends unattended: switching it on or raising its cap asks; the rest does not.
+        let fallback = entry(&db, "ai.next_step_fallback.enabled");
+        assert_eq!(change_tier(&fallback, &json!(false), &json!(true)), Tier::Card);
+        assert_eq!(change_tier(&fallback, &json!(true), &json!(false)), Tier::Direct);
+        let cap = entry(&db, "ai.next_step_fallback.daily_budget_usd");
+        assert_eq!(change_tier(&cap, &json!(0.25), &json!(1)), Tier::Card);
+        assert_eq!(change_tier(&cap, &json!(1), &json!(0.25)), Tier::Direct);
+        assert_eq!((fallback.write)(&db, &json!(true)).path, "/api/settings/next-step");
+        assert_eq!((fallback.write)(&db, &json!(true)).body, json!({"fallback": true}));
+        assert_eq!((fallback.read)(&db), json!(false), "off until someone answers");
         assert_eq!(change_tier(&entry(&db, "ai.providers.claude.system_prompt"), &json!(""), &json!("x")), Tier::Card);
         assert_eq!(change_tier(&entry(&db, "ai.resume_recovery"), &json!(true), &json!(false)), Tier::Direct);
     }
