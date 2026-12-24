@@ -8,10 +8,13 @@
 export const MIN_PRIORITY = -100;
 export const MAX_PRIORITY = 100;
 
-/** The stored priority of an account, 0 when it has none or the value is not a whole number in range. */
+/**
+ * The priority of an account as the router uses it (`priority_of` in `claude_accounts.rs`): 0 when it has none or
+ * the value is not a whole number, a whole number outside the range as the nearest end of it.
+ */
 export function priorityOf(account?: { priority?: unknown } | null): number {
   const n = account?.priority;
-  return typeof n === "number" && Number.isInteger(n) && n >= MIN_PRIORITY && n <= MAX_PRIORITY ? n : 0;
+  return typeof n === "number" && Number.isInteger(n) ? Math.min(MAX_PRIORITY, Math.max(MIN_PRIORITY, n)) : 0;
 }
 
 /** Why `raw` cannot be saved as a priority, or "" when it can. */

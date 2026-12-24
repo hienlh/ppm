@@ -171,7 +171,7 @@ fn claude_row(a: &Value) -> Row {
         email: a.get("email").cloned(),
         status: a.get("status").cloned(),
         note,
-        priority: a.get("priority").and_then(Value::as_i64).filter(|p| *p != 0),
+        priority: Some(crate::accounts::priority_of(a)).filter(|p| *p != 0),
     }
 }
 
@@ -524,12 +524,67 @@ mod tests {
         }
     }
 
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn root() -> Cmd {
+        Cmd::program("ppm", "x", "9.9.9").sub(family())
+    }
+
+    /// `-5` is a value, not an option, once it goes through the parser the real command line uses.
+    #[test]
+    fn a_negative_priority_reaches_the_command_as_an_operand() {
+        match super::super::cmdr::parse(&root(), &argv(&["accounts", "priority", "abcd1111", "-5"])) {
+            Ok(m) => {
+                assert_eq!(m.path, vec!["accounts", "priority"]);
+                assert_eq!((m.arg(0), m.arg(1)), (Some("abcd1111"), Some("-5")));
+                assert_eq!(parse_priority(m.arg(1).unwrap()), Ok(-5));
+            }
+            Err(_) => panic!("`accounts priority abcd1111 -5` was refused by the parser"),
+        }
+        assert!(super::super::cmdr::parse(&root(), &argv(&["accounts", "priority", "abcd1111"])).is_err(), "<n> is required");
+    }
+
+    /// Both CLI references are written by hand now that no generator is left, so each `ppm accounts` command must be in
+    /// them with the name, operands and description its `Cmd` has.
+    #[test]
+    fn every_account_command_is_in_both_cli_references() {
+        const ASSISTANT: &str = include_str!("../../assistant/cli-reference.md");
+        const SKILL: &str = include_str!("../../../assets/skills/ppm/references/cli-reference.md");
+        let help = |args: &[&str]| match super::super::cmdr::parse(&root(), &argv(args)) {
+            Err(e) => e.stdout,
+            Ok(_) => panic!("{args:?} printed no help"),
+        };
+        let listing = help(&["accounts", "--help"]);
+        let names: Vec<&str> = listing
+            .lines()
+            .skip_while(|l| *l != "Commands:")
+            .skip(1)
+            .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|n| *n != "help")
+            .collect();
+        assert!(names.contains(&"priority") && names.len() >= 10, "{names:?}");
+        for name in names {
+            let text = help(&["accounts", name, "--help"]);
+            let mut parts = text.split("\n\n");
+            let usage = parts.next().unwrap().trim_start_matches("Usage: ppm accounts ").to_owned();
+            let desc = parts.next().unwrap().replace('\n', " ");
+            let operands = usage.strip_prefix(name).unwrap().replace(" [options]", "");
+            assert!(ASSISTANT.contains(&format!("ppm accounts {name}{operands}\n  {desc}\n")), "assistant cli-reference.md lacks `{name}{operands}`: {desc}");
+            assert!(SKILL.contains(&format!("### `ppm accounts {name}`\n\n{desc}\n")), "skill cli-reference.md lacks `{name}`: {desc}");
+        }
+    }
+
     #[test]
     fn a_priority_shows_in_the_row_json_only_when_it_is_not_the_default() {
         let none = claude_row(&json!({"id": "a", "status": "active", "priority": 0}));
         assert_eq!(none.json().to_string(), r#"{"id":"a","provider":"claude","status":"active","note":null}"#);
         let set = claude_row(&json!({"id": "a", "status": "active", "priority": 10}));
         assert_eq!(set.json()["priority"], 10);
+        let edited = claude_row(&json!({"id": "a", "status": "active", "priority": 500}));
+        assert_eq!(edited.json()["priority"], 100, "the number the router uses");
         assert_eq!(codex_row(&json!({"id": "c"})).json().get("priority"), None);
     }
 

@@ -24,13 +24,15 @@ const typeInto = async (input: HTMLInputElement, value: string) => {
 };
 
 describe("priority helpers", () => {
-  it("reads a priority as 0 unless the account stores a whole number in range", () => {
+  it("reads a priority as the router does: 0 unless a whole number, an out-of-range one as the nearest end", () => {
     expect(priority.priorityOf({ priority: 10 })).toBe(10);
     expect(priority.priorityOf({ priority: -5 })).toBe(-5);
     expect(priority.priorityOf({})).toBe(0);
     expect(priority.priorityOf(undefined)).toBe(0);
     expect(priority.priorityOf({ priority: 1.5 })).toBe(0);
-    expect(priority.priorityOf({ priority: 500 })).toBe(0);
+    expect(priority.priorityOf({ priority: "10" })).toBe(0);
+    expect(priority.priorityOf({ priority: 500 })).toBe(100);
+    expect(priority.priorityOf({ priority: -500 })).toBe(-100);
   });
 
   it("accepts only whole numbers from -100 to 100", () => {
@@ -92,7 +94,7 @@ describe("card", () => {
 });
 
 describe("priority dialog", () => {
-  it("sends one whole number, keeps the server's refusal on screen and stays a bottom sheet on a phone", async () => {
+  it("sends one whole number and keeps the server's refusal on screen", async () => {
     Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
     const sent: number[] = [];
     let refuse = true;
@@ -126,5 +128,25 @@ describe("priority dialog", () => {
     expect(classes).not.toContain("min-h-11");
     await unmount();
     Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+  });
+
+  /** The two shells differ in what wraps the form: the sheet is a `rounded-t-2xl` panel on the root, a Radix dialog has a role. */
+  it("is a bottom sheet on a phone and a centred dialog on a desktop", async () => {
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    const phone = await mount(<AccountPriorityDialog accountName="Alden" current={0} onSave={async () => {}} onCancel={() => {}} />);
+    const sheet = document.querySelector('[data-testid="account-priority-dialog"]')!.closest(".rounded-t-2xl");
+    expect(sheet).not.toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await phone.unmount();
+
+    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+    // Radix's focus scope watches the DOM; the test DOM has no observer, and nothing here needs one to fire.
+    const g = globalThis as unknown as { MutationObserver?: unknown };
+    g.MutationObserver ??= class { observe() {} disconnect() {} takeRecords() { return []; } };
+    const desktop = await mount(<AccountPriorityDialog accountName="Alden" current={0} onSave={async () => {}} onCancel={() => {}} />);
+    const form = document.querySelector('[data-testid="account-priority-dialog"]')!;
+    expect(form.closest('[role="dialog"]')).not.toBeNull();
+    expect(form.closest(".rounded-t-2xl")).toBeNull();
+    await desktop.unmount();
   });
 });
