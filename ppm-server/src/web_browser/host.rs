@@ -595,6 +595,10 @@ impl WebBrowserState {
         self.inner.lock().unwrap().ai_control.grant(session_id);
     }
 
+    pub(crate) fn has_dialog(&self, session_id: &str) -> bool {
+        self.inner.lock().unwrap().dialogs.values().any(|d| d.session_id == session_id)
+    }
+
     pub fn ai_is_held_by_user(&self) -> bool {
         self.inner.lock().unwrap().ai_control.state().held_by_user
     }
@@ -1295,20 +1299,25 @@ impl WebBrowserState {
                     }
                     g.viewport
                 };
-                let _ = cdp.send("Page.enable", json!({}), Some(&session_id)).await;
-                let _ = cdp
-                    .send(
-                        "Page.setInterceptFileChooserDialog",
-                        json!({"enabled": true}),
-                        Some(&session_id),
-                    )
-                    .await;
-                apply_viewport(cdp, &session_id, vp).await;
-                if waiting {
+                // Off the event loop: a command to a page whose renderer is busy is held, and every later event
+                // (the next tab's attach too) would wait behind it (ppm/271).
+                let cdp = cdp.clone();
+                tokio::spawn(async move {
+                    let _ = cdp.send("Page.enable", json!({}), Some(&session_id)).await;
                     let _ = cdp
-                        .send("Runtime.runIfWaitingForDebugger", json!({}), Some(&session_id))
+                        .send(
+                            "Page.setInterceptFileChooserDialog",
+                            json!({"enabled": true}),
+                            Some(&session_id),
+                        )
                         .await;
-                }
+                    apply_viewport(&cdp, &session_id, vp).await;
+                    if waiting {
+                        let _ = cdp
+                            .send("Runtime.runIfWaitingForDebugger", json!({}), Some(&session_id))
+                            .await;
+                    }
+                });
                 let msg = self.tabs_message();
                 self.broadcast(&msg);
             }
@@ -1352,7 +1361,9 @@ impl WebBrowserState {
                     self.broadcast(&msg);
                 }
                 if needs_restream {
-                    self.restream().await;
+                    // Off the loop as above: the tab streamed next may share the busy renderer.
+                    let me = self.clone();
+                    tokio::spawn(async move { me.restream().await });
                 }
             }
             "Target.targetInfoChanged" => {
@@ -1730,15 +1741,6 @@ impl WebBrowserState {
             let _ = self.navigate_tab(cdp, &target_id, url).await;
         }
         Some(target_id)
-    }
-
-    pub(crate) async fn navigate_tab_pub(
-        &self,
-        cdp: &Arc<CdpConnection>,
-        tab_id: &str,
-        url: &str,
-    ) -> Result<(), String> {
-        self.navigate_tab(cdp, tab_id, url).await
     }
 
     async fn navigate_tab(&self, cdp: &Arc<CdpConnection>, tab_id: &str, url: &str) -> Result<(), String> {

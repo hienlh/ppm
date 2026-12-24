@@ -2191,7 +2191,11 @@ mod router_fallback_tests {
             tabs_cfg["mcpServers"]["ppm-tabs"]["url"],
             "http://127.0.0.1:3210/api/tab-tools-mcp"
         );
-        assert_eq!(tabs_cfg["mcpServers"]["ppm-tabs"]["timeout"], 60_000);
+        // ppm/271: the browser's card waits inside the call (60 min), then the call works (45 s) + 2 min margin.
+        assert_eq!(tabs_cfg["mcpServers"]["ppm-tabs"]["timeout"], 3_765_000);
+        // Codex is given no tool that shows a card, so its calls keep a minute.
+        let remote = tab_tools::Access::remote(&server, "s-port-3210");
+        assert_eq!(remote.thread_config()["tool_timeout_sec"], 60);
 
         let ext = extensions::mcp::Access::new(&server, "s-port-3210", "demo", "chat")
             .expect("ext mcp");
