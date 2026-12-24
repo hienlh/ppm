@@ -362,6 +362,17 @@ html, body {
 .markdown-content p:first-child { margin-top: 0; }
 .markdown-content p:last-child { margin-bottom: 0; }
 
+/* "· summary" after a sentence Claude wrote for the user inside a thinking block (ppm/319): on the last
+   paragraph's line, or on its own line after a list or a code block. */
+[data-narration] .markdown-content > p:last-child::after,
+[data-narration] .markdown-content:not(:has(> p:last-child))::after {
+  content: " · summary";
+  font-size: 0.6875rem;
+  color: var(--color-text-subtle);
+  opacity: 0.8;
+}
+[data-narration] .markdown-content:not(:has(> p:last-child))::after { display: block; }
+
 .markdown-content h1 { font-size: 1rem; font-weight: 700; margin: 0.75rem 0 0.25rem; }
 .markdown-content h2 { font-size: 0.875rem; font-weight: 700; margin: 0.5rem 0 0.25rem; }
 .markdown-content h3 { font-size: 0.875rem; font-weight: 600; margin: 0.5rem 0 0.125rem; }

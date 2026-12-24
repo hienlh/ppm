@@ -67,9 +67,9 @@ export function NarrationText({ content, projectName }: { content: string; proje
   return (
     <div className={cn(CHAT_MESSAGE_TEXT, "flex gap-2 text-text-primary select-text")} data-narration="">
       <span aria-hidden className={cn(DOT, "mt-[0.55em]")} />
+      {/* "· summary" closes the sentence from globals.css, so it is not selected or copied with it. */}
       <div className="min-w-0 flex-1">
         <MarkdownContent content={content} projectName={projectName} />
-        <span className="text-[11px] text-text-subtle/70 select-none">· summary</span>
       </div>
     </div>
   );
