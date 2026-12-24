@@ -265,3 +265,15 @@ Test Rust nên chạy trên Mac (lọc): `accounts::`, `daily_guard`, `usage_cap
 2. Contract `run-p1.sh` trỏ ref TS của nhánh Thăng (`a6dbd9485` cho p5/p10, `2541da621` cho basic-chat/basic-settings-access); repo TS tham chiếu của mình có thể không có hai commit này → đợt 7 cần chọn ref TS phù hợp.
 3. Route đổi tài khoản tay (`chat_misc.rs::account`) bên mình chỉ phân Claude/Codex, nên chặn theo cap Antigravity ở đó chưa có tác dụng tới khi `Known` mang provider (thay đổi rr ngoài đợt). Đợt 4/5 hay 7?
 4. `model_change.rs` (đổi model giữa chat) vẫn kiểm theo bảng cứng `prepare::CLAUDE_MODELS`, không theo model CLI báo; Settings thì đã nhận. Có nên nới ở đợt 5 (lõi chat)?
+
+## Điều phối lượt A (trưởng nhóm)
+| Lúc (VN) | Việc | Kết quả |
+|---|---|---|
+| 25/12 04:02 | Gộp đợt 2 (`merge/ppm396-w2`, tip 75fadf2ec) | merge --no-ff `9526ae8de`, không xung đột |
+| 25/12 04:03 | Mở đợt 1b (chat 01a48e69, gốc 9526ae8de) | đang chạy |
+| 25/12 04:08 | Gộp đợt 3 (`merge/ppm396-w3`, tip 62c8cc2ce) | merge --no-ff `a6aa2c116`, không xung đột (w2∩w3 chỉ ở `docs/deviations.md`, merge log); schema 22 |
+
+Việc chuyển từ đợt 3:
+- **Chờ QL/anh xác nhận:** bỏ `paceWithSession` (pace tuần cạnh cửa sổ 5 giờ) của Codex daily guard vì luật giữ nhịp mọi tài khoản có cửa sổ tuần của Thăng bao trùm; tài khoản Codex Plus đang bật guard sẽ bắt đầu bị chặn theo ngày sau nâng cấp.
+- Đợt 5: `chat/model_change.rs` nhận model CLI báo (hiện chỉ bảng cứng).
+- Đợt 7: ref TS của `tests/contracts/run-p1.sh` (đang trỏ ref TS nhánh Thăng a6dbd9485, 2541da621); chặn cap Antigravity ở route đổi tài khoản tay (`basic/chat_misc::account`, cần `Known` mang provider); câu release notes mic "theo máy"; thẻ cài model giọng (`settings_install`, `tts:<model>`).
