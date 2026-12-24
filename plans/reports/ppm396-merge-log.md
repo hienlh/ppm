@@ -127,3 +127,14 @@ Mọi commit thường đều có nhãn ppm/NNN. Merge `829c6cff8 "Merge branch 
 Chỗ cần chọn bên khi gộp (chưa quyết):
 1. **ppm/284 vs `normalize_project_keys` bên mình**: cùng sửa một lỗi (khoá dự án viết thường từ TS trên Windows). Bản Thăng rộng hơn (tasks, journal, rules, memory, gộp trang) và chạy mỗi lần khởi động; bản mình là migration một lần (cờ `normalize_project_keys`) và cố ý **giữ viết thường** ở `approval_rules`, `approval_pattern_tallies`. Đề xuất: lấy bản Thăng, bỏ cờ của mình, nhưng phải giữ hai bảng viết thường đó. Đợt 4 kiểm.
 2. **ppm/289 bỏ kiểu dòng tool cũ** (gồm dòng gọn ppm/152): là thay đổi giao diện chat. Hỏi QL/anh đã duyệt chưa (xem câu hỏi gửi QL).
+
+### Quyết định QL về 84 commit (25/12 01:41)
+1. **ppm/289 (khung tool một dòng mới): lấy bản Thăng làm kiểu mặc định**, không giữ kiểu cũ làm lựa chọn (ppm/152 cũng của Thăng, chính Thăng thay). Điều kiện trước khi đợt 1b được gộp về:
+   - Luật "Every PPM tool gets a card" vẫn đúng: tên đọc được, một dòng tóm tắt, trạng thái running/done/failed/stopped, nút mở task/chat, mở rộng xem đủ input/output; cả tên Claude lẫn Codex.
+   - `tests/unit/web/ppm-tool-card-coverage.test.ts` xanh.
+   - Thẻ riêng vẫn hiện: create_session, tab, device, database, vault, overnightPropose.
+   - Nút theo design-guidelines §3 (chữ 28/26, icon 24/22).
+   - Ảnh chụp desktop + 390px (lưu file trong plans/reports, không Artifact).
+   - Khung mới làm mất thứ nào ở trên → sửa trên khung mới, không quay về kiểu cũ. Anh xem khi dùng beta.
+2. **Khoá dự án Windows (ppm/284/294/282): lấy bản Thăng**, giữ `approval_rules` và `approval_pattern_tallies` cố ý viết thường, có test cho hai bảng đó; bỏ cờ `normalize_project_keys` của mình khi bản Thăng thay (đợt 4).
+3. Lượt A giữ phạm vi, +ppm/211 vào đợt 2. Đợt 1b chạy khi một chat lượt A xong hoặc đầu lượt B. Tối đa 3 chat code cùng lúc, tính cả ppm/465, 467, 468 của QL.
