@@ -435,3 +435,5 @@ Không tool MCP mới. Thêm dòng riêng cho `memory_search/read/write/forget` 
 | 25/12 04:52 | Mở đợt 7a (chat 50207fb8, Opus 5.5, gốc 2202561cf) | đang chạy. Opus vì chạm đường nâng cấp có kiểm chữ ký (console-host/ui vào `release_upgrade::parts()`) và nhiều chỗ chọn bên. Không đụng `assistant/**` (đợt 4 đang sửa): hàng setting Assistant của luật 2 để **đợt 7b** (trưởng nhóm, sau khi đợt 4 gộp) |
 
 QL 25/12 04:49: ảnh 390px đợt 1b đúng. Đợt 7: thẻ ppm-specs + đưa tools/list của ppm-specs vào test phủ thẻ nhánh Rust; "Tool calls in chat" lên ui-prefs, Assistant Direct.
+| 25/12 04:58 | Mac `ppm396-6c4c235bb-check1` (cargo check @6c4c235bb) | **FAILED** sau 91 s, 1 lỗi E0425: `live_home_guard.rs:87` gọi `recorded_pid_is_live` (hàm của Thăng, commit ppm/256 đợt 6 kéo theo). Sửa `3a81d5ba3`: dùng `watchdog::is_live_recorded_pid` như dòng 134. Đã báo đợt 4 (sở hữu `live_home_guard`): bản Linux của Thăng (kiểm pid dùng lại sau reboot) đáng cân nhắc |
+| 25/12 05:01 | Mac `ppm396-3a81d5ba3-check2` (cargo check @3a81d5ba3, thêm đợt 1b) | đang chạy, lane a |
