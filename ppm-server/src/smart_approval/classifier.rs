@@ -7,7 +7,7 @@ use super::{
     hard_limits::{hard_limits_of, HardLimitContext, ProductionMarkers},
     pr_discussion::pr_discussion_reason,
     read_only_tools::is_read_only_tool,
-    shell_temp_paths::{has_win_drive, lexical_resolve},
+    shell_temp_paths::{is_abs_like_on, lexical_resolve},
     smart_call::SmartCall,
     types::HardLimitHit,
 };
@@ -114,8 +114,15 @@ fn real_path(abs: &Path) -> PathBuf {
     abs.to_path_buf()
 }
 
+/// Whether an edited file lies inside the project (and outside its agent-control folders). Absolute by the same rule
+/// as the hard limits ([`is_abs_like`]): judged by Rust's rule, `/Users/PC/AppData/.../Startup/x.bat` on Windows was
+/// "relative", got joined under the project root, and a write there was auto-approved as a project edit.
 fn inside_project(path: &str, root: &str) -> bool {
-    let abs_str = if Path::new(path).is_absolute() || has_win_drive(path) {
+    inside_project_on(path, root, cfg!(windows))
+}
+
+fn inside_project_on(path: &str, root: &str, windows: bool) -> bool {
+    let abs_str = if is_abs_like_on(path, windows) {
         lexical_resolve(path)
     } else {
         lexical_resolve(&format!("{}/{}", root.trim_end_matches(['/', '\\']), path))
@@ -228,6 +235,33 @@ pub(crate) fn smart_facts(call: &SmartCall, ctx: &SmartContext<'_>) -> SmartFact
         },
         agent_rules,
         pr_discussion: pr_discussion_reason(call).map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+mod inside_project_tests {
+    use super::inside_project_on;
+
+    /// Windows' rule: a path rooted on the current drive (`\Users\...`, `/Users/...`) is outside the project, not a
+    /// path under it. Runs on every OS through the `windows` switch.
+    #[test]
+    fn a_drive_rooted_path_is_outside_the_project_by_windows_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        for p in [r"\Users\x\y.ts", "/Users/PC/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.bat"] {
+            assert!(!inside_project_on(p, &root, true), "{p}");
+        }
+        assert!(inside_project_on(r"src\a.ts", &root, true));
+        assert!(inside_project_on(&format!("{root}/src/a.ts"), &root, true));
+    }
+
+    /// POSIX keeps its rule: `\` is an ordinary character there, so `\Users\x` is a relative name.
+    #[test]
+    fn posix_rule_still_reads_a_backslash_name_as_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        assert!(!inside_project_on("/Users/x/y.ts", &root, false));
+        assert!(inside_project_on("src/a.ts", &root, false));
     }
 }
 

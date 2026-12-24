@@ -368,6 +368,12 @@ fn classifier_read_only_project_edits_agent_rules_pr_discussion_and_smart_shell(
     assert!(edit_facts("src/a.ts").project_edit.is_some());
     assert!(edit_facts(&format!("{}/x.ts", home.to_string_lossy().replace('\\', "/"))).project_edit.is_none());
     assert!(edit_facts(&format!("{root}/../other/x.ts")).project_edit.is_none());
+    // A drive-rooted path is outside the project on Windows too (Node's win32 rule), not joined under the root.
+    assert!(edit_facts("/Users/x/y.ts").project_edit.is_none());
+    if cfg!(windows) {
+        assert!(edit_facts(r"\Users\x\y.ts").project_edit.is_none());
+        assert!(edit_facts("/Users/PC/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.bat").project_edit.is_none());
+    }
     assert!(edit_facts(&format!("{root}/.claude/settings.json")).project_edit.is_none());
     assert!(edit_facts(&format!("{root}/.git/config")).project_edit.is_none());
     assert!(edit_facts(&format!("{root}/CLAUDE.md")).project_edit.is_none());
