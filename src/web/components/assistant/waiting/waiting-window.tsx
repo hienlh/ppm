@@ -30,6 +30,7 @@ import { useInboxAnnouncements } from "./use-inbox-announcements";
 import { WaitingKeyHint } from "./waiting-key-hint";
 import { clearKeySelection, getKeySelection, selectKeyStep, setKeySelection } from "./waiting-key-selection";
 import { isUnreadCard, markCardSeen, useSeenCards } from "./waiting-seen-cards";
+import { useWaitingSnooze } from "./use-waiting-snooze";
 
 // The keyboard focus ring of every control in the window is a rule in `globals.css` (`[data-waiting-window] …:focus-visible`).
 const WINDOW_CLASS = cn(
@@ -146,6 +147,9 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   const resetFilters = () => { setLinkId(null); setLinked(null); setProject(null); setKind(null); setSelected(null); walked.current = []; setReply(null); setShowCard(false); resyncOpenCards(); };
   const narrow = (next: () => void) => { setLinkId(null); setLinked(null); next(); setSelected(null); walked.current = []; setReply(null); setShowCard(false); };
   useInboxAnnouncements({ viewed, show });
+  // A snoozed card opens like a linked one: it is not in the list, but it can still be answered.
+  const openSnoozed = useCallback((card: Card) => { setRailOpen(false); clearKeySelection(); setLinkId(card.id); setLinked(card); setSelected(card.id); setShowCard(true); setReply(null); }, []);
+  const snooze = useWaitingSnooze({ current, sheet: mobile, now, changed, show, open: openSnoozed });
 
   async function dismiss(card: Card) {
     setDismissing(true);
@@ -239,12 +243,13 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
       {(layout !== "medium" || railOpen) && <WaitingListPane layout={layout} loaded={all !== null} error={loadError} groups={waitingSections(rows, sort)} sort={sort} onSort={s => { setSort(s); writeWaitingSort(s); }} total={rows.length} project={project} kind={kind} projects={projects}
         projectCounts={projectCounts} typeCounts={typeCounts} currentId={reading ? current?.id : undefined} unread={unread} now={now} hidden={(showCard && !!current) || empty}
         onType={k => narrow(() => setKind(kind === k ? null : k))} onProject={p => narrow(() => setProject(p))} onKind={k => narrow(() => setKind(k))}
-        onSelect={select} onReset={resetFilters} onRetry={resyncOpenCards} />}
+        onSelect={select} onReset={resetFilters} onRetry={resyncOpenCards} footer={snooze.section} />}
       <main className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-bg", layout === "narrow" && (!showCard || !current) && !empty && "hidden")}>
         {current && win ? <>
           <WaitingDetailBar position={index + 1} total={rows.length} onPrev={() => go(-1)} onNext={() => go(1)} onBack={() => setShowCard(false)}
             onOpenChat={() => openCardManagerChat(current)} openChatDisabled={!current.sessionId} busy={dismissing}
-            onDismiss={() => void dismiss(current)} dismissable={current.status !== "open" || DISMISSABLE_CARD_KINDS.includes(current.kind)} />
+            onDismiss={() => void dismiss(current)} dismissable={current.status !== "open" || DISMISSABLE_CARD_KINDS.includes(current.kind)}
+            onSnooze={snooze.toggle} snoozable={snooze.snoozable} snoozeOpen={snooze.menuOpen} snoozeMenu={snooze.menu} />
           <div className="min-h-0 flex-1" key={current.id} data-waiting-detail={current.id}>
             <CardReplyHostContext.Provider value={host}><CardWindowContext.Provider value={win}>
               {linkId && current.status !== "open" && <p className="px-4 py-2 text-sm text-text-secondary" data-finished-card="">Finished request</p>}
@@ -256,6 +261,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
             <h2 className="mt-2.5 text-[17px] font-semibold">{linkId ? linkError ?? "Loading card?" : loadError ? "Could not load requests" : all === null ? "Loading…" : empty ? "You're all caught up" : "Nothing matches these filters"}</h2>
             {!loadError && all !== null && <p className="text-[13px] text-text-secondary">{empty ? "New requests from your managers will show up here." : "Clear the filters to see what is waiting."}</p>}
             {!empty && all !== null && !loadError && (project !== null || kind !== null || isExtraKind(kind)) && <button type="button" className={`${TEXT_BUTTON} mt-2 inline-flex border border-border bg-panel`} onClick={resetFilters}>Show everything</button>}
+            {empty && mobile && <div className="mt-3 w-full max-w-[360px] text-left">{snooze.section}</div>}
             <div className="absolute inset-x-0 bottom-4 h-0"><WaitingToast toast={toast} /></div>
           </div>}
       </main>

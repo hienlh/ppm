@@ -496,6 +496,16 @@ export interface AssistantCard {
    */
   followUps?: CardFollowUp[];
   replyRequests?: CardReplyRequest[];
+  /**
+   * Snoozed until this time (ms): the card is still open (the chat that asked keeps waiting) but out of Waiting on you
+   * and its counts, under "Snoozed". Absent when not snoozed.
+   */
+  snoozedUntil?: number | null;
+  snoozedAt?: number | null;
+  snoozeBy?: "user" | "assistant" | null;
+  snoozeChannel?: "ppm" | "telegram" | "chat" | null;
+  /** When it came back from a snooze (on time, or by Show now): such a card is listed first. */
+  resurfacedAt?: number | null;
   /** Server-written line separating a manager's own words from PPM's ("Written by the X manager AI"). */
   provenance: string | null;
   /**

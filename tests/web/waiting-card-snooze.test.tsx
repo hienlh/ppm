@@ -53,7 +53,11 @@ function server(open: Card[], snoozed: Card[] = [], choices = CHOICES) {
       const was = [...open, ...snoozed].find(c => c.id === id)!;
       return json({ card: url.endsWith("/snooze") ? { ...was, snoozedUntil: NOW + HOUR } : { ...was, snoozedUntil: null, resurfacedAt: NOW } });
     }
-    if (url.includes("/snooze-choices")) return json({ choices, zone: "Europe/London" });
+    if (url.includes("/snooze-choices")) {
+      const asked = new URL(url, "http://localhost").searchParams.get("card");
+      const expiresAt = (open.find(c => c.id === asked)?.payload as { expiresAt?: number } | undefined)?.expiresAt ?? null;
+      return json({ choices, zone: "Europe/London", expiresAt });
+    }
     if (url.includes("snoozed=1")) return json({ cards: snoozed });
     return json({ cards: open });
   });
@@ -188,7 +192,8 @@ describe("the window", () => {
 
   it("lists snoozed cards under Snoozed with when they come back, and Show now brings one back", async () => {
     const waiting = card("w", "done");
-    const snoozed = card("z", "needs_decision", { snoozedUntil: NOW + HOUR, snoozedAt: NOW - 60_000 });
+    // The window reads "back at …" against the real clock.
+    const snoozed = card("z", "needs_decision", { snoozedUntil: Date.now() + HOUR, snoozedAt: Date.now() - 60_000 });
     const posts = server([waiting], [snoozed]);
     store.useOpenCardsStore.setState({ cards: [waiting], error: null, departed: null });
     const view = await mount(<WaitingWindow metadata={{ waitingCard: "w", waitingRequest: "snooze-4" }} />);
@@ -201,7 +206,7 @@ describe("the window", () => {
       await click(section.querySelector("[data-waiting-snoozed-toggle]"));
       const row = section.querySelector("[data-snoozed-card='z']")!;
       expect(row.textContent).toContain("Card z");
-      expect(row.textContent).toMatch(/back at \d\d:\d\d today/);
+      expect(row.textContent).toMatch(/back (at \d\d:\d\d today|tomorrow at \d\d:\d\d)/);
       await click([...row.querySelectorAll("button")].find(b => b.textContent?.trim() === "Show now") ?? null);
       await settle();
       expect(posts.map(p => p.url)).toEqual([expect.stringContaining("/api/assistant/cards/z/unsnooze")]);
