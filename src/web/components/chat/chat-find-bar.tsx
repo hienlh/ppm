@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 import { ownsGlobalShortcut } from "@/lib/owns-global-shortcut";
 import { useKeybindingsStore } from "@/stores/keybindings-store";
 import { findCountLabel, findRanges, findTuning, MAX_FIND_MATCHES, paintMatches, stepIndex, topRowId } from "@/lib/chat-find";
+import { takePlace } from "./scroll-row-anchor";
 
 /** Where a match is, kept as plain values: a live `Range` moves when its text node is rewritten. */
 interface HitKey { node: Node; offset: number }
@@ -158,7 +159,10 @@ export function ChatFindBar({ root, openSignal, hasOlder, onLoadOlder, loading, 
     if (!scrollNext.current) return;
     scrollNext.current = false;
     const range = open && index >= 0 ? ranges[index] : undefined;
-    range?.startContainer.parentElement?.scrollIntoView({ block: "center" });
+    const found = range?.startContainer.parentElement;
+    if (!found) return;
+    takePlace(found);
+    found.scrollIntoView({ block: "center" });
   }, [open, ranges, index]);
   useEffect(() => () => paintMatches([], -1), []);
 

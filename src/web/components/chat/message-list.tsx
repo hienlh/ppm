@@ -37,7 +37,7 @@ import { READER_HELD_EVENT } from "@/components/shared/code-block-keep-line";
 import { HistoryWindowPendingPrompts } from "./history-window-pending-prompts";
 import { lastLocalSendId, pendingAsyncQuestion } from "@/lib/history-window-live-signals";
 import { ChatHistoryWindow, type HistoryWindowHandle, type MergeAnchor } from "./chat-history-window";
-import { attrSelector, restoreRow } from "./scroll-row-anchor";
+import { attrSelector, restoreRow, takePlace } from "./scroll-row-anchor";
 import { useHistoryWindow } from "@/hooks/use-history-window";
 import { useScrollAnchorPin, type AnchorPinHandle } from "@/hooks/use-scroll-anchor-pin";
 import { useKeepPlaceAcrossLooks } from "@/hooks/use-keep-place-across-looks";
@@ -480,6 +480,7 @@ export function MessageList({
     const target = el?.querySelector<HTMLElement>(`[data-msg-index="${index}"]`);
     if (!el || !target) return false;
     stopScroll();
+    takePlace(el);
     replyFlashCleanup.current?.();
     el.scrollTo({ top: el.scrollTop + target.getBoundingClientRect().top - el.getBoundingClientRect().top - 24, behavior: "smooth" });
     target.classList.add("bg-primary/10", "ring-1", "ring-primary/40");
@@ -541,7 +542,10 @@ export function MessageList({
     if (!el || !anchor || !row) return false;
     stopScroll();
     if (anchor.pinned) livePin.pin(row);
-    else restoreRow(el, anchor, "data-turn-start");
+    else {
+      takePlace(el);
+      restoreRow(el, anchor, "data-turn-start");
+    }
     exitWindow();
     return true;
   }, [stopScroll, livePin, exitWindow]);
