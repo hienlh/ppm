@@ -143,6 +143,8 @@ describe("where the look stays as it was", () => {
     await view?.unmount();
     forgetToolChoices();
     view = await mount(node);
+    // Open every block: a closed one hides what it holds.
+    for (const row of thoughtRows()) await click(row.querySelector("button"));
     return view.container.innerHTML;
   };
 
