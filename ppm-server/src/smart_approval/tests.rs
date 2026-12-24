@@ -21,12 +21,14 @@ use serde_json::json;
 use std::{collections::HashMap, path::PathBuf};
 
 fn fixture_dirs() -> (tempfile::TempDir, tempfile::TempDir, String, PathBuf) {
+    // A project root is a plain path, as PPM stores it: on Windows `canonicalize` gives the verbatim `\\?\C:\…`
+    // form, which the read-only check rightly refuses as a device path.
     let root_tmp = tempfile::tempdir().unwrap();
-    let root = root_tmp.path().canonicalize().unwrap();
+    let root = crate::storage::without_verbatim_prefix(root_tmp.path().canonicalize().unwrap());
     std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(root.join("src/a.ts"), "x").unwrap();
+    std::fs::write(root.join("src").join("a.ts"), "x").unwrap();
     let home_tmp = tempfile::tempdir().unwrap();
-    let home = home_tmp.path().canonicalize().unwrap();
+    let home = crate::storage::without_verbatim_prefix(home_tmp.path().canonicalize().unwrap());
     let root_str = root.to_string_lossy().replace('\\', "/");
     (root_tmp, home_tmp, root_str, home)
 }
@@ -452,6 +454,33 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
     assert!(cats("gh api -X POST repos/o/r/issues -f title=x -f body=y", &root, &root, &prod).contains(&"message"));
 }
 
+/// An edit to a drive-rooted path (`/Users/...`, and on Windows `\Users\...` and the Startup folder) is outside the
+/// project, so acceptEdits never auto-approves it: on Windows Rust's `Path::is_absolute` called these relative and
+/// joined them under the root. Kept apart so no other assert can hide it.
+#[test]
+fn an_edit_to_a_drive_rooted_path_is_not_a_project_edit() {
+    let (_rt, _ht, root, home) = fixture_dirs();
+    let prod = prod_markers();
+    let env = HashMap::new();
+    let ctx = SmartContext {
+        project_root: Some(&root),
+        cwd: Some(&root),
+        production: Some(&prod),
+        home: Some(&home),
+        ppm_dir: Some(&home.join(".ppm")),
+        env: Some(&env),
+    };
+    let edit_facts = |file: &str| smart_facts(&claude_smart_call("Edit", &json!({"file_path": file}), None), &ctx);
+    assert!(edit_facts("src/a.ts").project_edit.is_some(), "a relative path inside the project is a project edit");
+    assert!(edit_facts("/Users/x/y.ts").project_edit.is_none());
+    if cfg!(windows) {
+        assert!(edit_facts(r"\Users\x\y.ts").project_edit.is_none());
+        let startup = "/Users/PC/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.bat";
+        assert!(edit_facts(startup).project_edit.is_none());
+        assert!(smart_facts(&claude_smart_call("Write", &json!({"file_path": startup, "content": "x"}), None), &ctx).project_edit.is_none());
+    }
+}
+
 #[test]
 fn classifier_read_only_project_edits_agent_rules_pr_discussion_and_smart_shell() {
     let (_rt, _ht, root, home) = fixture_dirs();
@@ -506,12 +535,6 @@ fn classifier_read_only_project_edits_agent_rules_pr_discussion_and_smart_shell(
     assert!(edit_facts("src/a.ts").project_edit.is_some());
     assert!(edit_facts(&format!("{}/x.ts", home.to_string_lossy().replace('\\', "/"))).project_edit.is_none());
     assert!(edit_facts(&format!("{root}/../other/x.ts")).project_edit.is_none());
-    // A drive-rooted path is outside the project on Windows too (Node's win32 rule), not joined under the root.
-    assert!(edit_facts("/Users/x/y.ts").project_edit.is_none());
-    if cfg!(windows) {
-        assert!(edit_facts(r"\Users\x\y.ts").project_edit.is_none());
-        assert!(edit_facts("/Users/PC/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.bat").project_edit.is_none());
-    }
     assert!(edit_facts(&format!("{root}/.claude/settings.json")).project_edit.is_none());
     assert!(edit_facts(&format!("{root}/.git/config")).project_edit.is_none());
     assert!(edit_facts(&format!("{root}/CLAUDE.md")).project_edit.is_none());

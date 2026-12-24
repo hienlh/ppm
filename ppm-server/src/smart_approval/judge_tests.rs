@@ -139,10 +139,12 @@ fn the_cache_keys_a_verdict_on_the_exact_call() {
         call_kind(&claude_smart_call("mcp__x__y", &json!({"b": 2, "a": 1}), None), Some("/p"))
     );
     assert_eq!(call_kind(&claude_smart_call("Edit", &json!({"files": []}), None), Some("/p")), None);
-    // Relative and absolute spellings of one file are one call; a huge command is never kept.
+    // Relative and absolute spellings of one file are one call; a huge command is never kept. On Windows the
+    // absolute spelling carries the drive, as Node's win32 `resolve` writes it (`/p/...` is kept as written there).
+    let (root, abs) = if cfg!(windows) { (r"C:\p", r"C:\p\src\a.ts") } else { ("/p", "/p/src/a.ts") };
     assert_eq!(
-        call_kind(&claude_smart_call("Edit", &json!({"file_path": "src/../src/a.ts"}), None), Some("/p")),
-        call_kind(&claude_smart_call("Edit", &json!({"file_path": "/p/src/a.ts"}), None), Some("/p"))
+        call_kind(&claude_smart_call("Edit", &json!({"file_path": "src/../src/a.ts"}), None), Some(root)),
+        call_kind(&claude_smart_call("Edit", &json!({"file_path": abs}), None), Some(root))
     );
     assert_eq!(k(&"x".repeat(20_000)), None);
     // An empty root resolves nothing (`!projectRoot`): a relative path never meets the absolute one.
