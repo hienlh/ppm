@@ -107,6 +107,16 @@ pub(crate) fn settle_task_cards(db: &Connection, task_ids: &[String], now: i64) 
     Ok(changed)
 }
 
+/// Every task an open card is about: what is settled again when task changes were missed.
+pub(crate) fn tasks_with_open_cards(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    db.prepare(
+        "SELECT DISTINCT json_extract(payload_json, '$.aboutTask.taskId') FROM assistant_cards
+         WHERE status = 'open' AND json_extract(payload_json, '$.aboutTask.taskId') IS NOT NULL",
+    )?
+    .query_map([], |r| r.get::<_, String>(0))?
+    .collect()
+}
+
 /// "Task ppm/76 was closed (done)." on an open card whose task closed since it was filed, as every surface says it
 /// (`cardTaskClosedText`); `None` when there is nothing to say. A card that has ended says nothing of it.
 pub(crate) fn card_task_closed_text(card: &Value) -> Option<String> {
@@ -124,23 +134,30 @@ pub(crate) fn start(s: Server) -> tokio::task::JoinHandle<()> {
     let mut events = s.events.subscribe();
     tokio::spawn(async move {
         loop {
-            let raw = match events.recv().await {
-                Ok(raw) => raw,
+            let (ids, lagged) = match events.recv().await {
+                Ok(raw) => {
+                    // Cheap check first: most events on the bus are not about tasks.
+                    if !raw.contains("\"tasks:changed\"") {
+                        continue;
+                    }
+                    let Ok(event) = serde_json::from_str::<Value>(&raw) else { continue };
+                    let ids: Vec<String> =
+                        event["taskIds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                    (ids, false)
+                }
+                // Task changes may be among the events missed: every task an open card is about is settled again.
                 Err(RecvError::Lagged(n)) => {
-                    log_warn!("assistant-cards", "missed {n} PPM events while settling the cards of changed tasks");
-                    continue;
+                    log_warn!("assistant-cards", "missed {n} PPM events; settling the cards of every task an open card is about");
+                    (Vec::new(), true)
                 }
                 Err(RecvError::Closed) => return,
             };
-            // Cheap check first: most events on the bus are not about tasks.
-            if !raw.contains("\"tasks:changed\"") {
-                continue;
-            }
-            let Ok(event) = serde_json::from_str::<Value>(&raw) else { continue };
-            let ids: Vec<String> =
-                event["taskIds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
             let now = jiff::Timestamp::now().as_millisecond();
-            match api::db(s.clone(), move |db| Ok(settle_task_cards(db, &ids, now)?)).await {
+            let settled = api::db(s.clone(), move |db| {
+                let ids = if lagged { tasks_with_open_cards(db)? } else { ids };
+                Ok(settle_task_cards(db, &ids, now)?)
+            });
+            match settled.await {
                 Ok(cards) => {
                     for (card, waiting_moved) in cards {
                         super::card_store::announce(&s, &card, waiting_moved, "changed").await;
@@ -155,6 +172,26 @@ pub(crate) fn start(s: Server) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After missed task changes, every task an open card is about is settled again; closed cards and cards about no
+    /// task are not.
+    #[test]
+    fn missed_changes_are_made_up_from_every_task_an_open_card_is_about() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE assistant_cards(id TEXT, status TEXT, payload_json TEXT, created_at INTEGER)").unwrap();
+        for (id, status, payload) in [
+            ("a", "open", r#"{"aboutTask":{"taskId":"t1"}}"#),
+            ("b", "open", r#"{"aboutTask":{"taskId":"t1"}}"#),
+            ("c", "open", r#"{"aboutTask":{"taskId":"t2"}}"#),
+            ("d", "dismissed", r#"{"aboutTask":{"taskId":"t3"}}"#),
+            ("e", "open", r#"{"title":"no task"}"#),
+        ] {
+            db.execute("INSERT INTO assistant_cards VALUES (?1,?2,?3,0)", [id, status, payload]).unwrap();
+        }
+        let mut ids = tasks_with_open_cards(&db).unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["t1", "t2"]);
+    }
 
     fn db() -> (tempfile::TempDir, crate::storage::Db) {
         let dir = tempfile::tempdir().unwrap();
