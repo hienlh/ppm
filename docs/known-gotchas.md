@@ -7,6 +7,7 @@ has one line per gotcha; the details follow under "Gotchas".
 
 1. Cargo reuses a stale path crate when a synced tree keeps commit-time mtimes
 2. A Mac lane retry under the same label reads an old "both lanes busy" and answers exit 75 while its job is queued
+3. The heavy-job queue (memory guard) sees a job only through a shell call it gates or a process line it knows
 
 ## Gotchas
 
@@ -36,3 +37,16 @@ has one line per gotcha; the details follow under "Gotchas".
     running; do not send again.
   - Give each attempt its own label, or remove `~/.ppm-lane-run-<label>.log` before sending.
   - Calling `lane.sh run` directly (not through `lane-send.ps1`) behaves the same.
+- **The heavy-job queue (memory guard) sees a job only through a shell call it gates or a process line it knows**:
+  `memory_guard/heavy_queue.rs` holds memory for each heavy job by its estimate (`heavy_kind.rs`) and runs at most
+  `ai.heavy_max_parallel` (1 by default) at once, machine-wide. Seen 24/12/2026 (ppm/467): two type checks, vitest and
+  Whisper ran together because a hook's `tsc`, a Python model run and Codex's commands passed no gate.
+  - A command is classified by its words (`heavy_gate::is_heavy_command`) and, in the gate, with its folder
+    (`heavy_job_for`): `git commit`/`push`… read the repo's hooks (`heavy_git_hooks.rs`), `python x.py` reads the
+    script's imports (`heavy_python_ml.rs`). Anything that hides the job (a script that runs `npm test`, a wrapper the
+    words do not show) is seen only once its process runs, through `heavy_process_kind`.
+  - Codex commands are gated only in Bypass, where the machine guard brings them to PPM (`codex_guard_only`); in other
+    modes they are not held (Claude's are, after the card).
+  - Claude's `tool_result` of a `run_in_background` command comes at once: its lease waits for the task's end
+    (`task_notification`). A lease nobody lets go goes with the chat loop (`SessionLeases`) or after 2 hours.
+  - Each release writes `heavy-gate released … estimate=… lowest …` to ppm.log: tune the estimates from those lines.
