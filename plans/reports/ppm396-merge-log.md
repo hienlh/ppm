@@ -123,7 +123,7 @@ Cách làm: 35 commit rr cherry-pick `-x` theo thứ tự rr (lô H của ppm/89
 **Giấy phép `vendor/sea-g2p`:** `Cargo.toml` `license = "Apache-2.0"`, `LICENSE` là Apache 2.0 nguyên văn của upstream (pnnbao97/sea-g2p v0.11.0, `b98ca19…`), `PPM-PATCH.md` ghi mọi thay đổi (chỉ `Cargo.toml`: bỏ PyO3, `crate-type = rlib`, khai `license`). Apache-2.0 cho phép phân phối kèm với điều kiện giữ LICENSE và ghi thay đổi: **đạt**. Từ điển 63 MB (`sea_g2p.bin`) không nằm trong repo, tải lúc chạy như component có SHA-256. Model VieNeu có chú ý riêng trong `catalog.rs` (NOTICE, caveats). Không cần dừng phần nào.
 
 ### Đợt 2 — luật 1 (thẻ)
-Không có tool MCP mới của PPM trong đợt này (cả 36 commit không thêm tool vào `ppm-sessions`, `ppm-tabs`, `ppm-db`, `ppm-design`, `ppm-assistant`). `ppm-tool-card-coverage` không cần chạy lại cho đợt này.
+Không có tool MCP mới của PPM trong đợt này (cả 35 commit lấy không thêm tool vào `ppm-sessions`, `ppm-tabs`, `ppm-db`, `ppm-design`, `ppm-assistant`). `ppm-tool-card-coverage` không cần chạy lại cho đợt này.
 
 ### Đợt 2 — luật 2 (Assistant)
 | Tính năng / setting | Assistant hiện có? | Làm trong đợt / việc đợt 7 | Mức bảo vệ |
@@ -138,15 +138,15 @@ Không có tool MCP mới của PPM trong đợt này (cả 36 commit không th�
 
 ### Kiểm TS (HIEN-PC, 25/12 03:40–04:10 giờ VN, không tsc nào khác chạy, commit trống 19–20 GB)
 - `bun install --frozen-lockfile` trong worktree: 1053 gói.
-- `tsc --noEmit -p tsconfig.json`: **0 lỗi** (ở tip `5b781d9bf`).
+- `tsc --noEmit -p tsconfig.json`: **0 lỗi** (code web ở `057223955`, sau đó chỉ sửa test và Rust).
 - Test web từng file: `speech-to-text-mode` 5/5, `browser-voice` 12/12, `spoken-text-strip` 4/4, `voice-language` 5/5 (sau khi sửa dòng đọc mã nguồn cho khớp composer mới), `voice-reply-refusal` 3/3, `listen-no-voice` 2/2, `voice-model-settings` 10/10. Không có tool mới nên không chạy `ppm-tool-card-coverage`.
 - Rust: **chưa biên dịch** (QL gom job Mac).
 
 ### Rủi ro biên dịch (đợt 2) — ưu tiên theo độ dễ lỗi
 1. **`Cargo.lock` giữ bản đợt 1**: thiếu `ort`, `tokenizers`, `sea-g2p-rs` và các crate kéo theo (`memmap2`, `fancy-regex` 0.13 + 0.14, `bit-set`…) → `cargo` phải sinh lại; không dùng `--locked` ở lượt đầu. `ort =2.0.0-rc.15` `load-dynamic` và `tokenizers 0.22` không `onig`.
-2. `speech/tts/vieneu/**` (rr: ~3 500 dòng, spike + parity chạy trên Linux với Python reference), `ffi.rs` (`dlopen`), `synth.rs`: Thăng viết, chưa chạy ở nhánh này. Test parity cần `tests/fixtures/tts/*` (có trong commit) và có thể cần file tải về: test nào cần mạng/model thật phải đang `#[ignore]` hoặc bỏ qua khi thiếu; **Mac nên chạy `cargo test -p ppm-server speech::` và xem test nào fail vì thiếu model**.
+2. `speech/tts/vieneu/**` (rr: ~3 500 dòng, spike + parity chạy trên Linux với Python reference), `ffi.rs` (`dlopen`), `synth.rs`: Thăng viết, chưa chạy ở nhánh này. Test parity thật (`parity.rs`) đã `#[ignore]` (tải VieNeu ~760 MB, cần `PPM_RS_TTS_SPIKE_HOME`, `PPM_RS_TTS_GOLDEN_ARRAYS`): không chạy trên Mac mặc định. Phần còn lại dùng `tests/fixtures/tts/*` (có trong commit); Mac nên chạy `cargo test -p ppm-server speech::`, `assistant::telegram`, `bootstrap::choices`, `assistant::settings_voice`.
 3. `speech/voice.rs`: `transcript.language` (trường mới trong `TranscribeResult`), `said`, `lang_memo::remember`, `VoiceMessageOutput.lang` (4 chỗ dựng). `transcribe.rs`: `build_args` thêm tham số `json_base` (2 chỗ gọi + 2 test).
-4. `assistant/telegram/bridge.rs`: `voice_reply::spawn(queue.clone(), backend.clone())`, trường `Running.voice_replies` (abort khi stop) — tên biến `queue`, `backend` lấy từ bridge của mình, auto-merge sạch nhưng chưa xem kiểu. `client.rs`: `Upload.duration` thêm vào mọi chỗ dựng `Upload` (3 chỗ khác + `fake`); `send_voice` bản mới 6 tham số. `own_answers.rs`: `AnswerTurn::key`, `note_answer_turn`, `anchor_answer_turn`; `mirror.rs`: gọi `note_answer_turn`.
+4. `assistant/telegram/bridge.rs`: `voice_reply::spawn(queue.clone(), backend.clone())`, trường `Running.voice_replies` (abort khi stop) — tên biến `queue`, `backend` lấy từ bridge của mình, auto-merge sạch nhưng chưa xem kiểu. `client.rs`: `Upload.duration` thêm vào cả 4 chỗ dựng `Upload` (+ `fake`); `send_voice` bản mới 6 tham số. `own_answers.rs`: `AnswerTurn::key`, `note_answer_turn`, `anchor_answer_turn`; `mirror.rs`: gọi `note_answer_turn`.
 5. `chat/rollout.rs`: `decode_message_blocks`, `SenderBlocks` (mới) — `strip_message_blocks` giờ gọi `decode_message_blocks(text).0`; dòng `ai_messages::block` của mình nằm đầu hàm mới.
 6. `assistant/settings_voice.rs`: hàng mới `voice.reply.engine` (dùng `.reason(..).when(..)`, bất biến "có `card_when` thì có `card_reason`"), `voice.reply.model` (`values` lấy từ `catalog::MODELS`); test `the_rows_read_their_defaults…` thêm ca engine/model.
 7. `bootstrap/choices.rs`: `voice_replies` + `askable` + test `auto_listen_waits_for_voice_messages…` (dùng `add_chat`, `settle_decided_in_settings`, `set`, `catalog` của file mình).
