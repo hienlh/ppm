@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.28.0] - unreleased
+## [0.28.0] - 2026-12-24
 
 PPM is now written in Rust. It is the same app: the same `ppm` command, the same npm package (`@hienlh/ppm`) and the same data folder, and your 0.27 data moves over by itself.
 
@@ -23,8 +23,8 @@ PPM is now written in Rust. It is the same app: the same `ppm` command, the same
 - Remote Desktop on Windows opens on PPM's own viewer at once; the lock screen and UAC prompts sit behind an Unlock button.
 
 ### Platforms
-- macOS (Apple silicon and Intel, macOS 11 or newer), Linux x64 (glibc 2.17 or newer) and Windows x64.
-- Linux arm64 has no 0.28 build yet: those machines stay on 0.27.4, and the install scripts install it.
+- macOS (Apple silicon and Intel, macOS 11 or newer), Linux x64 and arm64 (glibc 2.17 or newer) and Windows x64.
+- The Windows binary needs the npm package `@hienlh/ppm-win32-x64` of the same version as `@hienlh/ppm`.
 
 ### Upgrading from 0.27
 - On 0.27.2 or older, go to 0.27.4 first (press Upgrade, or `bun add -g @hienlh/ppm@0.27.4`), then upgrade to 0.28.
