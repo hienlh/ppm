@@ -356,29 +356,146 @@ pub(crate) enum Conflict {
 /// The conflict between the two databases of `home` for `rust_db`, read without a lock and without touching a file;
 /// `None` when the two are not both there (or an adoption is still to finish).
 pub(crate) fn conflict_in(home: &Path, rust_db: &str) -> Result<Option<Conflict>> {
-    let _ = (home, rust_db);
-    todo!("classify the two databases")
+    Ok(classify(home, rust_db)?.map(|(conflict, _)| conflict))
 }
 
+/// [`conflict_in`], with the finished adoption record it was read from.
+fn classify(home: &Path, rust_db: &str) -> Result<Option<(Conflict, Option<AdoptRecord>)>> {
+    let Some(ts_db) = ts_db_name_for(rust_db) else { return Ok(None) };
+    if !exists(&home.join(&ts_db)) || !exists(&home.join(rust_db)) {
+        return Ok(None);
+    }
+    Ok(match read_record(&home.join(record_name(rust_db)))? {
+        Some(rec) if rec.state != "done" => None,
+        Some(rec) if rec.ts_db == ts_db => {
+            let conflict = if fingerprint(home, &ts_db) == rec.fingerprint {
+                Conflict::TsUnchangedSinceImport
+            } else {
+                Conflict::TsChangedSinceImport
+            };
+            Some((conflict, Some(rec)))
+        }
+        _ => Some((Conflict::Unknown, None)),
+    })
+}
+
+/// The refusal when both databases are in `home`: what happened, which of the two holds the newer data, and the exact
+/// commands (for this machine's shell) that move the other one aside under names nothing uses yet. Nothing is moved
+/// here: which data to keep is the user's to decide.
 fn both_present(home: &Path, rust_db: &str, ts_db: &str) -> String {
-    both_present_message(home, rust_db, ts_db, &Conflict::Unknown, None, cfg!(windows))
+    let found = classify(home, rust_db).ok().flatten();
+    let (conflict, rec) = found.unwrap_or((Conflict::Unknown, None));
+    both_present_message(home, rust_db, ts_db, &conflict, rec.as_ref(), cfg!(windows))
 }
 
+/// [`both_present`] for a given shell (`windows`: PowerShell, else sh), so both are tested on any system.
 fn both_present_message(
     home: &Path,
     rust_db: &str,
     ts_db: &str,
-    _conflict: &Conflict,
-    _rec: Option<&AdoptRecord>,
-    _windows: bool,
+    conflict: &Conflict,
+    rec: Option<&AdoptRecord>,
+    windows: bool,
 ) -> String {
-    format!(
-        "both {ts_db} (PPM 0.27's data) and {rust_db} (this version's) are in {}: this happens after going back to \
-         0.27 and upgrading again. To import 0.27's data again, rename {rust_db} aside together with its {rust_db}-wal \
-         and {rust_db}-shm when they exist (for example to {rust_db}.old, {rust_db}.old-wal and {rust_db}.old-shm), \
-         and delete ts-handover.json; to keep this version's data, rename {ts_db} aside. See docs/upgrade-from-0.27.md",
+    let date = chrono::Utc::now().format("%Y%m%d").to_string();
+    let imported_on = rec
+        .and_then(|r| chrono::DateTime::from_timestamp_millis(r.at_ms))
+        .map(|t| format!(" on {}", t.format("%Y-%m-%d")))
+        .unwrap_or_default();
+    let mut out = vec![format!(
+        "both {ts_db} (PPM 0.27's data) and {rust_db} (this version's) are in {}. This happens after going back to \
+         PPM 0.27 without moving {rust_db} aside, then upgrading again. PPM stays stopped until one of the two is moved \
+         aside; nothing was changed.",
         home.display()
-    )
+    )];
+    let mut steps = vec![cd_command(home, windows)];
+    match conflict {
+        Conflict::TsChangedSinceImport | Conflict::Unknown => {
+            out.push(if *conflict == Conflict::TsChangedSinceImport {
+                format!(
+                    "{ts_db} holds your newest data: PPM 0.27 has written to it since this version imported it{imported_on}. \
+                     To import it again, move {rust_db} aside with its -wal and -shm (kept, not deleted), then start PPM:"
+                )
+            } else {
+                format!(
+                    "Nothing tells which of the two is newer (no record of this version's import). If you used PPM 0.27 \
+                     last, its {ts_db} is the newer: move {rust_db} aside with its -wal and -shm (kept, not deleted), then \
+                     start PPM:"
+                )
+            });
+            steps.extend(move_db(rust_db, &free_name(home, &format!("{rust_db}.set-aside-{date}")), windows));
+        }
+        Conflict::TsUnchangedSinceImport => {
+            out.push(format!(
+                "{rust_db} holds your newest data: {ts_db} is the very file this version imported{imported_on}, unchanged \
+                 since, so everything done in this version is in {rust_db}. To keep it, move {ts_db} back to its backup \
+                 name, then start PPM:"
+            ));
+            // Its own backup name when nothing took it since: the folder is then exactly as the first upgrade left it.
+            let backup = rec.map(|r| r.backup.clone()).filter(|b| !db_name_taken(home, b));
+            let aside = backup.unwrap_or_else(|| free_name(home, &format!("{ts_db}.set-aside-{date}")));
+            steps.extend(move_db(ts_db, &aside, windows));
+            // The way back put 0.27's vault folder in place of this version's: swap them back when the guide's name for
+            // this version's is there, else say so.
+            if let Some(vb) = rec.and_then(|r| r.vault_backup.clone()).filter(|vb| !exists(&home.join(vb))) {
+                let live = rec.map(|r| r.vault_dir.clone()).unwrap_or_else(|| ts_vault_dir_for(ts_db));
+                let ours = format!("{live}.after-0.28");
+                if exists(&home.join(&live)) && exists(&home.join(&ours)) {
+                    steps.push(rename_command(&live, &vb, windows));
+                    steps.push(rename_command(&ours, &live, windows));
+                } else {
+                    out.push(format!(
+                        "Also put this version's vault folder back as {live} (the guide's way back renamed it \
+                         {ours}), after moving the {live} now there to {vb}."
+                    ));
+                }
+            }
+        }
+    }
+    steps.push("ppm start".into());
+    out.extend(steps.iter().map(|s| format!("    {s}")));
+    let other = match conflict {
+        Conflict::TsUnchangedSinceImport => format!("To import 0.27's {ts_db} again instead, move {rust_db} aside"),
+        _ => format!("To keep this version's data instead, move {ts_db} aside"),
+    };
+    out.push(format!("{other} (see \"Both databases after going back\" in docs/upgrade-from-0.27.md)."));
+    out.join("\n")
+}
+
+/// `base`, or `base-2`, `base-3`… : the first name for which neither the file nor its `-wal`/`-shm` exists.
+fn free_name(home: &Path, base: &str) -> String {
+    (1..)
+        .map(|n| if n == 1 { base.to_owned() } else { format!("{base}-{n}") })
+        .find(|name| !db_name_taken(home, name))
+        .expect("an unused name")
+}
+
+fn db_name_taken(home: &Path, name: &str) -> bool {
+    ["", "-wal", "-shm"].iter().any(|s| exists(&home.join(format!("{name}{s}"))))
+}
+
+/// Commands moving a database and its `-wal`/`-shm` (each when present) to `to`, keeping SQLite's naming.
+fn move_db(from: &str, to: &str, windows: bool) -> Vec<String> {
+    if windows {
+        return vec![format!(
+            "foreach ($s in '', '-wal', '-shm') {{ if (Test-Path -LiteralPath \"{from}$s\") {{ Rename-Item -LiteralPath \"{from}$s\" \"{to}$s\" }} }}"
+        )];
+    }
+    vec![
+        format!("mv {from} {to}"),
+        format!("[ -e {from}-wal ] && mv {from}-wal {to}-wal"),
+        format!("[ -e {from}-shm ] && mv {from}-shm {to}-shm"),
+    ]
+}
+
+fn rename_command(from: &str, to: &str, windows: bool) -> String {
+    if windows { format!("Rename-Item -LiteralPath {from} {to}") } else { format!("mv {from} {to}") }
+}
+
+/// `cd` into `home`, quoted for the shell.
+fn cd_command(home: &Path, windows: bool) -> String {
+    let h = home.display().to_string();
+    if windows { format!("cd -LiteralPath '{}'", h.replace('\'', "''")) } else { format!("cd '{}'", h.replace('\'', r"'\''")) }
 }
 
 #[cfg(test)]

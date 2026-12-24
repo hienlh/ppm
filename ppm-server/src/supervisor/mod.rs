@@ -3019,8 +3019,16 @@ pub async fn run_supervisor(
                 write_log_line(&home, "INFO", &format!("Finished adopting PPM 0.27's data; its database is kept as {backup}"));
             }
             Err(e) => {
-                write_log_line(&home, "ERROR", &format!("Not starting: {e}"));
-                eprintln!("✗ {e}");
+                // A refusal can span lines (the commands that fix it): each is a log line of its own, so a reader of
+                // ppm.log that goes line by line keeps them all.
+                for (i, line) in e.to_string().lines().enumerate() {
+                    write_log_line(&home, "ERROR", &if i == 0 { format!("Not starting: {line}") } else { line.to_owned() });
+                }
+                // Where stderr is ppm.log itself (a 0.27 supervisor started this one for its upgrade), the lines are
+                // already there.
+                if std::env::var(STDIO_IS_LOG_ENV).ok().as_deref() != Some("1") {
+                    eprintln!("✗ {e}");
+                }
                 std::process::exit(1);
             }
         }
