@@ -70,7 +70,8 @@ describe("the command registry", () => {
   it("lists built-ins, then designs, then the database's, then extensions", () => {
     const ctx = contexts()[0]!;
     const ids = composeCommands(ctx, { db: [hookCommand("db-x")], design: [hookCommand("design-x")] }).map((c) => c.id);
-    expect(ids[0]).toBe("chat");
+    // This branch opens the list with "Waiting on you" (the Assistant's one entry point since 18/12), then Chat.
+    expect(ids.slice(0, 2)).toEqual(["waiting", "chat"]);
     expect(ids.slice(-4)).toEqual(["design-x", "db-x", "ext:git.pull", "ext:notes.add"]);
   });
 
@@ -108,7 +109,7 @@ describe("the command registry", () => {
   it("binds commands only to keybinding actions that exist", () => {
     const known = new Set(KEY_ACTIONS.map((a) => a.id));
     const bound = composeCommands(contexts()[0]!, {}).filter((c) => c.binding);
-    expect(bound.map((c) => c.binding)).toEqual(["open-chat", "open-assistant", "new-file", "open-terminal", "voice-input", "open-git-status", "toggle-pin-tab", "close-saved-tabs", "close-all-tabs", "open-problems", "compare-files", "open-settings"]);
+    expect(bound.map((c) => c.binding)).toEqual(["open-waiting", "open-chat", "open-assistant", "new-file", "open-terminal", "voice-input", "open-git-status", "toggle-pin-tab", "close-saved-tabs", "close-all-tabs", "open-problems", "compare-files", "open-settings"]);
     for (const cmd of bound) expect(known.has(cmd.binding!)).toBe(true);
   });
 
