@@ -1458,7 +1458,8 @@ mod usage_cap_rotation_tests {
     }
 
     async fn first_turn_refusal_for_new(server: &Server, provider: &str) -> (&'static str, String) {
-        cold_refusal_for(server, provider, "new-chat").await.unwrap().expect("refused")
+        // A chat a person opens: the Codex reserve never holds it back, so only the guard and the caps decide.
+        cold_refusal_for(server, provider, "new-chat", codex_reserve::WorkClass::UserOwned).await.unwrap().expect("refused")
     }
 
     /// A chat working for an Overnight night follows the usage caps like any other (anh, 18/12/2026): on an account at

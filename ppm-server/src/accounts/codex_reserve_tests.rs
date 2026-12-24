@@ -256,3 +256,29 @@ async fn a_chat_the_user_opened_is_told_once_a_day_and_never_stopped() {
     server.account_codex.set_quota("c0", weekly(0.40));
     assert_eq!(notice("mine-declared").await, None);
 }
+
+/// The Daily guard's pre-flights (ppm/232) keep the reserve: a new chat is checked with the class its creator declared
+/// (`create_session`), an existing one with the class it was recorded with (`send_to_session`), so ordinary work past
+/// the line is refused before anything is made or sent, and reserved work or a chat the user opened is not.
+#[tokio::test]
+async fn the_first_turn_pre_flights_hold_ordinary_work_to_the_reserve() {
+    use codex_reserve::WorkClass;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), MID_WEEK, 0.75);
+    let (name, why) = cold_refusal_for(&server, "codex", "new-chat", WorkClass::Ordinary).await.unwrap().expect("ordinary work is refused");
+    assert_eq!(name, "Codex");
+    assert!(why.starts_with(REFUSED), "{why}");
+    assert_eq!(cold_refusal_for(&server, "codex", "new-chat", WorkClass::Reserved).await.unwrap(), None, "media, script and codex-only may spend it");
+    assert_eq!(cold_refusal_for(&server, "codex", "new-chat", WorkClass::UserOwned).await.unwrap(), None, "a chat the user opened is never held back");
+    // An existing chat is read back with the class it was recorded with.
+    chat(&server, "code", Some(("code", "ai")));
+    chat(&server, "media", Some(("media", "ai")));
+    chat(&server, "mine", None);
+    assert!(codex_cold_refusal(&server, "code").await.unwrap().expect("refused").starts_with(REFUSED));
+    assert_eq!(codex_cold_refusal(&server, "media").await.unwrap(), None);
+    assert_eq!(codex_cold_refusal(&server, "mine").await.unwrap(), None);
+    // Below the line nothing is refused.
+    server.account_codex.set_quota("c0", weekly(0.5));
+    assert_eq!(cold_refusal_for(&server, "codex", "new-chat", WorkClass::Ordinary).await.unwrap(), None);
+    assert_eq!(codex_cold_refusal(&server, "code").await.unwrap(), None);
+}
