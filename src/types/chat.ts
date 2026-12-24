@@ -471,9 +471,13 @@ export type ChatEvent =
   | { type: "text"; content: string; parentToolUseId?: string; arrivalSeq?: number }
   /** Claude's own guess at the person's next message (opt-in `promptSuggestions`), after the turn's `done`. */
   | { type: "prompt_suggestion"; text: string }
-  | { type: "thinking"; content: string; parentToolUseId?: string; arrivalSeq?: number }
+  // `end`: the block is over (with no content: the one streamed just before). `narration`: it was a sentence for
+  // the user, not reasoning. `ms`: how long it took, when Claude Code recorded it.
+  | { type: "thinking"; content: string; parentToolUseId?: string; arrivalSeq?: number; end?: boolean; narration?: boolean; ms?: number }
   | {
       type: "tool_use"; tool: string; input: unknown; toolUseId?: string; parentToolUseId?: string; children?: ChatEvent[];
+      /** Codex: the spawned agent was interrupted before it reported. */
+      interrupted?: boolean;
       /** Terminal state of a backgrounded Agent/Task, once its `<task-notification>` arrives.
        *  Absent on a launched-but-unfinished agent — the card renders that as still running. */
       bgStatus?: import("../shared/background-agent-status").BackgroundAgentStatus;
@@ -589,6 +593,11 @@ export interface ChatMessage {
    * `turn_started` hands back with the turn it opened. Never in history.
    */
   clientId?: string;
+  /**
+   * Browser only: a message joined the turn here, so the reply goes on in a later message and a
+   * call in this one may still be running.
+   */
+  splitMidTurn?: boolean;
   /**
    * A copy of earlier history a Codex compaction wrote back into the thread, not something
    * anyone said at that point. Never a turn, never numbered.

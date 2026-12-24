@@ -35,6 +35,13 @@ export type ChatHistoryViewMode = "flat" | "tree";
 export type EditorTabStyle = "default" | "boxed" | "pill";
 /** Where the panel dock sits relative to the main content (VS Code-style). Per-user pref. */
 export type DockPosition = "left" | "bottom" | "right";
+/**
+ * How this device draws the AI's tool calls, agents, thinking and tasks: "card" is "Blocks", a line in
+ * a frame of its own each; "terminal" is "Claude Code", the cards, rows and terminal blocks from before
+ * (ppm/313). The key and its values are those of the old "Shell commands in chat" setting, so a device
+ * that chose the terminal block starts on Claude Code.
+ */
+export type ShellCommandStyle = "card" | "terminal";
 /** OS Explorer window chrome — "auto" follows the host `platform` (Linux → macOS look). */
 export type ExplorerSkinPref = "auto" | "windows" | "macos";
 /** Speech-to-text for the chat box: the browser's own recogniser, or Whisper on the PPM host. */
@@ -131,9 +138,8 @@ interface SettingsState {
   /** Chat: Escape stops the running turn (menus and pickers close first). Device-local: whether
    *  a device has an Escape key worth trusting is a property of that device. */
   escapeStopsTurn: boolean;
-  /** Chat: MCP, web and Grep calls as one row with their output's first lines under it;
-   *  off brings back the bordered card. Device-local. */
-  compactToolRows: boolean;
+  /** Device-local, like word wrap. */
+  shellCommandStyle: ShellCommandStyle;
   /** User ticked "don't show again" on the remote-desktop warning that precedes every open
    *  (`remote-desktop-warning-gate.tsx`); once true the viewer connects straight away. */
   remoteDesktopWarningDismissed: boolean;
@@ -265,7 +271,7 @@ interface SettingsState {
   setLogsWrap: (on: boolean) => void;
   setLogsBadge: (on: boolean) => void;
   setEscapeStopsTurn: (on: boolean) => void;
-  setCompactToolRows: (on: boolean) => void;
+  setShellCommandStyle: (style: ShellCommandStyle) => void;
   setRemoteDesktopWarningDismissed: (dismissed: boolean) => void;
   dismissMcpSignIn: (serverNames: string[]) => void;
   undismissMcpSignIn: (serverName: string) => void;
@@ -333,7 +339,7 @@ interface PersistedSettings {
   logsWrap?: boolean;
   logsBadge?: boolean;
   escapeStopsTurn?: boolean;
-  compactToolRows?: boolean;
+  shellCommandStyle?: ShellCommandStyle;
 }
 
 const VALID_STYLES: PpmThemeStyle[] = ["aurora", "slate", "precision", "custom"];
@@ -582,7 +588,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   logsWrap: _initial.logsWrap === true,
   logsBadge: _initial.logsBadge !== false,
   escapeStopsTurn: _initial.escapeStopsTurn !== false,
-  compactToolRows: _initial.compactToolRows !== false,
+  shellCommandStyle: _initial.shellCommandStyle === "terminal" ? "terminal" : "card",
   remoteDesktopWarningDismissed: _initial.remoteDesktopWarningDismissed ?? false,
   mcpSignInDismissed: sanitizeNameList(_initial.mcpSignInDismissed) ?? [],
   unlinkedSessions: isUnlinkMap(_initial.unlinkedSessions) ? _initial.unlinkedSessions : {},
@@ -846,15 +852,15 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     set({ logsWrap: on });
   },
 
+  setShellCommandStyle: (style) => {
+    persistDevicePref({ shellCommandStyle: style });
+    set({ shellCommandStyle: style });
+  },
   setEscapeStopsTurn: (on) => {
     persistDevicePref({ escapeStopsTurn: on });
     set({ escapeStopsTurn: on });
   },
 
-  setCompactToolRows: (on) => {
-    persistDevicePref({ compactToolRows: on });
-    set({ compactToolRows: on });
-  },
 
   setLogsBadge: (on) => {
     persistDevicePref({ logsBadge: on });

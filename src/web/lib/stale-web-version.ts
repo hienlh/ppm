@@ -30,13 +30,18 @@ let notifiedFor: string | null = null;
 export function checkServerVersion(server: unknown, build: string | null = webBuildVersion()): boolean {
   if (!isStaleWeb(build, server) || notifiedFor === server) return false;
   notifiedFor = server;
-  toast(`PPM was updated to ${server}`, {
+  offerReload(`PPM was updated to ${server}`, `This page still runs ${build}. Reload to use the new version.`);
+  return true;
+}
+
+/** One toast, under one id, that offers to reload a page that can no longer do something without it. */
+export function offerReload(title: string, description: string): void {
+  toast(title, {
     id: STALE_WEB_TOAST_ID,
-    description: `This page still runs ${build}. Reload to use the new version.`,
+    description,
     duration: Infinity,
     action: { label: "Reload", onClick: () => void clearCachesAndReload() },
   });
-  return true;
 }
 
 /** Tests only. */

@@ -7205,6 +7205,8 @@ impl Turn {
         let mut nested_tick = tokio::time::interval(std::time::Duration::from_secs(1));
         nested_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        // Whether a top-level thinking block has streamed text and nothing has said yet that it ended.
+        let mut thinking_open = false;
         'frames: loop {
             // The mode the CLI is in now: a chat's mode can change while its CLI runs (`set_permission_mode`), and every
             // decision below (Bypass or not, the design policy, what Smart reads) follows it, not the mode the turn began in.
@@ -7877,6 +7879,14 @@ impl Turn {
                             }
                         }
                     }
+                    // A block the CLI never finished (its own retry, a replaced CLI) is closed as thinking before the next
+                    // one streams, so that a sentence's marker cannot take it along.
+                    if thinking_open && f["type"]=="stream_event" && f["parent_tool_use_id"].as_str().is_none_or(str::is_empty)
+                        && matches!(f["event"]["type"].as_str(),Some("message_start"|"content_block_start"))
+                    {
+                        thinking_open=false;
+                        self.emit(crate::basic::thinking_block::plain_end());
+                    }
                     match f["type"].as_str(){
                     Some("control_response") if background_request.is_some() && f["response"]["request_id"].as_str()==background_request.as_deref()=>{
                         if f["response"]["subtype"]!="success" || f["response"]["response"]["backgrounded"]==false {grace=Some(tokio::time::Instant::now());}
@@ -8128,6 +8138,7 @@ impl Turn {
                             let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
                             let mut ev = json!({"type":"thinking","content":delta});
                             if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
+                            thinking_open |= parent_id.is_none();
                             self.emit_thinking(ev, parent_id.is_none());
                         }
                     }
@@ -8590,6 +8601,9 @@ impl Turn {
                             self.last_error=Some(hint.clone());self.emit(json!({"type":"error","message":hint}));
                             turn_ended_in_error=true;
                             continue 'frames;
+                        }
+                        if thinking_open && kind=="assistant" && parent_id.is_none() {
+                            if let Some(marker)=crate::basic::thinking_block::live_end(&f){thinking_open=false;self.emit(marker);}
                         }
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{
@@ -16508,6 +16522,10 @@ mod database_busy_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_mode_tests.rs"]
 mod mode_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_narration_tests.rs"]
+mod narration_tests;
 
 #[cfg(test)]
 #[path = "socket_picks_tests.rs"]

@@ -34,12 +34,19 @@ export function attrSelector(attr: string, value: string): string {
   return `[${attr}="${value.replace(/["\\]/g, "\\$&")}"]`;
 }
 
+/** Said by whatever moves the reader on purpose (a jump, the bottom button): a place kept elsewhere is stale. */
+export const PLACE_TAKEN_EVENT = "ppm:place-taken";
+
+export function takePlace(node: Element): void {
+  node.dispatchEvent(new Event(PLACE_TAKEN_EVENT, { bubbles: true }));
+}
+
 function topOf(el: Element): number {
   return el.getBoundingClientRect().top;
 }
 
 /** Index of the first row whose bottom is below `top`: rows are in document order, so a binary search. */
-function firstBelow(rows: ArrayLike<HTMLElement>, top: number): number {
+export function firstBelow(rows: ArrayLike<Pick<Element, "getBoundingClientRect">>, top: number): number {
   let lo = 0;
   let hi = rows.length;
   while (lo < hi) {
@@ -56,7 +63,7 @@ export function firstVisibleRow(container: HTMLElement): RowAnchor | null {
   const rows = container.querySelectorAll<HTMLElement>("[data-msg-id]");
   const i = firstBelow(rows, top);
   const row = rows[i];
-  return row ? { key: row.dataset.msgId!, offset: row.getBoundingClientRect().top - top } : null;
+  return row ? { key: row.dataset.msgId!, offset: topOf(row) - top } : null;
 }
 
 /** How many rows above the first visible one are kept as fallbacks. */
@@ -75,7 +82,7 @@ export function readingAnchorAt(container: HTMLElement): ReadingAnchor | null {
   const kept: ReadingAnchor["rows"] = [];
   const take = (row: HTMLElement) => {
     const userKey = row.dataset.anchorKey;
-    kept.push({ key: row.dataset.msgId!, offset: row.getBoundingClientRect().top - top, ...(userKey ? { userKey } : {}) });
+    kept.push({ key: row.dataset.msgId!, offset: topOf(row) - top, ...(userKey ? { userKey } : {}) });
     return !!userKey;
   };
   let sawUser = false;
@@ -143,7 +150,7 @@ export function turnStartAt(container: HTMLElement): RowAnchor | null {
   for (const row of container.querySelectorAll<HTMLElement>("[data-turn-start]")) {
     const offset = topOf(row) - top;
     if (offset > 1 && found) break;
-    found = { key: row.dataset.turnStart!, offset };
+    found = { key: row.dataset.turnStart!, offset: topOf(row) - top };
     if (offset > 1) break;
   }
   return found;

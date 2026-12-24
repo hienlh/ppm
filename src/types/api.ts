@@ -102,7 +102,7 @@ export interface VersionGroup {
 
 export type ChatWsServerMessage =
   | { type: "text"; content: string; parentToolUseId?: string }
-  | { type: "thinking"; content: string; parentToolUseId?: string }
+  | { type: "thinking"; content: string; parentToolUseId?: string; end?: boolean; narration?: boolean; ms?: number }
   | { type: "tool_use"; tool: string; input: unknown; toolUseId?: string; parentToolUseId?: string }
   | { type: "tool_result"; output: string; isError?: boolean; exitCode?: number; toolUseId?: string; parentToolUseId?: string; autoApproved?: "readonly" }
   | { type: "bash_output"; toolUseId: string; content: string; lineCount: number }

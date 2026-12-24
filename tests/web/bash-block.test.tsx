@@ -1,8 +1,6 @@
 /**
- * The Bash terminal block (ppm/152, the look of Claude's desktop app): a dot and "Bash" on a
- * timeline, `$ command` with its program names in bold, the output under a rule folded to its
- * first lines, "Open in editor" for the rest. Every shell call draws this way, whatever the
- * compact-row setting says.
+ * A shell command's line (ppm/289): closed until clicked, `$ command` with bold program names and
+ * the output under it, opening by itself while the command prints, and "Run in background".
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { createRef, type ReactNode } from "react";
@@ -13,9 +11,15 @@ afterAll(() => uninstallDom());
 
 const { tokenizeShell } = await import("../../src/web/lib/shell-highlight");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
-const { useSettingsStore } = await import("../../src/web/stores/settings-store");
+const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
+// The stores are process-wide under `bun test tests/web`: put back every pref the tests below touch.
+const realViewMode = useChatViewMode.getState().mode;
+afterEach(() => {
+  useChatViewMode.setState({ mode: realViewMode });
+});
+const { forgetToolChoices } = await import("../../src/web/lib/tool-choices");
 const { useTabStore } = await import("../../src/web/stores/tab-store");
-const { ShellBackgroundContext } = await import("../../src/web/components/chat/bash-block");
+const { ShellBackgroundContext } = await import("../../src/web/components/chat/shell-command");
 
 describe("tokenizeShell", () => {
   const kinds = (src: string, kind: string) => tokenizeShell(src).filter((t) => t.kind === kind).map((t) => t.text);
@@ -49,19 +53,23 @@ describe("tokenizeShell", () => {
 const LONG = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n");
 const bash = (input: Record<string, unknown>) => ({ type: "tool_use", tool: "Bash", toolUseId: "b1", input }) as never;
 const block = () => document.querySelector("[data-bash-block]")!;
+const open = () => click(block().querySelector(".tl-row")!);
 const answer = (output: string, extra: Record<string, unknown> = {}) => ({ type: "tool_result", toolUseId: "b1", output, ...extra }) as never;
 
-describe("<ToolCard> for Bash", () => {
+describe("<ToolCard> for a shell command", () => {
   let view: Mounted | null = null;
-  beforeEach(() => useSettingsStore.setState({ compactToolRows: true }));
-  afterEach(async () => { await view?.unmount(); view = null; });
+  beforeEach(() => {
+    useChatViewMode.setState({ mode: "normal" });
+  });
+  afterEach(async () => { await view?.unmount(); view = null; forgetToolChoices(); });
 
   it("draws the command after a prompt, the programs in bold, and the output under it", async () => {
     view = await mount(<ToolCard tool={bash({ command: "git status --short | head -3", description: "Show changed files" })} result={answer("M a.ts\nM b.ts")} completed />);
-    expect(document.querySelector("[data-tool-row]")).toBeNull();
     expect(block().getAttribute("data-tool-status")).toBe("done");
     expect(block().textContent).toContain("Bash");
     expect(block().textContent).toContain("Show changed files");
+    expect(block().textContent).not.toContain("M a.ts");
+    await open();
     const cmd = document.querySelector("[data-bash-command]")!;
     expect(cmd.textContent).toBe("$git status --short | head -3");
     expect([...cmd.querySelectorAll("[data-shell-token=command]")].map((e) => e.textContent)).toEqual(["git", "head"]);
@@ -72,6 +80,7 @@ describe("<ToolCard> for Bash", () => {
 
   it("folds long output to eight lines, opens the rest, and opens it all in an editor", async () => {
     view = await mount(<ToolCard tool={bash({ command: "seq 20" })} result={answer(LONG)} completed />);
+    await open();
     const pre = () => document.querySelector("[data-tool-output] pre")!.textContent;
     expect(pre()).toBe(LONG.split("\n").slice(0, 8).join("\n"));
     const buttons = () => [...block().querySelectorAll("button")];
@@ -80,7 +89,7 @@ describe("<ToolCard> for Bash", () => {
     const opened: unknown[] = [];
     const spy = spyOn(useTabStore.getState(), "openTab").mockImplementation(((tab: unknown) => { opened.push(tab); return "t"; }) as never);
     try {
-      await click(buttons().find((b) => b.textContent === "Open in editor")!);
+      await click(buttons().find((b) => b.textContent?.includes("Open in tab"))!);
     } finally {
       spy.mockRestore();
     }
@@ -97,26 +106,37 @@ describe("<ToolCard> for Bash", () => {
     expect(block().getAttribute("data-tool-status")).toBe("error");
     expect(block().textContent).toContain("exit 2");
     expect(document.querySelector("[data-bash-streaming]")).toBeNull();
+    // Opened by the running command, it stays open when the command ends.
+    expect(document.querySelector("[data-tool-output]")).not.toBeNull();
+  });
+
+  it("stays closed if the reader closed it while the command printed", async () => {
+    const partial = createRef<Map<string, { content: string; lineCount: number }>>() as { current: Map<string, { content: string; lineCount: number }> };
+    partial.current = new Map([["b1", { content: "building\n", lineCount: 1 }]]);
+    view = await mount(<ToolCard tool={bash({ command: "make" })} bashPartialOutput={partial as never} />);
+    expect(block().textContent).toContain("1 line streaming");
+    await open();
+    await view.unmount();
+    view = await mount(<ToolCard tool={bash({ command: "make" })} bashPartialOutput={partial as never} />);
+    expect(document.querySelector("[data-bash-streaming]")).toBeNull();
   });
 
   it("marks a command the turn ended without as stopped, and draws PowerShell the same way", async () => {
     view = await mount(<ToolCard tool={bash({ command: "sleep 100" })} completed />);
     expect(block().getAttribute("data-tool-status")).toBe("stopped");
+    expect(block().querySelector(".tl-meta")!.textContent).toBe("Stopped");
+    await open();
     expect(document.querySelector("[data-tool-output]")).toBeNull();
-    await view.rerender(<ToolCard tool={{ type: "tool_use", tool: "PowerShell", toolUseId: "p1", input: { command: "Get-ChildItem" } } as never} completed />);
+    await view.unmount();
+    view = await mount(<ToolCard tool={{ type: "tool_use", tool: "PowerShell", toolUseId: "p1", input: { command: "Get-ChildItem" } } as never} completed />);
+    await open();
     expect(document.querySelector("[data-bash-command]")!.textContent).toBe("PS>Get-ChildItem");
-  });
-
-  it("does not depend on the compact-row setting", async () => {
-    useSettingsStore.setState({ compactToolRows: false });
-    view = await mount(<ToolCard tool={bash({ command: "ls" })} result={answer("a")} completed />);
-    expect(block()).not.toBeNull();
   });
 });
 
 describe("Run in background", () => {
   let view: Mounted | null = null;
-  afterEach(async () => { await view?.unmount(); view = null; });
+  afterEach(async () => { await view?.unmount(); view = null; forgetToolChoices(); });
   const link = () => document.querySelector<HTMLButtonElement>("[data-bash-background]");
   const inChat = (move: ((id: string) => void) | null, card: ReactNode) =>
     <ShellBackgroundContext.Provider value={move}>{card}</ShellBackgroundContext.Provider>;

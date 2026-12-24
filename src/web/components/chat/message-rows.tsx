@@ -6,7 +6,9 @@
  * neighbours — whether it closes an assistant turn, what Copy gathers, whether the message a
  * reply quotes is loaded — is worked out here from the list it is given.
  */
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useMemo, type ReactNode } from "react";
+import { lateResults, liveMessageIds } from "@/lib/chat-run";
+import { LateResultsContext, OutcomeUnknownContext } from "./late-results-context";
 import type { ReplyReference } from "../../../shared/chat-reply";
 import { decodeMessageBlocks } from "../../../shared/chat-message-blocks";
 import type { ChatMessage } from "../../../types/chat";
@@ -55,6 +57,8 @@ export interface MessageRowsProps {
   /** The turn each change pill closes, keyed the same way. */
   rollupTurns?: Map<number, SessionTurn>;
   isStreaming: boolean;
+  /** Turns a stored page read as running: whether the chat is still on them, or has moved on. */
+  pageTurns?: ReadonlyMap<string, "running" | "unknown">;
   projectName?: string;
   sessionId?: string;
   providerId?: string;
@@ -103,11 +107,17 @@ export function opensVoiceAnswer(rows: readonly ChatMessage[], idx: number): boo
 export function MessageRows({
   rows, userOrdinals, userOrdinalOffset, versionMap, editingMsgId, turnChanges, rollupTurns, isStreaming,
   projectName, sessionId, providerId, historyPredecessorId, onReply, onJumpToReply, onJumpToEdit,
-  onFork, onEdit, onDismiss, onNavigateVersion, bashPartialOutput, hidden, before,
+  onFork, onEdit, onDismiss, onNavigateVersion, bashPartialOutput, hidden, before, pageTurns,
 }: MessageRowsProps) {
   const starts = turnStarts(rows);
+  // One map until a new late result arrives, so a streamed flush redraws no other message.
+  const found = lateResults(rows);
+  const lateKey = [...found.keys()].join();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const late = useMemo(() => found, [lateKey]);
+  const live = liveMessageIds(rows, isStreaming);
   return (
-    <>
+    <LateResultsContext.Provider value={late}>
       {rows.map((msg, globalIdx) => {
         const extras = before?.get(globalIdx);
         const extrasNode = extras?.length ? extras : null;
@@ -144,6 +154,11 @@ export function MessageRows({
         // when older history brings the quoted message in, and not on every streamed flush.
         const replyTo = msg.role === "user" ? decodeMessageBlocks(msg.content).replyTo : null;
         const replyAvailable = replyTo ? !!resolveReplyMessage(rows, replyTo, sessionId, providerId) : undefined;
+        // A part that only brought results back draws nothing: an empty row would leave a second gap between the calls around it.
+        const silent = msg.role === "assistant" && !isLastAssistantInTurn && !msg.compaction && !starts[globalIdx]
+          && !!msg.events?.length && msg.events.every((e) => e.type === "tool_result");
+        if (silent) return extrasNode ? <Fragment key={msg.id}>{extrasNode}</Fragment> : null;
+        const pageTurn = msg.turnId ? pageTurns?.get(msg.turnId) : undefined;
         const row = (
           <div
             key={msg.id}
@@ -157,6 +172,7 @@ export function MessageRows({
                 where the conversation was cut, and the summary is the first
                 message on the new side of it. */}
             {msg.compaction && <CompactionDivider compaction={msg.compaction} />}
+            <OutcomeUnknownContext.Provider value={pageTurn === "unknown"}>
             <RenderErrorBoundary fallbackContent={msg.content}>
               <MessageBubble
                 message={msg}
@@ -167,6 +183,7 @@ export function MessageRows({
                 onJumpToReply={onJumpToReply}
                 replyAvailable={replyAvailable}
                 isStreaming={isStreaming && msg.id.startsWith("streaming-")}
+                turnRunning={live.has(msg.id) || pageTurn === "running"}
                 voiceAnswer={opensVoiceAnswer(rows, globalIdx)}
                 isLastAssistantInTurn={isLastAssistantInTurn}
                 turnCopyText={turnCopyText}
@@ -188,11 +205,12 @@ export function MessageRows({
                 listenVoicePath={isLastAssistantInTurn ? listenVoicePathOf(rows, globalIdx) : undefined}
               />
             </RenderErrorBoundary>
+            </OutcomeUnknownContext.Provider>
           </div>
         );
         // Always the same keyed fragment, so an item arriving above a row never remounts the row.
         return <Fragment key={msg.id}>{extrasNode}{row}</Fragment>;
       })}
-    </>
+    </LateResultsContext.Provider>
   );
 }

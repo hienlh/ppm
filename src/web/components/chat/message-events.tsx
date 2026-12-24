@@ -5,18 +5,21 @@
  * between those sections, so a turn reads as one answer with its work shown
  * inline rather than as a list of events.
  */
-import { useState, useEffect, useRef, useContext } from "react";
-import { ChevronRight, Loader2 } from "@/lib/icons";
+import { useContext } from "react";
+import { Loader2 } from "@/lib/icons";
 import type { ChatMessage, ChatEvent } from "../../../types/chat";
 import type { SessionPhase } from "../../../types/api";
 import type { BashPartialEntry } from "../../hooks/use-chat";
 import { ToolCard } from "./tool-cards";
+import { useClaudeCodeLook } from "./classic/status";
+import { NarrationText, ThinkingBlock } from "./classic/thinking-block";
 import { MarkdownContent } from "./message-markdown";
 import { splitAnswerOpening, VoiceUnderstoodLine } from "./voice-understood-line";
 import { CHAT_MESSAGE_TEXT } from "@/lib/chat-message-text";
-import { approvalDrawsAsCard } from "@/lib/approval-request";
+import { groupEvents } from "@/lib/chat-run";
+import { LateResultsContext } from "./late-results-context";
 import { AsyncQuestionCard } from "./async-question-card";
-import { useChatViewMode } from "@/stores/chat-view-mode-store";
+import { ThinkingLine } from "./thinking-line";
 import { ASYNC_QUESTION_TOOL, type ChatQuestion } from "../../../shared/chat-questions";
 import { SessionRecoveredNotice, type SessionRecoveredEvent } from "./session-recovered-notice";
 import { AutoApprovedNotice } from "./auto-approved-notice";
@@ -29,159 +32,19 @@ import type { AutoApprovedEvent } from "../../../shared/remembered-approvals";
  * tool_use/tool_result render as cards between text sections.
  * Last text group shows streaming cursor when actively streaming.
  */
-type EventGroup =
-  | { kind: "text"; content: string }
-  | { kind: "thinking"; content: string }
-  | { kind: "tool"; tool: ChatEvent; result?: ChatEvent; completed?: boolean; aiApproved?: AutoApprovedEvent }
-  | { kind: "notice"; event: SessionRecoveredEvent | AutoApprovedEvent };
-
-export function InterleavedEvents({ events, isStreaming, projectName, bashPartialOutput, voiceAnswer }: {
+export function InterleavedEvents({ events, isStreaming, turnRunning = isStreaming, projectName, bashPartialOutput, voiceAnswer }: {
   /** This answer replies to a voice message sent as heard: its opening "Hiểu là" line is drawn as one. */
   voiceAnswer?: boolean;
   events: ChatEvent[];
   isStreaming: boolean;
+  /** The turn these calls belong to is still running, even if this part of it is written. */
+  turnRunning?: boolean;
   projectName?: string;
   bashPartialOutput?: React.RefObject<Map<string, BashPartialEntry>>;
 }) {
   const aiApprovedMarks = useContext(AiApprovedMarksContext);
-  // Group: consecutive text → merged text block; tool_use + tool_result paired by toolUseId
-  const groups: EventGroup[] = [];
-  let textBuffer = "";
-
-  // First pass: create groups for text, thinking, and tool_use events
-  let thinkingBuffer = "";
-  for (let i = 0; i < events.length; i++) {
-    const event = events[i]!;
-    if (event.type === "thinking") {
-      // Flush text buffer first if any
-      if (textBuffer) { groups.push({ kind: "text", content: textBuffer }); textBuffer = ""; }
-      thinkingBuffer += event.content;
-      continue;
-    }
-    // Flush thinking buffer when non-thinking event arrives
-    if (thinkingBuffer) {
-      groups.push({ kind: "thinking", content: thinkingBuffer });
-      thinkingBuffer = "";
-    }
-    if (event.type === "account_retry") {
-      if (textBuffer) { groups.push({ kind: "text", content: textBuffer }); textBuffer = ""; }
-      const label = (event as any).accountLabel ?? "another account";
-      const reason = (event as any).reason ?? "Auth failed";
-      groups.push({ kind: "text", content: `\n\n> ↻ ${reason} — retrying with **${label}**...\n\n` });
-      continue;
-    }
-    // Smart's judge let a call run: a mark on that call's card rather than a line of its own.
-    if (event.type === "auto_approved" && (event as AutoApprovedEvent).source === "judge") {
-      const approved = event as AutoApprovedEvent;
-      const card = [...groups].reverse().find((g): g is EventGroup & { kind: "tool" } =>
-        g.kind === "tool" && g.tool.type === "tool_use" && (g.tool as any).tool === approved.tool && !g.aiApproved);
-      if (card) {
-        card.aiApproved = approved;
-        continue;
-      }
-    }
-    if (event.type === "session_recovered" || event.type === "auto_approved") {
-      if (textBuffer) { groups.push({ kind: "text", content: textBuffer }); textBuffer = ""; }
-      groups.push({ kind: "notice", event });
-      continue;
-    }
-    if (event.type === "text") {
-      textBuffer += event.content;
-    } else if (event.type === "tool_use") {
-      // A call may be announced before it has anything to show and re-announced
-      // once it does — image generation starts with no file and no prompt, and
-      // only learns both when it finishes. The later event describes the same
-      // call, so it replaces the card rather than adding a second one.
-      const useId = (event as any).toolUseId;
-      const existing = useId
-        ? groups.find(
-            (g) => g.kind === "tool" && g.tool.type === "tool_use" && (g.tool as any).toolUseId === useId,
-          ) as (EventGroup & { kind: "tool" }) | undefined
-        : undefined;
-      if (existing) {
-        existing.tool = event;
-        continue;
-      }
-      if (textBuffer) {
-        groups.push({ kind: "text", content: textBuffer });
-        textBuffer = "";
-      }
-      groups.push({ kind: "tool", tool: event });
-    } else if (event.type === "tool_result") {
-      // Skip tool_results in first pass — matched below
-    } else if (event.type === "approval_request" && !approvalDrawsAsCard(event)) {
-      // Its tool call's own card already stands for it (see approvalDrawsAsCard). Checked here
-      // too, not only where the chat stores events, so no list of events draws what history would not.
-      continue;
-    } else {
-      if (textBuffer) {
-        groups.push({ kind: "text", content: textBuffer });
-        textBuffer = "";
-      }
-      groups.push({ kind: "tool", tool: event });
-    }
-  }
-  if (thinkingBuffer) {
-    groups.push({ kind: "thinking", content: thinkingBuffer });
-  }
-  if (textBuffer) {
-    groups.push({ kind: "text", content: textBuffer });
-  }
-
-  // Second pass: match tool_result events to their tool_use by toolUseId
-  const toolResults = events.filter((e) => e.type === "tool_result");
-  for (const tr of toolResults) {
-    const trId = (tr as any).toolUseId;
-    // Match by ID if available
-    if (trId) {
-      const match = groups.find(
-        (g) => g.kind === "tool" && g.tool.type === "tool_use" && (g.tool as any).toolUseId === trId,
-      ) as (EventGroup & { kind: "tool" }) | undefined;
-      if (match) {
-        match.result = tr;
-        continue;
-      }
-    }
-    // Fallback: attach to first tool group without a result
-    const unmatched = groups.find(
-      (g) => g.kind === "tool" && !g.result,
-    ) as (EventGroup & { kind: "tool" }) | undefined;
-    if (unmatched) {
-      unmatched.result = tr;
-    }
-  }
-
-  // Third pass: fallback to embedded result from buffer enrichment (reconnect).
-  // When BE buffers tool_result, it also attaches result onto the matching tool_use event.
-  for (const g of groups) {
-    if (g.kind === "tool" && !g.result && g.tool.type === "tool_use") {
-      const embedded = (g.tool as any).result;
-      if (embedded) {
-        g.result = { type: "tool_result", output: embedded.output, isError: embedded.isError, exitCode: embedded.exitCode } as ChatEvent;
-      }
-    }
-  }
-
-  // Mark tool groups without explicit tool_result as completed when:
-  // 1. It's a Read and a later Edit on the same file has a result (Edit implies Read finished)
-  // 2. Streaming is fully finished
-  for (let gi = 0; gi < groups.length; gi++) {
-    const g = groups[gi]!;
-    if (g.kind === "tool" && !g.result) {
-      let impliedDone = false;
-      if (g.tool.type === "tool_use" && g.tool.tool === "Read") {
-        const readPath = (g.tool.input as any)?.file_path;
-        if (readPath) {
-          impliedDone = groups.slice(gi + 1).some(
-            (later) => later.kind === "tool" && later.result
-              && later.tool.type === "tool_use" && later.tool.tool === "Edit"
-              && (later.tool.input as any)?.file_path === readPath,
-          );
-        }
-      }
-      g.completed = impliedDone || !isStreaming;
-    }
-  }
+  const claudeCode = useClaudeCodeLook();
+  const groups = groupEvents(events, useContext(LateResultsContext), { narration: claudeCode });
 
   // An answer to a voice message may open with "Hiểu là: …" (how it read it): drawn as a line of its own.
   const firstText = voiceAnswer ? groups.findIndex((g) => g.kind === "text") : -1;
@@ -190,10 +53,18 @@ export function InterleavedEvents({ events, isStreaming, projectName, bashPartia
     <>
       {groups.map((group, i) => {
         if (group.kind === "thinking") {
-          return <ThinkingBlock key={`think-${i}`} content={group.content} projectName={projectName} isStreaming={isStreaming && i === groups.length - 1} />;
+          const running = isStreaming && i === groups.length - 1 && !group.ended;
+          return claudeCode
+            ? <ThinkingBlock key={`think-${i}`} content={group.content} ms={group.ms} projectName={projectName} isStreaming={running} />
+            : <ThinkingLine key={`think-${i}`} content={group.content} projectName={projectName} isStreaming={running} />;
+        }
+        if (group.kind === "narration") {
+          return <NarrationText key={`say-${i}`} content={group.content} projectName={projectName} />;
         }
         if (group.kind === "text") {
           const isLast = isStreaming && i === groups.length - 1;
+          // A blank run between two calls would sit between their lines as an empty box.
+          if (!isLast && !group.content.trim()) return null;
           const opening = i === firstText ? splitAnswerOpening(group.content, !isLast) : { pairs: null, rest: group.content };
           return (
             <div key={`text-${i}`} className={`${CHAT_MESSAGE_TEXT} text-text-primary select-text`}>
@@ -205,67 +76,18 @@ export function InterleavedEvents({ events, isStreaming, projectName, bashPartia
         if (group.kind === "notice") {
           return group.event.type === "auto_approved"
             ? <AutoApprovedNotice key={`notice-${i}`} event={group.event} />
-            : <SessionRecoveredNotice key={`notice-${i}`} event={group.event} />;
+            : <SessionRecoveredNotice key={`notice-${i}`} event={group.event as SessionRecoveredEvent} />;
         }
         if (group.tool.type === "tool_use" && group.tool.tool === ASYNC_QUESTION_TOOL && !group.tool.parentToolUseId) {
           const input = group.tool.input as { questions: ChatQuestion[] };
           return <AsyncQuestionCard key={group.tool.toolUseId} itemId={group.tool.toolUseId!} questions={input.questions} />;
         }
-        const card = <ToolCard key={`tool-${i}`} tool={group.tool} result={group.result} completed={group.completed} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
         // By the call's own id first (kept across reloads and devices), else the live event's guess.
         const toolUseId = group.tool.type === "tool_use" ? group.tool.toolUseId : undefined;
         const mark = (toolUseId ? aiApprovedMarks.get(toolUseId) : undefined) ?? group.aiApproved;
-        return mark
-          ? <div key={`tool-${i}`}>{card}<AiApprovedMark event={mark} /></div>
-          : card;
+        return <ToolCard key={toolUseId ?? `tool-${i}`} tool={group.tool} result={group.result} completed={!turnRunning} impliedDone={group.impliedDone} mark={mark ? <AiApprovedMark event={mark} /> : undefined} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
       })}
     </>
-  );
-}
-
-/** Collapsible thinking block — shows the provider's safe reasoning summary, collapsed by default when done */
-function ThinkingBlock({ content, projectName, isStreaming }: { content: string; projectName?: string; isStreaming: boolean }) {
-  // Thinking and Verbose view modes keep every block open; Normal folds a block once it is done.
-  const keepOpen = useChatViewMode((s) => s.mode !== "normal");
-  const [expanded, setExpanded] = useState(isStreaming || keepOpen);
-  const scrollRef = useRef<HTMLDivElement>(null);
-
-  // Auto-collapse when streaming finishes
-  useEffect(() => {
-    if (!isStreaming && content.length > 0 && !keepOpen) setExpanded(false);
-  }, [isStreaming, content.length, keepOpen]);
-  // A change of view mode opens or folds every block, whatever was clicked before.
-  const firstMode = useRef(true);
-  useEffect(() => {
-    if (firstMode.current) { firstMode.current = false; return; }
-    setExpanded(keepOpen || isStreaming);
-  }, [keepOpen, isStreaming]);
-
-  // Auto-scroll to bottom during streaming
-  useEffect(() => {
-    if (isStreaming && expanded && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [content, isStreaming, expanded]);
-
-  return (
-    <div className="rounded border border-border/50 bg-surface/30 text-xs" data-thinking-block="" data-expanded={expanded ? "" : undefined}>
-      <button
-        onClick={() => setExpanded(!expanded)}
-        className="flex items-center gap-2 px-2 py-1.5 w-full text-left hover:bg-surface transition-colors text-text-subtle"
-      >
-        {isStreaming ? <Loader2 className="size-3 animate-spin" /> : <ChevronRight className={`size-3 transition-transform ${expanded ? "rotate-90" : ""}`} />}
-        <span>Thinking{isStreaming ? "..." : ""}</span>
-        {!isStreaming && <span className="text-text-subtle/50 ml-auto">{content.length > 100 ? `${Math.round(content.length / 4)} tokens` : ""}</span>}
-      </button>
-      {expanded && (
-        <div ref={scrollRef} className="max-h-60 overflow-y-auto">
-          <div className="px-2 pb-2 text-text-subtle/80 text-[11px] leading-relaxed">
-            <MarkdownContent content={content} projectName={projectName} isStreaming={isStreaming} />
-          </div>
-        </div>
-      )}
-    </div>
   );
 }
 

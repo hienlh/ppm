@@ -94,6 +94,11 @@ export const isOvernightCard = (card: Pick<AssistantCard, "sessionId" | "payload
  * The tiles a card offers. None when the server says the card is not shown whole here
  * (`okOffered` false): such a card is answered in words or in its chat.
  */
+/** Whether a press or a reply on this card can be sent: it has an answer to pick, or a reply box. */
+export function cardTakesAnswer(card: AssistantCard): boolean {
+  return !isOvernightCard(card) || decisionTiles(card).length > 0;
+}
+
 export function decisionTiles(card: AssistantCard): DecisionTile[] {
   if (card.okOffered !== true) return [];
   const options = card.payload.options ?? [];

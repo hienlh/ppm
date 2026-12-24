@@ -55,7 +55,7 @@ import { openSettings } from "@/components/settings/open-settings";
 import { isSessionMissingStop } from "../../../shared/turn-stop";
 import { SessionChangesContext, useSessionChangesValue } from "./session-changes-context";
 import { AiApprovedMarksContext } from "./ai-approved-marks-context";
-import { ShellBackgroundContext } from "./bash-block";
+import { ShellBackgroundContext } from "./shell-command";
 import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
@@ -86,7 +86,7 @@ import { readTaskChips, setTaskChips, TASK_CHIP_META_KEY, taskChipsFromRefs, wit
 import { useSessionListStore } from "@/stores/session-list-store";
 import { projectRefForName } from "@/stores/session-list-sync-triggers";
 
-import { AssistantContentContext } from "@/components/shared/markdown-context";
+import { AssistantContentContext, ChatTabIdContext } from "@/components/shared/markdown-context";
 import { isAssistantProject } from "../../../shared/assistant-project";
 
 import type { DragEvent } from "react";
@@ -1694,6 +1694,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
 
   return (
     <AgentSessionProvider value={agentSessionIdentity}>
+    <ChatTabIdContext.Provider value={tabId}>
     <AssistantContentContext.Provider value={assistant}>
     <SpecWorkflowContext.Provider value={specWorkflow}>
     <div className="@container/spec h-full min-h-0">
@@ -2048,6 +2049,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     </div>
     </SpecWorkflowContext.Provider>
     </AssistantContentContext.Provider>
+    </ChatTabIdContext.Provider>
     </AgentSessionProvider>
   );
 }

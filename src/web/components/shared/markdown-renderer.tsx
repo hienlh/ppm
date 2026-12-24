@@ -20,6 +20,8 @@ import { rehypeStampMarkdownElements, rehypeStripAuthorPresentation } from "./ma
 import { isAssistantProject } from "../../../shared/assistant-project";
 import { markdownSanitizeSchema, rehypePrefixFragmentLinks, sanitizedRemarkRehypeOptions } from "./markdown-sanitize";
 import { LOCAL_PATH_PROP, LocalPathLink, lineFromProp, rehypeLocalPathLinks } from "./markdown-local-paths";
+import { rehypeTableCells } from "@/lib/rehype-table-cells";
+import { ChatTable } from "./markdown-table";
 
 interface MarkdownRendererProps {
   content: string;
@@ -41,6 +43,8 @@ interface MarkdownRendererProps {
    * links that leave the app in a new tab. Implies `assistantContent` and no `rawHtml`.
    */
   card?: boolean;
+  /** Drawn as a chat answer (ppm/289): `.md-chat` styles, framed tables and diagrams. */
+  chat?: boolean;
 }
 
 /** Plugin arrays — stable references to avoid re-creating on each render */
@@ -65,10 +69,16 @@ const assistantRehypePlugins = [
   rehypeLocalPathLinks,
 ] as any;
 const assistantRehypePluginsNoRaw = [rehypeKatex, rehypeBlockExternalResources, rehypeLocalPathLinks] as any;
+/** A chat answer's tables are also prepared for their frame and for the phone. */
+const withTableCells = (plugins: any[]) => [...plugins, rehypeTableCells] as any;
+const chatRehypePlugins = withTableCells(rehypePlugins);
+const chatRehypePluginsNoRaw = withTableCells(rehypePluginsNoRaw);
+const chatAssistantRehypePlugins = withTableCells(assistantRehypePlugins);
+const chatAssistantRehypePluginsNoRaw = withTableCells(assistantRehypePluginsNoRaw);
 /** Component map — stable references; dynamic state flows through MdContext */
 const mdComponents = { a: MdLink, img: MdImage, pre: MdPre, code: MdCode, table: MdTable };
 
-export function MarkdownRenderer({ content, projectName, className = "", codeActions = false, isStreaming = false, assistantContent: assistantProp, rawHtml: rawHtmlProp = true, card = false }: MarkdownRendererProps) {
+export function MarkdownRenderer({ content, projectName, className = "", codeActions = false, isStreaming = false, assistantContent: assistantProp, rawHtml: rawHtmlProp = true, card = false, chat = false }: MarkdownRendererProps) {
   const inAssistantChat = useContext(AssistantContentContext);
   const assistantContent = Boolean(card || assistantProp || inAssistantChat || isAssistantProject(projectName));
   const rawHtml = rawHtmlProp && !card;
@@ -84,19 +94,25 @@ export function MarkdownRenderer({ content, projectName, className = "", codeAct
     projectName, codeActions, isStreaming, assistantContent, card, openFileOrSearch,
     openImageOverlay: openImageOverlayFn,
     openDiagramOverlay: openDiagramOverlayFn,
-  }), [projectName, codeActions, isStreaming, assistantContent, card, openFileOrSearch, openImageOverlayFn, openDiagramOverlayFn]);
+    source,
+    chat,
+  }), [projectName, codeActions, isStreaming, assistantContent, card, openFileOrSearch, openImageOverlayFn, openDiagramOverlayFn, source, chat]);
 
   return (
     <MdContext.Provider value={ctx}>
       {/* Assistant content is painted inside its own box and nowhere else: `contain: paint`
           clips like `overflow: clip` and also makes the box the containing block for fixed
           and absolute descendants, so nothing in it can cover the page or a card's buttons. */}
-      <div className={`markdown-content prose-sm ${assistantContent ? "[contain:paint]" : ""} ${isStreaming ? "is-streaming" : ""} ${className}`}>
+      <div className={`markdown-content prose-sm ${assistantContent ? "[contain:paint]" : ""} ${isStreaming ? "is-streaming" : ""} ${chat ? "md-chat" : ""} ${className}`}>
         <ReactMarkdown
           remarkPlugins={remarkPlugins}
           rehypePlugins={assistantContent
-            ? (rawHtml ? assistantRehypePlugins : assistantRehypePluginsNoRaw)
-            : (rawHtml ? rehypePlugins : rehypePluginsNoRaw)}
+            ? (rawHtml
+              ? (chat ? chatAssistantRehypePlugins : assistantRehypePlugins)
+              : (chat ? chatAssistantRehypePluginsNoRaw : assistantRehypePluginsNoRaw))
+            : (rawHtml
+              ? (chat ? chatRehypePlugins : rehypePlugins)
+              : (chat ? chatRehypePluginsNoRaw : rehypePluginsNoRaw))}
           remarkRehypeOptions={rawHtml ? sanitizedRemarkRehypeOptions : undefined}
           urlTransform={markdownUrlTransform}
           components={mdComponents}
@@ -208,5 +224,7 @@ function MdImage({ src, alt, node, ...props }: any) {
 
 /** Table — wrap in scrollable container */
 function MdTable({ children, node, ...props }: any) {
+  const { chat } = useMdContext();
+  if (chat) return <ChatTable cols={Number(node?.properties?.dataCols) || 0} tableProps={props}>{children}</ChatTable>;
   return <div className="table-scroll-wrapper overflow-x-auto"><table {...props}>{children}</table></div>;
 }

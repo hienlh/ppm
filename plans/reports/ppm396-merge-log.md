@@ -373,3 +373,57 @@ Việc chuyển từ đợt 6: dòng "Asked for the Remote Desktop link" trong `
 - `console-host/ui` vào `release_upgrade::parts()` (nâng cấp trong app không chạy `update.ps1`): giữ kiểm chữ ký gói viewer như lúc cài; thay nguyên khối, lỗi giữa chừng giữ bản cũ; test trong `parts()` và trong bộ thử Windows VM.
 - Luật 2: Assistant đổi `update_channel` (sang beta = Card, về stable = Direct) và autostart (bật = Card, tắt = Direct).
 - Không mở thêm chat (RAM HIEN-PC 89%) tới khi một trong 1b / 4 / ppm/468 xong.
+
+## Đợt 1b — Khung tool một dòng (nhánh `merge/ppm396-w1b`, gốc `9526ae8de`, chưa biên dịch Rust)
+
+25 commit rr (ppm/286, 289, 298, 213, 313, 319) cherry-pick `-x` theo thứ tự rr: `2ca94482a`..`08c28cf7f`; không bỏ commit nào. Thêm 3 commit của nhánh: `0b5fc68a8` (móc nối), `9fb08a641` (cỡ nút rule 3), `2a2ecef51` (test phủ thẻ + 2 lỗ nó tìm ra).
+
+| Tính năng | Commit rr | Chọn bên / bỏ, lý do |
+|---|---|---|
+| Khối code có thanh tiêu đề (ppm/286) | 4befd27bd, 33703749b | Lấy khung rr (`code-block.tsx`); Send to terminal, Run, Run in terminal của mình rr cũng có. Bỏ prop `projectName` của `CodeBlockRunOutput` (thuộc "Add to current chat" của rr, chưa gộp). `ChatTabIdContext` (rr ở tính năng khác) thêm vào `markdown-context.ts` + provider trong `chat-tab.tsx` (`0b5fc68a8`) |
+| Bảng, trích, sơ đồ kiểu chat (ppm/289) | 8bed33058 | sạch |
+| Ghép call với result theo id (ppm/289) | ad6465b1a | `message-bubble`/`message-rows`: chỉ thêm `turnRunning`, `LateResultsContext`; bỏ phần bookmark lượt (tính năng rr khác). `use-chat`: `splitMidTurn: true` vào cả hai nhánh tách giữa lượt của mình |
+| Mọi tool/agent call một dòng (ppm/289) | 37811891f | `tool-cards.tsx`: lấy bản rr (bản mình = gốc + ppm/152 cũng của Thăng, không có gì riêng). Thẻ `session-collab`: khung `ToolLine` rr + giữ của mình: pick model/effort, nhãn kind Codex, cảnh báo "routed" (dự trữ Codex). Mang theo phụ thuộc của khung: `command-title.ts` (ppm/188), `textBlocksOf`/`PREVIEW_CHARS` (ppm/175), trường `quiet`. Test rr `bash-title`, `shell-output-toggle`, `tool-row-output-size` lấy (thử khung mới); `next-step.test` giữ xoá (đợt 4) |
+| Một khung, bỏ hai kiểu cũ (ppm/289) | 6b143e1c6 | Xoá `tool-row.tsx`, `bash-block.tsx`, setting `compactToolRows` (QL: kiểu mới là mặc định). `task-tracker` giữ import `shared/claude-task-items` của mình. `ts-sync.md`: thay 2 dòng ppm/152 bằng bản "Replaced by ppm/289" + dòng ppm/188; giữ các dòng TTS của mình |
+| Stopped chỉ khi có bằng chứng (ppm/289) | a26af1d4a, 42901ad5e | **Rust**: `codex_events.rs`, `codex_history.rs` (agent Codex bị ngắt → `interrupted`). `codex_history/tests.rs`: chỉ lấy test của tính năng này; bỏ 3 test của tính năng rr khác (header index, mcp reopen) |
+| Sửa nhỏ ppm/298 | f5d8d9010 … 025add0de | sạch |
+| Decision set (ppm/213) | 004cf9200, 8b37f34ef | Bên mình không có "thẻ không manager" → helper mới `cardTakesAnswer` (`decision-set-model.ts`): thẻ nhận trả lời khi có ô trả lời (mọi thẻ trừ Overnight) hoặc có nút chọn. Không thẻ nào nhận → ẩn "Send all" và gợi ý phím chọn. `decision-set-no-manager.test` (mình đã xoá) giữ xoá; test mới `tests/unit/web/decision-set-takes-answer.test.ts` |
+| "Tool calls in chat": Blocks / Claude Code (ppm/313) | 544dc549d … e5b14b32c | Lấy; thẻ collab kiểu Claude Code cũng mang pick/kind/routed. `chat-find-bar`: chỉ thêm `takePlace` |
+| "Thought for Ns" (ppm/319) | 851751a1e … 3b5f555dc | **Rust lấy cả phần server của tính năng** (không ai khác mang): `basic/thinking_block.rs` (mới), `jsonl_parse.rs`, `subagent_stream.rs`, `chat/claude_messages.rs`, `chat/history.rs`, `session_trace.rs`, `android/h2_grpc.rs` (`pb_read_field`/`PbVal` → `pub(crate)`), `chat/socket.rs` (chỉ biến `thinking_open` + 2 chỗ phát dấu kết thúc + `mod narration_tests`). Test `socket_narration_tests.rs` cần `rig_with` → thêm vào `socket_notify_done_tests.rs` (`0b5fc68a8`: `rig` gọi `rig_with(FAKE_CLI, ..)`, `seed`, `Rig` và field `pub(super)`). `deviations.md`, contract `basic-lib.mjs` (`withoutBlockMarks`), `p5-chat`/`p6-controls`: chỉ thêm dòng ppm/319 |
+
+### Đợt 1b — điều kiện QL
+| # | Điều kiện | Bằng chứng |
+|---|---|---|
+| 1 | Luật "Every PPM tool gets a card" trên khung mới | `tests/unit/web/ppm-tool-card-coverage.test.ts` (mới, xem #3) vẽ **mọi** tool PPM qua `ToolCard` ở 4 trạng thái với input lạ: trạng thái `data-tool-status` đúng (running/done/error/stopped\|no-result), không "undefined", không tên thô. Nó tìm ra 2 lỗ (có từ trước đợt này), đã sửa trên khung mới: nhóm `memory_*` chỉ có tên → reader mới `ppm-tool-summaries-memory.ts` (+ test `ppm-tool-summaries-memory.test.ts`, output thật của `tab_tools/memory.rs`, lỗi, input lạ); thẻ DB với input không đọc được hiện tên thô → hiện nhãn (`Database query`…). Nút mở task (`ppm/512`, 26px trên phone) và "Open session" thấy trong ảnh |
+| 2 | Tên Claude và Codex | Test trên chạy cả `mcp__ppm-<s>__<t>` lẫn `ppm_<s>:<t>` với `{server, tool, arguments}` |
+| 3 | `ppm-tool-card-coverage.test.ts` xanh | **Nhánh Rust không có file này** (chỉ ở TS main, đọc danh sách tool từ service TS). Viết bản cho nhánh này: đọc danh sách tool server Rust cho phép (`ppm-server/src/chat/allowed_tools.rs`) cho ppm-sessions, ppm-tabs, ppm-db, ppm-design, ppm-assistant (gồm `overnight_propose`, `find_references`). **306 pass, 0 fail** (cùng test memory) |
+| 4 | Thẻ riêng vẫn hiện | Ảnh: create_session (Created … opus · high, Open session), open_file (Opened … Open), db_query, vault_list, find_references, overnight_propose (test phủ). Định tuyến trong `ToolCard` giữ đủ: tab, collab, vault, settings, db, device |
+| 5 | Nút rule 3 | `9fb08a641`: bỏ mọi 44px của khung mới (phone và `pointer: coarse`); nút chữ 28/26 (`.tl-act`, Run, Show more, `md-frame-act`, Open/Stop waiting dùng `TEXT_CONTROL_HEIGHT`, bộ chọn kiểu dùng `TEXT_BUTTON`), nút icon 24/22 (`.code-block-btn`, nút của Run output). Đo trong trình duyệt: desktop `tl-act` 28, `code-block-btn` 24; 390px `tl-act` 26, `code-block-btn` 22. Hàng tool giữ 29px như Thăng (hàng, không phải nút); hàng thẻ kiểu Claude Code 40px như trước. 44px **có sẵn từ trước** trong `chat-scroll-nav`, `message-list`, `plan-approval-card`, `activity-chip`… không đụng |
+| 6 | Ảnh desktop + 390px | `C:\Users\PC\ppm\plans\reports\261225-ppm396-w1b-tool-frame-desktop.png`, `…-390.png` (Blocks, mặc định); thêm `…-desktop-claude-code.png`, `…-390-claude-code.png`. Trang tạm render `InterleavedEvents` qua Vite dev (cổng 5199, đã tắt đúng PID, đã xoá trang), Playwright + Chrome; 0 lỗi trang |
+
+### Đợt 1b — luật 1 (thẻ)
+Không tool MCP mới. Thêm dòng riêng cho `memory_search/read/write/forget` (trước chỉ có tên).
+
+### Đợt 1b — luật 2 (Assistant)
+| Setting | Assistant? | Mức |
+|---|---|---|
+| "Tool calls in chat" (`shellCommandStyle`: `card` = Blocks mặc định, `terminal` = Claude Code) | **Không áp dụng**: pref thiết bị, chỉ ở localStorage (`persistDevicePref`, không đẩy lên server), server không đọc được | Nếu muốn Assistant đổi: phải đưa vào `ui-prefs` trước (đợt 7 quyết); khi đó Direct (chỉ đổi giao diện) |
+| `compactToolRows` (ppm/152) | Đã xoá cùng kiểu cũ | — |
+| `escapeStopsTurn` (ppm/152) | Không áp dụng, cũng pref thiết bị | — |
+
+### Kiểm TS (HIEN-PC, 25/12 04:20–05:10 giờ VN, commit trống 16–21 GB)
+- `bun install --frozen-lockfile`; `tsc --noEmit -p tsconfig.json`: **0 lỗi** (lần đầu 1 lỗi `ChatTabIdContext`, đã sửa). Lần tsc cuối chạy trùng lúc với một tsc khác trên máy (mình kiểm và khởi động cùng lệnh, thấy muộn); xong bình thường.
+- Test web chạy theo file (51 file + 2 file unit mới): **tất cả xanh**. `reply-field-pictures.test.tsx` fail 1 lần trong lần chạy đầu, chạy lại 3 lần đều 4/4 xanh (file không bị đợt này đụng).
+
+### Rủi ro biên dịch (đợt 1b) — ưu tiên theo độ dễ lỗi
+1. `chat/socket_narration_tests.rs` + `socket_notify_done_tests.rs` (`rig_with`, `Rig` `pub(super)`): test unix, dùng `message`, `rig_with`, `rig.events`.
+2. `basic/subagent_stream.rs`: `StreamBlock::Thinking(String, Option<String>)`, `s.read_string(SIGNATURE_MAX)` trả `(value, truncated)` — kiểm chữ ký `read_string` ở nhánh này.
+3. `basic/thinking_block.rs` (mới): dùng `android::h2_grpc::{pb_read_field, PbVal}` (vừa mở `pub(crate)`), base64.
+4. `chat/socket.rs`: `thinking_open`, `crate::basic::thinking_block::{plain_end, live_end}`, `self.emit(..)` trên `Turn` của mình; `is_none_or` (Rust ≥ 1.82).
+5. `chat/history.rs`, `chat/claude_messages.rs`, `session_trace.rs` (áp sạch, chưa xem chữ ký).
+6. `chat/codex_events.rs`, `codex_history.rs` (`Mapped::Subagent { interrupted }`), `codex_history/tests.rs` (`include_str!` fixture `tests/fixtures/codex-calls-without-results.json`, `RolloutTailParser::feed_line(..).events[].ev`).
+7. `basic/jsonl_parse.rs` + `jsonl_narration_tests.rs` (`Options { before_uuid, one_segment, session_dir }`, `parse(lines, &opts)`).
+
+### Câu hỏi còn mở (đợt 1b)
+- Tool `ppm-specs` (Spec mode: `spec_status`, `task_start`…) chưa có thẻ, hiện tên thô (`SERVERS` trong `ppm-tool-call.ts` không có `ppm-specs`); luật "Every PPM tool gets a card" chỉ kể 5 server nên test phủ chưa tính. Có muốn thêm ở đợt 7?
+- "Tool calls in chat" là pref thiết bị: có cần Assistant đổi được không (phải chuyển sang `ui-prefs`)?

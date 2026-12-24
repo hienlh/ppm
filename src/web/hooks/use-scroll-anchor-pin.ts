@@ -40,7 +40,7 @@
  * changes its id when it is finalised, and a history read replaces every row the browser made.
  */
 import { useLayoutEffect, useMemo, useRef } from "react";
-import { readingAnchorAt, restoreReadingAnchor, type ReadingAnchor } from "@/components/chat/scroll-row-anchor";
+import { readingAnchorAt, restoreReadingAnchor, takePlace, type ReadingAnchor } from "@/components/chat/scroll-row-anchor";
 
 export interface ScrollAnchorPinOptions {
   /**
@@ -138,6 +138,7 @@ export class ScrollAnchorPin {
   }
 
   pin(target: HTMLElement): void {
+    takePlace(this.el);
     this.target = target;
     this.apply();
   }
@@ -155,8 +156,18 @@ export class ScrollAnchorPin {
    * latest): the place kept so far is let go, so its return is not taken for a layout taking over.
    */
   follow(): void {
+    takePlace(this.el);
     this.reading = null;
     this.readingWasOn = false;
+  }
+
+  /** The caller just moved the offset to keep the reader's place: that is the place kept from now on. */
+  keepHere(): void {
+    this.unpin();
+    this.ownWriteAt = performance.now();
+    this.ownWriteTop = this.el.scrollTop;
+    this.reading = null;
+    this.rememberReading();
   }
 
   /** Measure the row again now — after a change the caller made and knows about. */
@@ -328,6 +339,8 @@ export interface AnchorPinHandle {
   pinned(): HTMLElement | null;
   /** About to follow the bottom on the reader's behalf: let the kept place go (see `ScrollAnchorPin.follow`). */
   follow(): void;
+  /** See `ScrollAnchorPin.keepHere`. */
+  keepHere(): void;
 }
 
 /**
@@ -370,5 +383,6 @@ export function useScrollAnchorPin(scrollEl: HTMLElement | null, onUnpin?: () =>
     apply: () => pinRef.current?.apply(),
     pinned: () => pinRef.current?.pinned ?? null,
     follow: () => pinRef.current?.follow(),
+    keepHere: () => pinRef.current?.keepHere(),
   }), []);
 }

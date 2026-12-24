@@ -21,7 +21,9 @@ import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, use
 import type { ReplyReference } from "../../../shared/chat-reply";
 import type { WindowView } from "@/lib/history-window-model";
 import type { HistoryWindowControls } from "@/hooks/use-history-window";
+import { READER_HELD_EVENT } from "@/components/shared/code-block-keep-line";
 import { useScrollAnchorPin } from "@/hooks/use-scroll-anchor-pin";
+import { useKeepPlaceAcrossLooks } from "@/hooks/use-keep-place-across-looks";
 import { useEdgeSentinels } from "@/hooks/use-edge-sentinels";
 import { useHistoryWindowFocus } from "@/hooks/use-history-window-focus";
 import { GALLERY_ROOT_ATTR } from "@/lib/image-gallery";
@@ -53,7 +55,7 @@ function rendered(m: { role: string; content: string; events?: unknown[] }): boo
 }
 
 /** Memoised: the live list underneath re-renders on every streamed token, and nothing here changes with it. */
-export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, controls, canMerge, onMerge, onBackToLatest, liveActivity, projectName, sessionId, providerId, handleRef }: {
+export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, controls, canMerge, onMerge, onBackToLatest, liveActivity, isStreaming, projectName, sessionId, providerId, handleRef }: {
   view: WindowView;
   controls: Pick<HistoryWindowControls, "loadOlder" | "loadNewer" | "retry">;
   /** The live list now holds the window's last turn whole (`canMergeToLive`). */
@@ -62,6 +64,8 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
   onMerge: (anchor: MergeAnchor | null) => boolean;
   onBackToLatest: () => void;
   liveActivity: boolean;
+  /** The live chat has a turn running. */
+  isStreaming: boolean;
   projectName?: string;
   sessionId?: string;
   providerId?: string;
@@ -75,8 +79,23 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
   // The window has no bottom follower, so it also keeps the row being read in place while
   // unpinned: an image in an older page decoding after the page landed must not push it down.
   const pin = useScrollAnchorPin(scrollEl, () => setUnpins((n) => n + 1), undefined, READING_ANCHOR);
+  useKeepPlaceAcrossLooks(scrollEl, () => false, pin.keepHere);
   useHistoryWindowFocus(scrollEl);
+  useEffect(() => {
+    if (!scrollEl) return;
+    const onHeld = () => pin.keepHere();
+    scrollEl.addEventListener(READER_HELD_EVENT, onHeld);
+    return () => scrollEl.removeEventListener(READER_HELD_EVENT, onHeld);
+  }, [scrollEl, pin]);
   const rows = useMemo(() => view.messages.filter(rendered), [view.messages]);
+  // The page is read once, so a turn it read as running ends without it being told.
+  const endedTurns = useRef(new Set<string>());
+  const pageTurns = new Map<string, "running" | "unknown">();
+  for (const turn of view.turns) {
+    if (turn.status !== "running") continue;
+    if (!isStreaming) endedTurns.current.add(turn.turnId);
+    pageTurns.set(turn.turnId, endedTurns.current.has(turn.turnId) ? "unknown" : "running");
+  }
   const flashCleanup = useRef<(() => void) | null>(null);
   useEffect(() => () => flashCleanup.current?.(), []);
 
@@ -180,6 +199,7 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
             userOrdinals={NO_ORDINALS}
             userOrdinalOffset={0}
             isStreaming={false}
+            pageTurns={pageTurns}
             projectName={projectName}
             sessionId={sessionId}
             providerId={providerId}

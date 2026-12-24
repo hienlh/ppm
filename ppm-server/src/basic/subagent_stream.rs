@@ -938,7 +938,7 @@ impl<R: BufRead> JsonStream<R> {
 
 enum StreamBlock {
     Text(String),
-    Thinking(String),
+    Thinking(String, Option<String>),
     ToolUse {
         name: Value,
         input: Value,
@@ -973,6 +973,7 @@ fn parse_content_block<R: BufRead>(s: &mut JsonStream<R>) -> Option<Option<Strea
     let mut btype: Option<String> = None;
     let mut text: Option<String> = None;
     let mut thinking: Option<String> = None;
+    let mut signature: Option<String> = None;
     let mut name: Option<Value> = None;
     let mut id: Option<Value> = None;
     let mut input: Option<Value> = None;
@@ -1021,6 +1022,18 @@ fn parse_content_block<R: BufRead>(s: &mut JsonStream<R>) -> Option<Option<Strea
                     thinking = None;
                 }
             }
+            Some("signature") => {
+                s.skip_ws();
+                if s.peek() == Some(b'"') {
+                    let (value, truncated) = s.read_string(super::thinking_block::SIGNATURE_MAX)?;
+                    signature = (!truncated).then_some(value);
+                } else {
+                    if !s.skip_value(2) {
+                        return None;
+                    }
+                    signature = None;
+                }
+            }
             Some("name") => {
                 name = Some(s.read_json_value(2)?);
             }
@@ -1058,7 +1071,7 @@ fn parse_content_block<R: BufRead>(s: &mut JsonStream<R>) -> Option<Option<Strea
 
     let block = match btype.as_deref() {
         Some("text") => text.map(StreamBlock::Text),
-        Some("thinking") => thinking.map(StreamBlock::Thinking),
+        Some("thinking") => thinking.map(|text| StreamBlock::Thinking(text, signature)),
         Some("tool_use") => Some(StreamBlock::ToolUse {
             name: match name {
                 Some(v) if !v.is_null() => v,
@@ -1178,6 +1191,7 @@ pub(crate) fn parse_oversized_record<R: BufRead>(reader: R) -> Option<OversizedR
     let mut is_api_error = false;
     let mut has_error_str = false;
     let mut parsed_msg: Option<ParsedMessage> = None;
+    let mut thinking_ms: Option<u64> = None;
 
     if s.peek() == Some(b'}') {
         s.peeked = None;
@@ -1250,6 +1264,9 @@ pub(crate) fn parse_oversized_record<R: BufRead>(reader: R) -> Option<OversizedR
                 Some("message") => {
                     parsed_msg = parse_message_obj(&mut s)?;
                 }
+                Some("thinkingDurationMs") => {
+                    thinking_ms = s.read_json_value(1)?.as_u64();
+                }
                 _ => {
                     if !s.skip_value(1) {
                         return None;
@@ -1307,6 +1324,7 @@ pub(crate) fn parse_oversized_record<R: BufRead>(reader: R) -> Option<OversizedR
             }
             Value::Object(ev)
         };
+        let one_thinking = msg.blocks.iter().filter(|b| matches!(b, StreamBlock::Thinking(..))).count() == 1;
         for block in msg.blocks {
             match block {
                 StreamBlock::Text(raw) => {
@@ -1320,10 +1338,14 @@ pub(crate) fn parse_oversized_record<R: BufRead>(reader: R) -> Option<OversizedR
                         }
                     }
                 }
-                StreamBlock::Thinking(t) => {
+                StreamBlock::Thinking(t, signature) => {
                     let mut ev = Map::new();
                     ev.insert("type".into(), json!("thinking"));
                     ev.insert("content".into(), json!(t));
+                    if !t.is_empty() {
+                        let ms = thinking_ms.filter(|_| one_thinking);
+                        super::thinking_block::mark_ended(&mut ev, signature.as_deref(), ms);
+                    }
                     events.push(with_parent(ev));
                 }
                 StreamBlock::ToolUse { name, input, id } => {

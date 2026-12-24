@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import { ownsGlobalShortcut } from "@/lib/owns-global-shortcut";
 import { useKeybindingsStore } from "@/stores/keybindings-store";
 import { findCountLabel, findRanges, MAX_FIND_MATCHES, paintMatches, stepIndex } from "@/lib/chat-find";
+import { takePlace } from "./scroll-row-anchor";
 
 export function ChatFindBar({ root, openSignal, hasOlder, onLoadOlder }: {
   /** The transcript's scroll element: what is searched, and where the shortcut's owner is read. */
@@ -88,7 +89,10 @@ export function ChatFindBar({ root, openSignal, hasOlder, onLoadOlder }: {
   useEffect(() => {
     paintMatches(open ? ranges : [], index);
     const range = open && index >= 0 ? ranges[index] : undefined;
-    range?.startContainer.parentElement?.scrollIntoView({ block: "center" });
+    const found = range?.startContainer.parentElement;
+    if (!found) return;
+    takePlace(found);
+    found.scrollIntoView({ block: "center" });
   }, [open, ranges, index]);
   useEffect(() => () => paintMatches([], -1), []);
 

@@ -11,6 +11,8 @@
  * Nested scrollers are therefore aligned innermost-first before the transcript moves.
  */
 
+import { takePlace } from "./scroll-row-anchor";
+
 const JUMP_OFFSET_PX = 60;
 const NESTED_OFFSET_PX = 8;
 const FLASH_MS = 1400;
@@ -70,6 +72,7 @@ export function jumpToEdit(container: HTMLElement, editRef: string): () => void 
   const found = resolveAnchor(container, editRef);
   if (!found) return () => {};
   const { el, level } = found;
+  takePlace(el);
 
   // Nested scrollers move instantly; animating them alongside the transcript is janky.
   for (const scroller of scrollableAncestors(el, container)) {

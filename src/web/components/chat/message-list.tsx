@@ -33,12 +33,14 @@ import { cn } from "@/lib/utils";
 import { MessageRows } from "./message-rows";
 import { PendingApprovalCard } from "./message-approval-cards";
 import { READER_EXPANDS_EVENT } from "./approval-card-long-content";
+import { READER_HELD_EVENT } from "@/components/shared/code-block-keep-line";
 import { HistoryWindowPendingPrompts } from "./history-window-pending-prompts";
 import { lastLocalSendId, pendingAsyncQuestion } from "@/lib/history-window-live-signals";
 import { ChatHistoryWindow, type HistoryWindowHandle, type MergeAnchor } from "./chat-history-window";
-import { attrSelector, restoreRow } from "./scroll-row-anchor";
+import { attrSelector, restoreRow, takePlace } from "./scroll-row-anchor";
 import { useHistoryWindow } from "@/hooks/use-history-window";
 import { useScrollAnchorPin, type AnchorPinHandle } from "@/hooks/use-scroll-anchor-pin";
+import { useKeepPlaceAcrossLooks } from "@/hooks/use-keep-place-across-looks";
 import { rowKind, watchScrollJumps, type ScrollJumpContext } from "@/lib/scroll-jump-log";
 import { useChatTurnJump } from "@/hooks/use-chat-turn-jump";
 import { canMergeToLive } from "@/lib/history-window-model";
@@ -289,7 +291,9 @@ export function MessageList({
   // compaction summary (the segments before one load separately).
   const fromStart = !hasOlderHistory && !messages[0]?.compaction;
   const turns = useMemo(() => sessionTurns(messages, { fromStart }), [messages, fromStart]);
-  useEffect(() => {
+  // Before paint: a prompt's Rewind button is drawn from these, and on a phone it takes a second
+  // line of actions. Published after paint, an older page's rows grew under the reader a frame late.
+  useLayoutEffect(() => {
     if (sessionId) useSessionTurnsStore.getState().publish(sessionId, turns, true);
   }, [sessionId, turns]);
   // The turn each change pill closes, for its "Revert turn". The same object while the turn
@@ -310,7 +314,9 @@ export function MessageList({
     }
     return out;
   }, [turns, turnChanges, filtered]);
-  useEffect(() => {
+  // In the same phase as the publish above, so a list mounted again for the same session releases
+  // before it publishes, not after.
+  useLayoutEffect(() => {
     if (!sessionId) return;
     return () => useSessionTurnsStore.getState().release(sessionId);
   }, [sessionId]);
@@ -439,6 +445,20 @@ export function MessageList({
     return () => el.removeEventListener(READER_EXPANDS_EVENT, onExpand);
   }, [scrollEl, stopScroll]);
 
+  // A code block re-flowed and put the reader's line back. Following the chat, and the change took
+  // the view no farther from the bottom: keep following. Otherwise that line is the place to keep.
+  useEffect(() => {
+    const el = scrollEl;
+    if (!el) return;
+    const onHeld = (event: Event) => {
+      if (stickState.isAtBottom && !(event as CustomEvent<boolean>).detail) return;
+      stopScroll();
+      livePinRef.current?.keepHere();
+    };
+    el.addEventListener(READER_HELD_EVENT, onHeld);
+    return () => el.removeEventListener(READER_HELD_EVENT, onHeld);
+  }, [scrollEl, stickState, stopScroll]);
+
   const handleReply = useCallback((message: ChatMessage) => {
     if (!sessionId || !providerId) return;
     const reply = createReplyReference(message, sessionId, providerId);
@@ -459,6 +479,7 @@ export function MessageList({
     const target = el?.querySelector<HTMLElement>(`[data-msg-index="${index}"]`);
     if (!el || !target) return false;
     stopScroll();
+    takePlace(el);
     replyFlashCleanup.current?.();
     el.scrollTo({ top: el.scrollTop + target.getBoundingClientRect().top - el.getBoundingClientRect().top - 24, behavior: "smooth" });
     target.classList.add("bg-primary/10", "ring-1", "ring-primary/40");
@@ -490,6 +511,7 @@ export function MessageList({
   const readingWhileAway = useCallback(() => !stickState.isAtBottom, [stickState]);
   const livePin = useScrollAnchorPin(scrollEl, undefined, stopScroll, { readingAnchor: readingWhileAway, onLayoutTookOver: stopScroll });
   livePinRef.current = livePin;
+  useKeepPlaceAcrossLooks(scrollEl, () => stickState.isAtBottom, livePin.keepHere);
   /** The bottom button and its kin: following again is what the reader asked for. */
   const followBottom = useCallback((options?: Parameters<typeof scrollToBottom>[0]) => {
     livePin.follow();
@@ -510,7 +532,10 @@ export function MessageList({
     if (!el || !anchor || !row) return false;
     stopScroll();
     if (anchor.pinned) livePin.pin(row);
-    else restoreRow(el, anchor, "data-turn-start");
+    else {
+      takePlace(el);
+      restoreRow(el, anchor, "data-turn-start");
+    }
     exitWindow();
     return true;
   }, [stopScroll, livePin, exitWindow]);
@@ -834,6 +859,7 @@ export function MessageList({
           onMerge={handleMerge}
           onBackToLatest={handleBackToLatest}
           liveActivity={liveActivity}
+          isStreaming={isStreaming}
           projectName={projectName}
           sessionId={sessionId}
           providerId={providerId}

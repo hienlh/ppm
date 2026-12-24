@@ -2,56 +2,32 @@
  * A shell command as a terminal block on a timeline (ppm/152, the look of Claude's desktop app):
  * a status dot and the tool's name, then one rounded block holding `$ command` and, under a thin
  * rule, its output. Long output folds to its first lines with "N more lines" and "Open in editor".
- * It is the only look for shell calls; the compact-row setting covers the other tools.
  *
- * "Run in background" shows while the command runs in a chat that can move it (a Claude chat: its live CLI
- * answers `background_tool` with `Query.backgroundTasks(toolUseId)`); the chat provides the action through
- * `ShellBackgroundContext`, and anywhere it does not (another provider, an agent's window) the link is absent.
+ * The title beside the tool's name is the AI's `description`, as bright as body text and up to three lines
+ * (Claude Code's VS Code extension, ppm/188). Without one it is named from the command (`command-title.ts`).
  */
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { ChevronDown } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
+import { useToolChoice } from "@/lib/tool-choices";
 import { TERMINAL_PREVIEW_LINES, moreLinesLabel, previewLines, tailLines } from "@/lib/tool-row";
-import { tokenizeShell, type ShellTokenKind } from "@/lib/shell-highlight";
-import { openOutputInTab, type ToolRowStatus } from "./tool-row";
+import { commandTitle } from "@/lib/command-title";
+import type { ToolStatus } from "@/lib/tool-status";
+import { ShellCommand } from "../shell-command";
+import { statusLabel, statusWord } from "../tool-line";
+import { openOutputInTab } from "../tool-output";
 
-/** Moves a running shell call to the background, by its tool_use id; null where nothing can. */
-export const ShellBackgroundContext = createContext<((toolUseId: string) => void) | null>(null);
-
-/** How long "Moving…" waits for the CLI's answer before the link comes back. */
-const MOVE_WAIT_MS = 10_000;
-
-const DOT: Record<ToolRowStatus, string> = {
+const DOT: Record<ToolStatus, string> = {
   running: "bg-warning motion-safe:animate-pulse",
   done: "bg-success",
   error: "bg-error",
   stopped: "bg-text-3",
-};
-const STATUS_LABEL: Record<ToolRowStatus, string> = { running: "Running", done: "Done", error: "Failed", stopped: "Stopped" };
-const TOKEN_CLASS: Partial<Record<ShellTokenKind, string>> = {
-  command: "font-semibold text-text",
-  string: "text-text-2",
-  flag: "text-text-2",
-  var: "text-info",
-  operator: "text-text-3",
+  "no-result": "border border-text-3",
 };
 
-/** The command with its program names in bold. */
-export function ShellCommand({ command }: { command: string }) {
-  const tokens = useMemo(() => tokenizeShell(command), [command]);
-  return (
-    <>
-      {tokens.map((t, i) => {
-        const cls = TOKEN_CLASS[t.kind];
-        return cls ? <span key={i} className={cls} data-shell-token={t.kind}>{t.text}</span> : t.text;
-      })}
-    </>
-  );
-}
-
-export function BashBlock({ toolName, command, description, background, output, streaming, status, exitCode, note, toolUseId, projectName }: {
+export function BashBlock({ toolName, command, description, background, output, streaming, status, exitCode, note, toolUseId, projectName, moving, onMove }: {
   toolName: string;
   command: string;
   /** The AI's own words for the command, shown beside the tool's name. */
@@ -60,35 +36,33 @@ export function BashBlock({ toolName, command, description, background, output, 
   background?: boolean;
   output?: string;
   /** The output so far, while the command runs. */
-  streaming?: { content: string; lineCount: number };
-  status: ToolRowStatus;
+  streaming?: string;
+  status: ToolStatus;
   exitCode?: number;
   note?: ReactNode;
   toolUseId?: string;
   projectName?: string;
+  /** "Moving…" while the CLI has not answered; `onMove` is absent where nothing can move the command. */
+  moving: boolean;
+  onMove?: () => void;
 }) {
   const verbose = useChatViewMode((s) => s.mode === "verbose");
   const phone = useIsMobile();
-  const [open, setOpen] = useState(verbose);
-  const moveToBackground = useContext(ShellBackgroundContext);
-  const [moving, setMoving] = useState(false);
-  useEffect(() => {
-    if (!moving) return;
-    const t = setTimeout(() => setMoving(false), MOVE_WAIT_MS);
-    return () => clearTimeout(t);
-  }, [moving]);
-  const canMove = status === "running" && !background && !!toolUseId && !!moveToBackground;
+  const [open, choose] = useToolChoice(toolUseId && `classic:${toolUseId}:out`, verbose);
   const firstMode = useRef(true);
   useEffect(() => {
     if (firstMode.current) { firstMode.current = false; return; }
-    setOpen(verbose);
-  }, [verbose]);
+    choose(undefined);
+  }, [verbose, choose]);
 
   const limit = phone ? TERMINAL_PREVIEW_LINES.phone : TERMINAL_PREVIEW_LINES.desktop;
   const text = output ?? "";
   const preview = text.trim() ? previewLines(text, limit) : null;
-  const live = streaming && !output && streaming.content.trim() ? tailLines(streaming.content, limit) : null;
+  const live = streaming && !output && streaming.trim() ? tailLines(streaming, limit) : null;
   const prompt = toolName === "PowerShell" ? "PS>" : "$";
+  const said = description?.trim();
+  const title = useMemo(() => said || commandTitle(command), [said, command]);
+  const word = statusWord(status);
 
   return (
     <div
@@ -101,19 +75,32 @@ export function BashBlock({ toolName, command, description, background, output, 
       <span aria-hidden className="absolute bottom-0 left-[4.5px] top-[18px] w-px bg-border" />
       <span
         role="img"
-        aria-label={STATUS_LABEL[status]}
+        aria-label={statusLabel(status)}
         className={cn("absolute left-[1px] top-[7px] size-2 rounded-full", DOT[status])}
       />
-      <div className="flex min-w-0 items-center gap-2 pb-1 pt-0.5">
-        <span className="shrink-0 text-[12px] text-text-2">{toolName}</span>
-        {description && <span className="min-w-0 truncate text-[11px] text-text-3">{description}</span>}
-        <span className="flex-1" />
+      <div className="flex min-w-0 items-baseline gap-2 pb-1 pt-0.5">
+        <span className="line-clamp-3 min-w-0 flex-1 text-pretty text-[12px] text-text-2 [overflow-wrap:anywhere]">
+          {toolName}
+          {title && (
+            <>
+              {" "}
+              <span
+                className="font-medium text-text"
+                data-bash-title={said ? "description" : "command"}
+                title={said ? undefined : "Named by PPM from the command: the AI gave no description"}
+              >
+                {title}
+              </span>
+            </>
+          )}
+        </span>
         {background && <span className="shrink-0 text-[10px] text-text-3">in background</span>}
-        {canMove && (
+        {word && <span className="shrink-0 text-[10px] text-text-3">{word}</span>}
+        {onMove && (
           <button
             type="button"
             disabled={moving}
-            onClick={() => { setMoving(true); moveToBackground!(toolUseId!); }}
+            onClick={onMove}
             className="h-6 shrink-0 text-[11px] text-primary hover:underline disabled:text-text-3 disabled:no-underline max-md:h-[22px]"
             data-bash-background=""
           >
@@ -148,11 +135,13 @@ export function BashBlock({ toolName, command, description, background, output, 
             >
               {open ? text : preview.shown}
             </pre>
-            {preview.more > 0 && (
+            {/* An open block keeps its Show less while a narrower window would fold it, so a window grown
+                after opening cannot strand it open; an output no width folds has nothing to hide. */}
+            {(preview.more > 0 || (open && preview.total > TERMINAL_PREVIEW_LINES.phone)) && (
               <div className="mt-1.5 flex items-center justify-between gap-2 font-sans text-[11px] text-text-3">
                 <button
                   type="button"
-                  onClick={() => setOpen((o) => !o)}
+                  onClick={() => choose(!open)}
                   aria-expanded={open}
                   className="flex h-6 items-center gap-0.5 hover:text-text-2 max-md:h-[22px]"
                 >
