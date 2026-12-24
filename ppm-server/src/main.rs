@@ -2713,6 +2713,7 @@ mod shutdown_panic_tests {
             runs[0].started_at + 10_000,
             ops::upgrade::VERSION,
             None,
+            None,
             runs.last(),
             None,
         );

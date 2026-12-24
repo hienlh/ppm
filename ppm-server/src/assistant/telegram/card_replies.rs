@@ -638,10 +638,10 @@ mod tests {
             ..CardPress::default()
         };
         let (answered, _) = rig(json!({"id":"c1","status":"answered"}), vec![]);
-        assert_eq!(answered.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await, "This card was already answered.");
+        assert_eq!(answered.press("5", &press, &|| (), &|_, _| String::new(), &|_| String::new(), &|_| ()).await, "This card was already answered.");
         // An open card reaches the lesson action (which this rig does not have).
         let (open, _) = rig(json!({"id":"c1","status":"open"}), vec![]);
-        assert_eq!(open.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await, "lessons are not available");
+        assert_eq!(open.press("5", &press, &|| (), &|_, _| String::new(), &|_| String::new(), &|_| ()).await, "lessons are not available");
     }
 
     fn rig(card: Value, replies: Vec<Result<Sent, Fail>>) -> (CardReplies, Arc<Fake>) {

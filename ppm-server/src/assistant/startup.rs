@@ -1143,7 +1143,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = crate::test_server(dir.path());
         let store = row(&server, restart_news::SERVER_RUN_LOG_ROW);
-        let first = restart_news::record_server_start(&store, 1_000, 42, VERSION, None, |_| None);
+        let first = restart_news::record_server_start(&store, 1_000, 42, VERSION, None, None, |_| None);
         assert_eq!(first.run.started_at, 1_000);
 
         // 1) Transient write lock (200ms < 5s busy_timeout): SQLite retries and saves stoppedAt.
@@ -1161,7 +1161,7 @@ mod tests {
         assert_eq!(runs[0].stop_trigger.as_deref(), Some("SIGTERM"));
 
         // 2) Sustained write lock (> 5s busy_timeout): logs WARN, never panics, leaves second run unclean.
-        let second = restart_news::record_server_start(&store, 2_000, 43, VERSION, None, |_| None);
+        let second = restart_news::record_server_start(&store, 2_000, 43, VERSION, None, None, |_| None);
         assert_eq!(second.run.started_at, 2_000);
         let held = Connection::open(dir.path().join("ppm-rs.db")).unwrap();
         held.execute_batch("BEGIN IMMEDIATE;").unwrap();
@@ -1172,7 +1172,7 @@ mod tests {
         let runs = restart_news::parse_runs(store.read().as_deref());
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[1].stopped_at, None);
-        let third = restart_news::describe_start(3_000, VERSION, None, runs.last(), None);
+        let third = restart_news::describe_start(3_000, VERSION, None, None, runs.last(), None);
         assert_eq!(third["cleanStop"], json!(false));
         assert_eq!(third["kind"], json!("crash"));
     }
