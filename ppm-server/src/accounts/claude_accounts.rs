@@ -75,6 +75,22 @@ fn round_robin(order: &[Value], last: Option<&Value>, candidates: &[Value]) -> u
     candidates.iter().position(|a| at(&a["id"]) > last).unwrap_or(0)
 }
 
+/// The range a priority may be set in; 0 is the default every account has.
+pub(crate) const MIN_PRIORITY: i64 = -100;
+pub(crate) const MAX_PRIORITY: i64 = 100;
+
+/// An account's priority: higher is spent first. An account saved before priorities existed has none, which is 0.
+fn priority_of(a: &Value) -> i64 {
+    a["priority"].as_i64().unwrap_or(0)
+}
+
+/// The rows with the highest priority among them, in their order.
+fn top_priority(mut rows: Vec<Value>) -> Vec<Value> {
+    let top = rows.iter().map(priority_of).max().unwrap_or(0);
+    rows.retain(|a| priority_of(a) == top);
+    rows
+}
+
 /// The accounts a pick may look at: switched on, or cooling down with the cooldown over (or cooldown parking off).
 fn eligible(mut rows: Vec<Value>, cooldown: bool, now: i64) -> Vec<Value> {
     rows.retain(|a| a["status"]=="active" || (a["status"]=="cooldown" && (!cooldown || a["cooldownUntil"].as_i64().unwrap_or(0)<=now)));
@@ -140,8 +156,10 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> 
         if room {ranked.retain(|(_,room,_)|*room)}
         let cursor=settings_store::get(db,"account_round_robin_last")?;
         if strategy=="lowest-usage"{ranked.sort_by(|a,b|b.2.total_cmp(&a.2));}
-        let mut rows:Vec<_>=ranked.into_iter().map(|(a,_,_)|a).collect();
-        if !room { rows=unknown.into_iter().chain(rows).collect(); }
+        let rows:Vec<_>=ranked.into_iter().map(|(a,_,_)|a).collect();
+        // Only the highest priority among the accounts that can be handed out takes part: the strategy ranks inside it,
+        // and a priority with no room is not in `rows`, so the pick falls through to the next one.
+        let rows=if !room && !unknown.is_empty() {top_priority(unknown)} else {top_priority(rows)};
         let index=if strategy=="round-robin" {round_robin(&order,cursor.as_ref(),&rows)} else {0};
         let Some(a)=rows.get(index) else{return Ok(api::ok(Value::Null))};
         if consume {
@@ -331,13 +349,20 @@ pub(super) async fn patch(
 ) -> api::Reply {
     api::db(s, move |db| {
         let mut record = store::account(db, "claude", &id)?;
-        if body.get("label").is_none() && body.get("status").is_none() && body.get("usageCaps").is_none() && body.get("dailyGuardEnabled").is_none() {
-            return Err(api::bad("label, status, dailyGuardEnabled or usageCaps required"));
+        if ["label", "status", "usageCaps", "dailyGuardEnabled", "priority"].iter().all(|k| body.get(k).is_none()) {
+            return Err(api::bad("label, status, dailyGuardEnabled, usageCaps or priority required"));
         }
         if let Some(v) = body.get("dailyGuardEnabled") {
             let on = v.as_bool().ok_or_else(|| api::bad("dailyGuardEnabled must be true or false"))?;
             let a = record.as_mut().ok_or_else(|| api::bad("Account not found"))?;
             a["dailyGuardEnabled"] = json!(on);
+            store::update(db, "claude", a)?;
+        }
+        if let Some(v) = body.get("priority") {
+            let n = v.as_i64().filter(|n| (MIN_PRIORITY..=MAX_PRIORITY).contains(n))
+                .ok_or_else(|| api::bad(format!("priority must be a whole number from {MIN_PRIORITY} to {MAX_PRIORITY}")))?;
+            let a = record.as_mut().ok_or_else(|| api::bad("Account not found"))?;
+            a["priority"] = json!(n);
             store::update(db, "claude", a)?;
         }
         if let Some(patch) = body.get("usageCaps") {
@@ -468,6 +493,101 @@ mod tests {
         // Every account guarded: the one-shot pick is refused in the guard's words.
         let one_shot=super::super::claude_one_shot_login_for(s.clone(),None).await;
         assert!(one_shot.is_ok(),"free still serves");
+    }
+
+    /// Saves OAuth accounts in the order given: `(id, priority, session use, weekly use)`; usage is `None` for an account
+    /// with no reading yet. `strategy` is stored as the rotation strategy.
+    fn seed(s: &crate::Server, strategy: &str, rows: &[(&str, i64, f64, f64)]) {
+        let db = s._db_anchor.lock().unwrap();
+        super::settings_store::put(&db, "account_strategy", &json!(strategy)).unwrap();
+        for (id, priority, session, weekly) in rows {
+            super::store::save(&db, &s.home, "claude", &json!({"id":id,"label":id,"status":"active","priority":priority}), &json!({"accessToken":"sk-ant-oat-test-only"})).unwrap();
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params![id, json!({"session":{"utilization":session},"weekly":{"utilization":weekly}}).to_string()]).unwrap();
+        }
+    }
+
+    async fn picks(s: &crate::Server, times: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for _ in 0..times { out.push(super::pick_for(s.clone(), false).await.unwrap()["id"].as_str().unwrap().to_owned()); }
+        out
+    }
+
+    /// A shared account with a priority is spent first even when a personal one has far more room, under every strategy.
+    #[tokio::test]
+    async fn a_priority_account_with_room_is_chosen_before_a_roomier_one() {
+        for strategy in ["lowest-usage", "fill-first", "round-robin"] {
+            let home = tempfile::tempdir().unwrap();
+            let s = crate::test_server(home.path().to_path_buf());
+            // The personal account is added first and is nearly empty; the shared one is 86% through its week.
+            seed(&s, strategy, &[("personal", 0, 0.05, 0.05), ("shared", 10, 0.3, 0.86)]);
+            assert_eq!(picks(&s, 4).await, vec!["shared"; 4], "{strategy}");
+        }
+    }
+
+    /// A priority account with no room left is skipped like any other, so the pick falls through to the next priority
+    /// instead of sticking on it.
+    #[tokio::test]
+    async fn a_full_priority_account_falls_through_to_the_next() {
+        for strategy in ["lowest-usage", "fill-first", "round-robin"] {
+            for (session, weekly) in [(0.95, 0.4), (0.2, 1.0)] {
+                let home = tempfile::tempdir().unwrap();
+                let s = crate::test_server(home.path().to_path_buf());
+                seed(&s, strategy, &[("personal", 0, 0.05, 0.05), ("shared", 10, session, weekly)]);
+                assert_eq!(picks(&s, 3).await, vec!["personal"; 3], "{strategy} {session}/{weekly}");
+            }
+        }
+    }
+
+    /// Inside one priority the strategy still decides; a lower priority is not looked at while a higher one has room.
+    #[tokio::test]
+    async fn the_strategy_applies_inside_each_priority() {
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path().to_path_buf());
+        seed(&s, "lowest-usage", &[("low", 0, 0.0, 0.0), ("busy", 10, 0.6, 0.6), ("quiet", 10, 0.1, 0.1)]);
+        assert_eq!(picks(&s, 2).await, vec!["quiet"; 2]);
+
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path().to_path_buf());
+        seed(&s, "round-robin", &[("low", 0, 0.0, 0.0), ("first", 10, 0.1, 0.1), ("second", 10, 0.1, 0.1)]);
+        assert_eq!(picks(&s, 4).await, vec!["first", "second", "first", "second"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path().to_path_buf());
+        seed(&s, "fill-first", &[("low", 0, 0.0, 0.0), ("first", 10, 0.1, 0.1), ("second", 10, 0.1, 0.1)]);
+        assert_eq!(picks(&s, 2).await, vec!["first"; 2]);
+    }
+
+    /// Accounts saved before priorities existed have none stored or 0: nothing changes for them.
+    #[tokio::test]
+    async fn without_priorities_the_strategy_alone_decides() {
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path().to_path_buf());
+        seed(&s, "lowest-usage", &[("busy", 0, 0.6, 0.6), ("quiet", 0, 0.1, 0.1)]);
+        {
+            let db = s._db_anchor.lock().unwrap();
+            super::store::save(&db, &s.home, "claude", &json!({"id":"old","label":"old","status":"active"}), &json!({"accessToken":"sk-ant-oat-test-only"})).unwrap();
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('old',?)", [json!({"session":{"utilization":0.5},"weekly":{"utilization":0.5}}).to_string()]).unwrap();
+        }
+        assert_eq!(picks(&s, 2).await, vec!["quiet"; 2]);
+    }
+
+    /// `PATCH /api/accounts/:id` sets the priority; a value that is not a whole number in range is refused.
+    #[tokio::test]
+    async fn patch_sets_the_priority_and_refuses_a_bad_value() {
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path().to_path_buf());
+        seed(&s, "fill-first", &[("shared", 0, 0.1, 0.1)]);
+        let call = |body: Value| super::patch(axum::extract::State(s.clone()), axum::extract::Path("shared".to_owned()), crate::body::Body(body, std::marker::PhantomData));
+        assert_eq!(call(json!({"priority": 10})).await.unwrap().0["data"]["priority"], 10);
+        let stored = || super::store::account(&s._db_anchor.lock().unwrap(), "claude", "shared").unwrap().unwrap()["priority"].clone();
+        assert_eq!(stored(), 10);
+        assert_eq!(call(json!({"priority": -5})).await.unwrap().0["data"]["priority"], -5);
+        for bad in [json!(1.5), json!("10"), json!(101), json!(-101), json!(null)] {
+            assert!(call(json!({"priority": bad.clone()})).await.is_err(), "{bad}");
+        }
+        assert_eq!(stored(), -5, "a refused value changes nothing");
+        let gone = super::patch(axum::extract::State(s.clone()), axum::extract::Path("nobody".to_owned()), crate::body::Body(json!({"priority": 1}), std::marker::PhantomData));
+        assert!(gone.await.is_err(), "an unknown account is refused");
     }
 
     #[test]

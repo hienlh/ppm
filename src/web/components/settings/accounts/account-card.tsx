@@ -34,6 +34,8 @@ import type { ReactNode } from "react";
 import type { ResetCredits } from "../../../../types/chat";
 import { ResetCreditsChip, ScopedBucketRows } from "./account-usage-extras";
 import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
+import { priorityOf } from "../../../../shared/account-priority";
+import { AccountPriorityRow } from "./account-priority";
 import { capOf, claudeCapWindows, type CapState, type CapWindow, type UsageCaps } from "../../../../shared/account-usage-caps";
 
 export interface AccountCardProps {
@@ -100,6 +102,8 @@ export interface AccountCardProps {
   capState?: CapState | null;
   /** Edit the caps. Only Settings passes it. */
   onEditCaps?: () => void;
+  /** Edit which account chats try first (`accountInfo.priority`). Only Settings passes it, for Claude. */
+  onEditPriority?: () => void;
 }
 
 /** `usage.source` of a reading taken from a message's rate-limit headers (`claude_usage.rs`). */
@@ -114,7 +118,7 @@ export function AccountCard({
   entry, isActive, accountInfo, onToggle, toggling, onDelete, onRename, onExport, onViewProfile, flash,
   onSelect, unselectableReason, selecting, planLabel, dailyGuard, onDailyGuardToggle, dailyGuardToggling,
   reauthHint, onReauth, onRefreshUsage, refreshingUsage, resetCredits, resetCreditAction, afterBuckets, layout = "list",
-  usageSourceName = "Anthropic", staleUsageHint, bucketRows, usageCaps, capState, onEditCaps,
+  usageSourceName = "Anthropic", staleUsageHint, bucketRows, usageCaps, capState, onEditCaps, onEditPriority,
 }: AccountCardProps) {
   const { usage } = entry;
   const hasBuckets = usage.session || usage.weekly || usage.weeklyOpus || usage.weeklySonnet || usage.weeklyScoped?.length;
@@ -361,6 +365,7 @@ export function AccountCard({
 
       {!hasBuckets && entry.isOAuth && entry.usageError && <p className="text-xs text-text-subtle">Usage unknown - fallback under lowest-usage rotation</p>}
       <AccountUsageCapsRow caps={usageCaps} state={capState} windows={capWindows} onEdit={onEditCaps} />
+      {onEditPriority && <AccountPriorityRow priority={priorityOf(accountInfo)} onEdit={onEditPriority} />}
 
       {dailyGuard && <DailyGuardRow guard={dailyGuard} onToggle={onDailyGuardToggle} toggling={dailyGuardToggling} />}
 

@@ -47,6 +47,12 @@ Rename a Claude account
 
 **Usage:** `ppm accounts rename [options] <id> <label>`
 
+### `ppm accounts priority`
+
+Set which Claude account chats use first: the highest priority with room goes first (0 is the default)
+
+**Usage:** `ppm accounts priority [options] <id> <n>`
+
 ### `ppm accounts enable`
 
 Put an account back in the rotation (a Claude sign-in is proved first)

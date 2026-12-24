@@ -204,6 +204,17 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
             Base::direct(format!("accounts.claude.{id}.label"), CATEGORY, format!("Accounts → Claude → {name} → Name"), Spec::Text { max_length: 100, multiline: false })
                 .with(move |db| claude_field(db, &r1, "label"), move |_, v| patch(format!("/api/accounts/{w1}"), json!({"label": v}))),
         );
+        let (r5, w5) = (id.clone(), id.clone());
+        out.push(
+            Base::direct(
+                format!("accounts.claude.{id}.priority"),
+                CATEGORY,
+                format!("Accounts → Claude → {name} → Priority"),
+                Spec::Int { min: crate::accounts::MIN_PRIORITY, max: crate::accounts::MAX_PRIORITY, unit: None },
+            )
+            .with(move |db| json!(claude_field(db, &r5, "priority").as_i64().unwrap_or(0)), move |_, v| patch(format!("/api/accounts/{w5}"), json!({"priority": v})))
+            .noted("The account with the highest priority that still has room is used first; when it is full, chats move on to the next priority by themselves. Accounts with the same priority follow the rotation strategy. 0 is the default; it only orders the accounts, and each one's On switch and usage caps still apply."),
+        );
         out.push(
             Base::card(format!("accounts.claude.{id}.enabled"), CATEGORY, format!("Accounts → Claude → {name} → On"), Spec::Boolean)
                 .with(move |db| json!(claude_field(db, &r2, "status") != "disabled"), move |_, v| patch(format!("/api/accounts/{w2}"), status_body(v)))
@@ -364,6 +375,23 @@ mod tests {
         assert_eq!((entry(&db, "accounts.codex.strategy").read)(&db), json!("round-robin"));
         assert_eq!((entry(&db, "accounts.max_retry").write)(&db, &json!(3)).body, json!({"maxRetry":3}));
         assert!(matches!(lookup(&db, "accounts.claude.c-2.enabled"), Lookup::Unknown));
+    }
+
+    /// Which account is tried first is a plain number the Assistant reads and sets directly: it changes the order only,
+    /// never an approval, and an account that is off or at its caps stays out whatever its priority.
+    #[test]
+    fn an_account_s_priority_reads_zero_by_default_and_is_set_directly() {
+        let db = scratch();
+        let priority = entry(&db, "accounts.claude.c-1.priority");
+        assert_eq!(priority.label, "Accounts → Claude → Work → Priority");
+        assert_eq!((priority.read)(&db), json!(0), "an account nobody ranked");
+        assert_eq!((priority.write)(&db, &json!(10)), WriteCall { method: "PATCH", path: "/api/accounts/c-1".into(), body: json!({"priority":10}) });
+        assert_eq!(change_tier(&priority, &json!(0), &json!(10)), Tier::Direct);
+        assert_eq!(change_tier(&priority, &json!(10), &json!(0)), Tier::Direct);
+        assert!(priority.note.is_some());
+        db.execute("UPDATE managed_accounts SET metadata='{\"id\":\"c-1\",\"label\":\"Work\",\"status\":\"active\",\"priority\":7}' WHERE id='c-1'", []).unwrap();
+        assert_eq!((entry(&db, "accounts.claude.c-1.priority").read)(&db), json!(7));
+        assert!(matches!(lookup(&db, "accounts.codex.x-1.priority"), Lookup::Unknown), "Codex accounts have no priority");
     }
 
     #[test]

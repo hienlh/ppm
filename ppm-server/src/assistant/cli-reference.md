@@ -755,6 +755,9 @@ ppm accounts verify <id>
 ppm accounts rename <id> <label>
   Rename a Claude account
 
+ppm accounts priority <id> <n>
+  Set which Claude account chats use first: the highest priority with room goes first (0 is the default)
+
 ppm accounts enable <id>
   Put an account back in the rotation (a Claude sign-in is proved first)
 

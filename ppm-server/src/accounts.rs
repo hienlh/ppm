@@ -9,6 +9,7 @@ use axum::{
 use serde_json::{json, Value};
 mod backup;
 mod claude_accounts;
+pub(crate) use claude_accounts::{MAX_PRIORITY, MIN_PRIORITY};
 pub(crate) mod claude_usage;
 mod usage_reset_retry;
 pub(crate) mod claude_fable;
