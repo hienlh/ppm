@@ -24,7 +24,8 @@ import {
   type ClaudeResetResult,
 } from "../../../../shared/claude-limit-resets.ts";
 import type { ClaudeLimitResetGrant, ClaudeLimitResets } from "../../../../types/chat";
-import { ResetRow, ResetsSection, ResetsSheet, resetWhen, type ResetLine } from "./account-resets";
+import { ResetRow, ResetsSection, ResetsSheet, type ResetLine } from "./account-resets";
+import { formatResetExpiry } from "./reset-expiry-format";
 
 /** What using it refills, in a sentence. */
 export function grantDescription(g: ClaudeLimitResetGrant): string {
@@ -108,7 +109,7 @@ export function ClaudeLimitResetsButton({ account, resets, onDone }: {
           {early && <li className="text-warning">{early}</li>}
           <li>
             {confirm.resetsLeft > 1 ? `${confirm.resetsLeft} of this kind left` : "The only one of this kind"}
-            {confirm.endsAt ? `, use by ${resetWhen(confirm.endsAt)}` : ""}.
+            {confirm.endsAt ? `, ${formatResetExpiry(confirm.endsAt)}` : ""}.
           </li>
         </ul>
         <div className="flex flex-col-reverse md:flex-row gap-2 md:justify-end pt-1">

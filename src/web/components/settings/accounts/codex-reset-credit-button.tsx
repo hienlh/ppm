@@ -17,6 +17,7 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { usageLimitReached } from "../../../../shared/usage-extra.ts";
 import type { LimitBucket, ResetCredits } from "../../../../types/chat";
 import { ResetRow, ResetsSection, ResetsSheet, resetWhen } from "./account-resets";
+import { formatResetExpiry } from "./reset-expiry-format";
 
 type Outcome = "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed";
 type Credit = { id?: string; title?: string; expiresAt?: string };
@@ -77,7 +78,7 @@ export function CodexResetCreditButton({ account, usage, onDone }: {
           The weekly reset date moves: the next one is about 7 days after you continue using Codex
           {weeklyNow ? `, not ${weeklyNow} as now` : ""}. You do not also get that one.
         </li>
-        {confirm.expiresAt && <li>This reset expires {resetWhen(confirm.expiresAt)}.</li>}
+        {confirm.expiresAt && <li>This reset {formatResetExpiry(confirm.expiresAt)}.</li>}
       </ul>
       <div className="flex flex-col-reverse md:flex-row gap-2 md:justify-end pt-1">
         <Button variant="outline" onClick={() => setConfirm(null)} disabled={busy} className={TEXT_CONTROL_HEIGHT}>Keep it</Button>

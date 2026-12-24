@@ -13,6 +13,7 @@ import { RotateCcw } from "@/lib/icons";
 import type { ResetCredits, ScopedLimitBucket } from "../../../../types/chat";
 import { AccountBucketRow } from "./account-bucket-row";
 import { AccountHint } from "./account-hint";
+import { expiryLeft, formatResetExpiry } from "./reset-expiry-format";
 
 /** `fableCap`: the account's Fable weekly cap, drawn on the Fable bar. */
 export function ScopedBucketRows({ buckets, fableCap }: { buckets?: ScopedLimitBucket[]; fableCap?: number }) {
@@ -31,11 +32,6 @@ export function ScopedBucketRows({ buckets, fableCap }: { buckets?: ScopedLimitB
   );
 }
 
-/** "3 Nov" — the expiry is weeks out, so the time of day is noise. */
-function shortDate(iso: string): string {
-  return new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
-}
-
 export function ResetCreditsChip({ credits }: { credits?: ResetCredits }) {
   if (!credits) return null;
   const n = credits.available;
@@ -44,13 +40,13 @@ export function ResetCreditsChip({ credits }: { credits?: ResetCredits }) {
     ? "Codex has no free rate-limit resets left for this account."
     : `Codex has granted this account ${n} free rate-limit reset${n === 1 ? "" : "s"}`
       + `${credits.title ? ` (${credits.title})` : ""}.`
-      + `${credits.nextExpiresAt ? ` The next one expires on ${new Date(credits.nextExpiresAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}.` : ""}`
+      + `${credits.nextExpiresAt ? ` The next one ${formatResetExpiry(credits.nextExpiresAt)}.` : ""}`
       + " A \"Use reset\" button appears here once a limit is reached; a reset moves the weekly reset date, so spending one earlier wastes it.";
   return (
     <AccountHint className={`inline-flex items-center gap-1 ${n > 0 ? "text-primary" : ""}`} hint={hint}>
       <RotateCcw className="size-3 shrink-0" aria-hidden />
       {label}
-      {n > 0 && credits.nextExpiresAt && <span className="text-text-subtle">· until {shortDate(credits.nextExpiresAt)}</span>}
+      {n > 0 && credits.nextExpiresAt && <span className="whitespace-nowrap text-text-subtle">· {expiryLeft(credits.nextExpiresAt)}</span>}
     </AccountHint>
   );
 }
