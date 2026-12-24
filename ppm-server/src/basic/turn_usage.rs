@@ -207,6 +207,27 @@ pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
     (0..rows.len()).map(|k| turn_part(&rows[..k], rows[k])).collect()
 }
 
+/// Whether a chat's `turn_usage` rows hold running totals, decided by the chat's provider and never by a row's model name
+/// (a Claude chat can run any model; a Codex chat imported from the TS server holds `gpt-…` rows). Only Claude's
+/// `modelUsage` and `total_cost_usd` count the chat's whole life; every other provider's rows hold each turn's own figures,
+/// and a part taken from those would subtract one turn from another. A chat the database cannot place is not read as
+/// Claude's.
+pub(crate) fn runs_totals(provider: Option<&str>) -> bool {
+    // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
+    provider == Some("claude")
+}
+
+/// `runs_totals` for the chat `session` names (its row id or its provider's own id).
+pub(crate) fn session_runs_totals(c: &Connection, session: &str) -> bool {
+    runs_totals(super::sessions::chat_provider(c, session))
+}
+
+/// Every row's own part, oldest first: a chat of a provider that keeps running totals (`running`) has each row read against
+/// the rows before it (`turn_part`); any other chat's rows already are the turn's own.
+pub(crate) fn own_parts(running: bool, rows: &[Totals]) -> Vec<Totals> {
+    if running { turn_parts(rows) } else { rows.to_vec() }
+}
+
 /// The totals `session`'s turns had reached before the turn that ran from `started_ms` to `ended_ms` and reported
 /// `now` (each figure when known), oldest first. That turn's own row is written before its `done` and is left out: it
 /// is the newest row recorded since the turn started whose total matches `now`; without one, only rows recorded before
