@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
@@ -24,11 +24,13 @@ const repo = resolve(import.meta.dirname, "..", "..");
 
 const home = join(out, "home"), rsHome = join(out, "rust"), bin = join(out, "bin");
 for (const d of [home, rsHome, bin]) mkdirSync(d, { recursive: true });
-const executable = join(bin, "ppm.exe");
+// A `ppm-server` binary (a lane's cross build) serves on PPM_RS_PORT with no arguments; the `ppm` CLI binary takes `__serve__`.
+const serverOnly = basename(need("PPM_RS_BINARY")).startsWith("ppm-server");
+const executable = join(bin, basename(need("PPM_RS_BINARY")));
 copyFileSync(need("PPM_RS_BINARY"), executable);
-const env = { PPM_RS_HOME: rsHome, PPM_HOME: rsHome, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: process.env.PATH };
+const env = { PPM_RS_HOME: rsHome, PPM_HOME: rsHome, PPM_RS_PORT: String(port), HOME: home, USERPROFILE: home, TEMP: home, TMP: home, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: process.env.PATH };
 const children = [];
-const server = spawn(executable, ["__serve__", String(port), "127.0.0.1"], { cwd: out, env, windowsHide: true, stdio: "ignore" });
+const server = spawn(executable, serverOnly ? [] : ["__serve__", String(port), "127.0.0.1"], { cwd: out, env, windowsHide: true, stdio: "ignore" });
 children.push(server);
 console.log(`Scratch server PID ${server.pid}`);
 const vite = spawn(process.execPath, [join(repo, "node_modules", "vite", "bin", "vite.js"), "--port", String(vitePort), "--strictPort", "--host", "127.0.0.1"],
@@ -93,14 +95,26 @@ try {
     return { total: open.length, decisions: open.length - reports, reports, byProject: Object.fromEntries([...new Set(open.map(c => c.projectName))].map(p => [p, open.filter(c => c.projectName === p).length])) };
   };
   const live = process.env.SNOOZE_LIVE_API === "1";
+  if (live) {
+    // This branch's server: the cards go into its scratch database, and it answers the list, the counts and every snooze.
+    const seed = new DatabaseSync(join(rsHome, "ppm-rs.db"));
+    seed.exec("PRAGMA busy_timeout=5000");
+    const insert = seed.prepare(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,outbound,wake,created_at,updated_at,snoozed_until,snoozed_at,snooze_by)
+      VALUES(?,?,?,?,?,?,?,'open','sent','none',?,?,?,?,?)`);
+    for (const c of [...open, ...snoozed]) {
+      insert.run(c.id, c.kind, "/p/" + c.projectName, c.sessionId, c.title, c.body, JSON.stringify({ ...c.payload, projectName: c.projectName }),
+        c.createdAt, c.updatedAt, c.snoozedUntil ?? null, c.snoozedAt ?? null, c.snoozeBy ?? null);
+    }
+    seed.close();
+  }
   const routes = async ctx => {
     const json = (route, data) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data }) });
+    if (live) return;
     await ctx.route("**/api/assistant/waiting", route => json(route, counts()));
     await ctx.route("**/api/assistant/cards/open**", route => {
       const snoozedList = new URL(route.request().url()).searchParams.get("snoozed") === "1";
       return json(route, snoozedList ? { cards: snoozed } : { cards: open });
     });
-    if (live) return;
     await ctx.route("**/api/assistant/cards/snooze-choices**", route => {
       const cardId = new URL(route.request().url()).searchParams.get("card");
       return json(route, choicesFor([...open, ...snoozed].find(c => c.id === cardId)));

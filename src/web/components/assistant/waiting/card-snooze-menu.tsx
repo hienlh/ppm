@@ -120,8 +120,8 @@ export function CardSnoozeMenu({ card, sheet, floating, onClose, onSnoozed, onEr
         const Icon = ICONS[choice.id] ?? Clock;
         return (
           <button key={choice.id} type="button" role="menuitem" className={row} disabled={busy} data-snooze-choice={choice.id} onClick={() => pick(choice)}>
-            <Icon aria-hidden /><span className="flex-1">{choice.label}</span>
-            <span className={cn("text-[11.5px]", choice.afterDeadline ? "text-destructive" : "text-text-3")}>{choice.detail}{choice.afterDeadline ? " · after expiry" : ""}</span>
+            <Icon aria-hidden /><span className="min-w-0 flex-1 truncate">{choice.label}</span>
+            <span className={cn("shrink-0 whitespace-nowrap text-[11.5px]", choice.afterDeadline ? "text-destructive" : "text-text-3")}>{choice.detail}{choice.afterDeadline ? " · after expiry" : ""}</span>
           </button>
         );
       })}
@@ -138,7 +138,7 @@ export function CardSnoozeMenu({ card, sheet, floating, onClose, onSnoozed, onEr
     return <BottomSheet open onClose={onClose} className="flex max-h-[88%] flex-col"><div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3" data-snooze-sheet="">{body}</div></BottomSheet>;
   }
   const panel = (
-    <div ref={box} className={cn("w-[300px] max-w-[calc(100vw-24px)] rounded-xl border border-border bg-panel p-1 shadow-lg", !floating && "absolute right-0 top-full z-30 mt-1")} data-snooze-menu="">
+    <div ref={box} className={cn("w-[320px] max-w-[calc(100vw-24px)] rounded-xl border border-border bg-panel p-1 shadow-lg", !floating && "absolute right-0 top-full z-30 mt-1")} data-snooze-menu="">
       {body}
     </div>
   );
