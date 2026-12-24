@@ -183,6 +183,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// From the rust-rewrite branch's `rules_tests.rs`: a reply quote around the person's words is not their words.
+    #[test]
+    fn the_person_text_drops_ppm_blocks_and_voice_markers() {
+        assert_eq!(person_text("  fix it  "), "fix it");
+        let reply = json!({"version":1,"sessionId":"s1","providerId":"claude","messageId":"m-1","role":"assistant","timestamp":"2026-12-08T11:55:00.000Z","quote":"q","truncated":false});
+        let block = crate::assistant::provenance::encode_reply("này á", &crate::assistant::provenance::validate_reply(&reply).unwrap());
+        assert_eq!(person_text(&block), "này á");
+    }
+
     #[test]
     fn vault_tools_are_known_under_every_provider_s_name() {
         assert!(vault_tool_name("mcp__ppm-sessions__vault_read"));
