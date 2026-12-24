@@ -20,7 +20,7 @@ for it and stop with the command to install Bun when it is missing or too old; t
 | macOS, Intel (x64) | Supported. macOS 11 or newer. |
 | Linux x64 | Supported. glibc 2.17 or newer. |
 | Windows x64 | Supported from 0.28.0. |
-| Linux arm64 | **Not in 0.28 yet.** The scripts install 0.27.4, which keeps working. Whether to build it is not decided. |
+| Linux arm64 | Supported from 0.28.0. glibc 2.17 or newer. |
 
 macOS and Linux:
 
@@ -45,10 +45,9 @@ bun add -g @hienlh/ppm
 npm install -g @hienlh/ppm
 ```
 
-**On Linux arm64, never install `@hienlh/ppm` without a version.** It would pick 0.28, which has no binary there. Use
-`@hienlh/ppm@0.27.4`, or let the install script do it. If it happens anyway, `ppm start` installs 0.27.4 by itself on a
-machine that already ran 0.27 (your data is not touched), and on a new machine prints the command to install 0.27.4
-and stops. See docs/upgrade-from-0.27.md, "No 0.28 build for this machine".
+On a machine 0.28 has no build for, the install scripts install 0.27.4 instead. If 0.28 lands there anyway, `ppm start`
+installs 0.27.4 by itself on a machine that already ran 0.27 (your data is not touched), and on a new machine prints the
+command to install 0.27.4 and stops. See docs/upgrade-from-0.27.md, "No 0.28 build for this machine".
 
 The scripts read these environment variables, and `--dry-run` (`-DryRun` on Windows) prints what they would run and
 changes nothing:

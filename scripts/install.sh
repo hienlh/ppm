@@ -3,7 +3,7 @@
 #
 # What it does: asks the npm registry which version to install, checks that version has a build for this machine,
 # then runs `bun add -g` (or `npm install -g`) on `@hienlh/ppm`. A machine the target version has no build for
-# (Linux arm64 today) gets FALLBACK_VERSION instead. It never edits a shell profile and never installs Bun.
+# gets FALLBACK_VERSION instead (Linux arm64 did until 0.28.0). It never edits a shell profile and never installs Bun.
 #
 # Options (environment):
 #   PPM_CHANNEL=stable|beta   stable follows the `latest` dist-tag (default), beta follows `next`
