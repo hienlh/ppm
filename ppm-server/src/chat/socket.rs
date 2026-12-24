@@ -1695,7 +1695,9 @@ impl Chats {
     }
     /// The mode picker, and a person's message carrying another mode: the chat keeps the mode, its tabs adopt it (`tell_tabs`,
     /// for the picker; a message's own tab already holds it) and the live provider takes it before the message reaches it.
-    async fn pick_mode(&self, server: &Server, handle: &Handle, session: &str, mode: &str, tell_tabs: bool) -> Option<super::live_mode::LiveSwitch> {
+    /// `except_socket`: the picker's own tab, which already shows the pick, is not told (TS b39b1f736: the picker tells every
+    /// tab but its own).
+    async fn pick_mode(&self, server: &Server, handle: &Handle, session: &str, mode: &str, tell_tabs: bool, except_socket: Option<u64>) -> Option<super::live_mode::LiveSwitch> {
         let id = handle.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| session.to_owned());
         if let Err(e) = self.store_mode_under_aliases(server, &id, mode).await {
             log_warn!("chat", "session={id} could not save permission mode: {}", e.1);
@@ -1703,7 +1705,11 @@ impl Chats {
         }
         handle.state.lock().unwrap()["permissionMode"] = json!(mode);
         if tell_tabs {
-            let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode}));
+            let mut changed = json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode});
+            if let Some(socket) = except_socket {
+                changed["_exceptSocket"] = json!(socket);
+            }
+            let _ = handle.events.send(changed);
         }
         self.follow_mode_or_restart(server, handle, session, &id, mode).await
     }
@@ -4921,7 +4927,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                     super::live_mode::MessageMode::Pick=>{
                                         let held=h.state.lock().unwrap()["permissionMode"].as_str()==Some(requested.as_str());
                                         if target.as_deref()!=Some(requested.as_str()) || !held {
-                                            server.chats.pick_mode(&server,&h,&session,&requested,false).await;
+                                            server.chats.pick_mode(&server,&h,&session,&requested,false,None).await;
                                         }
                                     }
                                     super::live_mode::MessageMode::Give=>{}
@@ -5085,7 +5091,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             // person's tab picks a chat's mode, and a PPM Assistant chat runs under its own setting.
                             let Some(mode)=v["mode"].as_str().filter(|m|matches!(*m,"default"|"acceptEdits"|"plan"|"bypassPermissions")).map(str::to_owned) else {continue};
                             if !by_person || assistant {continue;}
-                            let switched=server.chats.pick_mode(&server,&h,&session,&mode,true).await;
+                            let switched=server.chats.pick_mode(&server,&h,&session,&mode,true,Some(socket_id)).await;
                             match switched {
                                 Some(super::live_mode::LiveSwitch::Taken{takes_effect,..})=>log_info!("chat", "session={session} mode picked in the UI: {mode} ({takes_effect:?})"),
                                 Some(super::live_mode::LiveSwitch::Refused(why))=>log_info!("chat", "session={session} mode picked in the UI: {mode} not live: {why}"),

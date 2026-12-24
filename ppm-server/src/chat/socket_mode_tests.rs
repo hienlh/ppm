@@ -236,7 +236,7 @@ async fn run_with_switch(server: &Server, proj: &std::path::Path, dir: &std::pat
                     }
                     match door {
                         Door::Apply => applied = Some(server.chats.apply_permission_mode(server, sid, to).await.expect("apply")),
-                        Door::Pick => picked = server.chats.pick_mode(server, &handle, sid, to, true).await,
+                        Door::Pick => picked = server.chats.pick_mode(server, &handle, sid, to, true, None).await,
                     }
                     {
                         let p = preview.lock().unwrap();
@@ -535,4 +535,21 @@ async fn a_codex_turn_that_has_ended_refuses_and_the_chat_falls_back_to_a_restar
     server.chats.0.lock().unwrap().insert(format!("demo/{sid}"), handle.clone());
     let applied = server.chats.apply_permission_mode(&server, &sid, "bypassPermissions").await.unwrap();
     assert_eq!((applied.live, applied.restart), (None, "after-turn"));
+}
+
+/// The picker tells the chat's other tabs, never its own (TS b39b1f736): the frame names the picking socket, which drops it.
+/// A message carrying a mode tells none (the tab that sent it chose it).
+#[tokio::test]
+async fn the_picker_tells_the_chats_other_tabs_and_a_message_tells_none() {
+    let (_tmp, server, proj) = setup();
+    let sid = uuid::Uuid::new_v4().to_string();
+    add_chat(&server, &sid).await;
+    let handle = handle_for(&server, &proj, Provider::Codex, &sid, "idle", "acceptEdits");
+    let mut seen = handle.events.subscribe();
+    server.chats.pick_mode(&server, &handle, &sid, "plan", true, Some(7)).await;
+    let told = seen.try_recv().expect("permission_mode_changed");
+    assert_eq!((told["type"].clone(), told["mode"].clone(), told["_exceptSocket"].clone()), (json!("permission_mode_changed"), json!("plan"), json!(7)));
+    server.chats.pick_mode(&server, &handle, &sid, "default", false, None).await;
+    assert!(seen.try_recv().is_err(), "a message's own mode is told to no tab");
+    assert_eq!(handle.state.lock().unwrap()["permissionMode"], json!("default"));
 }
