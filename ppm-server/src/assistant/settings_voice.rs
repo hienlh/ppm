@@ -108,6 +108,7 @@ pub(super) fn voice_more_rows(db: &rusqlite::Connection) -> Vec<super::settings_
             labels: &[("browser", "The browser's own voice"), ("host", "The PPM voice on this machine")],
         })
         .with(move |db| reply(db)["engine"].clone(), put_reply("engine"))
+        .reason("It makes PPM read every answer on this machine, one short Haiku call each")
         .when(|_, new| new == "host", "The PPM voice then reads every answer, and each one costs a short Haiku call and a speech process on this machine")
         .noted("browser: the page reads an answer with the browser's voice (a Telegram turn still gets a voice note from the PPM voice, if installed). host: the PPM voice reads every answer."),
     );
@@ -119,7 +120,7 @@ pub(super) fn voice_more_rows(db: &rusqlite::Connection) -> Vec<super::settings_
         .with(move |db| reply(db).get("model").cloned().unwrap_or(json!("supertonic-3")), put_reply("model"))
         .noted("Only an installed model reads; installing one is Settings → Voice Input."),
     );
-    out.push(Base::direct("voice.reply.voice", VOICE, "Voice Input → Voice (0 to 9)", Spec::Int { min: 0, max: 9, unit: None }).with(move |db| reply(db)["sid"].clone(), put_reply("sid")));
+    out.push(Base::direct("voice.reply.voice", VOICE, "Voice Input → Voice (a number of the model's voices: 0 to 9, VieNeu up to 24)", Spec::Int { min: 0, max: 24, unit: None }).with(move |db| reply(db)["sid"].clone(), put_reply("sid")));
     out.push(
         Base::direct("voice.reply.speed", VOICE, "Voice Input → Speed", Spec::Decimal { min: 0.8, max: 1.3, unit: Some("×"), unset: None })
             .with(move |db| reply(db)["speed"].clone(), put_reply("speed")),
