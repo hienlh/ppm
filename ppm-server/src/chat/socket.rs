@@ -1562,7 +1562,11 @@ impl Chats {
     /// (otherwise their next message would send the old mode back).
     fn adopt_mode(&self, session: &str, id: &str, mode: &str) -> Option<(String, Handle)> {
         let (raw, handle) = self.open_entry(session, id)?;
-        handle.state.lock().unwrap()["permissionMode"] = json!(mode);
+        {
+            let mut state = handle.state.lock().unwrap();
+            state["permissionMode"] = json!(mode);
+            handle.preview.lock().unwrap().mode_picks += 1;
+        }
         let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode}));
         Some((raw, handle))
     }
@@ -1725,7 +1729,14 @@ impl Chats {
             log_warn!("chat", "session={id} could not save permission mode: {}", e.1);
             return None;
         }
-        handle.state.lock().unwrap()["permissionMode"] = json!(mode);
+        {
+            let mut state = handle.state.lock().unwrap();
+            state["permissionMode"] = json!(mode);
+            // The picker's choice is a pick; a person's message carrying a mode is that message's own (ppm/297).
+            if tell_tabs {
+                handle.preview.lock().unwrap().mode_picks += 1;
+            }
+        }
         if tell_tabs {
             let mut changed = json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode});
             if let Some(socket) = except_socket {
@@ -2249,6 +2260,10 @@ struct Preview {
     /// the stricter of this and `cli_mode`: a lowering holds from the moment it is picked, even if the CLI refuses it
     /// (it is then restarted at its first idle moment); a raise only once the CLI took it.
     wanted_mode: Option<&'static str>,
+    /// How many modes were picked for the chat (the picker, a manager's or the Assistant's change, a setting that moved it),
+    /// never counting a message's own mode. A message is stamped with it as it waits (`_modePicks`): one picked after it
+    /// wins over the mode the message was sent with (ppm/297).
+    mode_picks: u64,
     /// The mode each recent tool call was decided in, by `tool_use_id`, oldest first: the CLI asks several hooks about one
     /// call, each standing aside in the modes it is not for, and a change between two must not leave none asking.
     call_modes: std::collections::VecDeque<(String, &'static str)>,
@@ -3712,7 +3727,7 @@ async fn a_non_person_socket_gives_a_mode_only_to_a_chat_it_opens() {
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_telegramRecent");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeContinue");obj.remove("_queuedBy");obj.remove("_editor");obj.remove("_editToken");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_telegramRecent");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeContinue");obj.remove("_queuedBy");obj.remove("_editor");obj.remove("_editToken");obj.remove("_modePicks");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -6014,6 +6029,10 @@ impl Turn {
     }
     fn enqueue(&mut self, mut msg: Value) {
         use crate::assistant::full_mode::MessagePriority;
+        // The picks made so far: one made while it waits wins over the mode it was sent with (ppm/297).
+        if msg.get("_modePicks").is_none() {
+            msg["_modePicks"] = json!(self.preview.lock().unwrap().mode_picks);
+        }
         let prio = MessagePriority::of_message(&msg);
         if msg["_fromUserSocket"] == true {
             let mut by = json!({"kind":"user"});
@@ -9426,6 +9445,11 @@ async fn run(
             turn.turn_begins(&msg,&delivery,own_turn);
             // Every turn runs on the chat's picks (TS `entry.model`, `getSessionEffort`), whoever sent the message.
             let mut msg=msg;
+            // A mode picked while the message waited wins over the one it was sent with: its turn runs in the chat's mode and
+            // stores nothing over the pick (ppm/297). The provider reads the chat's stored mode when the message names none.
+            if picked_since(&msg, turn.preview.lock().unwrap().mode_picks) {
+                if let Some(obj)=msg.as_object_mut(){obj.remove("permissionMode");}
+            }
             {
                 let id=turn.id.clone();
                 // A Claude message whose own picks were let in keeps them for the chat now (TS `persistHeadlessTurnOverrides`).
@@ -9541,6 +9565,20 @@ async fn run(
     if let Some(live) = turn.acp.take() {
         live.client.close().await;
     }
+}
+
+/// Whether a mode was picked for the chat after `msg` was stamped as it waited (`_modePicks`, ppm/297). A message that
+/// never waited carries no stamp and was sent with the chat's latest pick in view.
+fn picked_since(msg: &Value, picks_now: u64) -> bool {
+    msg["_modePicks"].as_u64().is_some_and(|stamped| stamped < picks_now)
+}
+
+#[cfg(test)]
+#[test]
+fn a_mode_picked_while_a_message_waits_wins_over_its_own() {
+    assert!(picked_since(&json!({"permissionMode":"bypassPermissions","_modePicks":2}), 3));
+    assert!(!picked_since(&json!({"permissionMode":"bypassPermissions","_modePicks":3}), 3), "nothing picked since");
+    assert!(!picked_since(&json!({"permissionMode":"bypassPermissions"}), 3), "a message that never waited");
 }
 
 /// Who a turn a parked CLI opened by itself belongs to. Its background work had ended before it was put away, so another
@@ -11579,7 +11617,14 @@ impl Turn {
                                 .and_then(Value::as_array)
                                 .cloned()
                                 .unwrap_or_default();
-                            if live.permission_mode.as_deref() == Some("bypassPermissions") {
+                            // The stricter of the turn's mode and the chat's: a lowering made while `agy` runs holds for its next
+                            // call at once, a raise only from the next turn (ppm/297).
+                            let chat_mode = self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
+                            let judged = match (live.permission_mode.as_deref(), chat_mode.as_deref()) {
+                                (Some(turn_mode), Some(chat_mode)) => Some(super::permission_mode::stricter(turn_mode, chat_mode)),
+                                (turn_mode, chat_mode) => turn_mode.or(chat_mode),
+                            };
+                            if judged == Some("bypassPermissions") {
                                 if live.client.rpc.respond(req_id, permission_outcome(&options, true)).await.is_err() {
                                     keep_alive = false;
                                 }

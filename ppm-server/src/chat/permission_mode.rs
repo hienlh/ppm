@@ -22,6 +22,12 @@ pub(crate) fn rank(mode: Option<&str>) -> u8 {
     }
 }
 
+/// The stricter of two modes (the lower `rank`): what a call is decided in while a turn keeps one mode and the chat has
+/// moved to another (ppm/297).
+pub(crate) fn stricter<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if rank(Some(b)) < rank(Some(a)) { b } else { a }
+}
+
 pub(crate) fn is_chat_permission_mode(mode: &str) -> bool {
     CHAT_PERMISSION_MODES.contains(&mode)
 }
@@ -224,6 +230,13 @@ mod tests {
             assert_eq!(parse(&json!(raw)), None, "{raw:?}");
         }
         assert_eq!(parse(&json!(3)), None);
+    }
+
+    #[test]
+    fn the_stricter_of_two_modes_is_the_lower_one() {
+        assert_eq!(stricter("bypassPermissions", "default"), "default");
+        assert_eq!(stricter("plan", "acceptEdits"), "plan");
+        assert_eq!(stricter("acceptEdits", "acceptEdits"), "acceptEdits");
     }
 
     #[test]
