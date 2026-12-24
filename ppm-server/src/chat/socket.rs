@@ -6037,7 +6037,10 @@ impl Turn {
     }
     /// TS `queuedMessageStarted`: a message the CLI starts reading once the turn before it is over opens the next turn,
     /// so the tabs show the AI working again at once (an idle phase becomes `thinking`), not when the model's first token
-    /// arrives, which can be seconds later (ppm/84).
+    /// arrives, which can be seconds later (ppm/84). A turn the CLI opens with no message of anyone's (its answer to a
+    /// background task's end, a prompt it submits itself) starts the same way: it often opens with thinking or a tool,
+    /// and only a text block would otherwise move the phase, so the tabs read it as idle (no Stop) and drew its blocks
+    /// into the answer before it.
     fn queued_turn_started(&self) {
         if self.state.lock().unwrap()["phase"] == "idle" {
             self.emit(json!({"type":"phase_changed","phase":"thinking"}));
@@ -7901,6 +7904,7 @@ impl Turn {
                                 }
                                 followup_ids=self.preview.lock().unwrap().task_ends.iter().map(|e|e.task_id.clone()).collect();
                                 self.note_turn_without_message(); turn=uuid::Uuid::new_v4().to_string(); ended=false; notification_turn=true;
+                                self.queued_turn_started();
                             }
                         }
                     }
@@ -8050,7 +8054,7 @@ impl Turn {
                                 if let Some(client)=client_id.as_deref(){super::turn_bindings::bound(client);}
                                 self.trace.lock().unwrap().observe(&started);
                                 crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
-                                if client_id.is_some() {self.emit(started);} else {self.open_turn_without_message(started);}
+                                if client_id.is_some() {self.emit(started);} else {self.open_turn_without_message(started);self.queued_turn_started();}
                             }
                             conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                             continue;

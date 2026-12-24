@@ -233,7 +233,7 @@ result()";
     let idle = idle.unwrap_or_else(|| panic!("the first turn ended idle: {frames:?}"));
     assert!(idle < dones[1], "{frames:?}");
     let first = first_sign_after(&frames, idle + 1).expect("the CLI's own turn showed something");
-    assert_eq!(first, &json!({"type":"phase_changed","phase":"thinking"}), "the chat works before the turn's first block: {frames:?}");
+    assert_eq!((first["type"].as_str(), first["phase"].as_str()), (Some("phase_changed"), Some("thinking")), "the chat works before the turn's first block: {frames:?}");
     let blocks: Vec<&str> = frames[idle + 1..dones[1]]
         .iter()
         .filter(|f| f["parentToolUseId"].is_null())
@@ -267,5 +267,5 @@ send({'type': 'stream_event', 'session_id': sid, 'parent_tool_use_id': None, 'ev
     let started = frames.iter().position(|f| f["type"] == "turn_started" && f["turnId"] == "cli-own-prompt-1");
     let started = started.unwrap_or_else(|| panic!("the prompt opened a turn: {frames:?}"));
     let first = first_sign_after(&frames, started + 1).expect("the turn showed something");
-    assert_eq!(first, &json!({"type":"phase_changed","phase":"thinking"}), "the chat works from the turn's start: {frames:?}");
+    assert_eq!((first["type"].as_str(), first["phase"].as_str()), (Some("phase_changed"), Some("thinking")), "the chat works from the turn's start: {frames:?}");
 }
