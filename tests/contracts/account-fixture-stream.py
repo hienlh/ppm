@@ -169,6 +169,21 @@ for line in sys.stdin:
                 send(answer)
                 send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"result":message["content"][0]["text"],"total_cost_usd":0,"usage":message["usage"],"modelUsage":{},"permission_denials":[]})
                 continue
+        # Refused after it wrote text (ppm/200): the CLI that resumes is told to carry on, and first closes out the shell that
+        # died with the old one, as below.
+        mid=base/("orphan-mid-"+session)
+        if mid.exists():
+            mid.unlink()
+            send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":0,"duration_api_ms":0,"num_turns":0,"result":"","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{},"permission_denials":[],"origin":{"kind":"task-notification"}})
+            label="carried-on"
+            message["content"][0]["text"]=label
+        elif "fixture-401-orphan-mid" in prompt:
+            mid.touch()
+            send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial "}}})
+            message["content"][0]["text"]="partial "
+            send(answer)
+            send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 401 Unauthorized"]})
+            break
         switch=next((kind for kind in ("429","401","limit","mid","approval","steer","delta") if "fixture-switch-"+kind in prompt),None)
         if switch and key!="fixture-bob":
             if switch=="delta":

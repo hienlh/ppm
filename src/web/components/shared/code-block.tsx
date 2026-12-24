@@ -175,7 +175,7 @@ export function CodeBlock({ code, info, streaming, canRun, canSend }: {
         </button>
       )}
 
-      <CodeBlockRunOutput state={blockRun.state} onStop={blockRun.stop} onClose={blockRun.close} />
+      <CodeBlockRunOutput state={blockRun.state} projectName={projectName ?? undefined} onStop={blockRun.stop} onClose={blockRun.close} />
 
       {sheet && (
         <BottomSheetCtx.Provider value={{ open: sheet, setOpen: setSheet }}>

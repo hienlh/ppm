@@ -1,7 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { api, projectUrl } from "@/lib/api-client";
 import { normalizeTerminalCommand } from "@/lib/run-in-terminal";
-import { Loader2, Square, X } from "@/lib/icons";
+import { sendToChat } from "@/lib/send-to-chat";
+import { codeFence } from "@/lib/code-fence";
+import { copyToClipboard } from "@/lib/clipboard";
+import { Check, Copy, Loader2, MessageSquare, Square, X } from "@/lib/icons";
+import { ChatTabIdContext } from "./markdown-context";
 
 /** What `POST /api/project/:name/shell/run` answers. */
 export interface CodeBlockRunResult {
@@ -15,7 +19,7 @@ export interface CodeBlockRunResult {
 export type CodeBlockRunState =
   | { phase: "idle" }
   | { phase: "running"; startedAt: number }
-  | { phase: "done"; result: CodeBlockRunResult }
+  | { phase: "done"; command: string; result: CodeBlockRunResult }
   | { phase: "error"; message: string };
 
 /**
@@ -39,11 +43,11 @@ export function useCodeBlockRun(projectName: string | null | undefined) {
     setState({ phase: "running", startedAt: Date.now() });
     try {
       const result = await api.post<CodeBlockRunResult>(`${projectUrl(projectName)}/shell/run`, { command }, { signal: ctl.signal });
-      if (ctlRef.current === ctl) setState({ phase: "done", result });
+      if (ctlRef.current === ctl) setState({ phase: "done", command, result });
     } catch (e) {
       if (ctlRef.current !== ctl) return;
       setState(ctl.signal.aborted
-        ? { phase: "done", result: { output: "", exitCode: null, timedOut: false, stopped: true, durationMs: 0 } }
+        ? { phase: "done", command, result: { output: "", exitCode: null, timedOut: false, stopped: true, durationMs: 0 } }
         : { phase: "error", message: (e as Error).message });
     } finally {
       if (ctlRef.current === ctl) ctlRef.current = null;
@@ -74,6 +78,18 @@ export function runStatusLine(r: CodeBlockRunResult): string {
   return `Exit ${r.exitCode} · ${formatElapsed(r.durationMs)}`;
 }
 
+/** What "Add to current chat" hands over: the command, how it ended and what it printed. */
+export function readRunContext(command: string, result: CodeBlockRunResult) {
+  const quote = (s: string) => {
+    const fence = codeFence(s);
+    return `${fence}\n${s}\n${fence}`;
+  };
+  const output = result.output.replace(/\s+$/, "");
+  const lines = ["Command run from a code block", quote(command), runStatusLine(result)];
+  if (output) lines.push(quote(output));
+  return { label: "Command output", text: lines.join("\n") };
+}
+
 function Elapsed({ since }: { since: number }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -83,15 +99,44 @@ function Elapsed({ since }: { since: number }) {
   return <>{formatElapsed(now - since)}</>;
 }
 
-const iconBtn = "flex items-center justify-center size-6 max-md:size-[22px] rounded text-text-secondary hover:text-text-primary hover:bg-surface-elevated transition-colors";
+// Drawn at PPM's icon-button size; on a phone the invisible ::after widens what a finger hits.
+const iconBtn = "relative max-md:after:absolute max-md:after:-inset-x-1 max-md:after:-inset-y-2 flex items-center justify-center size-6 max-md:size-[22px] rounded text-text-secondary hover:text-text-primary hover:bg-surface-elevated transition-colors";
+
+/** Swaps to a check for 1.5s, as a message's Copy does. */
+function CopyOutputButton({ output }: { output: string }) {
+  const [copied, setCopied] = useState(false);
+  const label = copied ? "Copied" : "Copy output";
+  return (
+    <button
+      type="button"
+      className={iconBtn}
+      title={label}
+      aria-label={label}
+      onClick={() => void copyToClipboard(output).then((ok) => {
+        if (!ok) return;
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      })}
+    >
+      {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+    </button>
+  );
+}
 
 /** What a Run printed, under its code block. */
-export function CodeBlockRunOutput({ state, onStop, onClose }: { state: CodeBlockRunState; onStop: () => void; onClose: () => void }) {
+export function CodeBlockRunOutput({ state, projectName, onStop, onClose }: {
+  state: CodeBlockRunState;
+  projectName?: string;
+  onStop: () => void;
+  onClose: () => void;
+}) {
+  // The chat that holds this block; outside a chat, `sendToChat` picks the selected one.
+  const chatTabId = useContext(ChatTabIdContext);
   if (state.phase === "idle") return null;
   const failed = state.phase === "error" || (state.phase === "done" && state.result.exitCode !== 0);
   const output = state.phase === "done" ? state.result.output.replace(/\s+$/, "") : "";
   return (
-    <div data-code-block-run={state.phase} className="mt-1 rounded-md border border-border/60 bg-surface text-xs">
+    <div data-code-block-run={state.phase} className="mt-1 mb-2 rounded-md border border-border/60 bg-surface text-xs">
       <div className="flex items-center gap-2 px-2 py-1 text-text-secondary">
         {state.phase === "running" && <Loader2 className="size-3.5 animate-spin" />}
         <span className={`min-w-0 flex-1 truncate ${failed ? "text-error" : ""}`}>
@@ -99,14 +144,27 @@ export function CodeBlockRunOutput({ state, onStop, onClose }: { state: CodeBloc
           {state.phase === "done" && runStatusLine(state.result)}
           {state.phase === "error" && `Could not run: ${state.message}`}
         </span>
+        {output && <CopyOutputButton output={output} />}
+        {state.phase === "done" && (
+          <button
+            type="button"
+            className={iconBtn}
+            title="Add to current chat"
+            aria-label="Add to current chat"
+            onClick={() => sendToChat({ ...readRunContext(state.command, state.result), projectName, targetTabId: chatTabId, asContext: true })}
+          >
+            <MessageSquare className="size-3.5" />
+          </button>
+        )}
         {state.phase === "running"
           ? <button type="button" className={iconBtn} title="Stop" aria-label="Stop" onClick={onStop}><Square className="size-3" /></button>
           : <button type="button" className={iconBtn} title="Close" aria-label="Close output" onClick={onClose}><X className="size-3.5" /></button>}
       </div>
       {state.phase === "done" && (
-        <pre className="m-0 max-h-72 overflow-auto whitespace-pre-wrap break-all border-t border-border/60 px-2 py-1.5 font-mono text-[12px] leading-snug text-text-primary">
+        /* A div, not a pre: `.markdown-content pre` would give it a second box and stop it scrolling. */
+        <div data-run-output className="max-h-72 overflow-auto whitespace-pre-wrap break-all border-t border-border/60 px-2 py-1.5 font-mono text-[12px] leading-snug text-text-primary">
           {output || <span className="text-text-secondary">(no output)</span>}
-        </pre>
+        </div>
       )}
     </div>
   );

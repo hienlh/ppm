@@ -273,6 +273,10 @@ async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)
         Ok((ok(json!({"id":id,"title":title})), renamed))
     })
     .await?;
+    // The live chat greets later sockets with its own copy of the title; it must carry the rename before the event goes out.
+    if let Some(title) = renamed["title"].as_str() {
+        events.chats.retitle(&project, &renamed_id, title);
+    }
     announce_list(&events, &project, Some(renamed));
     crate::assistant::announce_if_manager(&events, &renamed_id).await;
     Ok(reply)

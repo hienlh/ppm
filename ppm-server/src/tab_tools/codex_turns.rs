@@ -220,6 +220,15 @@ fn command_events(item: &Value) -> Vec<Value> {
     ]
 }
 
+fn mcp_events(item: &Value) -> Vec<Value> {
+    let id = item_id(item);
+    let input = crate::chat::codex_redact::redact_fields(&json!({"server": item["server"], "tool": item["tool"], "arguments": item["arguments"]}));
+    vec![
+        with_id(json!({"type":"tool_use","tool":crate::chat::codex_events::mcp_tool_name(item),"input":input}), id.clone()),
+        with_id(json!({"type":"tool_result","isError":status_is_error(&item["status"])}), id),
+    ]
+}
+
 fn image_generation_events(item: &Value) -> Vec<Value> {
     let id = item_id(item);
     vec![
@@ -323,6 +332,7 @@ fn map_item(item: &Value) -> Mapped {
             if text.is_empty() { Mapped::Ignore } else { Mapped::Assistant(text) }
         }
         "CommandExecution" => Mapped::Events(command_events(item)),
+        "McpToolCall" => Mapped::Events(mcp_events(item)),
         "ImageView" => {
             let path = plain_codex_path(&item["path"]);
             let id = item_id(item);
@@ -1217,6 +1227,19 @@ mod tests {
         assert_eq!(events[0]["input"]["command"], "ls -la");
         assert_eq!(events[1]["isError"], true);
         assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn an_mcp_call_is_named_by_server_and_tool() {
+        let lines = vec![
+            said("read it"),
+            rec("event_msg", json!({"type":"item_completed","item":{"type":"McpToolCall","id":"m1","server":"ppm_tabs","tool":"memory_read","arguments":{"id":"m-1"},"status":"failed"}})),
+            answered("done"),
+        ];
+        let events = rollout_messages(&lines)[1]["events"].clone();
+        assert_eq!(events[0]["tool"], "ppm_tabs:memory_read");
+        assert_eq!(events[0]["input"]["arguments"]["id"], "m-1");
+        assert_eq!(events[1]["isError"], true);
     }
 
     #[test]

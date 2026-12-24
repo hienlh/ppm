@@ -32,7 +32,7 @@ export function BookmarksView({ projectName, sessionId, onBack, onJumped }: {
         <div className="px-3 py-4 text-[12px] text-text-3">Loading…</div>
       ) : bookmarks.length === 0 ? (
         <div className="px-3 py-4 text-[12px] text-text-3 max-md:text-sm">
-          No bookmarks yet. Bookmark a turn from the bar under any message you sent.
+          No bookmarks yet. Bookmark a turn from the bar under any message or answer.
         </div>
       ) : (
         <ul className="max-h-[300px] min-h-0 list-none overflow-y-auto overscroll-contain p-1 max-md:max-h-none max-md:flex-1">

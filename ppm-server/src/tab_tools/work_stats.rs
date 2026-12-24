@@ -161,20 +161,24 @@ fn chat_stats(db: &Connection, trace_db: &Connection, scrub: &dyn Fn(&str) -> St
             ids.extend(chat.aliases.iter().cloned());
             let mut seen = std::collections::HashSet::new();
             ids.retain(|i| seen.insert(i.clone()));
-            let marks = vec!["?"; ids.len()].join(",");
-            let sql = format!(
-                "SELECT SUM(cost_usd), SUM(input_tokens + cache_read_tokens + cache_write_tokens), SUM(output_tokens), COUNT(*) FROM turn_usage \
-                 WHERE session_id IN ({marks}) AND recorded_at >= ? AND recorded_at < ?"
-            );
-            let mut args: Vec<String> = ids;
-            args.push(sql_time(start));
-            args.push(sql_time(end));
-            let (c, i, o, n): (Option<f64>, Option<i64>, Option<i64>, i64) =
-                db.query_row(&sql, rusqlite::params_from_iter(args.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            // The rows hold Claude's running totals: a turn's own part is taken over the whole chat, then the parts recorded in
+            // the range are added up. A chat's ids (its session, trace and aliases) are separate series of totals.
+            let (from, to) = (sql_time(start), sql_time(end));
+            let (mut c, mut i, mut o, mut n) = (0.0, 0.0, 0.0, 0i64);
+            for id in &ids {
+                for (at, part) in crate::basic::turn_usage::session_turn_parts(db, id)? {
+                    if at.as_deref().is_some_and(|at| at >= from.as_str() && at < to.as_str()) {
+                        c += part.cost;
+                        i += part.input + part.cache_read + part.cache_write;
+                        o += part.output;
+                        n += 1;
+                    }
+                }
+            }
             if n > 0 {
-                cost = c.map_or(Value::Null, |c| number(round(c * 100.0) as f64 / 100.0));
-                input = i.map_or(Value::Null, |v| json!(v));
-                output = o.map_or(Value::Null, |v| json!(v));
+                cost = number(round(c * 100.0) as f64 / 100.0);
+                input = json!(i.round() as i64);
+                output = json!(o.round() as i64);
             }
         }
         if turns == 0 && errors == 0 {
@@ -361,7 +365,7 @@ mod tests {
              CREATE TABLE session_designs (session_id TEXT, design_slug TEXT);
              CREATE TABLE assistant_sessions (id TEXT);
              CREATE TABLE projects (name TEXT, path TEXT);
-             CREATE TABLE turn_usage (session_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, cost_usd REAL, recorded_at TEXT);
+             CREATE TABLE turn_usage (session_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, cost_usd REAL, recorded_at TEXT, model TEXT);
              INSERT INTO projects VALUES ('p', '/p');
              INSERT INTO chat_sessions VALUES ('c1', 'p', 'Plan', '2026-12-01');",
         )
@@ -388,7 +392,7 @@ mod tests {
         ev(320, "turn_aborted", json!({"reason": "ws_cancel"}));
         ev(400, "turn_started", json!({})); // never ends: it runs to the chat's last event
         ev(410, "account_retry", json!({}));
-        db.execute("INSERT INTO turn_usage VALUES ('c1', 100, 50, 10, 5, 0.014, '2026-12-01 00:00:10'), ('c1', 100, 50, 10, 5, 0.014, '2026-12-01 00:00:20')", []).unwrap();
+        db.execute("INSERT INTO turn_usage VALUES ('c1', 100, 50, 10, 5, 0.014, '2026-12-01 00:00:10', 'claude-opus-5-5'), ('c1', 100, 50, 10, 5, 0.014, '2026-12-01 00:00:20', 'claude-opus-5-5')", []).unwrap();
         let out = chat_stats(&db, &trace, &|t| t.to_owned(), "/p", 0, 1_000_000).unwrap();
         let chat = &out["chats"][0];
         assert_eq!((chat["turns"].as_i64(), chat["stops"].as_i64(), chat["errors"].as_i64(), chat["limitHits"].as_i64()), (Some(4), Some(1), Some(2), Some(2)));
@@ -407,7 +411,7 @@ mod tests {
             let (db, trace) = (chat_db(), Connection::open_in_memory().unwrap());
             db.execute_batch(&format!(
                 "DELETE FROM {table}; INSERT INTO {table}(id, {column}) VALUES ('c1', 'new-id');
-                 INSERT INTO turn_usage VALUES ('c1', 10, 5, 0, 0, 0.5, '2026-12-01 00:00:10'), ('new-id', 20, 7, 0, 0, 0.25, '2026-12-01 00:00:20');"
+                 INSERT INTO turn_usage VALUES ('c1', 10, 5, 0, 0, 0.5, '2026-12-01 00:00:10', 'claude-opus-5-5'), ('new-id', 20, 7, 0, 0, 0.25, '2026-12-01 00:00:20', 'claude-opus-5-5');"
             ))
             .unwrap();
             trace.execute_batch("CREATE TABLE session_events (trace_id TEXT, seq INTEGER, ts INTEGER, type TEXT, payload_json TEXT)").unwrap();
@@ -439,6 +443,31 @@ mod tests {
         }
         let (start, end) = window("2026-12-02", "2026-12-02", ms("2026-12-05T00:00:00Z"), "Pacific/Kiritimati");
         assert_eq!(traces(&c, start, end), vec!["at", "last"]);
+    }
+
+    /// `turn_usage` rows hold Claude's running totals, so a range adds up each turn's own part, not the totals.
+    #[test]
+    fn a_range_sums_the_parts_of_the_turns_recorded_in_it_not_their_running_totals() {
+        let (db, trace) = (chat_db(), Connection::open_in_memory().unwrap());
+        trace.execute_batch("CREATE TABLE session_events (trace_id TEXT, seq INTEGER, ts INTEGER, type TEXT, payload_json TEXT)").unwrap();
+        let start = ms("2026-12-01T00:00:00Z");
+        trace.execute("INSERT INTO session_events VALUES ('c1', 1, ?1, 'turn_started', '{}')", params![start + 1_000]).unwrap();
+        // input, output, cache read, cache write, cost, time: the chat had spent $20 and 91k tokens before the day began; the
+        // 02:00 row is a restarted CLI that restored a lower total than the 01:00 one had reached.
+        for (input, output, read, write, cost, at) in [
+            (1000, 100, 90_000, 500, 20.0, "2026-11-30 12:00:00"),
+            (1010, 130, 91_000, 520, 20.5, "2026-12-01 01:00:00"),
+            (1005, 110, 90_100, 503, 20.25, "2026-12-01 02:00:00"),
+            (1015, 150, 91_500, 530, 20.75, "2026-12-01 03:00:00"),
+        ] {
+            db.execute("INSERT INTO turn_usage VALUES ('c1', ?1, ?2, ?3, ?4, ?5, ?6, 'claude-opus-5-5')", params![input, output, read, write, cost, at]).unwrap();
+        }
+        let out = chat_stats(&db, &trace, &|t| t.to_owned(), "/p", start, start + 86_400_000).unwrap();
+        let chat = &out["chats"][0];
+        // Parts: 0.5 + 0.25 + 0.5 dollars; prefix (10+1000+20) + (5+100+3) + (10+1400+27); output 30 + 10 + 40.
+        assert_eq!(chat["costUsd"], 1.25);
+        assert_eq!(chat["inputTokens"], 2_575);
+        assert_eq!(chat["outputTokens"], 80);
     }
 }
 

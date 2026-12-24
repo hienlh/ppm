@@ -2,9 +2,9 @@ use crate::accounts::CliLogin;
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet, VecDeque}, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::{Child, Command},
-    sync::oneshot,
+    sync::{oneshot, watch},
 };
 use crate::provider_input::ProviderInput;
 use std::time::Duration;
@@ -28,9 +28,153 @@ const EARLY_BYTES_MAX: usize = 8 * 1024 * 1024;
 /// How much of the CLI's own refusal text is passed on (characters), after its secrets are taken out.
 const REFUSAL_MAX_CHARS: usize = 300;
 
+/// How much of the end of a CLI's stderr is kept for the reason it gives when it goes.
+const STDERR_TAIL_BYTES: usize = 4096;
+/// How long the last of a gone CLI's stderr is waited for: a process it started may hold the pipe open for good.
+const STDERR_END_WAIT: Duration = Duration::from_secs(1);
+/// How long a CLI that would not take a write is given to show that it has gone.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
+/// The oldest Claude Code that ran with every flag PPM passes: `--thinking-display` decides (2.1.92 refuses it, 2.1.94
+/// runs; npm builds on Linux, 2026-12-23).
+const MIN_CLI_VERSION: &str = "2.1.94";
+/// How long a CLI is given to say its version after it has refused a flag.
+const VERSION_WAIT: Duration = Duration::from_secs(3);
+
+/// The CLI's line for a flag it does not know.
+pub(crate) fn refused_an_option(line: &str) -> bool {
+    line.starts_with("error: unknown option")
+}
+
+/// The second line a CLI adds under that one when it knows a flag like it, which is no reason by itself.
+pub(crate) fn is_suggestion(line: &str) -> bool {
+    line.starts_with("(Did you mean")
+}
+
+/// What to add to the reason of a CLI that refused one of PPM's flags. Its version is asked once, by a task of its
+/// own, so a wait that is dropped neither loses the question nor asks it again.
+#[derive(Default)]
+struct UpdateHint {
+    asking: Option<tokio::task::JoinHandle<Option<String>>>,
+    said: Option<Option<String>>,
+}
+
+impl UpdateHint {
+    async fn add(&mut self, reason: String, cli: &Path) -> String {
+        if self.said.is_none() {
+            let asking = self.asking.get_or_insert_with(|| tokio::spawn(cli_version(cli.to_path_buf())));
+            let version = asking.await.ok().flatten();
+            log_warn!("claude", "{} refused one of PPM's flags (version {})", cli.display(), version.as_deref().unwrap_or("unknown"));
+            self.said = Some(update_hint(version.as_deref()));
+        }
+        match self.said.iter().flatten().next() {
+            Some(hint) => format!("{reason}. {hint}"),
+            None => reason,
+        }
+    }
+}
+
+/// The number `<cli> --version` starts with, or `None` when it gives none within [`VERSION_WAIT`].
+async fn cli_version(cli: std::path::PathBuf) -> Option<String> {
+    let asked = tokio::task::spawn_blocking(move || crate::codex::cli::version(&cli));
+    let said = tokio::time::timeout(VERSION_WAIT, asked).await.ok()?.ok()?;
+    let first = said.split_whitespace().next()?;
+    let parts: Vec<_> = first.split('.').collect();
+    (parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then(|| first.to_owned())
+}
+
+/// Nothing for a CLI that is new enough: it refused the flag for another reason.
+fn update_hint(version: Option<&str>) -> Option<String> {
+    match version {
+        Some(v) if crate::ops::upgrade::compare_semver(v, MIN_CLI_VERSION) >= 0 => None,
+        Some(v) => Some(format!("Claude Code on this machine is version {v}, PPM needs at least {MIN_CLI_VERSION}: run `claude update`.")),
+        None => Some(format!("Claude Code on this machine is too old for PPM (needs {MIN_CLI_VERSION} or newer): run `claude update`.")),
+    }
+}
+
+/// The last [`STDERR_TAIL_BYTES`] of a CLI's stderr, as bytes so that a chunk's edge never breaks a character.
+#[derive(Default)]
+struct Tail {
+    bytes: Vec<u8>,
+    /// Something before `bytes` was dropped.
+    cut: bool,
+}
+
+impl Tail {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+        if let Some(over) = self.bytes.len().checked_sub(STDERR_TAIL_BYTES).filter(|over| *over > 0) {
+            self.bytes.drain(..over);
+            self.cut = true;
+        }
+    }
+
+    /// The tail as text without colour codes. A cut tail also loses the half line it starts in (half word, when it is
+    /// all one line): a secret cut in two no longer has what redaction knows it by.
+    fn text(&self) -> String {
+        let after = |at: Option<usize>| at.map_or(&[][..], |at| &self.bytes[at + 1..]);
+        let mut kept = &self.bytes[..];
+        if self.cut {
+            kept = after(self.bytes.iter().position(|b| *b == b'\n'));
+            if kept.iter().all(u8::is_ascii_whitespace) {
+                let start = self.bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(self.bytes.len());
+                kept = after(self.bytes[start..].iter().position(u8::is_ascii_whitespace).map(|at| start + at));
+            }
+        }
+        crate::chat::background_wake::strip_ansi(&String::from_utf8_lossy(kept))
+    }
+}
+
+/// A CLI's stderr, read all the time so that writing to it never blocks the CLI, and to its end even after the
+/// connection has gone, so that a process still holding it is not broken by a closed pipe.
+struct StderrTail {
+    tail: Arc<Mutex<Tail>>,
+    /// Closed by the reading task when the pipe ends.
+    ended: watch::Receiver<()>,
+    /// PPM ended this CLI itself, so what it wrote is no reason for anything.
+    stopped: bool,
+    warned: bool,
+    /// The CLI that was started, and whether it went refusing one of the flags.
+    cli: std::path::PathBuf,
+    refused: bool,
+}
+
+impl StderrTail {
+    fn follow(mut stderr: impl AsyncRead + Unpin + Send + 'static, cli: &Path) -> Self {
+        let tail: Arc<Mutex<Tail>> = Default::default();
+        let (open, ended) = watch::channel(());
+        let kept = tail.clone();
+        tokio::spawn(async move {
+            let _open = open;
+            let mut chunk = [0; 4096];
+            while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
+                kept.lock().unwrap().push(&chunk[..read]);
+            }
+        });
+        Self { tail, ended, stopped: false, warned: false, cli: cli.to_path_buf(), refused: false }
+    }
+
+    /// `said` (how the CLI went) with its last stderr line after it, the secrets taken out; the whole tail goes to
+    /// ppm.log, once. May be dropped midway and called again.
+    async fn explain(&mut self, said: String, pid: Option<u32>, failed: bool) -> String {
+        if self.stopped {
+            return said;
+        }
+        let _ = tokio::time::timeout(STDERR_END_WAIT, self.ended.changed()).await;
+        let clean = crate::logs::redact::redact_secrets_only(&self.tail.lock().unwrap().text());
+        let line = clean.split(['\n', '\r']).map(str::trim).rfind(|line| !line.is_empty() && !is_suggestion(line)).map(refusal_text);
+        self.refused = failed && line.as_deref().is_some_and(refused_an_option);
+        if !self.warned && (failed || line.is_some()) {
+            self.warned = true;
+            let whole = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+            log_warn!("claude", "{said} (pid {}); stderr: {whole}", pid.unwrap_or(0));
+        }
+        crate::claude_host::with_last_stderr(said, line.as_deref())
+    }
+}
+
 /// The CLI's refusal as PPM passes it on to a chat, a schedule's log, a notification or the database:
 /// on one line, its secrets taken out (TS `log-redact.ts` rules) and then capped, so a cut never leaves half a secret.
-fn refusal_text(raw: &str) -> String {
+pub(crate) fn refusal_text(raw: &str) -> String {
     let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let clean = crate::logs::redact::redact_secrets_only(&one_line);
     match clean.char_indices().nth(REFUSAL_MAX_CHARS) {
@@ -149,6 +293,9 @@ impl InitClock {
 enum Proc {
     Cli {
         child: Child,
+        stderr: StderrTail,
+        /// Kept from the spawn: a child that has been waited for no longer says its own.
+        pid: Option<u32>,
         #[cfg(windows)]
         tree: crate::win_proc_tree::CliProcessTree,
     },
@@ -199,6 +346,7 @@ pub struct Connection {
     shell: Option<std::sync::Arc<crate::basic::file_changes::shell::ShellCapture>>,
     /// The system prompts handed to the CLI as files (`prompts_as_files`), removed when the connection goes.
     prompt_files: Vec<tempfile::NamedTempFile>,
+    update: UpdateHint,
 }
 
 #[derive(Default)]
@@ -410,14 +558,16 @@ impl Connection {
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
         #[cfg(windows)]
         let tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
         let input = ProviderInput::new(child.stdin.take().expect("piped stdin"));
         let output: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(child.stdout.take().expect("piped stdout"));
-        let mut conn = Self::with(Proc::Cli { child, #[cfg(windows)] tree }, input, output);
+        let stderr = StderrTail::follow(child.stderr.take().expect("piped stderr"), cli);
+        let pid = child.id();
+        let mut conn = Self::with(Proc::Cli { child, stderr, pid, #[cfg(windows)] tree }, input, output);
         conn.prompt_files = prompt_files;
         Ok(conn)
     }
@@ -433,6 +583,7 @@ impl Connection {
             router: RouterCloser::default(),
             shell: None,
             prompt_files: Vec::new(),
+            update: UpdateHint::default(),
         }
     }
 
@@ -471,7 +622,23 @@ impl Connection {
         if let Some(snapshot) = self.shell.as_ref().and_then(|s| s.before_send(frame)) {
             snapshot.await;
         }
-        self.input.send(frame).await
+        match self.input.send(frame).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.write_failed(e).await),
+        }
+    }
+
+    /// A write the CLI would not take. One that has gone, or is going, says why, as the end of its output would;
+    /// one still running keeps the write's own error.
+    async fn write_failed(&mut self, error: io::Error) -> io::Error {
+        if error.kind() != io::ErrorKind::NotConnected {
+            if let Proc::Cli { child, .. } = &mut self.proc {
+                if tokio::time::timeout(EXIT_WAIT, child.wait()).await.is_ok() {
+                    return self.output_ended().await;
+                }
+            }
+        }
+        error
     }
 
     /// Ends the input and keeps reading: a warm one-shot's prompt is its only message (`claude-one-shot-spare.ts`,
@@ -545,17 +712,30 @@ impl Connection {
     /// The error for the end of the output, saying how the CLI went when that is known: its exit code or signal and
     /// last stderr line, or why the SDK host stopped. Whether PPM itself ended it is `ended_on_purpose`.
     async fn output_ended(&mut self) -> io::Error {
-        let said = match &mut self.proc {
+        // With it, the CLI that refused one of PPM's flags, when that is why it went.
+        let mut refused = None;
+        let mut said = match &mut self.proc {
             Proc::Host(link) => match link.end_reason().await {
-                Some(Err(message)) => Some(message),
+                Some(Err(message)) => {
+                    refused = link.refused.load(std::sync::atomic::Ordering::SeqCst).then(|| link.cli.clone());
+                    Some(message)
+                }
                 Some(Ok(())) => Some("Claude exited (exit 0) while its output was still being read".to_owned()),
                 None => None,
             },
-            Proc::Cli { child, .. } => match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
-                Ok(Ok(status)) => Some(describe_exit(status)),
-                _ => None,
-            },
+            Proc::Cli { child, stderr, pid, .. } => {
+                let status = tokio::time::timeout(EXIT_WAIT, child.wait()).await.ok().and_then(Result::ok);
+                let said = status.map_or_else(|| "Claude closed its output".to_owned(), describe_exit);
+                let said = stderr.explain(said, *pid, !status.is_some_and(|status| status.success())).await;
+                refused = stderr.refused.then(|| stderr.cli.clone());
+                Some(said)
+            }
         };
+        if let Some(cli) = refused {
+            if let Some(reason) = said.take() {
+                said = Some(self.update.add(reason, &cli).await);
+            }
+        }
         io::Error::new(io::ErrorKind::UnexpectedEof, said.unwrap_or_else(|| "Claude closed its output".to_owned()))
     }
 
@@ -671,13 +851,35 @@ impl Connection {
         }
     }
 
+    /// Has the CLI go now, while the caller still holds the connection; `cancel` then waits for it.
+    pub(crate) fn stop(&mut self) {
+        match &mut self.proc {
+            Proc::Host(link) => link.close(),
+            #[cfg(windows)]
+            Proc::Cli { tree, stderr, .. } => {
+                stderr.stopped = true;
+                tree.terminate();
+            }
+            #[cfg(not(windows))]
+            Proc::Cli { child, stderr, .. } => {
+                stderr.stopped = true;
+                if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
+                    let _ = crate::platform::terminate_pid(pid);
+                }
+            }
+        }
+    }
+
     pub async fn cancel(self) -> io::Result<()> {
         match self.proc {
             // `abortQuery`: sends `query.close` and returns without waiting for the CLI to exit; a caller that needs
             // it gone waits with `claude_host::wait_for_close` (the session's next open does).
-            Proc::Host(link) => link.close().await,
+            Proc::Host(mut link) => {
+                link.close();
+                Ok(())
+            }
             #[cfg(windows)]
-            Proc::Cli { mut child, mut tree } => {
+            Proc::Cli { mut child, mut tree, .. } => {
                 tree.terminate();
                 if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
                     .await
@@ -688,7 +890,7 @@ impl Connection {
                 Ok(())
             }
             #[cfg(not(windows))]
-            Proc::Cli { mut child } => {
+            Proc::Cli { mut child, .. } => {
                 if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
                     crate::platform::terminate_pid(pid)?;
                 }
@@ -712,7 +914,7 @@ impl Connection {
                 crate::claude_host::wait_for_confirmed_close(session).await
             }
             #[cfg(windows)]
-            Proc::Cli { mut child, mut tree } => {
+            Proc::Cli { mut child, mut tree, .. } => {
                 tree.terminate();
                 match tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
                     Ok(Ok(_)) => true,
@@ -720,7 +922,7 @@ impl Connection {
                 }
             }
             #[cfg(not(windows))]
-            Proc::Cli { mut child } => {
+            Proc::Cli { mut child, .. } => {
                 if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
                     let _ = crate::platform::terminate_pid(pid);
                 }
@@ -732,14 +934,18 @@ impl Connection {
         }
     }
 
-    pub async fn finish(self) -> io::Result<()> {
+    pub async fn finish(mut self) -> io::Result<()> {
         match self.proc {
             Proc::Host(link) => {
                 // `closeStreamingSession`: the input ends, then the CLI's exit is waited for.
                 self.input.close().await;
-                link.finish().await
+                let (refused, cli) = (link.refused.clone(), link.cli.clone());
+                match link.finish().await {
+                    Err(e) if refused.load(std::sync::atomic::Ordering::SeqCst) => Err(io::Error::other(self.update.add(e.to_string(), &cli).await)),
+                    other => other,
+                }
             }
-            Proc::Cli { mut child, #[cfg(windows)] mut tree } => {
+            Proc::Cli { mut child, mut stderr, pid, #[cfg(windows)] mut tree } => {
                 #[cfg(windows)]
                 let leftovers = tree.snapshot_leftovers();
                 self.input.close().await;
@@ -749,7 +955,11 @@ impl Connection {
                 if status.success() {
                     Ok(())
                 } else {
-                    Err(io::Error::other("Claude exited unsuccessfully"))
+                    let mut said = stderr.explain("Claude exited unsuccessfully".to_owned(), pid, true).await;
+                    if stderr.refused {
+                        said = self.update.add(said, &stderr.cli).await;
+                    }
+                    Err(io::Error::other(said))
                 }
             }
         }
@@ -1471,6 +1681,208 @@ for line in sys.stdin:
         let second: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(second["after"], true);
         after.await.unwrap().unwrap();
+    }
+
+    /// A stand-in CLI for the ppm/287 tests: what a CLI that goes early leaves on its stderr.
+    #[cfg(unix)]
+    fn gone_cli(body: &str) -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.sh");
+        crate::test_fake_script::write_fake_script(&cli, &format!("#!/bin/sh\n{body}\n"));
+        let conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        (dir, conn)
+    }
+
+    #[cfg(unix)]
+    async fn handshake_error(conn: &mut Connection) -> String {
+        tokio::time::timeout(Duration::from_secs(20), conn.initialize()).await.expect("no hang").unwrap_err().to_string()
+    }
+
+    #[test]
+    fn exit_reason_tail_never_starts_inside_a_secret() {
+        let tail_of = |raw: String| {
+            let mut tail = Tail::default();
+            raw.as_bytes().chunks(100).for_each(|chunk| tail.push(chunk));
+            tail.text()
+        };
+        // The cut falls inside the token: several lines, then one line, then one line with no space at all.
+        let secret = format!("sk-ant-oat01-{}", "S".repeat(200));
+        let rest = "y".repeat(STDERR_TAIL_BYTES - 100);
+        for (before, after, kept) in [("note\nkey ", "\n", "\n"), ("key ", " ", " "), ("key", "", "")] {
+            let text = tail_of(format!("{before}{secret}{after}{rest}"));
+            assert!(!text.contains("SSSS"), "{before:?}: {}", &text[..40]);
+            assert_eq!(text.len(), if kept.is_empty() { 0 } else { rest.len() }, "{before:?}");
+        }
+        // Nothing cut: nothing dropped, a character split between chunks included.
+        let whole = format!("{}é: lỗi", "a".repeat(99));
+        assert_eq!(tail_of(whole.clone()), whole);
+    }
+
+    /// A CLI that refuses a flag, with `version` as the body of its `--version`. It leaves a line in `asked` each
+    /// time that is run.
+    #[cfg(unix)]
+    fn refusing_cli(version: &str, stderr: &str) -> (tempfile::TempDir, Connection) {
+        gone_cli(&format!(
+            "if [ \"$1\" = --version ]; then echo asked >> \"$(dirname \"$0\")/asked\"; {version}; exit 0; fi\nread line; printf '%s\\n' {stderr} >&2; exit 1"
+        ))
+    }
+
+    #[cfg(unix)]
+    fn times_asked(dir: &tempfile::TempDir) -> usize {
+        std::fs::read_to_string(dir.path().join("asked")).map_or(0, |s| s.lines().count())
+    }
+
+    #[cfg(unix)]
+    const REFUSAL: &str = r#""error: unknown option '--thinking-display=summarized'""#;
+    #[cfg(unix)]
+    const REFUSED: &str = "Claude exited unexpectedly (exit 1): error: unknown option '--thinking-display=summarized'";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_tells_an_old_cli_to_update() {
+        for (version, hint) in [
+            ("echo '2.1.92 (Claude Code)'", ". Claude Code on this machine is version 2.1.92, PPM needs at least 2.1.94: run `claude update`."),
+            ("echo '2.1.94 (Claude Code)'", ""),
+            ("echo 'no idea 1'", ". Claude Code on this machine is too old for PPM (needs 2.1.94 or newer): run `claude update`."),
+        ] {
+            let (dir, mut conn) = refusing_cli(version, REFUSAL);
+            assert_eq!(handshake_error(&mut conn).await, format!("{REFUSED}{hint}"), "{version}");
+            assert_eq!(conn.receive().await.unwrap_err().to_string(), format!("{REFUSED}{hint}"), "{version}");
+            assert_eq!(times_asked(&dir), 1, "{version}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_reads_past_a_suggestion_and_hints_a_one_shot() {
+        let (_dir, conn) = refusing_cli("echo '2.1.92 (Claude Code)'", r#""error: unknown option '--thinkin'" "(Did you mean --thinking?)""#);
+        assert_eq!(
+            conn.finish().await.unwrap_err().to_string(),
+            "Claude exited unsuccessfully: error: unknown option '--thinkin'. Claude Code on this machine is version 2.1.92, PPM needs at least 2.1.94: run `claude update`."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_asks_no_version_for_another_failure() {
+        let (dir, mut conn) = refusing_cli("echo '2.1.92'", r#""hook said: error: unknown option '--x'""#);
+        assert_eq!(handshake_error(&mut conn).await, "Claude exited unexpectedly (exit 1): hook said: error: unknown option '--x'");
+        assert_eq!(times_asked(&dir), 0);
+    }
+
+    /// The version does not come: the reason is still whole after a read is dropped, and it is asked once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_keeps_its_line_when_the_version_is_slow() {
+        let (dir, mut conn) = refusing_cli("exec sleep 5", REFUSAL);
+        conn.send(&json!({"type":"user"})).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(600), conn.receive()).await.is_err(), "still asking");
+        assert_eq!(
+            conn.receive().await.unwrap_err().to_string(),
+            format!("{REFUSED}. Claude Code on this machine is too old for PPM (needs 2.1.94 or newer): run `claude update`.")
+        );
+        assert_eq!(times_asked(&dir), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_is_the_last_stderr_line_without_colour() {
+        let (_dir, mut conn) = gone_cli(r"read line; printf 'warning: first\n\033[31mError: Session ID abc is already in use.\033[0m\n\n' >&2; exit 1");
+        assert_eq!(handshake_error(&mut conn).await, "Claude exited unexpectedly (exit 1): Error: Session ID abc is already in use.");
+    }
+
+    /// The CLI is gone before PPM writes to it, so the write fails: its own reason is what is said, not the pipe's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_survives_a_write_the_cli_would_not_take() {
+        const WANT: &str = "Claude exited unexpectedly (exit 1): Error: gone at once";
+        const BODY: &str = "exec 0<&-; echo 'Error: gone at once' >&2; exit 1";
+        let (_dir, mut conn) = gone_cli(BODY);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(handshake_error(&mut conn).await, WANT);
+        let (_dir, mut conn) = gone_cli(BODY);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(conn.send(&json!({"type":"user"})).await.unwrap_err().to_string(), WANT);
+        for round in 0..40 {
+            let (_dir, mut conn) = gone_cli(BODY);
+            assert_eq!(handshake_error(&mut conn).await, WANT, "round {round}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_leaves_a_running_cli_its_write_error() {
+        let (_dir, mut conn) = gone_cli("exec 0<&-; exec sleep 30");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(conn.send(&json!({"type":"user"})).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        conn.cancel().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_hides_secrets() {
+        let (_dir, mut conn) = gone_cli(
+            "read line; echo 'Error: bad key sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA at https://x.test/cb?token=zzzzzzzzzzzz' >&2; exit 1",
+        );
+        let said = handshake_error(&mut conn).await;
+        assert!(said.starts_with("Claude exited unexpectedly (exit 1): Error: bad key"), "{said}");
+        assert!(!said.contains("AAAAAAAA") && !said.contains("zzzz"), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_follows_more_stderr_than_a_pipe_holds() {
+        let (_dir, mut conn) = gone_cli(r"read line; head -c 1048576 /dev/zero | tr '\0' x >&2; printf '\nlast words\n' >&2; exit 1");
+        assert_eq!(handshake_error(&mut conn).await, "Claude exited unexpectedly (exit 1): last words");
+    }
+
+    /// A process the CLI started keeps its stderr open: the reason is not held for it, and it can still write there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_does_not_wait_for_or_break_a_process_holding_stderr() {
+        let (dir, mut conn) = gone_cli(
+            r#"read line; ( exec >/dev/null <&-; sleep 4; echo late >&2 && : > "$PWD/wrote" ) & echo 'Error: parent gone' >&2; exit 1"#,
+        );
+        let began = std::time::Instant::now();
+        assert_eq!(handshake_error(&mut conn).await, "Claude exited unexpectedly (exit 1): Error: parent gone");
+        assert!(began.elapsed() < Duration::from_secs(4), "waited {:?}", began.elapsed());
+        drop(conn);
+        for _ in 0..100 {
+            if dir.path().join("wrote").exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the process holding stderr could not write to it any more");
+    }
+
+    /// `receive` runs inside the turn's `select!`: dropped while it waits for the reason, the next call still has it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_is_kept_when_a_read_is_dropped_midway() {
+        let (_dir, mut conn) = gone_cli("( exec >/dev/null <&-; sleep 5 ) & echo 'Error: kept' >&2; exit 1");
+        assert!(tokio::time::timeout(Duration::from_millis(300), conn.receive()).await.is_err(), "still waiting for stderr");
+        assert_eq!(conn.receive().await.unwrap_err().to_string(), "Claude exited unexpectedly (exit 1): Error: kept");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_covers_a_signal_an_early_exit_0_and_a_one_shot() {
+        let (_dir, mut conn) = gone_cli("read line; echo 'out of memory' >&2; kill -9 $$");
+        assert_eq!(handshake_error(&mut conn).await, "Claude was ended by signal 9: out of memory");
+        let (_dir, mut conn) = gone_cli("read line; echo 'bye' >&2; exit 0");
+        assert_eq!(handshake_error(&mut conn).await, "Claude exited unexpectedly (exit 0): bye");
+        let (_dir, conn) = gone_cli("echo 'Error: one-shot failed' >&2; exit 2");
+        assert_eq!(conn.finish().await.unwrap_err().to_string(), "Claude exited unsuccessfully: Error: one-shot failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_is_not_given_for_a_cli_ppm_stopped() {
+        let (_dir, mut conn) = gone_cli("echo 'some noise' >&2; exec sleep 30");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        conn.stop();
+        assert_eq!(conn.receive().await.unwrap_err().to_string(), "Claude was ended by signal 15");
     }
 }
 

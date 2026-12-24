@@ -31,6 +31,9 @@ function RelativeTime({ timestamp }: { timestamp: string }) {
   );
 }
 
+/** Why Edit and Fork are dimmed while a turn runs: they start from a settled conversation. */
+export const ACTIONS_LOCKED_TITLE = "Available when the turn ends";
+
 /**
  * Ghost-pill action button (icon + label) for the message action bar.
  * The chip row's sizes on mobile (26px, 22px when icon-only); tighter on desktop. Always visible.
@@ -44,6 +47,7 @@ export function ActionButton({
   onClick,
   standardSize,
   iconOnlyBelowMd,
+  lockedReason,
 }: {
   icon: ReactNode;
   label: string;
@@ -52,14 +56,26 @@ export function ActionButton({
   /** Below `md`, size it like the chip row above the composer: 22px when it shows only its icon there, else 26px tall. */
   standardSize?: boolean;
   iconOnlyBelowMd?: boolean;
+  /**
+   * The button is drawn dimmed and does nothing, and this is its tooltip. `aria-disabled` rather than
+   * `disabled`: a disabled button leaves the tab order and some browsers drop its tooltip, while this
+   * one stays focusable and says why. No `pointer-events-none` either, which would hide the title.
+   */
+  lockedReason?: string;
 }) {
+  const locked = lockedReason !== undefined;
   return (
     <button
       type="button"
-      onClick={onClick}
-      title={title}
+      onClick={locked ? undefined : onClick}
+      title={locked ? lockedReason : title}
       aria-label={label}
-      className={cn("inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1 text-text-subtle hover:text-text-primary hover:bg-surface transition-colors", standardSize && (iconOnlyBelowMd ? PHONE_ICON_CONTROL_SIZE : PHONE_TEXT_CONTROL_HEIGHT))}
+      aria-disabled={locked ? true : undefined}
+      className={cn(
+        "inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1 text-text-subtle transition-colors",
+        locked ? "opacity-50 cursor-not-allowed" : "hover:text-text-primary hover:bg-surface",
+        standardSize && (iconOnlyBelowMd ? PHONE_ICON_CONTROL_SIZE : PHONE_TEXT_CONTROL_HEIGHT),
+      )}
     >
       {icon}
       <span className={cn(iconOnlyBelowMd && "sr-only md:not-sr-only")}>{label}</span>

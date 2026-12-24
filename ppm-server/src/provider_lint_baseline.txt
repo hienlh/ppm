@@ -80,10 +80,6 @@ notifications/dispatcher.rs|sql-marker-exists|provider_of|1|ppm/70: route throug
 notifications/dispatcher.rs|sql-other-chat-providers-read|provider_of|1|ppm/70: route through basic::sessions::row_provider
 org/members.rs|provider-matches-two-way|create|1|ppm/70: route through basic::sessions::row_provider
 org/members.rs|provider-two-way-compare|create|1|ppm/70: route through basic::sessions::row_provider
-proxy/agent.rs|provider-two-way-compare|forward_agent_chat|2|ppm/70: route through basic::sessions::row_provider
-proxy/agent.rs|provider-two-way-compare|forward_agent_messages|2|ppm/70: route through basic::sessions::row_provider
-proxy/agent.rs|provider-two-way-compare|list_provider_models|1|ppm/70: route through basic::sessions::row_provider
-proxy/agent.rs|provider-two-way-compare|refuse_image_provider|1|ppm/70: route through basic::sessions::row_provider
 schedules/run.rs|provider-two-way-compare|session_for|1|ppm/70: route through basic::sessions::row_provider
 schedules/script/chat.rs|provider-two-way-compare|chat|1|ppm/70: route through basic::sessions::row_provider
 schedules/script/chat.rs|sql-marker-exists|settle|1|ppm/70: route through basic::sessions::row_provider

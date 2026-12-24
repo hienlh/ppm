@@ -80,7 +80,7 @@ pub(crate) fn original(
     project: &str,
     id: &str,
 ) -> Result<Option<String>, Failure> {
-    Ok(db.query_row("SELECT s.id FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (s.id=?2 OR c.thread_id=?2)",params![project,id],|r|r.get(0)).optional()?)
+    Ok(db.query_row("SELECT s.id FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id LEFT JOIN antigravity_sessions a ON a.id=s.id WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 AND (s.id=?2 OR c.thread_id=?2 OR a.acp_id=?2)",params![project,id],|r|r.get(0)).optional()?)
 }
 pub(crate) fn children(
     db: &Connection,
@@ -251,6 +251,12 @@ pub(crate) async fn status(
     use crate::mcp_http::text_result;
     api::db(s.clone(),move|db|{
         let is_assistant = project == crate::assistant::sessions::PROJECT;
+        // An Antigravity caller's token names its ACP id (ppm/186); the unread counts and read notes below are keyed by the
+        // chat's own id, and the relations and the own-session check go through every id the chat went by.
+        let caller: String = db
+            .query_row("SELECT id FROM antigravity_sessions WHERE acp_id=?1", [&caller], |r| r.get(0))
+            .optional()?
+            .unwrap_or(caller);
         let caller_canonical = crate::basic::sessions::resolve_live_id(db, &caller)?;
         let caller_ids = json!(crate::basic::sessions::identity_ids(db, &caller)?).to_string();
         let mut ids=Vec::new();
@@ -282,7 +288,7 @@ pub(crate) async fn status(
                 errors.push(format!("{}: That is a PPM Assistant chat; the session tools never message the Assistant.", raw.chars().take(64).collect::<String>()));
                 continue;
             }
-            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,coalesce(nullif(trim(t.title),''),nullif(nullif(trim(s.title),''),'New Chat')) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,coalesce(nullif(trim(t.title),''),nullif(nullif(trim(s.title),''),'New Chat')) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN antigravity_sessions a ON a.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE (s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
             let reason=match session {
                 None=>"No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged.",
                 Some((ref orig,_,_,_)) if orig==&caller=>"That is your own session; a session cannot message itself.",
@@ -385,6 +391,8 @@ pub(crate) fn collab_setting(ai: &serde_json::Value, key: &str) -> i64 {
 
 #[cfg(test)]
 mod status_tests;
+#[cfg(test)]
+mod agy_caller_tests;
 
 #[cfg(test)]
 mod tests {

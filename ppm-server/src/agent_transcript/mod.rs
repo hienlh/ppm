@@ -8,7 +8,7 @@
 mod activity;
 mod ownership;
 mod sources;
-mod tail;
+pub(crate) mod tail;
 
 pub(crate) use ownership::Ctx;
 use ownership::{assert_session_in_project, Owned};

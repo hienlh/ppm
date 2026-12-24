@@ -52,7 +52,7 @@ for line in sys.stdin:
 "#;
 
 pub(super) struct Rig {
-    _tmp: tempfile::TempDir,
+    pub(super) _tmp: tempfile::TempDir,
     pub(super) server: Server,
     pub(super) sid: String,
     pub(super) events: broadcast::Receiver<Value>,
@@ -161,6 +161,8 @@ pub(super) async fn rig_with(script: &str, first: Value, seed: impl FnOnce(&Serv
         while let Some(cmd) = turn.next_idle_command(&mut inbox).await {
             if cmd["type"] == "message" {
                 turn.execute_with_cli(cmd, false, &mut inbox, cli.clone()).await.expect("the turn runs");
+            } else if cmd["type"] == "release_idle" {
+                turn.drop_warm_claude("release_idle");
             }
         }
     });
@@ -168,7 +170,7 @@ pub(super) async fn rig_with(script: &str, first: Value, seed: impl FnOnce(&Serv
 }
 
 /// Waits for `n` more turn ends.
-async fn dones(rig: &mut Rig, n: usize) {
+pub(super) async fn dones(rig: &mut Rig, n: usize) {
     let mut seen = 0;
     while seen < n {
         let ev = tokio::time::timeout(std::time::Duration::from_secs(20), rig.events.recv())
@@ -182,13 +184,13 @@ async fn dones(rig: &mut Rig, n: usize) {
 }
 
 /// "Chat completed" notifications recorded for the chat (every one goes into the feed before any channel).
-fn sent(rig: &Rig) -> usize {
+pub(super) fn sent(rig: &Rig) -> usize {
     let db = crate::storage::open_known(&rig.server.home, Some(rig.server.db_id)).unwrap();
     let feed = crate::notifications::feed::list(&db, Some(50.0), None).unwrap();
     feed["rows"].as_array().unwrap().iter().filter(|r| r["sessionId"] == rig.sid.as_str()).count()
 }
 
-async fn settle(ms: u64) {
+pub(super) async fn settle(ms: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
 }
 

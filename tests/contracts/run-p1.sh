@@ -390,6 +390,11 @@ fi
 # path, as TS does); 0 forces it off.
 if [ -n "${PPM_RS_SDK_HOST:-}" ]; then
     set -- "$@" --ro-bind "$repo/scripts/sdk-host" /tools/scripts/sdk-host --symlink /oracle/node_modules /tools/node_modules --setenv PPM_RS_CLAUDE_SDK_HOST "$PPM_RS_SDK_HOST"
+    # p8-permission-policy starts its server from /oracle/dist, so the scripts must be beside that one too.
+    if [ "$suite" = p8-permission-policy ]; then
+        mkdir -p "$scratch/source/dist/scripts/sdk-host"
+        set -- "$@" --ro-bind "$repo/scripts/sdk-host" /oracle/dist/scripts/sdk-host
+    fi
 fi
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \

@@ -13,6 +13,7 @@ import { Callbacks, type Reply } from "./callbacks.ts";
 import { endProcessGroup, GROUP_KILL_GRACE_MS, spawnInOwnGroup, startTime } from "./cli-group.ts";
 import { FrameWriter, LineReader, ProtocolError, Reassembler, streamKey } from "./frames.ts";
 import { Queries, QueryError } from "./queries.ts";
+import { silenceShadowedCanUseTool } from "./warnings.ts";
 
 const PROTOCOL = 1;
 const GEN = Number(process.env.PPM_SDK_HOST_GEN ?? "0");
@@ -20,6 +21,9 @@ const HOME = process.env.PPM_RS_HOME ?? "";
 const TEST_OPS = process.env.PPM_SDK_HOST_TEST_OPS === "1";
 
 const log = (line: string) => process.stderr.write(`${line}\n`);
+
+// The SDK's CLAUDE_SDK_CAN_USE_TOOL_SHADOWED warning on every query open: PPM hands `canUseTool` on purpose (warnings.ts).
+silenceShadowedCanUseTool(process);
 
 class OpError extends Error {
   constructor(readonly code: string, message: string) {

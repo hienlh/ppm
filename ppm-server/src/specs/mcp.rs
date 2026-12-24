@@ -10,8 +10,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Token → (project, session), and the tokens handed to an Antigravity chat (ppm/88): such a caller
-/// gets no vault tools and a deadline on its cards and waits (`crate::collab::ANSWER_BY`).
+/// Token → (project, session), and the tokens handed to an Antigravity chat: such a caller gets a deadline on its
+/// cards and waits (`crate::collab::ANSWER_BY`). It no longer loses the vault tools (ppm/140 lifted ppm/88: PPM scrubs
+/// agy's own store after every turn).
 #[derive(Clone, Default)]
 pub(crate) struct Tokens(Arc<Mutex<HashMap<String, (String, String)>>>, Arc<Mutex<HashSet<String>>>);
 
@@ -25,10 +26,6 @@ impl Tokens {
         self.1.lock().unwrap().insert(token.to_owned());
     }
 }
-
-/// What an Antigravity chat reads for a vault tool: PPM cannot yet remove a handed-out value from
-/// agy's own history (its transcripts and conversation database), so the vault is not offered there.
-pub(crate) const VAULT_NOT_FOR_ANTIGRAVITY: &str = "The vault is not available in Antigravity chats: PPM cannot remove a vault value from Antigravity's own history afterwards. Ask the user to run this in a Claude or Codex chat.";
 
 pub(crate) fn any_spec_enabled(ai: &Value) -> bool {
     let defs: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
@@ -54,6 +51,9 @@ pub(crate) struct Access {
     sessions_on: bool,
     sessions_store: Tokens,
     session: String,
+    /// The id the chat had when this was made (PPM's own). `rekey_session` moves `session` to the provider's id, but cards and
+    /// waits of the session tools are keyed by the chat's own id, so a drop clears both.
+    origin: String,
     approvals:crate::collab::approvals::Approvals,
     waits:crate::collab::waits::Waits,
     vault_broker:Arc<crate::vault::broker::VaultUnlockBroker>,
@@ -90,7 +90,7 @@ impl Access {
             s.sessions_tokens.0.lock().unwrap().insert(sessions_token.clone(), (project.into(), session.into()));
         }
         Ok(Self {
-            session:session.into(),approvals:s.collab_approvals.clone(),waits:s.collab_waits.clone(),
+            session:session.into(),origin:session.into(),approvals:s.collab_approvals.clone(),waits:s.collab_waits.clone(),
             vault_broker:s.vault.broker.clone(),
             sessions_token, sessions_url, sessions_on, sessions_store:s.sessions_tokens.clone(),
             tokens: s.spec_tokens.clone(),
@@ -179,9 +179,14 @@ impl Drop for Access {
     fn drop(&mut self) {
         self.sessions_store.0.lock().unwrap().remove(&self.sessions_token);
         self.sessions_store.1.lock().unwrap().remove(&self.sessions_token);
-        self.approvals.cancel(&self.session);
         self.vault_broker.cancel_session(&self.session, "The call was cancelled before the user answered.");
-        self.waits.settle(&self.session,None,json!({"replied":false,"reason":"cancelled"}));
+        for id in [&self.origin, &self.session] {
+            self.approvals.cancel(id);
+            self.waits.settle(id,None,json!({"replied":false,"reason":"cancelled"}));
+        }
+        if self.origin != self.session {
+            self.vault_broker.cancel_session(&self.origin, "The call was cancelled before the user answered.");
+        }
         self.tokens.0.lock().unwrap().remove(&self.token);
     }
 }
@@ -290,8 +295,6 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         text_result(&crate::collab::set_mode::off_message(&ai, is_assistant, is_manager), true)
                     } else if sessions && tool == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
                         text_result(&crate::collab::set_model::off_message(&ai, is_assistant, is_manager), true)
-                    } else if antigravity && crate::vault::tools::is_vault_tool(tool) {
-                        text_result(VAULT_NOT_FOR_ANTIGRAVITY, true)
                     } else {
                         text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
                     }
@@ -362,7 +365,6 @@ pub(crate) struct SessionToolGate {
     pub(crate) task_tools_off: HashMap<&'static str, String>,
     bound: bool,
     is_assistant: bool,
-    antigravity: bool,
     sessions: bool,
     org: (bool, bool, bool),
     /// The user's AI-message level (`ai_messages::guard`): managers may write to the Assistant, and to each other.
@@ -409,7 +411,9 @@ impl SessionToolGate {
         let level = if sessions { crate::ai_messages::guard::settings(db).0 } else { crate::ai_messages::guard::Level::Off };
         let ai_messages_on = level >= crate::ai_messages::guard::Level::Assistant;
         let ai_messages_between_managers = level >= crate::ai_messages::guard::Level::Managers;
-        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, antigravity, sessions, org, ai_messages_on, ai_messages_between_managers })
+        // An Antigravity chat is offered the same tools since ppm/140, the vault's included; the flag is kept for the callers.
+        let _ = antigravity;
+        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, sessions, org, ai_messages_on, ai_messages_between_managers })
     }
 
     /// Whether `name` is listed and may run.
@@ -446,7 +450,7 @@ impl SessionToolGate {
         } else if crate::collab::schedules::is_tool(name) {
             !is_assistant && crate::collab::enabled(ai, name)
         } else if crate::vault::tools::is_vault_tool(name) {
-            !self.antigravity && crate::vault::tools::tool_enabled(ai, name, is_assistant, self.bound)
+            crate::vault::tools::tool_enabled(ai, name, is_assistant, self.bound)
         } else if name == crate::memory_guard::config::MEMORY_WAIT_TOOL {
             crate::memory_guard::config::memory_wait_tool_on(ai)
         } else if name == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
@@ -657,10 +661,11 @@ mod antigravity_vault_tests {
             .collect()
     }
 
-    /// ppm/88: PPM cannot remove a vault value from agy's own history, so an Antigravity chat is never
-    /// offered the vault tools and is refused when it calls one; a Claude chat of the same project is.
+    /// ppm/140 (lifts ppm/88): PPM now scrubs agy's own store after every turn (ppm/92, 129, 139), so an Antigravity
+    /// chat is offered the vault tools and a call reaches the vault like a Claude chat's. The token's agy mark stays:
+    /// it carries the 165 s deadline.
     #[tokio::test]
-    async fn an_antigravity_chat_gets_no_vault_tools() {
+    async fn an_antigravity_chat_gets_the_vault_tools() {
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path());
         {
@@ -679,19 +684,97 @@ mod antigravity_vault_tests {
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
 
         let claude = tool_names(&post_mcp(&app, "tok-claude", list.clone()).await);
+        let agy = tool_names(&post_mcp(&app, "tok-agy", list).await);
         for tool in ["vault_list", "vault_read", "vault_propose"] {
             assert!(claude.iter().any(|n| n == tool), "claude lacks {tool}: {claude:?}");
+            assert!(agy.iter().any(|n| n == tool), "agy lacks {tool}: {agy:?}");
         }
-        let agy = tool_names(&post_mcp(&app, "tok-agy", list).await);
-        assert!(!agy.iter().any(|n| n.starts_with("vault_")), "agy offered {agy:?}");
         assert!(agy.iter().any(|n| n == "send_to_session"), "agy keeps its session tools: {agy:?}");
 
-        for tool in ["vault_list", "vault_read", "vault_propose"] {
-            let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{"names":["X"]}}});
-            let refused = post_mcp(&app, "tok-agy", call).await;
-            assert_eq!(refused["result"]["isError"], true, "{refused}");
-            assert_eq!(refused["result"]["content"][0]["text"], VAULT_NOT_FOR_ANTIGRAVITY, "{refused}");
+        // A call is served by the vault, not refused for the provider.
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_list","arguments":{}}});
+        let answered = post_mcp(&app, "tok-agy", call).await;
+        let text = answered["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("Antigravity"), "{answered}");
+        assert!(!text.contains("turned off"), "{answered}");
+    }
+
+    /// ppm/186 (Codex round 2): `rekey_session` moves an Access from the chat's own id to the provider's, but the session
+    /// tools key a card and a wait by the chat's own id. Dropping the Access must still end both, or a call still waiting
+    /// is left behind and the same pair cannot wait again.
+    #[tokio::test]
+    async fn dropping_a_rekeyed_access_ends_the_cards_and_waits_of_the_chats_own_id() {
+        let (own, acp) = ("ppm-id-1", "acp-id-1");
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let mut access = Access::new_scoped(&s, "alpha", own, false, true).unwrap();
+        access.rekey_session(acp);
+        // The chat is open, so its card can be shown.
+        let _open = s.chats.insert_test_handle(&s, "alpha", dir.path().to_path_buf(), own, "idle");
+        let s2 = s.clone();
+        let card = tokio::spawn(async move {
+            crate::collab::approvals::request(&s2, "alpha", own, json!({"kind": "pair_limit", "target": "elsewhere"}), false).await
+        });
+        for _ in 0..500 {
+            if s.collab_approvals.pending_id_for(own).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(s.collab_approvals.pending_id_for(own).is_some(), "the card waits under the chat's own id");
+        let wait = s.collab_waits.start(own, "target-chat", "hi").unwrap();
+        assert!(s.collab_waits.start(own, "target-chat", "again").is_err(), "one wait per pair");
+
+        drop(access);
+
+        assert!(s.collab_approvals.pending_id_for(own).is_none(), "no card is left pending");
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), wait.outcome(std::time::Duration::from_secs(60))).await.expect("the wait ended at once");
+        assert_eq!(outcome["reason"], "cancelled", "{outcome}");
+        let card = tokio::time::timeout(std::time::Duration::from_secs(5), card).await.expect("the card call ended").unwrap();
+        assert!(matches!(card, crate::collab::approvals::Outcome::Refused { .. }));
+        assert!(s.collab_waits.start(own, "target-chat", "again").is_ok(), "the pair can wait again");
+    }
+
+    /// ppm/186: the token of a real Antigravity chat names its ACP id, a different id from the one PPM stores the chat
+    /// under. The session tools must still know the chat: its relations, and a send to a chat of its project.
+    #[tokio::test]
+    async fn an_antigravity_token_with_its_acp_id_reaches_the_session_tools() {
+        let (agy, acp, child) = ("aaaaaaaa-0000-4000-8000-000000000001", "acpacpac-0000-4000-8000-0000000000a1", "bbbbbbbb-0000-4000-8000-000000000002");
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let alpha = s.home.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?,0)", [alpha.to_string_lossy()]).unwrap();
+            for id in [agy, child] {
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'alpha','Chat','2026-12-16T00:00:00.000Z')", [id]).unwrap();
+            }
+            db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES(?1,?2)", [agy, acp]).unwrap();
+            db.execute("INSERT INTO chat_spawns(child,parent) VALUES(?1,?2)", [child, agy]).unwrap();
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [r#"{"ppm_tools":{"send_to_session":true,"session_status":true}}"#],
+            )
+            .unwrap();
+        }
+        let (mut commands, _state) = s.chats.insert_test_handle(&s, "alpha", alpha.clone(), child, "idle");
+        s.sessions_tokens.insert_antigravity_test("tok-agy", "alpha", acp);
+        let app = Router::new().route("/api/sessions-mcp", post(sessions)).with_state(s.clone());
+        let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let text = |answer: &Value| -> Value {
+            assert_ne!(answer["result"]["isError"], true, "{answer}");
+            serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{answer}"))).unwrap()
+        };
+
+        let status = text(&post_mcp(&app, "tok-agy", call(1, "session_status", json!({}))).await);
+        assert_eq!(status["sessions"][0]["sessionId"], child, "{status}");
+        let sent = text(&post_mcp(&app, "tok-agy", call(2, "send_to_session", json!({"session_id": child, "message": "hello"}))).await);
+        assert_eq!(sent["delivered"], "started", "{sent}");
+        assert!(commands.try_recv().is_ok(), "the message reached the chat");
+        // The chat's own project is the token's; a name that is nobody's is still refused, and says so.
+        let nobody = post_mcp(&app, "tok-agy", call(3, "send_to_session", json!({"session_id": "zzzzzzzz-0000-4000-8000-00000000ffff", "message": "hello"}))).await;
+        assert_eq!(nobody["result"]["isError"], true, "{nobody}");
     }
 
     #[test]

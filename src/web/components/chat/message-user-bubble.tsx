@@ -21,10 +21,10 @@ import {
 } from "@/lib/icons";
 import { CollapsibleMessageBody } from "./collapsible-message-body";
 import { cn, basename } from "@/lib/utils";
-import { MessageActionBar, ActionButton } from "./message-action-bar";
+import { MessageActionBar, ActionButton, ACTIONS_LOCKED_TITLE } from "./message-action-bar";
 import { VersionSwitcher } from "./version-switcher";
 import { parseUserMessage, typedText, type ParsedUserMessage, type SystemTag } from "../../../shared/user-message-parse";
-import { FromSessionBubble } from "./from-session-bubble";
+import { FromSessionBubble, PeerBubble } from "./from-session-bubble";
 import { RewindCodeButton } from "./rewind-code-button";
 import { ScheduleRunLine } from "./schedule-run-line";
 import type { VersionGroup } from "../../../types/api";
@@ -44,15 +44,21 @@ const SYSTEM_TAG_NAMES = new Set(["task-notification", "environment_details", "l
 
 type UserBubbleProps = {
   content: string;
+  /** Set when another Claude Code session sent the message; drawn from it, never from `content`'s text. */
+  peer?: ChatMessage["peer"];
   messageId?: string;
   /** False for a user message that is not a prompt the person sent: its turn chips are not drawn. */
   prompt?: boolean;
   /** What names this message's turn, for Copy turn link; without it there is no such action. */
   turn?: Pick<ChatMessage, "turnId" | "turnN" | "clientId" | "sdkUuid">;
+  /** Override for the bookmark label when this message steered an earlier opening prompt. */
+  bookmarkText?: string;
   timestamp: string;
   projectName?: string;
   onFork?: () => void;
   onEdit?: () => void;
+  /** A turn is running: Edit, Fork and "Rewind and fork" are drawn dimmed (or left out) and do nothing. */
+  actionsLocked?: boolean;
   onReply?: () => void;
   onJumpToReply?: (reply: ReplyReference) => void;
   replyAvailable?: boolean;
@@ -77,6 +83,8 @@ export function UserBubble(props: UserBubbleProps) {
     () => (isAssistantProject(props.projectName) ? decodeAiMessagesBlock(decodeMessageBlocks(props.content).content) : null),
     [props.content, props.projectName],
   );
+  // First: whatever another session wrote in it stays plain text, never one of PPM's own blocks.
+  if (props.peer) return <PeerBubble peer={props.peer} timestamp={props.timestamp} projectName={props.projectName} />;
   if (aiMessages?.rows) return <AiMessagesLine opener={aiMessages.content} rows={aiMessages.rows} />;
   if (parsed.fromSession) {
     return (
@@ -101,7 +109,7 @@ export function UserBubble(props: UserBubbleProps) {
 }
 
 /** User message bubble — full width, collapsible, with system tag badges */
-function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, timestamp, projectName, onFork, onEdit, onReply, onJumpToReply, replyAvailable, isEditing, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled }: UserBubbleProps & {
+function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, bookmarkText, timestamp, projectName, onFork, onEdit, actionsLocked, onReply, onJumpToReply, replyAvailable, isEditing, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled }: UserBubbleProps & {
   parsed: ParsedUserMessage;
 }) {
   const { files, text, tags, command, terminalBlocks, idePath, agent, replyTo, turnRefs, taskRefs } = parsed;
@@ -237,7 +245,7 @@ function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, timest
             <CopyTurnLinkButton message={turn} projectName={projectName} sessionId={sessionId} providerId={providerId} />
           )}
           {turn && projectName && sessionId && (providerId === "claude" || providerId === "codex") && (
-            <BookmarkTurnButton message={turn} text={typedText(parsed)} projectName={projectName} sessionId={sessionId} providerId={providerId} />
+            <BookmarkTurnButton message={turn} text={bookmarkText ?? typedText(parsed)} projectName={projectName} sessionId={sessionId} providerId={providerId} />
           )}
           {onReply && <ActionButton icon={<RotateCcw className="size-3.5" />} label="Reply" title="Reply to this message" onClick={onReply} standardSize />}
           {onEdit && (
@@ -246,6 +254,7 @@ function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, timest
               label="Edit"
               title="Edit this message (continue in the same tab)"
               onClick={onEdit}
+              lockedReason={actionsLocked ? ACTIONS_LOCKED_TITLE : undefined}
             />
           )}
           {onFork && (
@@ -254,9 +263,10 @@ function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, timest
               label="Fork"
               title="Retry from this message (fork into a new tab)"
               onClick={onFork}
+              lockedReason={actionsLocked ? ACTIONS_LOCKED_TITLE : undefined}
             />
           )}
-          {prompt && messageId && <RewindCodeButton messageId={messageId} onFork={onFork} />}
+          {prompt && messageId && <RewindCodeButton messageId={messageId} onFork={actionsLocked ? undefined : onFork} />}
         </MessageActionBar>
       )}
     </div>

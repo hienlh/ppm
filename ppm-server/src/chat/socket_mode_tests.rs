@@ -236,7 +236,7 @@ async fn run_with_switch(server: &Server, proj: &std::path::Path, dir: &std::pat
                     }
                     match door {
                         Door::Apply => applied = Some(server.chats.apply_permission_mode(server, sid, to).await.expect("apply")),
-                        Door::Pick => picked = server.chats.pick_mode(server, &handle, sid, to, true).await,
+                        Door::Pick => picked = server.chats.pick_mode(server, &handle, sid, to, true, None).await,
                     }
                     {
                         let p = preview.lock().unwrap();
@@ -535,4 +535,65 @@ async fn a_codex_turn_that_has_ended_refuses_and_the_chat_falls_back_to_a_restar
     server.chats.0.lock().unwrap().insert(format!("demo/{sid}"), handle.clone());
     let applied = server.chats.apply_permission_mode(&server, &sid, "bypassPermissions").await.unwrap();
     assert_eq!((applied.live, applied.restart), (None, "after-turn"));
+}
+
+/// The picker tells the chat's other tabs, never its own (TS b39b1f736): the frame names the picking socket, which drops it.
+/// A message carrying a mode tells none (the tab that sent it chose it).
+#[tokio::test]
+async fn the_picker_tells_the_chats_other_tabs_and_a_message_tells_none() {
+    let (_tmp, server, proj) = setup();
+    let sid = uuid::Uuid::new_v4().to_string();
+    add_chat(&server, &sid).await;
+    let handle = handle_for(&server, &proj, Provider::Codex, &sid, "idle", "acceptEdits");
+    let mut seen = handle.events.subscribe();
+    server.chats.pick_mode(&server, &handle, &sid, "plan", true, Some(7)).await;
+    let told = seen.try_recv().expect("permission_mode_changed");
+    assert_eq!((told["type"].clone(), told["mode"].clone(), told["_exceptSocket"].clone()), (json!("permission_mode_changed"), json!("plan"), json!(7)));
+    server.chats.pick_mode(&server, &handle, &sid, "default", false, None).await;
+    assert!(seen.try_recv().is_err(), "a message's own mode is told to no tab");
+    assert_eq!(handle.state.lock().unwrap()["permissionMode"], json!("default"));
+}
+
+/// ppm/295: a lowering holds from the moment it is picked, before the running CLI answers and after it refuses; a raise
+/// holds only once the CLI took it. The shell capture's Bypass flag follows the mode calls are decided in.
+#[test]
+fn a_lowering_is_decided_at_once_and_a_raise_once_the_cli_took_it() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut p = Preview::default();
+    p.cli_started("bypassPermissions");
+    assert_eq!(p.judged_mode("bypassPermissions"), "bypassPermissions");
+    assert!(p.cli_bypass.load(SeqCst));
+    for lower in ["acceptEdits", "default", "plan"] {
+        p.want_mode(lower);
+        assert_eq!(p.judged_mode("bypassPermissions"), lower, "picked, not yet taken (or refused)");
+        assert_eq!(p.cli_mode, Some("bypassPermissions"), "what the CLI said it is in is not rewritten");
+        assert!(!p.cli_bypass.load(SeqCst));
+    }
+    // The CLI takes it: nothing waits any more.
+    p.set_cli_mode("plan");
+    assert_eq!((p.judged_mode("bypassPermissions"), p.wanted_mode), ("plan", None));
+    // A raise waits for the CLI.
+    p.want_mode("bypassPermissions");
+    assert_eq!(p.judged_mode("plan"), "plan");
+    p.set_cli_mode("bypassPermissions");
+    assert_eq!(p.judged_mode("plan"), "bypassPermissions");
+    // A new CLI started in the stored mode drops a pick still waiting.
+    p.want_mode("default");
+    p.cli_started("acceptEdits");
+    assert_eq!((p.judged_mode("acceptEdits"), p.wanted_mode), ("acceptEdits", None));
+}
+
+/// ppm/295: every hook of one tool call is decided in the mode its first hook got, so a change between two of them never
+/// leaves both standing aside.
+#[test]
+fn one_calls_hooks_are_all_decided_in_one_mode() {
+    let mut p = Preview::default();
+    assert_eq!(p.mode_for_call(Some("toolu_a"), "acceptEdits"), "acceptEdits");
+    assert_eq!(p.mode_for_call(Some("toolu_a"), "bypassPermissions"), "acceptEdits", "the same call keeps its mode");
+    assert_eq!(p.mode_for_call(Some("toolu_b"), "bypassPermissions"), "bypassPermissions");
+    assert_eq!(p.mode_for_call(None, "plan"), "plan", "a request with no call id is decided now");
+    for n in 0..256 {
+        p.mode_for_call(Some(&format!("toolu_{n}")), "plan");
+    }
+    assert_eq!(p.mode_for_call(Some("toolu_a"), "default"), "default", "the oldest calls are forgotten");
 }

@@ -28,6 +28,8 @@ const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+
 
 struct Fixture {
     _tmp: tempfile::TempDir,
+    /// Held so the chat's weak handle on it stays good.
+    server: Server,
     chat: DeliveryChat,
     events: broadcast::Receiver<Value>,
     other: broadcast::Receiver<Value>,
@@ -35,6 +37,11 @@ struct Fixture {
 }
 
 async fn fixture(provider: &str) -> Fixture {
+    fixture_seeded(provider, |_, _| {}).await
+}
+
+/// [`fixture`] with rows `seed`ed before the chat opens, as a server that restarted finds them.
+async fn fixture_seeded(provider: &str, seed: impl FnOnce(&rusqlite::Connection, &str)) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("demo");
     std::fs::create_dir_all(&proj).unwrap();
@@ -50,9 +57,10 @@ async fn fixture(provider: &str) -> Fixture {
     let cli = cli_dir.join("fake-cli.py");
     crate::test_fakes::write_fake(&cli, &match provider { "codex" => FAKE_CODEX, "antigravity" => FAKE_AGY, "cursor" => FAKE_CURSOR, _ => FAKE_CLAUDE });
     set_test_cli(&proj, cli.as_os_str());
-    let chat = open_for_delivery_provider(server, "demo".into(), sid, provider).await.unwrap();
+    seed(&db, &sid);
+    let chat = open_for_delivery_provider(server.clone(), "demo".into(), sid, provider).await.unwrap();
     let (events, other) = (chat.events(), chat.events());
-    Fixture { _tmp: tmp, chat, events, other, cli_dir }
+    Fixture { _tmp: tmp, server, chat, events, other, cli_dir }
 }
 
 impl Fixture {
@@ -401,4 +409,129 @@ async fn a_message_that_opens_a_turn_is_shown_on_every_device() {
     f.send(json!({"type":"message","content":"WAIT typed in a tab","permissionMode":"bypassPermissions","clientMessageId":"c-typed","_fromUserSocket":true,"_deviceSocket":7}));
     let echo = f.until("the typed message echoed", |e| e["type"] == "user_message" && e["clientMessageId"] == "c-typed").await;
     assert_eq!(echo["_exceptSocket"], 7, "the tab that typed it drew its own copy: {echo}");
+}
+
+const OUT_OF_CREDITS: &str = "Your workspace is out of credits.";
+
+impl Fixture {
+    fn db(&self) -> crate::storage::Db {
+        crate::storage::open_known(&self.server.home, Some(self.server.db_id)).unwrap()
+    }
+    fn stored_stop(&self, sid: &str) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        self.db().query_row("SELECT stop FROM chat_turn_stops WHERE id=?", [sid], |r| r.get(0)).optional().unwrap()
+    }
+    /// The titles of the notifications made so far (each goes into the feed before any channel).
+    fn notified(&self) -> Vec<String> {
+        let feed = crate::notifications::feed::list(&self.db(), Some(50.0), None).unwrap();
+        feed["rows"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap_or("").to_owned()).collect()
+    }
+    /// The turn that just succeeded shows, stores and notifies no earlier turn's stop.
+    async fn assert_no_stop_left(&mut self, sid: &str) {
+        for _ in 0..200 {
+            if !self.notified().is_empty() && self.stored_stop(sid).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let titles = self.notified();
+        assert!(!titles.is_empty(), "the finished turn notifies");
+        assert!(titles.iter().all(|t| !t.starts_with("Chat stopped")), "{titles:?}");
+        assert!(self.chat.state()["turnStop"].is_null(), "{}", self.chat.state());
+        assert_eq!(self.stored_stop(sid), None);
+    }
+}
+
+fn hello(id: &str, content: &str) -> Value {
+    json!({"type":"message","content":content,"permissionMode":"bypassPermissions","clientMessageId":id,"_fromUserSocket":true})
+}
+
+fn notify_at_once(db: &rusqlite::Connection) {
+    crate::notifications::write(db, "notifications", &json!({"delay_seconds": 0})).unwrap();
+}
+
+/// A stop left by a turn days ago, a restart, then a turn that succeeds: "Chat completed", not "Chat stopped".
+async fn stop_from_before_a_restart_is_forgotten(provider: &str) {
+    let mut sid = String::new();
+    let mut f = fixture_seeded(provider, |db, id| {
+        notify_at_once(db);
+        sid = id.to_owned();
+        let stop = json!({"message": OUT_OF_CREDITS, "subtype": "success", "at": 1000}).to_string();
+        db.execute("INSERT INTO chat_turn_stops VALUES (?1,?2)", rusqlite::params![id, stop]).unwrap();
+    })
+    .await;
+    f.send(hello("c-hello", "hello"));
+    f.assert_done_then_idle(provider).await;
+    f.assert_no_stop_left(&sid).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_forgets_a_stop_from_before_a_restart() {
+    stop_from_before_a_restart_is_forgotten("claude").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_forgets_a_stop_from_before_a_restart() {
+    stop_from_before_a_restart_is_forgotten("codex").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_forgets_a_stop_from_before_a_restart() {
+    stop_from_before_a_restart_is_forgotten("antigravity").await;
+}
+
+/// A failed turn with a message waiting behind it: the queued message's turn succeeds and takes no stop from it.
+async fn stop_of_the_turn_before_a_queued_one_is_forgotten(provider: &str) {
+    let mut sid = String::new();
+    let mut f = fixture_seeded(provider, |db, id| {
+        notify_at_once(db);
+        sid = id.to_owned();
+    })
+    .await;
+    let _ports = crate::assistant::telegram::inbound::tests::PORTS_LOCK.lock().await;
+    crate::assistant::chat_control::install(f.server.clone());
+    let mut lifecycle = crate::assistant::telegram::ports::get().unwrap().lifecycle.subscribe();
+    f.send(hello("c-first", "WAIT FAIL first"));
+    f.until_inputs(1).await;
+    let mut next = hello("c-next", "queued next");
+    next["queued"] = json!(true);
+    f.send(next);
+    f.until("the failed turn's end", |e| e["type"] == "done").await;
+    let done = f.until("the queued turn's end", |e| e["type"] == "done").await;
+    f.assert_no_stop_left(&sid).await;
+    // Codex names a turn's end by its thread, not by the chat.
+    let ends = super::own_turn_tests::turn_ends(&mut lifecycle, done["sessionId"].as_str().unwrap());
+    assert_eq!(ends.last(), Some(&(crate::assistant::telegram::ports::Outcome::Done, None)), "{ends:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_forgets_the_failed_turns_stop_when_the_queued_one_starts() {
+    stop_of_the_turn_before_a_queued_one_is_forgotten("claude").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_forgets_the_failed_turns_stop_when_the_queued_one_starts() {
+    stop_of_the_turn_before_a_queued_one_is_forgotten("codex").await;
+}
+
+/// The failure of the turn that just ended is still reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_a_turn_that_fails_still_says_chat_stopped() {
+    let mut sid = String::new();
+    let mut f = fixture_seeded("codex", |db, id| {
+        notify_at_once(db);
+        sid = id.to_owned();
+    })
+    .await;
+    f.send(hello("c-first", "FAIL first"));
+    f.until("the failed turn's end", |e| e["type"] == "done").await;
+    for _ in 0..200 {
+        if !f.notified().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(f.notified().iter().any(|t| t.starts_with("Chat stopped")), "{:?}", f.notified());
+    assert!(f.stored_stop(&sid).is_some_and(|s| s.contains(OUT_OF_CREDITS)));
+    assert!(!f.chat.state()["turnStop"].is_null());
 }

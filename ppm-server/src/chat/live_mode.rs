@@ -242,6 +242,20 @@ impl CodexModeState {
         true
     }
 
+    /// The user's Stop interrupts the turn. An interrupt already sent for a mode change ends the turn as well, so no second
+    /// one goes (it could only come back as an error); a stop still waiting for its safe point is never sent later, the
+    /// user's own interrupt standing for it. Returns whether the caller sends the interrupt.
+    pub(crate) fn user_stop(&mut self) -> bool {
+        match self.stop.as_mut() {
+            Some(stop) if stop.sent => false,
+            Some(stop) => {
+                stop.sent = true;
+                true
+            }
+            None => true,
+        }
+    }
+
     /// The requests a stop declined, remembered so a check still running asynchronously offers no card for them.
     pub(crate) fn withdraw(&mut self, ids: impl IntoIterator<Item = String>) {
         self.withdrawn.extend(ids);
@@ -470,5 +484,35 @@ mod tests {
         state.tool_started("c");
         assert_eq!(state.turn_over(), ModeEnd::default());
         assert!(!state.agent_running(), "the turn's calls are forgotten with it");
+    }
+
+    #[test]
+    fn a_users_stop_after_the_mode_stop_was_sent_sends_no_second_interrupt() {
+        let mut state = CodexModeState::new(smart());
+        state.request("plan", &json!({"approvalPolicy":"untrusted","sandbox":"read-only"}), &ids(&[]));
+        assert!(state.stop_due(&ids(&[])), "the mode's own interrupt");
+        assert!(!state.user_stop(), "the turn is already stopping: a second interrupt could only fail");
+        // The old policy is gone with the turn all the same.
+        assert_eq!(state.turn_over().applied.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn a_users_stop_before_the_safe_point_is_the_only_interrupt() {
+        let mut state = CodexModeState::new(bypass());
+        state.tool_started("cmd-1");
+        state.request("default", &ask(), &ids(&[]));
+        assert!(!state.stop_due(&ids(&[])), "the command still runs");
+        assert!(state.user_stop(), "the user's Stop interrupts the turn");
+        state.tool_finished("cmd-1");
+        assert!(!state.stop_due(&ids(&[])), "the mode's stop is not sent after the user's");
+        // The caller continues nothing after a user's Stop (`stopped`); the mode is in force for the next message.
+        assert_eq!(state.turn_over().applied.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn a_users_stop_with_no_mode_change_interrupts_the_turn() {
+        let mut state = CodexModeState::new(smart());
+        assert!(state.user_stop());
+        assert_eq!(state.turn_over(), ModeEnd::default());
     }
 }

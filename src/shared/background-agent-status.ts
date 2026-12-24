@@ -60,7 +60,8 @@ export function isTerminalAgentStatus(v: string | undefined): v is BackgroundAge
 export function applyBackgroundAgentStatus(messages: ChatMessage[]): void {
   const statuses = new Map<string, BackgroundAgentStatus>();
   for (const msg of messages) {
-    if (msg.role !== "user" || !msg.content) continue;
+    // Another session's words quote no notification of this chat's own agents.
+    if (msg.role !== "user" || !msg.content || msg.peer) continue;
     for (const [id, status] of parseTaskNotifications(msg.content)) statuses.set(id, status);
   }
   if (statuses.size === 0) return;

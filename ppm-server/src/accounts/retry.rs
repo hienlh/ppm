@@ -262,7 +262,8 @@ pub(crate) fn api_error_hint(code: &str, frame: &Value, cwd: &std::path::Path, c
     // The turn loop takes an image refusal out of the transcript and retries before it gets here
     // (`is_image_limit_rejection`); this keeps the API's own words, the only place that says an image is the cause,
     // for a caller that reaches the hint without that step.
-    if frame["isApiErrorMessage"] == true && IMAGE_REJECTION.is_match(&text) {
+    // A CLI that took the image out itself (2.1.354) marks its frame `is_api_error_message`, and says the same.
+    if (frame["isApiErrorMessage"] == true || frame["is_api_error_message"] == true) && IMAGE_REJECTION.is_match(&text) {
         return text;
     }
     // The CLI ending a turn because compaction cannot keep up says why and what to do in its own words; no code's hint
@@ -303,6 +304,13 @@ pub(crate) fn is_image_limit_rejection(frame: &Value) -> bool {
 /// How the Claude CLI begins the error it ends a turn with when the context refills to the limit right after each
 /// compaction ("Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact…").
 const AUTOCOMPACT_THRASHING: &str = "Autocompact is thrashing";
+
+/// The CLI (measured on 2.1.354) took an image the API refused out of the conversation by itself and goes on with the turn:
+/// `stop_reason` is `tool_use`. When it gives up, the same words come with `stop_sequence` and end the turn in error. This is
+/// no refusal for PPM to act on (`is_image_limit_rejection`): closing the CLI here would cut its own recovery short.
+pub(crate) fn image_removed_and_resumed(frame: &Value) -> bool {
+    frame["is_api_error_message"] == true && frame["api_error"] == "media_removed" && frame["message"]["stop_reason"] == "tool_use"
+}
 
 /// TS `IMAGE_REJECTION_WORDING` (`image-limit-detection.ts`).
 static IMAGE_REJECTION: LazyLock<Regex> =
@@ -624,6 +632,22 @@ mod tests {
         // A limit with no reset time is a rate limit; with one, a usage limit that switches at once.
         assert!(matches!(classify(&assistant("You've hit your limit")), Some(Failure::Transient)));
         assert!(matches!(classify(&assistant("You've hit your session limit · resets at 10:10am")), Some(Failure::Limit(..))));
+    }
+
+    /// ppm/206, the frames of CLI 2.1.354: an image it removed itself, then the same words when it gives up.
+    #[test]
+    fn an_image_the_cli_removed_itself_is_its_to_recover_from_until_it_gives_up() {
+        let words = "API Error: an image in the conversation could not be processed and was removed. Re-read the file with a different approach if you still need it.";
+        let frame = |stop: &str| {
+            json!({"type":"assistant","error":"invalid_request","is_api_error_message":true,"api_error":"media_removed",
+                "message":{"model":"<synthetic>","stop_reason":stop,"content":[{"type":"text","text":words}]}})
+        };
+        assert!(image_removed_and_resumed(&frame("tool_use")));
+        assert!(!image_removed_and_resumed(&frame("stop_sequence")));
+        assert!(!image_removed_and_resumed(&api_error("invalid_request", "tool_use", words)));
+        // PPM's own strip and retry stays out of both.
+        assert!(!is_image_limit_rejection(&frame("tool_use")) && !is_image_limit_rejection(&frame("stop_sequence")));
+        assert_eq!(api_error_hint("invalid_request", &frame("stop_sequence"), std::path::Path::new("/p"), false), words);
     }
 
     #[test]

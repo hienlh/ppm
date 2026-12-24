@@ -62,13 +62,18 @@ fn acquire_slot(s: &Server) -> Result<TurnSlot, String> {
     acquire_slot_in(&s.proxy.active_turns, MAX_CONCURRENT_PROXY_TURNS)
 }
 
+/// The providers PPM registered, in TS `bootstrapProviders` order (claude is always registered), as the proxy serves
+/// them (TS `proxyableProviderIds`: the registry's list without `mock`).
 pub fn proxyable_provider_ids() -> Vec<String> {
+    proxyable_ids_from(&crate::chat::prepare::available())
+}
+
+fn proxyable_ids_from(registered: &Value) -> Vec<String> {
     let mut ids = vec!["claude".to_string()];
-    if crate::chat::prepare::available()
-        .as_array()
-        .is_some_and(|rows| rows.iter().any(|r| r["id"] == "codex"))
-    {
-        ids.push("codex".to_string());
+    for row in registered.as_array().into_iter().flatten() {
+        if let Some(id) = row["id"].as_str().filter(|id| *id != "claude" && *id != "mock") {
+            ids.push(id.to_string());
+        }
     }
     ids
 }
@@ -80,25 +85,53 @@ pub fn is_proxyable_provider(id: &str) -> bool {
     proxyable_provider_ids().iter().any(|p| p == id)
 }
 
-pub fn list_provider_models(provider_id: &str) -> Response {
+/// How a proxy turn for a registered provider runs: on the chat actor like any browser chat of that provider (TS
+/// `provider.createSession` + `sendMessage`), or on Codex's own app-server door.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Actor(&'static str),
+    Codex,
+}
+
+fn route_of(provider_id: &str) -> Option<Route> {
+    match provider_id {
+        "claude" => Some(Route::Actor("claude")),
+        "cursor" => Some(Route::Actor("cursor")),
+        "antigravity" => Some(Route::Actor("antigravity")),
+        "codex" => Some(Route::Codex),
+        _ => None,
+    }
+}
+
+/// Providers whose agent can make images, through their own tool (TS `IMAGE_CAPABLE`).
+const IMAGE_CAPABLE: &[&str] = &["codex"];
+
+pub async fn list_provider_models(s: &Server, provider_id: &str) -> Response {
     if !is_proxyable_provider(provider_id) {
         return openai_error(
             StatusCode::NOT_FOUND,
             format!("Unknown provider \"{provider_id}\""),
         );
     }
-    let models: Vec<Value> = if provider_id == "claude" {
-        let raw: Value =
-            serde_json::from_str(include_str!("../basic/claude-models.json")).unwrap_or(json!([]));
-        raw.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m["value"].as_str())
-            .map(|id| json!({ "id": id, "object": "model", "owned_by": provider_id }))
-            .collect()
-    } else {
-        vec![]
+    // TS `CodexProvider.loadModels` starts its app-server in `process.cwd()`; no project is involved here.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| s.home.to_path_buf());
+    provider_models_response(s, provider_id, &cwd).await
+}
+
+async fn provider_models_response(s: &Server, provider_id: &str, cwd: &Path) -> Response {
+    // TS `provider.listModels()`; a model is `{ value, label }` for every provider.
+    let raw: Vec<Value> = match provider_id {
+        "claude" => serde_json::from_str(include_str!("../basic/claude-models.json")).unwrap_or_default(),
+        "cursor" => crate::cursor::list_models().await,
+        "antigravity" => crate::antigravity::models::fetch_models_live(s, None).await,
+        "codex" => crate::chat::codex_catalog::model_rows(s, cwd).await,
+        _ => vec![],
     };
+    let models: Vec<Value> = raw
+        .iter()
+        .filter_map(|m| m["value"].as_str())
+        .map(|id| json!({ "id": id, "object": "model", "owned_by": provider_id }))
+        .collect();
     json_response(
         StatusCode::OK,
         json!({
@@ -941,6 +974,12 @@ async fn stream_openai_from_claude(
     sse_response(Body::from_stream(stream))
 }
 
+/// The folder chat the proxy opens in its workspace. The one place this file builds `OpenPolicy::Folder`
+/// (`folder_policy_is_built_only_there` counts such lines).
+fn proxy_folder(cwd: &Path) -> crate::chat::socket::OpenPolicy {
+    crate::chat::socket::OpenPolicy::Folder(cwd.to_path_buf())
+}
+
 /// D-d's message: plan mode, the request's model, no PPM tools, and the prompt as the client sent it.
 fn agent_request(prompt: &str, model: Option<&str>) -> crate::chat::internal_turn::Request {
     use crate::chat::internal_turn::{Origin, Request};
@@ -959,6 +998,7 @@ fn agent_request(prompt: &str, model: Option<&str>) -> crate::chat::internal_tur
 /// `abortQuery` + `deleteSession`), which also settles a waiting card as denied. Answers the text and the token split.
 async fn agent_chat_turn(
     s: &Server,
+    provider: &str,
     prompt: &str,
     model: Option<&str>,
     mut on_text: impl FnMut(&str),
@@ -967,8 +1007,8 @@ async fn agent_chat_turn(
     use crate::chat::internal_turn::{self, Limits};
     let cwd = proxy_workspace(&s.home);
     let session = uuid::Uuid::new_v4().to_string();
-    let folder = crate::chat::socket::OpenPolicy::Folder(cwd.clone());
-    let chat = crate::chat::socket::open_in_folder(s.clone(), session.clone(), folder, "Agent proxy".into())
+    let folder = proxy_folder(&cwd);
+    let chat = crate::chat::socket::open_in_folder_for(s.clone(), session.clone(), folder, "Agent proxy".into(), provider)
         .await
         .map_err(|e| e.1)?;
     // The system prompt is already in front of the prompt, and its block markers are left as sent.
@@ -989,7 +1029,13 @@ async fn agent_chat_turn(
         log_warn!("proxy", "WARN agent chat {session} was not deleted: {}", e.1);
     }
     if !out.ok {
-        return Err(out.error.unwrap_or_else(|| "Claude execution failed".into()));
+        let name = match provider {
+            "claude" => "Claude",
+            "cursor" => "Cursor",
+            "antigravity" => "Antigravity",
+            other => other,
+        };
+        return Err(out.error.unwrap_or_else(|| format!("{name} execution failed")));
     }
     let n = |k: &str| out.usage.as_ref().and_then(|u| u[k].as_i64()).unwrap_or(0);
     Ok((full, n("inputTokens") + n("cacheReadTokens") + n("cacheWriteTokens"), n("outputTokens")))
@@ -1005,6 +1051,7 @@ enum AgentDialect {
 /// the turn.
 fn stream_agent_chat(
     s: Server,
+    provider: &'static str,
     prompt: String,
     model: Option<String>,
     response_model: String,
@@ -1037,7 +1084,7 @@ fn stream_agent_chat(
         }
         let (pieces_tx, mut pieces) = tokio::sync::mpsc::unbounded_channel::<String>();
         let gone = tx.clone();
-        let turn = agent_chat_turn(&s, &prompt, model.as_deref(), move |t| {
+        let turn = agent_chat_turn(&s, provider, &prompt, model.as_deref(), move |t| {
             let _ = pieces_tx.send(t.to_owned());
         }, async move { gone.closed().await });
         tokio::pin!(turn);
@@ -1122,9 +1169,10 @@ pub async fn forward_agent_messages(s: &Server, provider_id: &str, body: &Value)
         .unwrap_or_else(|| provider_id.to_string());
     let cwd = proxy_workspace(&s.home);
 
+    let route = route_of(provider_id).expect("checked by is_proxyable_provider");
     if body["stream"].as_bool() == Some(true) {
-        if provider_id == "claude" {
-            return stream_agent_chat(s.clone(), full_prompt, model, response_model, AgentDialect::Anthropic, slot);
+        if let Route::Actor(provider) = route {
+            return stream_agent_chat(s.clone(), provider, full_prompt, model, response_model, AgentDialect::Anthropic, slot);
         }
         return stream_codex_sse(
             s.clone(),
@@ -1139,11 +1187,14 @@ pub async fn forward_agent_messages(s: &Server, provider_id: &str, body: &Value)
         )
         .await;
     } else {
-        let res = if provider_id == "claude" {
-            agent_chat_turn(s, &full_prompt, model.as_deref(), |_| {}, std::future::pending()).await
-        } else {
-            let codex_home = resolve_codex_home(s).await;
-            run_codex_turn(&cwd, codex_home.as_deref(), &full_prompt, model.as_deref(), &[]).await
+        let res = match route {
+            Route::Actor(provider) => {
+                agent_chat_turn(s, provider, &full_prompt, model.as_deref(), |_| {}, std::future::pending()).await
+            }
+            Route::Codex => {
+                let codex_home = resolve_codex_home(s).await;
+                run_codex_turn(&cwd, codex_home.as_deref(), &full_prompt, model.as_deref(), &[]).await
+            }
         };
         drop(slot);
         match res {
@@ -1222,11 +1273,12 @@ pub async fn forward_agent_chat(s: &Server, provider_id: &str, body: &Value) -> 
         .unwrap_or_else(|| provider_id.to_string());
     let cwd = proxy_workspace(&s.home);
 
+    let route = route_of(provider_id).expect("checked by is_proxyable_provider");
     if body["stream"].as_bool() == Some(true) {
-        if provider_id == "claude" {
-            // TS Claude ignores `imagePaths`: the staged images are not passed.
+        if let Route::Actor(provider) = route {
+            // TS reads `imagePaths` in the Codex provider only: no other provider is passed the staged images.
             drop(staged_dir);
-            return stream_agent_chat(s.clone(), full_prompt, model, response_model, AgentDialect::OpenAi, slot);
+            return stream_agent_chat(s.clone(), provider, full_prompt, model, response_model, AgentDialect::OpenAi, slot);
         }
         return stream_codex_sse(
             s.clone(),
@@ -1241,18 +1293,21 @@ pub async fn forward_agent_chat(s: &Server, provider_id: &str, body: &Value) -> 
         )
         .await;
     } else {
-        let res = if provider_id == "claude" {
-            agent_chat_turn(s, &full_prompt, model.as_deref(), |_| {}, std::future::pending()).await
-        } else {
-            let codex_home = resolve_codex_home(s).await;
-            run_codex_turn(
-                &cwd,
-                codex_home.as_deref(),
-                &full_prompt,
-                model.as_deref(),
-                &image_paths,
-            )
-            .await
+        let res = match route {
+            Route::Actor(provider) => {
+                agent_chat_turn(s, provider, &full_prompt, model.as_deref(), |_| {}, std::future::pending()).await
+            }
+            Route::Codex => {
+                let codex_home = resolve_codex_home(s).await;
+                run_codex_turn(
+                    &cwd,
+                    codex_home.as_deref(),
+                    &full_prompt,
+                    model.as_deref(),
+                    &image_paths,
+                )
+                .await
+            }
         };
         drop(staged_dir);
         drop(slot);
@@ -1639,10 +1694,10 @@ fn refuse_image_provider(provider_id: &str) -> Option<Response> {
             format!("Unknown provider \"{provider_id}\""),
         ));
     }
-    if provider_id != "codex" {
+    if !IMAGE_CAPABLE.contains(&provider_id) {
         return Some(openai_error(
             StatusCode::BAD_REQUEST,
-            format!("Provider \"{provider_id}\" cannot generate images. Supported: codex"),
+            format!("Provider \"{provider_id}\" cannot generate images. Supported: {}", IMAGE_CAPABLE.join(", ")),
         ));
     }
     None
@@ -1837,6 +1892,215 @@ mod sdk_bridge_tests {
     }
 }
 
+#[cfg(test)]
+mod codex_models_tests {
+    use super::*;
+    use crate::accounts::{codex_login_for_listing, CodexListingLogin};
+    use crate::chat::codex_catalog::Loaded;
+    use axum::body::to_bytes;
+    use axum::http::header;
+
+    async fn read_json_response(resp: Response) -> (StatusCode, Option<String>, Option<String>, Value) {
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let acao = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap();
+        (status, content_type, acao, body)
+    }
+
+    fn seed_codex_account(s: &Server, id: &str, home: &str, daily_guard_enabled: bool) {
+        let db = s._db_anchor.lock().unwrap();
+        let acct = json!({
+            "id": id,
+            "label": id,
+            "type": "chatgpt",
+            "home": home,
+            "status": "active",
+            "dailyGuardEnabled": daily_guard_enabled,
+        });
+        db.execute(
+            "INSERT INTO managed_accounts(provider,id,metadata,credentials) VALUES('codex',?1,?2,'')",
+            rusqlite::params![id, acct.to_string()],
+        )
+        .unwrap();
+    }
+
+    async fn wait_refresh_idle(s: &Server) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while s.codex_models.has_pending() {
+            assert!(tokio::time::Instant::now() < deadline, "background model refresh did not settle");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// ppm/128: `GET /proxy/codex/v1/models` reads the shared `codex_catalog` cache (`model_rows`) and returns
+    /// TS's OpenAI list shape `{ object: "list", data: [{ id, object: "model", owned_by: "codex" }] }`.
+    #[tokio::test]
+    async fn codex_proxy_models_returns_cached_catalog_in_openai_list_shape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let seeded = vec![
+            json!({"value": "gpt-5.4", "label": "GPT-5.4", "isDefault": true}),
+            json!({"value": "gpt-5.3-codex", "label": "GPT-5.3-Codex"}),
+        ];
+        s.codex_models
+            .list(move || async move { Loaded::Read(seeded) })
+            .await;
+
+        let expected = json!({
+            "object": "list",
+            "data": [
+                { "id": "gpt-5.4", "object": "model", "owned_by": "codex" },
+                { "id": "gpt-5.3-codex", "object": "model", "owned_by": "codex" }
+            ]
+        });
+
+        let (status, ct, acao, body) =
+            read_json_response(provider_models_response(&s, "codex", tmp.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        assert_eq!(acao.as_deref(), Some("*"));
+        assert_eq!(body, expected);
+
+        // When codex is installed on this host, also exercise the full HTTP route `/proxy/codex/v1/models`.
+        if is_proxyable_provider("codex") {
+            use axum::http::Request;
+            use tower::ServiceExt;
+            {
+                let db = s._db_anchor.lock().unwrap();
+                db.execute(
+                    "INSERT INTO config(key,value) VALUES('proxy_enabled','true'),('proxy_auth_key','test-key') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [],
+                )
+                .unwrap();
+            }
+            let app = super::super::routes().with_state(s.clone());
+            let req = Request::builder()
+                .method("GET")
+                .uri("/proxy/codex/v1/models")
+                .header("authorization", "Bearer test-key")
+                .body(Body::empty())
+                .unwrap();
+            let (status, ct, acao, body) = read_json_response(app.oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(ct.as_deref(), Some("application/json"));
+            assert_eq!(acao.as_deref(), Some("*"));
+            assert_eq!(body, expected);
+        }
+    }
+
+    /// ppm/128: when `codex_login_for_listing` is `None` (all enabled accounts signed out, or all held back by
+    /// their daily guard), TS answers `200 { object: "list", data: [] }` with no cached list, and keeps/returns
+    /// the last cached list when one exists without spawning an app-server.
+    #[tokio::test]
+    async fn codex_proxy_models_when_listing_login_is_none_matches_ts() {
+        // Case 1: every enabled account is signed out.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        seed_codex_account(&s, "c0", "/homes/c0", false);
+        s.account_codex.refuse("c0", None);
+        assert_eq!(codex_login_for_listing(&s).await.unwrap(), CodexListingLogin::None);
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", tmp.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+
+        // With a stale cached list, login `None` keeps and answers that list (TS `this.modelsCache.models`).
+        let kept = vec![json!({"value": "gpt-5.4", "label": "GPT-5.4"})];
+        s.codex_models
+            .list(move || async move { Loaded::Read(kept) })
+            .await;
+        s.codex_models.expire();
+
+        let expected = json!({
+            "object": "list",
+            "data": [{ "id": "gpt-5.4", "object": "model", "owned_by": "codex" }]
+        });
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", tmp.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+        wait_refresh_idle(&s).await;
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", tmp.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected, "stale list stands after login-none refresh");
+        wait_refresh_idle(&s).await;
+
+        // Case 2: every enabled account is held back by its daily guard (Monday 2026-12-07 10:00Z, 30% > 20%).
+        let tmp2 = tempfile::tempdir().unwrap();
+        let s2 = crate::test_server(tmp2.path());
+        s2.account_codex.set_clock(1_796_637_600_000);
+        seed_codex_account(&s2, "c1", "/homes/c1", true);
+        s2.account_codex.set_quota(
+            "c1",
+            json!({"sevenDay": 0.3, "weekly": {"utilization": 0.3, "windowHours": 168.0, "resetsAt": "2026-12-14T00:00:00Z"}}),
+        );
+        assert_eq!(codex_login_for_listing(&s2).await.unwrap(), CodexListingLogin::None);
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s2, "codex", tmp2.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+    }
+
+    /// ppm/128: a failed or empty catalog read still answers 200 OpenAI list shape, empty when nothing is cached
+    /// and the kept list when a stale cache exists (matching TS `CodexProvider.loadModels`).
+    #[tokio::test]
+    async fn codex_proxy_models_empty_and_failed_reads_match_ts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        // A nonexistent cwd guarantees `read_models` fails immediately before running any external CLI.
+        let missing_cwd = tmp.path().join("no-such-dir");
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", &missing_cwd).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+
+        // An empty read is not cached and answers `[]`.
+        assert!(s.codex_models.list(|| async { Loaded::Read(vec![]) }).await.is_empty());
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", &missing_cwd).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+
+        // With a stale cached list, a failed read preserves it.
+        let kept = vec![json!({"value": "gpt-5.3-codex", "label": "GPT-5.3-Codex"})];
+        s.codex_models
+            .list(move || async move { Loaded::Read(kept) })
+            .await;
+        s.codex_models.expire();
+
+        let expected = json!({
+            "object": "list",
+            "data": [{ "id": "gpt-5.3-codex", "object": "model", "owned_by": "codex" }]
+        });
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", &missing_cwd).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+        wait_refresh_idle(&s).await;
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", &missing_cwd).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected, "stale list stands after failed refresh");
+        wait_refresh_idle(&s).await;
+    }
+}
+
 #[cfg(all(test, unix))]
 mod agent_chat_tests {
     use super::*;
@@ -1867,6 +2131,97 @@ while True:
           "modelUsage": {"claude-test": {"inputTokens": 3, "outputTokens": 5, "cacheReadInputTokens": 7, "cacheCreationInputTokens": 11, "contextWindow": 200000}}})
 "#;
 
+    /// cursor-agent (`-p <message> --output-format stream-json`): writes its argv and prompt down, names its session and
+    /// answers `third-provider`.
+    const FAKE_CURSOR_ANSWERING: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+open(os.path.join(here, "argv.log"), "a").write(json.dumps(sys.argv[1:]) + "\n")
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+send({"type": "system", "subtype": "init", "session_id": "cursor-cli-session-1"})
+send({"type": "assistant", "message": {"content": [{"type": "text", "text": "third-provider"}]}})
+send({"type": "result", "subtype": "success"})
+"#;
+
+    /// The agent proxy's chat of a provider that is not Claude is deleted with every row that provider wrote for it.
+    fn assert_no_chat_left(s: &Server) {
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        let count = |table: &str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap() };
+        let left = (count("chat_sessions"), count("internal_chats"), count("cursor_sessions"), count("antigravity_sessions"), count("other_chat_providers"));
+        assert_eq!(left, (0, 0, 0, 0, 0), "chat_sessions, internal_chats, cursor_sessions, antigravity_sessions, other_chat_providers");
+        assert!(s.chats.list_live().is_empty() && s.chats.running(None).is_empty());
+    }
+
+    /// ppm/119: a provider the registry holds besides Claude and Codex (TS `resolveProvider`) runs its proxy turn on the
+    /// chat actor of that provider, in plan (the model is the provider's own setting, as in TS for cursor).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cursor_proxy_turn_runs_on_the_cursor_actor_and_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path().join("home"));
+        let workspace = proxy_workspace(&s.home);
+        let cli_dir = tmp.path().join("cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let cli = cli_dir.join("fake-cursor-agent.py");
+        crate::test_fakes::write_fake(&cli, FAKE_CURSOR_ANSWERING);
+        crate::chat::socket::set_test_cli(&workspace, cli.as_os_str());
+        let mut streamed = String::new();
+        let (text, _, _) = agent_chat_turn(&s, "cursor", "hello cursor", Some("auto"), |t| streamed.push_str(t), std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!((text.as_str(), streamed.as_str()), ("third-provider", "third-provider"));
+        let argv = std::fs::read_to_string(cli_dir.join("argv.log")).unwrap();
+        // TS `CliProviderBase` builds cursor-agent's `--model` from the provider's config alone, never the request's.
+        assert!(argv.contains("hello cursor") && !argv.contains("\"auto\""), "the prompt, and not the request's model");
+        assert!(!argv.contains("\"-f\""), "plan mode never forces writes");
+        assert_no_chat_left(&s);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_antigravity_proxy_turn_runs_on_the_acp_actor_and_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path().join("home"));
+        let workspace = proxy_workspace(&s.home);
+        let cli_dir = tmp.path().join("cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let cli = cli_dir.join("fake-agy.py");
+        crate::test_fakes::write_fake(&cli, include_str!("../../../tests/e2e/fixtures/send-now-fake-agy.py"));
+        crate::chat::socket::set_test_cli(&workspace, cli.as_os_str());
+        let (text, _, _) = agent_chat_turn(&s, "antigravity", "hello agy", None, |_| {}, std::future::pending()).await.unwrap();
+        assert_eq!(text, "answer");
+        let input: serde_json::Value = serde_json::from_str(std::fs::read_to_string(cli_dir.join("inputs.jsonl")).unwrap().lines().next().unwrap()).unwrap();
+        assert!(input["text"].as_str().unwrap().contains("hello agy"));
+        assert_no_chat_left(&s);
+    }
+
+    /// A provider name the proxy does not run on the actor is refused before any row is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_actor_opener_refuses_codex_and_unknown_providers_without_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path().join("home"));
+        let folder = proxy_folder(&proxy_workspace(&s.home));
+        for provider in ["codex", "mock", "nope"] {
+            let id = uuid::Uuid::new_v4().to_string();
+            assert!(crate::chat::socket::open_in_folder_for(s.clone(), id, folder.clone(), "x".into(), provider).await.is_err(), "{provider}");
+        }
+        assert_no_chat_left(&s);
+    }
+
+    /// TS `proxyableProviderIds`: the registered providers in registration order, `mock` never, Claude always.
+    #[test]
+    fn the_proxy_serves_every_registered_provider() {
+        let rows = |ids: &[&str]| json!(ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>());
+        assert_eq!(proxyable_ids_from(&rows(&["claude", "cursor", "antigravity", "codex"])), ["claude", "cursor", "antigravity", "codex"]);
+        assert_eq!(proxyable_ids_from(&rows(&["antigravity", "codex", "mock"])), ["claude", "antigravity", "codex"]);
+        assert_eq!(proxyable_ids_from(&rows(&[])), ["claude"]);
+        for id in ["claude", "cursor", "antigravity", "codex"] {
+            assert!(route_of(id).is_some(), "{id} has a route");
+        }
+        assert!(route_of("mock").is_none() && route_of("gemini").is_none());
+        assert!(matches!(route_of("codex"), Some(Route::Codex)) && matches!(route_of("cursor"), Some(Route::Actor("cursor"))));
+        assert_eq!(IMAGE_CAPABLE, ["codex"]);
+    }
+
     #[test]
     fn an_agent_message_keeps_its_prompt_and_asks_for_no_ppm_tools() {
         let marker = "ask\n\n<ppm-assistant-provenance-v1>\nx\n</ppm-assistant-provenance-v1>";
@@ -1894,7 +2249,7 @@ while True:
         crate::chat::socket::set_test_cli(&workspace, cli.as_os_str());
         let marker = "ask\n\n<ppm-assistant-provenance-v1>\nkept\n</ppm-assistant-provenance-v1>";
         let mut streamed = String::new();
-        let (text, input, output) = agent_chat_turn(&s, &format!("hello {marker}"), Some("claude-sonnet-4-5"), |t| streamed.push_str(t), std::future::pending())
+        let (text, input, output) = agent_chat_turn(&s, "claude", &format!("hello {marker}"), Some("claude-sonnet-4-5"), |t| streamed.push_str(t), std::future::pending())
             .await
             .unwrap();
         assert_eq!((text.as_str(), streamed.as_str()), ("proxied", "proxied"));

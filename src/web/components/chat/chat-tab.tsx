@@ -1541,7 +1541,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   const getUserHistory = useCallback(
     () =>
       messagesRef.current
-        .filter((m) => m.role === "user" && m.content.trim())
+        .filter((m) => m.role === "user" && !m.peer && m.content.trim())
         // A recalled voice message comes back as its words: the recording cannot be re-sent.
         .map((m) => voicePlainText(m.content)),
     [],
@@ -1779,8 +1779,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         compactStatus={compactStatus}
         promptCache={promptCache}
         projectName={projectName}
-        onFork={!isStreaming ? handleFork : undefined}
-        onEdit={!isStreaming ? handleEdit : undefined}
+        onFork={handleFork}
+        onEdit={handleEdit}
         onReply={sessionId && !draftLoading && !editForking ? handleReply : undefined}
         onAskSide={sessionId && providerId === "claude" && !draftLoading && !editForking ? handleAskSide : undefined}
         findSignal={findSignal}

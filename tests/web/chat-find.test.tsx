@@ -27,10 +27,10 @@ function transcript(): HTMLElement {
 
 describe("findRanges", () => {
   afterEach(() => { document.body.innerHTML = ""; });
-  it("finds every match, case-insensitive, outside text fields", () => {
+  it("finds every match, case-insensitive, outside text fields, newest first (ppm/204)", () => {
     const root = transcript();
     const r = lib.findRanges(root, "alpha");
-    expect(r.map((x) => x.toString())).toEqual(["Alpha", "ALPHA", "alpha"]);
+    expect(r.map((x) => x.toString())).toEqual(["alpha", "ALPHA", "Alpha"]);
   });
   it("finds nothing for a blank query, and stops at the cap", () => {
     const root = transcript();
@@ -40,10 +40,12 @@ describe("findRanges", () => {
 });
 
 describe("stepIndex and findCountLabel", () => {
-  it("wraps at both ends", () => {
-    expect(lib.stepIndex(2, 3, 1)).toBe(0);
-    expect(lib.stepIndex(0, 3, -1)).toBe(2);
-    expect(lib.stepIndex(-1, 3, -1)).toBe(2);
+  it("stops at both ends instead of wrapping (ppm/204)", () => {
+    expect(lib.stepIndex(2, 3, 1)).toBe(2);
+    expect(lib.stepIndex(0, 3, -1)).toBe(0);
+    expect(lib.stepIndex(1, 3, 1)).toBe(2);
+    expect(lib.stepIndex(1, 3, -1)).toBe(0);
+    expect(lib.stepIndex(-1, 3, 1)).toBe(0);
     expect(lib.stepIndex(0, 0, 1)).toBe(-1);
   });
   it("says where it is", () => {
@@ -99,8 +101,10 @@ describe("<ChatFindBar>", () => {
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
     expect(count()).toBe("2 of 3");
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true })); });
+    expect(count()).toBe("1 of 3");
+    // No wrap-around at the newest match (ppm/204).
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true })); });
-    expect(count()).toBe("3 of 3");
+    expect(count()).toBe("1 of 3");
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
     expect(document.querySelector("[data-chat-find-bar]")).toBeNull();
   });
@@ -133,7 +137,7 @@ describe("<ChatFindBar>", () => {
     const bar = document.querySelector("[data-chat-find-bar]")!;
     // Typing goes straight into the box: the phone opens it from the menu, with no shortcut.
     expect(document.activeElement).toBe(bar.querySelector("input"));
-    expect(bar.textContent).toContain("Searches the messages loaded here.");
+    expect(bar.textContent).toContain("Load earlier messages");
     await click([...bar.querySelectorAll("button")].find((b) => b.textContent === "Load earlier messages")!);
     expect(loads).toBe(1);
   });

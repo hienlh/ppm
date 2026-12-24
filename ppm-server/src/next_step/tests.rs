@@ -736,12 +736,11 @@ async fn the_ai_is_told_whether_the_person_can_read_its_answer_and_what_drops_th
 
 // ---- the tool names each provider really emits (ppm/191, the gate's review)
 
-/// What a Codex `item/started` of an MCP call emits on this branch: `tool: "MCP"`, the real name in `input.tool`
-/// (`chat/codex_events.rs`; the `<server>:<tool>` name of ppm/255 comes with wave 5, and `answer_gate::called_tool` with it).
+/// What a Codex `item/started` of an MCP call emits: `tool: "<server>:<tool>"`.
 fn codex_mcp(server: &str, tool: &str) -> Lifecycle {
     let item = json!({"id": format!("i-{tool}"), "type": "mcpToolCall", "server": server, "tool": tool, "arguments": {}});
     let event = crate::chat::codex_events::item_event("item/started", &item).expect("a tool_use event");
-    assert_eq!(event["tool"], "MCP");
+    assert_eq!(event["tool"], format!("{server}:{tool}"));
     Lifecycle::Stream { session_id: SID.into(), event }
 }
 

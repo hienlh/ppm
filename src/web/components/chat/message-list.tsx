@@ -833,6 +833,7 @@ export function MessageList({
             onJumpToEdit={handleJumpToEdit}
             onFork={onFork ? handleFork : undefined}
             onEdit={onEdit ? handleEdit : undefined}
+            actionsLocked={isStreaming}
             onDismiss={onDismissMessage ? handleDismiss : undefined}
             onNavigateVersion={onNavigateVersion}
             bashPartialOutput={bashPartialOutput}
@@ -885,8 +886,10 @@ export function MessageList({
         <ChatFindBar
           root={scrollEl}
           openSignal={findSignal}
-          hasOlder={canLoadOlderPage}
-          onLoadOlder={canLoadOlderPage ? () => { void onLoadOlderHistory!(); } : undefined}
+          hasOlder={hasMore}
+          onLoadOlder={hasMore ? loadMore : undefined}
+          loading={autoLoadingCompact}
+          loadError={compactLoadError}
         />
       )}
       {!windowView && <ChatScrollNav scrollElement={scrollEl} userIndices={userIndices} scrollToBottom={followBottom} hideOnPhone={dockApproval} />}

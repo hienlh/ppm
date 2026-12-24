@@ -63,6 +63,8 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
         .unwrap_or("");
     let error = matches!(status, "declined" | "failed")
         || item["exitCode"].as_i64().is_some_and(|c| c != 0);
+    let mut mcp = None;
+    let mut mcp_failed = false;
     let (tool, input, output) = match kind {
         "commandExecution" => {
             let raw = item["command"].as_str().unwrap_or("");
@@ -102,11 +104,18 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
             json!({"file_path":item["path"]}),
             item["path"].as_str().unwrap_or("").to_owned(),
         ),
-        "mcpToolCall" => (
-            "MCP",
-            json!({"server":item["server"],"tool":item["tool"],"arguments":item["arguments"]}),
-            item["result"].to_string(),
-        ),
+        "mcpToolCall" => {
+            let (answer, failed) = mcp_outcome(item);
+            mcp_failed = failed;
+            (
+                mcp.insert(mcp_tool_name(item)).as_str(),
+                json!({"server":item["server"],"tool":item["tool"],"arguments":item["arguments"]}),
+                match answer {
+                    Value::String(text) => text,
+                    other => other.to_string(),
+                },
+            )
+        }
         "fileChange" => (
             "Edit",
             json!({"changes":item["changes"]}),
@@ -117,15 +126,85 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
     if started {
         return Some(json!({"type":"tool_use","tool":tool,"input":input,"toolUseId":id}));
     }
-    let mut result = json!({"type":"tool_result","output":crate::git::message::redact(&output).chars().take(8192).collect::<String>(),"isError":error,"toolUseId":id});
+    let mut result = json!({"type":"tool_result","output":crate::git::message::redact(&output).chars().take(8192).collect::<String>(),"isError":error||mcp_failed,"toolUseId":id});
     if item["exitCode"].is_number() {
         result["exitCode"] = item["exitCode"].clone();
     }
     Some(result)
 }
 
+/// The name of an MCP call's card, `<server>:<tool>` as TS sends it: the web reads PPM's own tools by it, live and
+/// in a reopened chat.
+pub(crate) fn mcp_tool_name(item: &Value) -> String {
+    format!(
+        "{}:{}",
+        item["server"].as_str().unwrap_or("mcp"),
+        item["tool"].as_str().unwrap_or("tool")
+    )
+}
+
+/// What an MCP call answered and whether it carries an error, as TS (`mcpResultText(item.result) ?? item.error`):
+/// the web's cards read this text, never the `{"content":[…]}` wrapper around it.
+pub(crate) fn mcp_outcome(item: &Value) -> (Value, bool) {
+    let error = &item["error"];
+    let answer = match &item["result"] {
+        Value::Null if error.is_null() => Value::String(String::new()),
+        Value::Null => error.clone(),
+        result => Value::String(mcp_result_text(result)),
+    };
+    (answer, !error.is_null())
+}
+
+/// The text blocks of a result, an image as a label so its base64 stays out of the card.
+fn mcp_result_text(result: &Value) -> String {
+    let Some(content) = result["content"].as_array() else {
+        return result.as_str().map_or_else(|| result.to_string(), str::to_owned);
+    };
+    content
+        .iter()
+        .map(|block| match (block["type"].as_str(), block["text"].as_str()) {
+            (Some("text"), Some(text)) => text.to_owned(),
+            (Some("image"), _) => match block["mimeType"].as_str() {
+                Some(mime) if !mime.is_empty() => format!("[image {mime}]"),
+                _ => "[image]".to_owned(),
+            },
+            _ => block.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
+    /// `tests/web/codex-mcp-result.test.ts` feeds these outputs to the web's card readers.
+    #[test]
+    fn an_mcp_result_reaches_the_card_as_its_text() {
+        let done = |extra: serde_json::Value| {
+            let mut item = json!({"type":"mcpToolCall","id":"m","server":"ppm_sessions","tool":"create_session","status":"completed"});
+            item.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            super::item_event("item/completed", &item).unwrap()
+        };
+        let answer = r#"{"sessionId":"s-1","title":"Docs"}"#;
+        let ev = done(json!({"result":{"content":[{"type":"text","text":answer}]}}));
+        assert_eq!((&ev["output"], &ev["isError"]), (&json!(answer), &json!(false)));
+        let ev = done(json!({"result":{"content":[{"type":"text","text":"2 problems"},{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo"}]}}));
+        assert_eq!(ev["output"], "2 problems\n[image image/png]");
+        let ev = done(json!({"status":"failed","result":null,"error":{"message":"No memory m-9"}}));
+        assert_eq!((&ev["output"], &ev["isError"]), (&json!(r#"{"message":"No memory m-9"}"#), &json!(true)));
+        let ev = done(json!({"error":"timed out"}));
+        assert_eq!((&ev["output"], &ev["isError"]), (&json!("timed out"), &json!(true)));
+        assert_eq!(done(json!({}))["output"], "");
+    }
+
+    #[test]
+    fn an_mcp_call_is_named_by_server_and_tool() {
+        let item = json!({"type":"mcpToolCall","id":"m","server":"ppm_tabs","tool":"memory_read","arguments":{"id":"m-1"}});
+        let ev = super::item_event("item/started", &item).unwrap();
+        assert_eq!(ev["tool"], "ppm_tabs:memory_read");
+        assert_eq!(ev["input"], json!({"server":"ppm_tabs","tool":"memory_read","arguments":{"id":"m-1"}}));
+        assert_eq!(super::item_event("item/started", &json!({"type":"mcpToolCall","id":"m"})).unwrap()["tool"], "mcp:tool");
+    }
+
     #[test]
     fn a_completed_agent_message_with_questions_is_shown_live_as_an_inline_question() {
         // Codex 0.177.4's `request_user_input_async`: questions named `title`, the message delivered `async`.

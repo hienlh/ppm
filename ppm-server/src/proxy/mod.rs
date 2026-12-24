@@ -576,7 +576,7 @@ async fn get_provider_models(
     if let Some(r) = check_gate(&s, &headers, Dialect::OpenAi).await {
         return r;
     }
-    agent::list_provider_models(&provider)
+    agent::list_provider_models(&s, &provider).await
 }
 
 async fn get_stats(State(s): State<Server>, headers: HeaderMap) -> Response {

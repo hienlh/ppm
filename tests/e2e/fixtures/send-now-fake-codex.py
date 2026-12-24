@@ -18,9 +18,10 @@ def record(items, kind):
     with open(os.path.join(here, "inputs.jsonl"), "a") as f:
         f.write(json.dumps({"text": text, "images": images, "kind": kind}) + "\n")
     return text
-def complete(turn, status):
-    notice("item/agentMessage/delta", {"delta": "answer", "itemId": "answer-" + turn, "turnId": turn})
-    notice("turn/completed", {"turn": {"id": turn, "status": status, "items": [], "error": None}})
+def complete(turn, status, error=None):
+    if not error:
+        notice("item/agentMessage/delta", {"delta": "answer", "itemId": "answer-" + turn, "turnId": turn})
+    notice("turn/completed", {"turn": {"id": turn, "status": status, "items": [], "error": error}})
 for line in sys.stdin:
     req = json.loads(line)
     with open(os.path.join(here, "requests.log"), "a") as f:
@@ -39,13 +40,15 @@ for line in sys.stdin:
         text = record(p.get("input", []), "start")
         emit({"id": rid, "result": {"turn": {"id": turn, "status": "inProgress", "items": []}}})
         notice("turn/started", {"turn": {"id": turn, "status": "inProgress", "items": []}})
+        # FAIL: the turn ends refused, as an account with nothing left to spend does.
+        ending = (turn, "failed", {"message": "Your workspace is out of credits."}) if "FAIL" in text else (turn, "completed")
         if "HOLD" in text:
             held = turn
         elif "WAIT" in text:
             # A turn that ends by itself a moment later, long enough to queue messages behind it.
-            threading.Timer(1.5, complete, (turn, "completed")).start()
+            threading.Timer(1.5, complete, ending).start()
         else:
-            complete(turn, "completed")
+            complete(*ending)
     elif method == "turn/steer":
         record(p.get("input", []), "steer")
         emit({"id": rid, "result": {"turnId": p.get("expectedTurnId")}})

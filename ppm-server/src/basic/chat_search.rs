@@ -112,9 +112,9 @@ fn real_prompt_message(m: &Value) -> Option<String> {
 
 /// The message's two searchable columns: its prose, and its tools' names, arguments and output.
 fn columns(msg: &Value) -> (String, String) {
-    let body = msg["content"]
-        .as_str()
-        .map(crate::speech::voice_hints::strip_trailing_user_blocks)
+    // Another session's message is indexed as its words under its name, not as the block that carried them.
+    let body = super::peer_message::labelled(&msg["peer"])
+        .or_else(|| msg["content"].as_str().map(crate::speech::voice_hints::strip_trailing_user_blocks))
         .unwrap_or_default();
     let (parts, rest): (Vec<String>, String) = if msg["role"] == "user" {
         match real_prompt_message(msg) {
@@ -1253,5 +1253,15 @@ mod internal_reader_tests {
                 assert!(!listed.iter().any(|l| l == id), "{project}: {listed:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_column_tests {
+    #[test]
+    fn the_index_holds_another_sessions_words_under_its_name_and_not_the_raw_block() {
+        let msg = serde_json::json!({"role": "user", "content": "<cross-session-message from-name=\"a8\">\nrun it\n</cross-session-message>", "notPrompt": true, "peer": {"name": "a8", "text": "run it"}});
+        let (text, tool_text) = super::columns(&msg);
+        assert_eq!(format!("{text}{tool_text}"), "a8 (via Claude Code): run it");
     }
 }
