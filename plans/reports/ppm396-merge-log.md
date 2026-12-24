@@ -427,3 +427,8 @@ Không tool MCP mới. Thêm dòng riêng cho `memory_search/read/write/forget` 
 ### Câu hỏi còn mở (đợt 1b)
 - Tool `ppm-specs` (Spec mode: `spec_status`, `task_start`…) chưa có thẻ, hiện tên thô (`SERVERS` trong `ppm-tool-call.ts` không có `ppm-specs`); luật "Every PPM tool gets a card" chỉ kể 5 server nên test phủ chưa tính. Có muốn thêm ở đợt 7?
 - "Tool calls in chat" là pref thiết bị: có cần Assistant đổi được không (phải chuyển sang `ui-prefs`)?
+
+| 25/12 04:46 | Mac: job `ppm396-6c4c235bb-check1` (cargo check, đợt 0+1+2+3+6) | đang chạy; trước đó chỉ xem: không cargo/rustc nào khác, ổ 38 GiB, hai lane rảnh |
+| 25/12 04:50 | Gộp đợt 1b (`merge/ppm396-w1b`, tip a75aa0c17) | merge --no-ff `e49ce4282`; 3 file xung đột đều là phần thêm độc lập (deviations, merge log, `tests/contracts/basic-lib.mjs`), giữ cả hai |
+
+**Đính chính (25/12 04:50):** mục "Kiểm trên HIEN-PC sau đợt 1" ghi `ppm-tool-card-coverage` xanh là **sai**: file `tests/unit/web/ppm-tool-card-coverage.test.ts` không có trên nhánh Rust, `bun test` bỏ qua đường dẫn không tồn tại (19 file chạy, không phải 20). Đợt 1b đã viết bản cho nhánh này (đọc `chat/allowed_tools.rs`, 5 server): 306 pass. Mục luật 1 của đợt 1 giờ mới có bằng chứng thật.
