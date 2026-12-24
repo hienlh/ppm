@@ -13,7 +13,7 @@ const W = (id: string): RailEntry => ({ id, group: "window" });
 // Every item the rail can show, in the order it lists them.
 const ALL: RailEntry[] = [
   ...["history", "tasks", "journal", "teams", "designs", "specs", "explorer", "search", "git", "database", "tunnels", "ai-resources", "jira", "ext:todo"].map(P),
-  ...["w:cloud", "w:files", "w:remote-desktop", "w:browser", "w:android", "w:assistant", "w:team", "w:schedules", "w:learning", "w:logs"].map(W),
+  ...["w:cloud", "w:files", "w:remote-desktop", "w:browser", "w:android", "w:team", "w:schedules", "w:learning", "w:logs"].map(W),
 ];
 const ids = (list: RailEntry[]) => list.map((e) => e.id);
 
@@ -22,7 +22,7 @@ describe("the default set", () => {
     const { rail, more, hidden } = splitRail(ALL, {});
     expect(ids(rail)).toEqual([
       "history", "tasks", "specs", "explorer", "search", "git", "database", "tunnels",
-      "w:browser", "w:assistant", "w:schedules",
+      "w:browser", "w:schedules",
     ]);
     expect(ids(more)).toEqual([
       "journal", "teams", "designs", "ai-resources", "jira", "ext:todo",
@@ -92,11 +92,11 @@ describe("reading the pref back", () => {
 
 describe("a short window", () => {
   const pinned = splitRail(ALL, {}).rail;
-  const need = RAIL_SIZES.fixed + 8 * RAIL_SIZES.panel + 3 * RAIL_SIZES.window;
+  const need = RAIL_SIZES.fixed + 8 * RAIL_SIZES.panel + 2 * RAIL_SIZES.window;
 
   it("shows everything when it fits", () => {
     expect(fitRail(pinned, { height: need }).overflow).toEqual([]);
-    expect(fitRail(pinned, { height: 1400 }).shown.length).toBe(11);
+    expect(fitRail(pinned, { height: 1400 }).shown.length).toBe(10);
   });
 
   it("moves panels into More from the bottom up, skipping Git and Port Forwarding", () => {
@@ -110,7 +110,7 @@ describe("a short window", () => {
   it("then windows, once every panel that may go has gone", () => {
     const { shown, overflow } = fitRail(pinned, { height: RAIL_SIZES.fixed + 2 * RAIL_SIZES.panel + RAIL_SIZES.window });
     expect(ids(shown)).toEqual(["git", "tunnels", "w:browser"]);
-    expect(ids(overflow)).toEqual(["history", "tasks", "specs", "explorer", "search", "database", "w:assistant", "w:schedules"]);
+    expect(ids(overflow)).toEqual(["history", "tasks", "specs", "explorer", "search", "database", "w:schedules"]);
   });
 
   it("never moves Git, Port Forwarding or the open section, even when they do not fit", () => {
@@ -121,7 +121,7 @@ describe("a short window", () => {
   it("keeps the rail's order for what is shown and what overflows", () => {
     const { shown, overflow } = fitRail(pinned, { height: need - 2 * RAIL_SIZES.panel });
     expect(ids(overflow)).toEqual(["search", "database"]);
-    expect(ids(shown)).toEqual(["history", "tasks", "specs", "explorer", "git", "tunnels", "w:browser", "w:assistant", "w:schedules"]);
+    expect(ids(shown)).toEqual(["history", "tasks", "specs", "explorer", "git", "tunnels", "w:browser", "w:schedules"]);
   });
 });
 

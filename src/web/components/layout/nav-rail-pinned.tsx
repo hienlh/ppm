@@ -5,10 +5,6 @@ import {
   Settings, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Smartphone, CalendarClock, Gauge, Users,
   MoreHorizontal,
 } from "@/lib/icons";
-import { AssistantBotIcon } from "@/components/assistant/assistant-bot-icon";
-import { toggleAssistant } from "@/components/assistant/open-assistant";
-import { useAssistantWindowShown } from "@/components/assistant/use-assistant-window-shown";
-import { useAssistantWaitingTotal } from "@/stores/assistant-waiting-store";
 import { openExplorer } from "@/components/os-explorer/open-explorer";
 import { useOpenRemoteDesktop } from "@/components/remote-desktop/open-remote-desktop";
 import { useRemoteDesktopAvailable } from "@/components/remote-desktop/use-remote-desktop-available";
@@ -74,8 +70,6 @@ export function PinnedRail({ className }: { className?: string }) {
   const { available: remoteDesktopAvailable } = useRemoteDesktopAvailable();
   const webBrowserAvailable = useWebBrowserAvailable();
   const likelyBugs = useLogsBadgeCount();
-  const assistantWaiting = useAssistantWaitingTotal(true);
-  const assistantShown = useAssistantWindowShown();
   const schedules = useSchedulesRailSummary(true);
   const orgEnabled = useOrgEnabled();
   const orgNeeds = useOrgNeeds();
@@ -125,9 +119,6 @@ export function PinnedRail({ className }: { className?: string }) {
       featureBadge: "web-browser", active: isOpen("web-browser"), open: openWebBrowser } satisfies RailItem] : []),
     ...(androidAvailable ? [{ id: "w:android", group: "window", label: "Android", icon: Smartphone,
       featureBadge: "android", open: openAndroid } satisfies RailItem] : []),
-    { id: "w:assistant", group: "window", icon: AssistantBotIcon, featureBadge: "assistant", active: assistantShown,
-      label: assistantWaiting ? `PPM Assistant · ${assistantWaiting} waiting` : "PPM Assistant",
-      alert: assistantWaiting, open: () => toggleAssistant() },
     ...(orgEnabled ? [{ id: "w:team", group: "window", icon: Users, active: isOpen("org-chart"),
       label: orgNeeds ? `Agent team · ${orgNeeds} waiting on you` : "Agent team",
       alert: orgNeeds, open: () => openOrgChart() } satisfies RailItem] : []),

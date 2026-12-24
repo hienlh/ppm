@@ -27,13 +27,13 @@ export interface RailEntry {
 /** Ids of the rail's window items. Panels use their sidebar tab id (`history`, `ext:…`). */
 export const RAIL_WINDOW_IDS = [
   "w:cloud", "w:files", "w:remote-desktop", "w:browser", "w:android",
-  "w:assistant", "w:team", "w:schedules", "w:learning", "w:logs",
+  "w:team", "w:schedules", "w:learning", "w:logs",
 ] as const;
 
 /** Pinned until the user says otherwise: what is used many times a day. */
 export const RAIL_DEFAULT_PINNED: ReadonlySet<string> = new Set([
   "history", "tasks", "specs", "explorer", "search", "git", "database", "tunnels",
-  "w:assistant", "w:schedules", "w:browser",
+  "w:schedules", "w:browser",
 ]);
 
 /** Never moved into More by a short window. Port Forwarding: "để ngoài tiện hơn" (anh). */

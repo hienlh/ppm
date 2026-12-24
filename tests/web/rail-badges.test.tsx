@@ -35,10 +35,10 @@ beforeEach(() => {
 
 describe("seenFeatureBadges read back", () => {
   it("keeps known ids once each and drops the rest", () => {
-    expect(sanitizeSeenFeatureBadges(["assistant", "nope", "assistant", 3, "android"])).toEqual(["assistant", "android"]);
+    expect(sanitizeSeenFeatureBadges(["teams", "nope", "teams", 3, "android"])).toEqual(["teams", "android"]);
   });
   it("is null when the stored value is not a list", () => {
-    expect(sanitizeSeenFeatureBadges("assistant")).toBeNull();
+    expect(sanitizeSeenFeatureBadges("teams")).toBeNull();
     expect(sanitizeSeenFeatureBadges(undefined)).toBeNull();
   });
 });
