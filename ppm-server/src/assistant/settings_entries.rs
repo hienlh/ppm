@@ -842,6 +842,7 @@ pub fn all_settings(db: &Connection) -> Vec<Entry> {
     out.extend(super::settings_assistant_more::assistant_more_rows(db));
     out.extend(super::settings_misc::misc_rows(db));
     out.extend(super::settings_learn_and_update_channel::rows(db));
+    out.extend(super::settings_autostart::rows(db));
     out.extend(super::settings_overnight::overnight_rows(db));
     out.extend(super::settings_approval_rules::approval_rule_rows(db));
     out
