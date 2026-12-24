@@ -107,7 +107,7 @@ describe("the reset lines", () => {
   });
 
   it("a Codex reading that lists only the soonest credit: the others read 'expiry unknown', not 'No expiry'", async () => {
-    const soon = new Date(Date.now() + 29 * H).toISOString();
+    const soon = new Date(Date.now() + 29 * H + 30 * 60_000).toISOString();
     const view = await mount(
       <CodexResetCreditButton
         account={{ id: "x", label: "Codex" }}
