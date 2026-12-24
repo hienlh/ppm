@@ -74,6 +74,8 @@ function extensionOf(name: string): string {
 
 /** How the viewer shows `file`; the card offers its in-PPM view whenever this is not `none`. */
 export function cardFileView(file: Pick<CardFile, "kind" | "name" | "size">): CardFileView {
+  // A recording plays on the card (`cardAudioPlan`): the viewer has nothing more to show for it.
+  if (file.kind === "audio") return { mode: "none" };
   if (file.kind !== "other") return { mode: file.kind };
   const base = file.name.slice(Math.max(file.name.lastIndexOf("/"), file.name.lastIndexOf("\\")) + 1).toLowerCase();
   const ext = extensionOf(base);

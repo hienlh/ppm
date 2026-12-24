@@ -49,7 +49,7 @@ export function CardFiles({ files }: { files?: CardFile[] }) {
   );
 }
 
-const KIND_ICON = { image: Image, video: Play, pdf: FileText, other: File } as const;
+const KIND_ICON = { image: Image, video: Play, audio: Music, pdf: FileText, other: File } as const;
 /** Pictures this small show a thumbnail on the card; larger ones wait for Open. */
 const THUMBNAIL_BYTES = 8 * 1024 * 1024;
 
