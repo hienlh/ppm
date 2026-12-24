@@ -52,6 +52,7 @@ mod import_ext;
 mod storage;
 mod live_home_guard;
 mod protected;
+mod project_key;
 mod design_comments;
 mod design_crud;
 mod design_edit;
@@ -70,6 +71,7 @@ mod android;
 mod speech;
 mod suggestions;
 mod usage_breakdown;
+mod next_step;
 mod remote_desktop;
 mod static_files;
 mod user_scope;
@@ -406,6 +408,12 @@ async fn run() -> storage::Result<()> {
     }
     chat::prepare::repair_default_provider(&db).map_err(|f| f.1)?;
     plog::apply_config_level(notifications::read(&db, "log_level").as_ref().and_then(|v| v.as_str()));
+    // Before anything reads a project's rows: an install TypeScript PPM keyed another way is put right (ppm/284).
+    let new_rules = project_key::repair_at_start(&db, cfg!(windows), || {
+        let path = storage::db_path(&home).map_err(|e| e.to_string())?;
+        database::backup::backup_db_sync(database::backup::BackupReason::Premigrate, database::backup::BackupOptions::for_path(&path)).map(|b| b.path)
+    });
+    memory::fold_dirs::at_start(&home);
     chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
     chat::sdk_host::start_if_on();
     install_parts::start_if_needed(home.clone());
@@ -616,7 +624,12 @@ async fn run() -> storage::Result<()> {
     learn::triggers::start((*root).clone());
     // ppm/154 phase C: each lesson's effect measured once a day (SQL only), retire cards when effects are on.
     learn::effects::start((*root).clone());
+    // The next-step box (ppm/155) listens to every chat through the lifecycle bus, as the suggestions do.
+    next_step::live::start((*root).clone());
     let shutdown_signals = ShutdownSignals::install(&root.home);
+    for project in new_rules {
+        org::write_joined_rules(&root, project).await;
+    }
     assistant::startup::start((*root).clone());
     // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.
     tasks::child_alerts::start((*root).clone());

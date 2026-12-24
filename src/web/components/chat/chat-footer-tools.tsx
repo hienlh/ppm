@@ -1,7 +1,7 @@
 /**
  * The right end of the chat footer's context row, one chip-shaped group: a labelled ring per usage
- * window ("5h 47%", "Wk 52%"), History, and the ··· menu. The rings open the same menu as ···,
- * which holds the account serving
+ * window ("5h 47%", "Wk 52%"), History, and the ··· menu. The rings open Account and usage (every
+ * limit, and what has been using them up); the ··· menu holds the account serving
  * this chat (and a drill-in to switch it), AI settings, Team activity, Reload messages and the
  * folded session actions.
  *
@@ -50,9 +50,12 @@ import { FOOTER_CLUSTER, FOOTER_GHOST } from "./footer-chip";
 import { UsageWindow } from "./usage-meters";
 import { AntigravityUsagePanel } from "./antigravity-usage-panel";
 import { isAssistantProject } from "../../../shared/assistant-project";
+import { AccountUsageDialog } from "./account-usage-panel";
+import { claudePlanLine, limitRows, manageUsageLink, type AccountBuckets } from "@/lib/account-usage-view";
+import type { LimitBucket } from "../../../types/chat";
 import { ContextMeterFace, ContextMeterPanel } from "./context-meter";
 
-type Panel = "history" | "more" | "config" | "team" | "usage" | "context" | null;
+type Panel = "history" | "more" | "config" | "team" | "usage" | "account" | "context" | null;
 
 interface TeamActivityState {
   hasTeams: boolean;
@@ -81,7 +84,7 @@ export interface ChatFooterToolsProps {
   pickedAccountId?: string | null;
   /** Route this chat onto another account. */
   onSelectAccount?: (accountId: string, label: string | null) => Promise<string | null>;
-  /** Bumped by the usage-limit banner's View usage: opens the usage menu as the ring does. */
+  /** Bumped by the usage-limit banner's View usage: opens Account and usage (Antigravity: its usage panel). */
   openUsageSignal?: number;
   /** ··· → Find in chat: opens the transcript's find bar. */
   onFind?: () => void;
@@ -125,8 +128,6 @@ export function ChatFooterTools({
   /** Back from Switch account: the main view slides in from the left rather than just appearing. */
   const [returned, setReturned] = useState(false);
   const backToMain = () => { setReturned(true); setMoreView("main"); };
-  /** Which of the two triggers opened the menu: only that one shows as pressed. */
-  const [moreFrom, setMoreFrom] = useState<"ring" | "dots">("dots");
   const [debugOpen, setDebugOpen] = useState(false);
   const [addAccount, setAddAccount] = useState<{ id: string; label: string } | true | null>(null);
   const [codexReauth, setCodexReauth] = useState<{ id: string; label: string } | null>(null);
@@ -145,14 +146,11 @@ export function ChatFooterTools({
   const isAntigravity = providerId === "antigravity";
   const hasAccounts = isClaude || isCodex;
   const providerName = isCodex ? "Codex" : "Claude";
-  const switcher = useSwitchAccounts(isCodex ? "codex" : "claude", hasAccounts && panel === "more");
+  const switcher = useSwitchAccounts(isCodex ? "codex" : "claude", hasAccounts && (panel === "more" || panel === "account"));
 
   useEffect(() => {
     if (!openUsageSignal) return;
-    setMoreFrom("ring");
-    setMoreView("main");
-    setReturned(false);
-    setPanel(isAntigravity ? "usage" : "more");
+    setPanel(isAntigravity ? "usage" : "account");
   }, [openUsageSignal, isAntigravity]);
 
   const toggle = (next: Exclude<Panel, null>) => {
@@ -161,12 +159,6 @@ export function ChatFooterTools({
     setReturned(false);
   };
   const close = () => setPanel(null);
-  // The menu opened from the other trigger stays open and only changes which one is pressed.
-  const openMore = (from: "ring" | "dots") => {
-    setMoreFrom(from);
-    if (panel === "more" && moreFrom !== from) return;
-    toggle("more");
-  };
 
   // Account events can arrive before the new quota snapshot: never put the previous account's
   // numbers under the newly selected account's name. Switch account's own reading of the chosen
@@ -203,6 +195,21 @@ export function ChatFooterTools({
     const reset = formatResetCountdown(resetsAt);
     return `${label} ${pct}%${reset ? ` (resets ${reset})` : ""}`;
   };
+  // Account and usage: this chat's account, every limit it has, and (Claude) what has been using them up.
+  const claudeInfo = isClaude && currentId ? switcher.claudeInfo.get(currentId) : undefined;
+  const claudeEntry = isClaude && currentId ? switcher.claudeUsage.get(currentId) : undefined;
+  const asBucket = (pct: number | null, resetsAt: string | null, windowHours: number): LimitBucket | undefined =>
+    pct == null ? undefined : { utilization: pct / 100, resetsAt: resetsAt ?? "", resetsInMinutes: null, resetsInHours: null, windowHours };
+  const buckets: AccountBuckets = usageMatches
+    ? {
+      session: usageInfo.session ?? claudeEntry?.usage.session, weekly: usageInfo.weekly ?? claudeEntry?.usage.weekly,
+      weeklyScoped: usageInfo.weeklyScoped ?? claudeEntry?.usage.weeklyScoped, fiveHour: usageInfo.fiveHour, sevenDay: usageInfo.sevenDay,
+    }
+    : claudeEntry?.usage ?? { session: asBucket(listed?.fiveHourPct ?? null, listed?.fiveHourResetsAt ?? null, 5), weekly: asBucket(listed?.weekPct ?? null, listed?.weekResetsAt ?? null, 168) };
+  const accountName = claudeInfo?.email ?? claudeInfo?.profileData?.account?.email ?? accountLabel;
+  const planLine = isClaude
+    ? claudePlanLine(claudeInfo?.profileData) ?? (plan ? "Claude " + plan : null)
+    : plan ? "ChatGPT " + plan : null;
   const ringTitle = [
     accountLabel,
     agyRing?.group,
@@ -235,8 +242,8 @@ export function ChatFooterTools({
           <>
             <button
               type="button"
-              onClick={() => (isAntigravity ? toggle("usage") : openMore("ring"))}
-              aria-expanded={isAntigravity ? panel === "usage" : panel === "more" && moreFrom === "ring"}
+              onClick={() => toggle(isAntigravity ? "usage" : "account")}
+              aria-expanded={isAntigravity ? panel === "usage" : panel === "account"}
               aria-haspopup="dialog"
               title={ringTitle}
               aria-label={`Usage: ${ringTitle}`}
@@ -263,8 +270,8 @@ export function ChatFooterTools({
         </button>
         <button
           type="button"
-          onClick={() => openMore("dots")}
-          aria-expanded={(panel === "more" && moreFrom === "dots") || panel === "config" || panel === "team"}
+          onClick={() => toggle("more")}
+          aria-expanded={panel === "more" || panel === "config" || panel === "team"}
           aria-haspopup="dialog"
           aria-label="More"
           title="More"
@@ -306,6 +313,7 @@ export function ChatFooterTools({
           <div className={cn("flex min-h-0 flex-col", returned && "footer-from-left")} data-more-main="">
             <ChatMoreMenu
               who={hasAccounts ? who : undefined}
+              onViewUsage={hasAccounts ? () => setPanel("account") : undefined}
               fiveHourPct={fiveHourPct}
               weekPct={weekPct}
               fiveHourResetsAt={fiveHourResetsAt}
@@ -355,6 +363,20 @@ export function ChatFooterTools({
           />
         )}
       </FooterPopover>
+
+      {/* A dialog of its own, centred on the window, rather than a popover over the footer. */}
+      {hasAccounts && (
+        <AccountUsageDialog
+          open={panel === "account"}
+          account={accountName}
+          plan={planLine}
+          rows={limitRows(buckets)}
+          manage={manageUsageLink(providerId)}
+          contributing={isClaude ? { accountId: currentId } : null}
+          onRefresh={onRefreshUsage}
+          onClose={close}
+        />
+      )}
 
       <FooterPopover open={!isAssistantProject(projectName) && panel === "context"} onClose={close} align="right" label="Context" anchorRef={clusterRef} className="w-[min(100%,360px)]">
         <ContextMeterPanel

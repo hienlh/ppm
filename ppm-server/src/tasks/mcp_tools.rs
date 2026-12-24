@@ -2802,7 +2802,10 @@ mod tests {
 
         {
             let db = super::super::store::open_db(&server).unwrap();
-            assert_eq!(crate::storage::normalize_project_keys_for(&db, true).unwrap(), 1);
+            // What a start does on Windows (`project_key::repair_at_start`): the imported key joins the project's own.
+            let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate).unwrap();
+            assert_eq!(crate::project_key::rekey(&tx, true, true).unwrap().moved, 1);
+            tx.commit().unwrap();
         }
         let (_, after) = post_mcp(&app, "tok-mgr", json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await;
         let after = listed(&after);

@@ -102,7 +102,7 @@ pub(super) fn resolve_caller(db: &Connection, project: &str, id: &str, ai: &Valu
         let Some((original, current_id, prov, title)) = row else {
             return Err(api::bad("No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged."));
         };
-        let provider = if prov == "codex" { "codex" } else { "claude" };
+        let provider = crate::basic::sessions::provider_named(&prov);
         let title = if title.is_empty() {
             format!("Session {}", current_id.chars().take(8).collect::<String>())
         } else {
@@ -131,7 +131,7 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
     }
     let row = db
         .query_row(
-            "SELECT s.id,coalesce(c.thread_id,s.id),s.project,p.path,c.id IS NOT NULL,t.title,m.mode,EXISTS(SELECT 1 FROM session_designs d WHERE d.session_id=s.id)
+            "SELECT s.id,coalesce(c.thread_id,s.id),s.project,p.path,t.title,m.mode,EXISTS(SELECT 1 FROM session_designs d WHERE d.session_id=s.id)
              FROM chat_sessions s
              LEFT JOIN projects p ON p.name=s.project
              LEFT JOIN codex_sessions c ON c.id=s.id
@@ -145,15 +145,14 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, bool>(4)?,
+                    r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, bool>(7)?,
+                    r.get::<_, bool>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((original, id, owner, owner_path, codex, title, stored_mode, design)) = row else {
+    let Some((original, id, owner, owner_path, title, stored_mode, design)) = row else {
         return Err(api::bad("No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged."));
     };
     let Some(owner) = owner else {
@@ -170,7 +169,7 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
     } else {
         owner_path.unwrap_or_default()
     };
-    let provider = if codex { "codex" } else { crate::basic::sessions::row_provider(db, &original) };
+    let provider = crate::basic::sessions::row_provider(db, &original);
     let title =
         title.unwrap_or_else(|| format!("Session {}", id.chars().take(8).collect::<String>()));
     // `effectivePermissionMode`: the chat's own mode, else its project's mode for new chats, else the provider's.
@@ -808,6 +807,64 @@ mod card_withdrawal_tests {
         assert_eq!(out["reply"], json!({"replied": false, "reason": "waiting_for_user", "card": {"kind": "approval", "title": "A database change"}}), "{out}");
         assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
         assert!(s.db_approvals.has("db-wait") && rx.try_recv().is_err(), "the card still waits");
+    }
+
+    /// TS 8477662a5: a message PPM itself started (the morning digest, restart news: the Assistant's turn started by PPM)
+    /// never withdraws the card a manager waits on, which a user may be about to answer; the sender hears what it waits
+    /// behind. The same message from a turn the user started withdraws it.
+    #[tokio::test]
+    async fn a_message_ppm_itself_started_never_withdraws_the_managers_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(dir.path());
+        let manager = "cccccccc-0000-4000-8000-000000000021";
+        let (by_ppm, by_user) = ("dddddddd-0000-4000-8000-000000000022", "eeeeeeee-0000-4000-8000-000000000023");
+        let path = proj.to_string_lossy().into_owned();
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj',?1,0)", [&path])?;
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Manager','2026-12-09T00:00:00Z')", [manager])?;
+            db.execute(
+                "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?1,?1,?2,'claude','user',1)",
+                [&path, manager],
+            )?;
+            for id in [by_ppm, by_user] {
+                db.execute("INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Assistant','2026-12-09T00:00:00Z')", [id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (mut commands, _state) = s.chats.insert_test_handle(&s, "proj", proj.clone(), manager, "thinking");
+        // The morning digest opens the first Assistant turn; the user opens the second.
+        s.assistant_provenance.note_message_known_assistant(by_ppm, "Morning digest", "ppm_ui", None);
+        s.assistant_provenance.note_message_known_assistant(by_user, "ask the manager how the build is going", "ws", None);
+        let assistant = crate::assistant::sessions::PROJECT;
+        let send = |from: &'static str, text: &'static str| {
+            let s2 = s.clone();
+            async move {
+                let out = super::call(s2, assistant.into(), from.into(), json!({"session_id": manager, "message": text})).await.unwrap();
+                assert_ne!(out["isError"], true, "{out}");
+                serde_json::from_str::<Value>(out["content"][0]["text"].as_str().unwrap()).unwrap()
+            }
+        };
+        let s2 = s.clone();
+        let task = tokio::spawn(async move {
+            super::super::approvals::request(&s2, "proj", manager, json!({"kind": "pair_limit", "target": "elsewhere"}), false).await
+        });
+        let card = pending(&s, manager).await;
+
+        let out = send(by_ppm, "Morning: anything I should ask the user?").await;
+        assert!(commands.try_recv().is_ok(), "the digest reached the manager");
+        assert!(s.collab_approvals.has(&card), "the card still waits: the digest is not a message anyone wrote");
+        assert_ne!(out["delivered"], "inserted", "{out}");
+        assert!(out["waitingBehindCard"].is_string(), "the sender hears what the message waits behind: {out}");
+        assert!(!task.is_finished());
+
+        let out = send(by_user, "How is the build going?").await;
+        assert!(commands.try_recv().is_ok());
+        assert!(!s.collab_approvals.has(&card), "a message the user's turn sent withdraws it: {out}");
+        assert!(matches!(task.await.unwrap(), super::super::approvals::Outcome::Refused { reason: "withdrawn", .. }));
     }
 
     /// TS `deliverToSession`: a message queued behind the provider's own card (nothing withdraws it) tells the sender

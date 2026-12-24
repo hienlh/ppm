@@ -23,6 +23,7 @@ pub(crate) use rules::change_cards::{
     announce_org_change, OrgChange, OrgChangeKind, OrgFieldChange,
 };
 pub(crate) use rules::own_rules::{save_own_rules, OwnRules};
+pub(crate) use rules::rekey::{carried_project_rules, rekey_project_rules, write_joined_rules};
 pub(crate) use rules::review::{
     review_rules_change, sweep_stale_rules_cards_in_db,
 };

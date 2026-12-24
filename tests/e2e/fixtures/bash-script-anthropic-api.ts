@@ -47,7 +47,8 @@ const enc = new TextEncoder();
 const sse = (event: string, data: unknown) => enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
 interface ToolCall { name: string; input: Record<string, unknown> }
-type Block = { type: "text"; text: string } | { type: "tool_use"; call: ToolCall };
+/** A tool call may carry `lead`: text the same assistant message says just before it (`LEAD:` in a script). */
+type Block = { type: "text"; text: string } | { type: "tool_use"; call: ToolCall; lead?: string };
 
 function reply(block: Block): Response {
   const stream = new ReadableStream<Uint8Array>({
@@ -59,18 +60,23 @@ function reply(block: Block): Response {
           content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 },
         },
       }));
-      if (block.type === "text") {
-        c.enqueue(sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
-        c.enqueue(sse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: block.text } }));
-      } else {
+      let index = 0;
+      const text = block.type === "text" ? block.text : block.lead;
+      if (text !== undefined) {
+        c.enqueue(sse("content_block_start", { type: "content_block_start", index, content_block: { type: "text", text: "" } }));
+        c.enqueue(sse("content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text } }));
+        c.enqueue(sse("content_block_stop", { type: "content_block_stop", index }));
+        index++;
+      }
+      if (block.type === "tool_use") {
         const id = `toolu_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
-        c.enqueue(sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name: block.call.name, input: {} } }));
+        c.enqueue(sse("content_block_start", { type: "content_block_start", index, content_block: { type: "tool_use", id, name: block.call.name, input: {} } }));
         c.enqueue(sse("content_block_delta", {
-          type: "content_block_delta", index: 0,
+          type: "content_block_delta", index,
           delta: { type: "input_json_delta", partial_json: JSON.stringify(block.call.input) },
         }));
+        c.enqueue(sse("content_block_stop", { type: "content_block_stop", index }));
       }
-      c.enqueue(sse("content_block_stop", { type: "content_block_stop", index: 0 }));
       c.enqueue(sse("message_delta", {
         type: "message_delta", delta: { stop_reason: block.type === "tool_use" ? "tool_use" : "end_turn", stop_sequence: null },
         usage: { output_tokens: 5 },
@@ -207,7 +213,10 @@ export function startBashScriptApi(): BashScriptApi {
         .flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b: any) => b.type === "tool_result") : [])).length;
       if (done < calls.length) {
         record.answeredWith = calls[done]!;
-        return reply({ type: "tool_use", call: calls[done]! });
+        // `LEAD: text` lines say that text in the same message as the script's last call, as an answer written before a
+        // closing `next_step` is.
+        const lead = done === calls.length - 1 ? [...textOf(messages[scriptAt]?.content).matchAll(/^LEAD: (.*)$/gm)].map((m) => m[1]!) : [];
+        return reply({ type: "tool_use", call: calls[done]!, ...(lead.length && { lead: lead.join("\n") }) });
       }
       const lastEchoed = echoOf(lastText);
       if (lastEchoed.length) return reply({ type: "text", text: lastEchoed.join("\n") });

@@ -539,8 +539,9 @@ async fn call(
             }
             if schedule {
                 if task.is_some(){return Ok(text_result("A task chat does not start a run; the spec's own chat does.",true));}
-                let codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",[&session],|r|r.get::<_,bool>(0))?;
-                return Ok(json!({"runProject":project,"slug":slug,"provider":if codex{"codex"}else{"claude"}}));
+                // Each task chat runs on this chat's provider, as the Run all of the old pane did (TS spec-mcp-endpoint.ts:145).
+                let Some(provider)=crate::basic::sessions::chat_provider(db,&session) else {return Ok(text_result("PPM cannot tell which provider this chat runs on.",true));};
+                return Ok(json!({"runProject":project,"slug":slug,"provider":provider}));
             }
             if suite {return Ok(json!({"suiteProject":project,"slug":slug}));}
             if start || finish || test.is_some() {

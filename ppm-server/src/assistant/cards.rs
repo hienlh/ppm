@@ -234,7 +234,7 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
     let rounds=rounds_of(kept_rounds.as_ref(),follow.as_ref());
     if let Some(f)=follow{result["followUp"]=f;}
     if !rounds.is_empty(){result["followUps"]=Value::Array(rounds);}
-    if super::card_ok::card_ok_offered(&result){result["okOffered"]=json!(true);}
+    if super::card_ok::card_ok_shown(&result){result["okOffered"]=json!(true);}
     Ok(result)
 }
 

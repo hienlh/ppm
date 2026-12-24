@@ -30,6 +30,7 @@ import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
 import { MEMORY_TOOLS } from "./memory-tools.ts";
 import { OPEN_FOR_USER_TOOLS } from "./open-for-user.ts";
 import { FIND_REFERENCES_TOOL } from "./find-references.ts";
+import { NEXT_STEP_TOOL } from "./next-step.ts";
 
 export interface FeatureIntro {
   /** Stable for the life of the install: the answer is stored under it. */
@@ -66,12 +67,12 @@ export interface FeatureIntro {
  * `agent_org`: `agent_org.enabled`. `smart_approvals`: `smart_approvals.enabled`; on also moves Ask
  * chats to Smart, makes Smart every provider's default and turns on remembered approvals.
  * `voice_replies`: `voice_reply.enabled`, asked only once voice messages are on, as self-learning is.
- * `next_message_suggestions`: `ai.next_message_suggestions.enabled`.
+ * `next_message_suggestions`: `ai.next_message_suggestions.enabled`. `next_step_fallback`: `ai.next_step_fallback.enabled`.
  */
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
   | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies"
-  | "next_message_suggestions" | "learn_reflector" | "learn_daily_card" | "learn_auto_save" | "learn_archive_offers";
+  | "next_message_suggestions" | "learn_reflector" | "learn_daily_card" | "learn_auto_save" | "learn_archive_offers" | "next_step_fallback";
 
 /**
  * Settings that matter little until voice messages are on: the new-features screen asks about
@@ -289,6 +290,27 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     setting: "next_message_suggestions",
     since: "2026-12",
     recommended: "off", // spends a Haiku call per answer on the user's account
+  },
+  {
+    id: "next-step-box-2026-12",
+    title: "Next-step box under the answer",
+    body: "When an answer leaves you a decision, the AI puts its question and up to three reply buttons under it, its "
+      + "recommendation first, in PPM and on Telegram. A button sends its label as your message; Ctrl/⌘+Enter presses "
+      + "the first while the message box is empty. It costs nothing extra: the AI fills the box in the same turn.",
+    tools: [NEXT_STEP_TOOL],
+    since: "2026-12",
+    recommended: "on", // a tool the chat's own AI calls in its turn: no extra spend, nothing acts without the user's press
+  },
+  {
+    id: "next-step-fallback-2026-12",
+    title: "Fill the next-step box when the AI did not",
+    body: "When an answer to your message ends on a question but the AI left the box empty, one short call on the "
+      + "suggestion model reads that answer and fills the box. It runs on your account by itself, capped at $0.25 a "
+      + "day; the cap is in Settings → AI Provider.",
+    tools: [],
+    setting: "next_step_fallback",
+    since: "2026-12",
+    recommended: "off", // spends a one-shot call per question-ending answer on the user's account
   },
   {
     id: "open-for-user-2026-12",

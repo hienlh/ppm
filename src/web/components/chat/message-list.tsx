@@ -46,6 +46,7 @@ import { useChatTurnJump } from "@/hooks/use-chat-turn-jump";
 import { canMergeToLive } from "@/lib/history-window-model";
 import { placeTimelineItems } from "@/lib/assistant-timeline-merge";
 import { LOAD_EARLIER_LABEL, type ChatTimelineExtension, type ChatTimelineItem } from "./chat-timeline-extension";
+import { followBottomBeforePaint } from "./follow-bottom-before-paint";
 
 /** How long after the container grows its clamp's scroll event is taken for the clamp. */
 const RELOCK_WINDOW_MS = 150;
@@ -522,6 +523,15 @@ export function MessageList({
     sessionId, scrollEl, filtered, messagesLoading, stopScroll, handleJumpToEdit, showMessageAt, livePin, history, windowHandle,
   });
   const windowView = history.view.mode === "window" ? history.view : null;
+  // While following, growth lands at the bottom before it is drawn (see `follow-bottom-before-paint.ts`).
+  const windowUpRef = useRef(false);
+  windowUpRef.current = !!windowView;
+  useEffect(() => {
+    const content = scrollEl?.firstElementChild;
+    if (!scrollEl || !content) return;
+    return followBottomBeforePaint(scrollEl, content, () =>
+      followIntentRef.current && stickState.isAtBottom && !livePinRef.current?.pinned() && !windowUpRef.current);
+  }, [scrollEl, stickState]);
   const canMerge = windowView ? canMergeToLive(windowView, filtered, isStreaming) : false;
   const { exit: exitWindow } = history;
   // Hand the reader back to this list at the place the window showed. This list stays laid out

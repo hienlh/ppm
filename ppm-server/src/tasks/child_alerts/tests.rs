@@ -483,6 +483,42 @@ async fn a_wake_queued_behind_a_long_turn_gets_its_5_minutes_from_that_turns_end
     assert_eq!(r.wakes().len(), 1);
 }
 
+/// Ported from the rust-rewrite branch's child checker (754fbf12a): its turn end may be among the events a lagged
+/// listener lost, so an idle chat's untold wake is dropped rather than told as a false alarm.
+#[tokio::test]
+async fn after_missed_lifecycle_events_an_idle_chats_wake_is_not_told_since_its_answer_may_be_among_them() {
+    let r = rig();
+    r.memory_woken();
+    assert_eq!(r.runner.on_lagged(), 1);
+    r.tick_at(T0 + WAKE_ANSWER_MS + MIN).await;
+    assert!(r.wakes().is_empty());
+    // A wake after the lag is tracked as before.
+    r.memory_woken();
+    r.tick_at(T0 + 2 * WAKE_ANSWER_MS + 2 * MIN).await;
+    assert_eq!(r.wakes().len(), 1);
+}
+
+/// Ported with the test above: a chat running at the lag keeps its wake, and that turn's end answers it.
+#[tokio::test]
+async fn after_missed_lifecycle_events_a_running_chats_wake_is_kept_and_answered_by_that_turns_end() {
+    let r = rig();
+    r.woken(CHILD, WokenBy::Memory, "memory came back (12 GB free asked)", true, None);
+    *r.fake.running.lock().unwrap() = true;
+    assert_eq!(r.runner.on_lagged(), 0);
+    *r.fake.running.lock().unwrap() = false;
+    r.ended(done());
+    r.tick_at(T0 + 2 * WAKE_ANSWER_MS).await;
+    assert!(r.wakes().is_empty());
+
+    // Kept, and told when no turn ends.
+    r.memory_woken();
+    *r.fake.running.lock().unwrap() = true;
+    r.runner.on_lagged();
+    *r.fake.running.lock().unwrap() = false;
+    r.tick_at(T0 + 3 * WAKE_ANSWER_MS).await;
+    assert_eq!(r.wakes().len(), 1);
+}
+
 #[tokio::test]
 async fn a_wake_is_answered_under_the_id_its_provider_renamed_the_chat_to() {
     let r = rig();

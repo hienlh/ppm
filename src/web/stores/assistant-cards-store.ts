@@ -13,6 +13,8 @@ import { ASSISTANT_CARD_EVENT, cardFromEvent, fetchAssistantCards } from "@/lib/
 import type { AssistantCard } from "../../shared/assistant-cards";
 
 const PAGE = 30;
+/** The server's largest page: a resync reads what was loaded in as few requests as it can. */
+const MAX_PAGE = 100;
 const FILTER_KEY = "ppm-assistant-filter";
 
 interface CardsState {
@@ -45,17 +47,42 @@ const matches = (card: AssistantCard, filter: string | null) => !filter || card.
 let started = false;
 /** Bumped by every reload, so an answer for an older filter is dropped. */
 let generation = 0;
+/**
+ * The reload in flight, 0 when none. An older page loaded meanwhile would share its generation and
+ * then be dropped by its swap, one request for nothing: "Load earlier" waits for it instead.
+ */
+let reloading = 0;
 
-async function reload(): Promise<void> {
+/**
+ * Reads the newest page again, or with `since` every card back to that time, and swaps the list in
+ * one go. A resync after a reconnect reads back as far as the stream had loaded: replacing hundreds
+ * of loaded cards with the newest page emptied the stream above the reader, and the chain that
+ * follows the history back (`needsEarlierCards`) then put it back a page at a time, each page
+ * drawn above the reader before the view caught up — the Assistant jumping on every reconnect.
+ */
+async function reload(since: number | null = null): Promise<void> {
   const mine = ++generation;
+  reloading = mine;
   const { filter } = useAssistantCardsStore.getState();
+  const project = filter ? { project: filter } : {};
   try {
-    const page = await fetchAssistantCards({ limit: PAGE, ...(filter ? { project: filter } : {}) });
+    let page = await fetchAssistantCards({ limit: since === null ? PAGE : MAX_PAGE, ...project });
+    const cards = [...page.cards];
+    while (since !== null && page.nextBefore !== null && (cards.length === 0 || cards[cards.length - 1]!.createdAt > since)) {
+      if (mine !== generation) return;
+      page = await fetchAssistantCards({ before: page.nextBefore, limit: MAX_PAGE, ...project });
+      cards.push(...page.cards);
+    }
     if (mine !== generation) return;
-    useAssistantCardsStore.setState({ cards: page.cards, nextBefore: page.nextBefore, error: null });
+    // No older card than the stream had: one more would be drawn above the reader.
+    const kept = since === null ? cards : cards.filter((c) => c.createdAt >= since);
+    const nextBefore = kept.length < cards.length ? since : page.nextBefore;
+    useAssistantCardsStore.setState({ cards: kept, nextBefore, error: null });
   } catch (e) {
     if (mine !== generation) return;
     useAssistantCardsStore.setState((s) => ({ cards: s.cards ?? [], error: (e as Error).message || "Could not load the cards" }));
+  } finally {
+    if (reloading === mine) reloading = 0;
   }
 }
 
@@ -89,7 +116,7 @@ export function setAssistantCardFilter(filter: string | null): void {
 /** Fetches the next older page of the current filter, once per call. */
 export async function loadEarlierAssistantCards(): Promise<void> {
   const { nextBefore, loadingEarlier, filter } = useAssistantCardsStore.getState();
-  if (nextBefore === null || loadingEarlier) return;
+  if (nextBefore === null || loadingEarlier || reloading) return;
   const mine = generation;
   useAssistantCardsStore.setState({ loadingEarlier: true });
   try {
@@ -107,7 +134,12 @@ export async function loadEarlierAssistantCards(): Promise<void> {
   }
 }
 
-/** After a `/ws/global` reconnect: a card announced while the socket was down never arrived. */
+/**
+ * After a `/ws/global` reconnect: a card announced or changed while the socket was down never
+ * arrived. Every card the stream had loaded is read again, so the list keeps its length.
+ */
 export function resyncAssistantCards(): void {
-  if (started) void reload();
+  if (!started) return;
+  const cards = useAssistantCardsStore.getState().cards;
+  void reload(cards?.length ? cards[cards.length - 1]!.createdAt : null);
 }

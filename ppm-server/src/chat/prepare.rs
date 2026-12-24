@@ -19,6 +19,7 @@ use crate::{api, Server};
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
+    http::HeaderMap,
     routing::{get, post},
     Router,
 };
@@ -510,7 +511,7 @@ fn apply_changes(
     }
     Ok(())
 }
-async fn update(State(s): State<Server>, body: Bytes) -> api::Reply {
+async fn update(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> api::Reply {
     let mut parsed = crate::body::parse_or_failure(&body, axum::http::StatusCode::BAD_REQUEST)?;
     // An array, a number or a string holds none of the keys the handler reads: no change.
     if !parsed.is_object() && !parsed.is_null() {
@@ -518,7 +519,8 @@ async fn update(State(s): State<Server>, body: Bytes) -> api::Reply {
     }
     let changes: serde_json::Map<String, Value> = serde_json::from_value(parsed).map_err(|e| api::bad(format!("{e}")))?;
     let had_ppm_tools = changes.contains_key("ppm_tools");
-    api::db(s.clone(),move|db|{
+    let events = s.clone();
+    let reply = api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut value=config(&tx)?;
         apply_changes(&s.home,&mut value,changes)?;
@@ -527,9 +529,10 @@ async fn update(State(s): State<Server>, body: Bytes) -> api::Reply {
         if had_ppm_tools && crate::bootstrap::choices::settle_decided_in_settings(db)? {
             let _=s.events.send(json!({"type":"feature-intros:changed","change":"settings"}).to_string());
         }
-        let _=s.events.send(json!({"type":"settings:changed","section":"ai"}).to_string());
         Ok(api::ok(public(value)))
-    }).await
+    }).await?;
+    crate::basic::settings_store::announce(&events, &headers, "ai");
+    Ok(reply)
 }
 pub(crate) fn available() -> Value {
     available_with(
@@ -856,5 +859,66 @@ mod tests {
             false,
             Some(".COM;.EXE;.BAT;.CMD")
         ));
+    }
+
+    #[tokio::test]
+    async fn put_settings_ai_broadcasts_client_id_from_header() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let app = routes().with_state(server.clone());
+        let mut rx = server.events.subscribe();
+
+        let put = |headers: &[(&str, &str)], body: &str| {
+            let mut req = Request::put("/api/settings/ai");
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            app.clone().oneshot(req.body(Body::from(body.to_owned())).unwrap())
+        };
+
+        let next_settings_changed = |rx: &mut tokio::sync::broadcast::Receiver<String>| -> Value {
+            let raw = rx.try_recv().expect("expected settings:changed event");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["type"], "settings:changed");
+            assert_eq!(v["section"], "ai");
+            assert!(rx.try_recv().is_err(), "unexpected extra event");
+            v
+        };
+
+        // Carrying a valid x-ppm-settings-client header includes clientId.
+        let client_id = "550e8400-e29b-41d4-a716-446655440000";
+        let resp = put(&[("x-ppm-settings-client", client_id)], r#"{"share_provider_context":false}"#).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ev = next_settings_changed(&mut rx);
+        assert_eq!(ev["clientId"], client_id);
+
+        // Without the header, clientId is omitted (matching TS).
+        let resp = put(&[], r#"{"share_provider_context":true}"#).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ev = next_settings_changed(&mut rx);
+        assert!(ev.get("clientId").is_none());
+
+        // Malformed or duplicate headers omit clientId.
+        for bad in ["short", "../../not an id", "bad_underscore"] {
+            let resp = put(&[("x-ppm-settings-client", bad)], r#"{"share_provider_context":false}"#).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let ev = next_settings_changed(&mut rx);
+            assert!(ev.get("clientId").is_none(), "header {bad:?} should be ignored");
+        }
+        let resp = put(
+            &[("x-ppm-settings-client", "page-1234-abcd"), ("x-ppm-settings-client", "page-5678-efgh")],
+            r#"{"share_provider_context":true}"#,
+        ).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ev = next_settings_changed(&mut rx);
+        assert!(ev.get("clientId").is_none(), "duplicate header should be ignored");
+
+        // A rejected PUT emits nothing, even with a valid client header.
+        let resp = put(&[("x-ppm-settings-client", client_id)], r#"{"share_provider_context":"nope"}"#).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(rx.try_recv().is_err());
     }
 }

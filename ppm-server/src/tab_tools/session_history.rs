@@ -221,7 +221,7 @@ fn scan_error(e: std::io::Error) -> Refusal {
 
 /// The transcript's turns as it is now, by the rules of the provider that wrote it.
 fn scan_view(provider: &str, path: &std::path::Path) -> std::io::Result<View> {
-    if provider == "codex" { codex_turns::scan(path) } else { turns::scan(path).map(View::from_claude) }
+    if provider == "codex" { codex_turns::scan(path) } else { turns::scan(path).map(View::from_claude) } // provider-lint: allow(TS session-turn-index.service.ts:96 the turn index has two readers, Claude's and Codex's; a chat on another provider is refused before it gets here)
 }
 
 enum Selection {
@@ -250,7 +250,7 @@ fn line_at(file: &mut std::fs::File, offset: u64) -> Option<String> {
 /// label (the CLI can reuse a `promptId` on a later prompt). Codex: `codex_turns::opens`.
 fn opens(provider: &str, line: Option<&str>, boundary: Option<Boundary>) -> bool {
     let (Some(line), Some(boundary)) = (line, boundary) else { return false };
-    if provider == "codex" {
+    if provider == "codex" { // provider-lint: allow(TS session-turn-index.service.ts:96 the turn index has two readers, Claude's and Codex's; a chat on another provider is refused before it gets here)
         return codex_turns::opens(line, Some(boundary));
     }
     let Boundary::Turn { anchor, prompt: Some(label) } = boundary else { return false };
@@ -285,7 +285,7 @@ fn read_against_capped(path: &std::path::Path, view: &View, running: bool, ids: 
             lines.extend(part);
         }
         let session_dir = path.with_extension("");
-        let messages = if view.provider == "codex" { codex_turns::rollout_messages(&lines) } else { turns::parse_turn(&lines, &view.summaries, Some(&session_dir)) };
+        let messages = if view.provider == "codex" { codex_turns::rollout_messages(&lines) } else { turns::parse_turn(&lines, &view.summaries, Some(&session_dir)) }; // provider-lint: allow(TS session-turn-index.service.ts:96 the turn index has two readers, Claude's and Codex's; a chat on another provider is refused before it gets here)
         out.turns.push((all[index].clone(), messages));
     }
     Ok(view.unchanged(path).then_some(out))

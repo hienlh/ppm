@@ -46,6 +46,9 @@ export interface ManagerChatSummary {
   telegramDetail: ManagerTelegramDetail;
   /** The user allowed the manager to manage this project's specs. Absent from an older server. */
   approves?: boolean;
+  /** When the grant now in force was given (ms) and where. Absent when unknown, and from an older server. */
+  approvedAt?: number;
+  approvedBy?: "card" | "settings";
   /** Cards waiting on the user for this project. */
   waiting: number;
   rulesPending: boolean;

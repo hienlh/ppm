@@ -96,24 +96,30 @@ async fn send(State(s): State<Server>, Path((name, raw_id)): Path<(String, Strin
         db(s.clone(), move |c| {
             let path = chat_project_path(c, &home, &name)?;
             let assistant_path = assistant_work_dir(&home).to_string_lossy().into_owned();
-            let row: Option<(String, String, bool, String)> = c
+            let row: Option<(String, String, &'static str, String)> = c
                 .query_row(
-                    "SELECT s.id, coalesce(p.path,?2), x.id IS NOT NULL, coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)
+                    "SELECT s.id, coalesce(p.path,?2), coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)
                      FROM chat_sessions s LEFT JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions x ON x.id=s.id
                      WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1",
                     rusqlite::params![id, assistant_path],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
                 )
                 .optional()?
+                .map(|(row, path, project)| {
+                    let provider = crate::basic::sessions::row_provider(c, &row);
+                    (row, path, provider, project)
+                })
                 .or_else(|| {
+                    // An Assistant session with no chat row says its provider itself.
                     c.query_row(
-                        "SELECT id, ?2, provider='codex', '__assistant__' FROM assistant_sessions WHERE id=?1 LIMIT 1",
+                        "SELECT id, ?2, provider FROM assistant_sessions WHERE id=?1 LIMIT 1",
                         rusqlite::params![id, assistant_path],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
                     )
                     .optional()
                     .ok()
                     .flatten()
+                    .map(|(row, path, own)| (row, path, crate::basic::sessions::provider_named(&own), "__assistant__".to_owned()))
                 });
             Ok((path, row))
         })
@@ -123,11 +129,10 @@ async fn send(State(s): State<Server>, Path((name, raw_id)): Path<(String, Strin
     if let Some(message) = invalid(body) {
         return Err(bad(message));
     }
-    let Some((id, owner_path, codex, project)) = row else { return Err(not_found("Session not found")) };
+    let Some((id, owner_path, provider, project)) = row else { return Err(not_found("Session not found")) };
     if owner_path != path {
         return Err(bad("Session belongs to a different project"));
     }
-    let provider = if codex { "codex" } else { "claude" };
     if let Some(reply) = body.get("replyTo").filter(|r| !r.is_null()) {
         if !reply_ok(reply, &id, provider) {
             return Err(bad("Invalid reply reference for this session"));
@@ -140,6 +145,6 @@ async fn send(State(s): State<Server>, Path((name, raw_id)): Path<(String, Strin
             message.insert(key.into(), v.clone());
         }
     }
-    let queued = crate::chat::headless::send_rest(s, project, id.clone(), codex, Value::Object(message)).await?;
+    let queued = crate::chat::headless::send_rest(s, project, id.clone(), provider, Value::Object(message)).await?;
     Ok((StatusCode::ACCEPTED, crate::api::ok(json!({"sessionId": id, "queued": queued}))))
 }

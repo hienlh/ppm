@@ -711,9 +711,8 @@ impl ScanDeps for LiveDeps<'_> {
         self.db.query_row("SELECT name FROM projects WHERE path=?1", [path], |r| r.get(0)).optional().ok().flatten()
     }
     fn provider_of(&self, session: &str) -> Option<String> {
-        // A chat of another provider (Antigravity, Cursor) is recorded beside its session row.
-        let other: Option<String> = self.db.query_row(&aliased("SELECT provider FROM other_chat_providers WHERE id IN ALIASES"), [session], |r| r.get(0)).optional().ok().flatten();
-        other.or_else(|| (self.provider)(session))
+        // `chat_provider` answers for every provider (Antigravity and Cursor are recorded beside the session row).
+        crate::basic::sessions::chat_provider(self.db, session).map(str::to_owned).or_else(|| (self.provider)(session))
     }
     fn title_of(&self, session: &str) -> Option<String> {
         self.db

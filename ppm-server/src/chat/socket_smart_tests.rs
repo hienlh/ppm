@@ -4,7 +4,8 @@
 use super::*;
 
 /// The fake CLI: after the handshake and the prompt, each step optionally streams a `tool_use`, then
-/// asks PreToolUse through its `callback` (`approve-write` unless named); every answer is appended to
+/// asks PreToolUse through its `callback` (`approve-write` unless named), or `can_use_tool` when the step
+/// says `canUseTool`; every answer is appended to
 /// `answers.jsonl`, and the initialize request is kept in `init.json`.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, sys
@@ -29,9 +30,12 @@ for step in steps:
     if step.get("toolUseId"):
         send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-" + step["id"],
               "message": {"role": "assistant", "content": [{"type": "tool_use", "id": step["toolUseId"], "name": step["tool"], "input": step["input"]}]}})
-    send({"type": "control_request", "request_id": step["id"], "request": {
-        "subtype": "hook_callback", "callback_id": step.get("callback", "approve-write"),
-        "input": {"hook_event_name": "PreToolUse", "tool_name": step["tool"], "tool_input": step["input"]}}})
+    if step.get("canUseTool"):
+        request = {"subtype": "can_use_tool", "tool_name": step["tool"], "input": step["input"]}
+    else:
+        request = {"subtype": "hook_callback", "callback_id": step.get("callback", "approve-write"),
+                   "input": {"hook_event_name": "PreToolUse", "tool_name": step["tool"], "tool_input": step["input"]}}
+    send({"type": "control_request", "request_id": step["id"], "request": request})
     answer = recv()
     out.write(json.dumps(answer["response"]) + "\n")
     out.flush()
@@ -310,15 +314,89 @@ async fn ask_mode_cards_a_shell_command_after_the_wider_read_check_and_never_ask
     assert!(rows.iter().all(|r| r["type"] != "smart_judgement"), "{rows:?}");
 }
 
+/// A command Ask cards, a read Smart runs unasked, and a question through `can_use_tool`.
+fn card_steps() -> Value {
+    let question = json!({"questions":[{"question":"Which one?","header":"Pick","multiSelect":false,"options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}]});
+    json!([
+        {"id":"r-make","tool":"Bash","input":{"command":"make build"}},
+        {"id":"r-ls","tool":"Bash","input":{"command":"ls -la"}},
+        {"id":"r-ask","canUseTool":true,"tool":"AskUserQuestion","input":question},
+    ])
+}
+
 #[tokio::test]
-async fn a_watch_turn_gets_nothing_from_smart() {
+async fn a_turn_ppm_opened_with_nobody_in_it_raises_no_provider_card() {
+    // TS `chat.ts` (0136cd5d1): a watch report and a deferred card's outcome ask the user nothing. Smart never runs
+    // a call for them either, so even a read is refused: the CLI hears a plain denial, as for a person's No.
     let (tmp, server, proj) = setup();
-    // A wake opens the turn: Smart never runs a call for it, so even a read goes to the card flow.
-    let steps = json!([{"id":"r-ls","tool":"Bash","input":{"command":"ls -la"}}]);
-    let sid = uuid::Uuid::new_v4().to_string();
-    let flags = json!({"_watchTurn": true, "_fromUserSocket": false});
-    let run = run_turn(&server, &proj, &tmp.path().join("watch"), &sid, "acceptEdits", steps, &[], flags).await;
-    assert_eq!(run.cards.len(), 1, "{:?}", run.answers);
+    let unattended = [
+        ("watch", json!({"_watchTurn": true, "_fromUserSocket": false})),
+        ("outcome", json!({"_systemTurn": true, "_unattendedTurn": true, "_fromUserSocket": false})),
+    ];
+    for (name, flags) in unattended {
+        let sid = uuid::Uuid::new_v4().to_string();
+        let run = run_turn(&server, &proj, &tmp.path().join(name), &sid, "default", card_steps(), &[], flags).await;
+        assert!(run.cards.is_empty(), "{name}: {:?}", run.cards);
+        let denied = json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"User denied tool execution"}});
+        assert_eq!(run.responses["r-make"], denied, "{name}");
+        assert_eq!(run.responses["r-ls"], denied, "{name}");
+        assert_eq!(run.responses["r-ask"], json!({"behavior":"deny","message":"User skipped the question"}), "{name}");
+        assert!(run.auto.is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_the_user_or_ppm_opened_still_shows_provider_cards() {
+    let (tmp, server, proj) = setup();
+    let attended = [
+        ("ws", json!({})),
+        ("telegram", json!({"_fromTelegram": true, "_fromUserSocket": false})),
+        ("ppm", json!({"_systemTurn": true, "_fromUserSocket": false})),
+    ];
+    for (name, flags) in attended {
+        let sid = uuid::Uuid::new_v4().to_string();
+        let run = run_turn(&server, &proj, &tmp.path().join(name), &sid, "default", card_steps(), &[], flags).await;
+        let ids: Vec<&str> = run.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+        assert_eq!(ids, vec!["r-make", "r-ask"], "{name}");
+        assert_eq!(run.answers["r-ls"], json!("allow"), "{name}: Smart still runs the read");
+    }
+}
+
+/// A command and a question through `can_use_tool` alone (no hook), so its own refusal is what is checked. In a project
+/// chat the PreToolUse hook is the gate, so `can_use_tool` lets every tool but a question through; only the Assistant's
+/// chat decides a command there.
+fn can_use_tool_steps() -> Value {
+    let question = json!({"questions":[{"question":"Which one?","header":"Pick","multiSelect":false,"options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}]});
+    json!([
+        {"id":"c-make","canUseTool":true,"tool":"Bash","input":{"command":"make build"}},
+        {"id":"c-ask","canUseTool":true,"tool":"AskUserQuestion","input":question},
+    ])
+}
+
+#[tokio::test]
+async fn can_use_tool_in_a_turn_ppm_opened_with_nobody_in_it_denies_without_a_card() {
+    let (tmp, server, proj) = setup();
+    let flags = json!({"_systemTurn": true, "_unattendedTurn": true, "_fromUserSocket": false});
+    let run = run_turn(&server, &proj, &tmp.path().join("cu-chat"), &uuid::Uuid::new_v4().to_string(), "default", can_use_tool_steps(), &[], flags.clone()).await;
+    assert!(run.cards.is_empty(), "{:?}", run.cards);
+    assert_eq!(run.responses["c-make"], json!({"behavior":"allow","updatedInput":{"command":"make build"}}), "the hook is the gate here");
+    assert_eq!(run.responses["c-ask"], json!({"behavior":"deny","message":"User skipped the question"}));
+    let assistant = run_turn_in("__assistant__", &server, &proj, &tmp.path().join("cu-assistant"), &uuid::Uuid::new_v4().to_string(), "default", can_use_tool_steps(), &[], flags).await;
+    assert!(assistant.cards.is_empty(), "{:?}", assistant.cards);
+    assert_eq!(assistant.responses["c-make"], json!({"behavior":"deny","message":"Denied by user"}));
+    assert_eq!(assistant.responses["c-ask"], json!({"behavior":"deny","message":"User skipped the question"}));
+    assert!(run.auto.is_empty() && assistant.auto.is_empty());
+}
+
+#[tokio::test]
+async fn can_use_tool_in_a_turn_the_user_opened_still_shows_its_cards() {
+    let (tmp, server, proj) = setup();
+    let run = run_turn(&server, &proj, &tmp.path().join("cu-chat"), &uuid::Uuid::new_v4().to_string(), "default", can_use_tool_steps(), &[], json!({})).await;
+    let ids: Vec<&str> = run.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+    assert_eq!(ids, vec!["c-ask"]);
+    let assistant = run_turn_in("__assistant__", &server, &proj, &tmp.path().join("cu-assistant"), &uuid::Uuid::new_v4().to_string(), "default", can_use_tool_steps(), &[], json!({})).await;
+    let ids: Vec<&str> = assistant.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+    assert_eq!(ids, vec!["c-make", "c-ask"]);
 }
 
 #[tokio::test]

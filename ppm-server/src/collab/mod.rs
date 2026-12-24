@@ -282,19 +282,32 @@ pub(crate) async fn status(
                 errors.push(format!("{}: That is a PPM Assistant chat; the session tools never message the Assistant.", raw.chars().take(64).collect::<String>()));
                 continue;
             }
-            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,c.id IS NOT NULL,t.title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
+            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,coalesce(nullif(trim(t.title),''),nullif(nullif(trim(s.title),''),'New Chat')) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
             let reason=match session {
                 None=>"No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged.",
-                Some((ref orig,_,_,_,_)) if orig==&caller=>"That is your own session; a session cannot message itself.",
-                Some((_,_,None,_,_))=>"That is a PPM Assistant chat; the session tools never message the Assistant.",
-                Some((_,_,Some(ref owner),_,_)) if is_assistant && !db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE name=?1)",[owner],|r|r.get::<_,bool>(0))?=>"That chat's project is not registered in PPM.",
-                Some((_,_,Some(ref owner),_,_)) if !is_assistant && owner!=&project=>"That session belongs to another project; the session tools reach your own project only.",
-                Some((orig,id,Some(owner),codex,title))=>{
+                Some((ref orig,_,_,_)) if orig==&caller=>"That is your own session; a session cannot message itself.",
+                Some((_,_,None,_))=>"That is a PPM Assistant chat; the session tools never message the Assistant.",
+                Some((_,_,Some(ref owner),_)) if is_assistant && !db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE name=?1)",[owner],|r|r.get::<_,bool>(0))?=>"That chat's project is not registered in PPM.",
+                Some((_,_,Some(ref owner),_)) if !is_assistant && owner!=&project=>"That session belongs to another project; the session tools reach your own project only.",
+                Some((orig,id,Some(owner),title))=>{
                     let (parent,depth)=db.query_row("WITH RECURSIVE ancestry(id,n) AS (SELECT ?1,0 UNION ALL SELECT p.parent,n+1 FROM ancestry a JOIN chat_spawns p ON p.child=a.id WHERE n<64) SELECT (SELECT coalesce(c.thread_id,a.id) FROM ancestry a LEFT JOIN codex_sessions c ON c.id=a.id WHERE n=1),max(n) FROM ancestry",[&orig],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?)))?;
-                    let phase=s.chats.collab_status(&owner,&orig);
-                    let provider=if codex{"codex"}else{crate::basic::sessions::row_provider(db,&orig)};
+                    let mut phase=s.chats.collab_status(&owner,&orig);
+                    // No turn this process saw: the last answer and its time come from the trace, as cheap for a
+                    // 200 MB transcript as for an empty one (the handle is gone after every restart).
+                    if phase["phase"]=="idle" && phase["updatedAt"].is_null() {
+                        if trace.is_none() { trace=Some(crate::session_trace::open(&s.home).ok()); }
+                        if let Some(Some(tdb))=trace.as_ref() {
+                            if let Ok(last)=crate::session_trace::last_answer_for_traces(tdb,&[orig.as_str(),id.as_str()]) {
+                                phase["updatedAt"]=json!(last.ended_at.and_then(crate::session_trace::iso_ms));
+                                if phase["lastAssistantText"].is_null() {
+                                    phase["lastAssistantText"]=json!(crate::chat::socket::preview_line_of(last.chunks.iter().map(String::as_str)));
+                                }
+                            }
+                        }
+                    }
+                    let provider=crate::basic::sessions::row_provider(db,&orig);
                     let picks=crate::chat::model_change::view(db,&crate::chat::prepare::config(db)?,&orig,provider,&phase)?;
-                    let mut entry=json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":provider,"model":phase["model"],"picks":picks,"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]});
+                    let mut entry=json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":crate::basic::sessions::recorded_provider(db,&orig)?,"model":phase["model"],"picks":picks,"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]});
                     // A chat standing on a card: which card, and how many AI messages wait behind it and from whom.
                     if let Some(card)=s.card_withdrawals.behind.status(&s,&[&orig,&id]) {entry["waitingCard"]=card;}
                     // ppm/232: how the newest turn failed, so a chat whose first turn was refused (a Codex account at its
@@ -369,6 +382,9 @@ pub(crate) fn collab_setting(ai: &serde_json::Value, key: &str) -> i64 {
         None => default,
     }
 }
+
+#[cfg(test)]
+mod status_tests;
 
 #[cfg(test)]
 mod tests {

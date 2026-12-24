@@ -3,6 +3,9 @@ use axum::extract::Query;
 use axum::Json;
 use std::collections::HashMap;
 
+#[path = "managers_spec_grant.rs"]
+pub(crate) mod spec_grant;
+
 pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/managers/{project}/check", get(check))
         .route("/api/assistant/managers", get(list))
@@ -13,6 +16,7 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/assistant/managers/{project}/glossary/decision",axum::routing::post(decide_glossary))
         .route("/api/assistant/managers/{project}/child-rules/decision",axum::routing::post(decide_child_rules))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
+        .route("/api/assistant/managers/{project}/spec-approvals",axum::routing::post(spec_grant::turn_on))
 }
 async fn save_rules(State(s):State<Server>,Path(project):Path<String>,headers:axum::http::HeaderMap,raw:Bytes)->Reply{
     let v:Value=serde_json::from_slice(&raw).unwrap_or(Value::Null);
@@ -86,12 +90,19 @@ pub(crate) fn summaries(db: &Connection, server: &Server) -> Result<Vec<Value>, 
         let id: String = r.get(2)?;
         let provider: String = r.get(3)?;
         let mode = r.get::<_,Option<String>>(5)?.unwrap_or_else(||config["providers"][&provider]["permission_mode"].as_str().unwrap_or("bypassPermissions").to_owned());
-        managers.push(json!({"projectName":name,"projectPath":path,"sessionId":id,"providerId":provider,
+        let approves = r.get::<_,bool>(8)?;
+        let since = if approves { spec_grant::granted_since(db, &path)? } else { None };
+        let mut manager = json!({"projectName":name,"projectPath":path,"sessionId":id,"providerId":provider,
             "title":r.get::<_,Option<String>>(4)?,"phase":server.chats.phase(&name,&id)["phase"],
             "permissionMode":mode,"digest":r.get::<_,bool>(6)?,"telegramDetail":r.get::<_,String>(7)?,
-            "approves":r.get::<_,bool>(8)?,"rulesPending":r.get::<_,bool>(9)?,
+            "approves":approves,"rulesPending":r.get::<_,bool>(9)?,
             "toolsPending":server.chats.stream_predates(&name,&id,r.get(10)?),
-            "waiting":counts.query_row([&name],|r|r.get::<_,i64>(0))?}));
+            "waiting":counts.query_row([&name],|r|r.get::<_,i64>(0))?});
+        if let Some((at, by)) = since {
+            manager["approvedAt"] = json!(at);
+            if let Some(by) = by { manager["approvedBy"] = json!(by); }
+        }
+        managers.push(manager);
     }
     Ok(managers)
 }
@@ -105,6 +116,21 @@ fn project_path(db: &Connection, name: &str) -> Result<String, Failure> {
     .optional()?
     .ok_or_else(|| missing(format!("No project named \"{name}\"")))
 }
+/// The one provider a manager chat may run on (TS `MANAGER_PROVIDER_ID`): any other, Antigravity and Cursor included, is refused.
+pub(crate) const MANAGER_PROVIDER_ID: &str = "claude";
+
+/// `(owner project, provider, is a design chat)` of the chat PPM holds a row for, found by its own id or its Codex thread id.
+pub(crate) fn manager_chat_facts(db: &Connection, id: &str) -> Result<Option<(String, &'static str, bool)>, Failure> {
+    let found: Option<(String, String, bool)> = db
+        .query_row(
+            "SELECT s.id,s.project,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(found.map(|(row, owner, design)| (owner, crate::basic::sessions::row_provider(db, &row), design)))
+}
+
 pub(crate) fn check_assign_in_db(
     db: &Connection,
     project: &str,
@@ -121,19 +147,13 @@ pub(crate) fn check_assign_in_db(
     if is_asst {
         return Err(api::bad("A PPM Assistant session cannot be a manager chat"));
     }
-    let info: Option<(String, bool, bool)> = db
-        .query_row(
-            "SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+    let info = manager_chat_facts(db, id)?;
     match info {
         Some((owner, _, _)) if owner == "__assistant__" => {
             Err(api::bad("A PPM Assistant session cannot be a manager chat"))
         }
         Some((_, _, true)) => Err(api::bad("A design chat cannot be a manager chat")),
-        Some((_, true, _)) => Err(api::bad("Manager chats run on Claude for now")),
+        Some((_, provider, _)) if provider != MANAGER_PROVIDER_ID => Err(api::bad("Manager chats run on Claude for now")),
         Some((owner, _, _)) if owner != project => Err(api::bad(format!(
             "That chat belongs to another project, not {project}"
         ))),
@@ -149,13 +169,13 @@ pub(crate) fn check_assign_in_db(
 }
 
 fn validate_chat(db: &Connection, project: &str, id: &str) -> Result<(), Failure> {
-    let info:Option<(String,bool,bool)>=db.query_row("SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let info = manager_chat_facts(db, id)?;
     match info {
         Some((owner, _, _)) if owner == "__assistant__" => {
             Err(api::bad("A PPM Assistant session cannot be a manager chat"))
         }
         Some((_, _, true)) => Err(api::bad("A design chat cannot be a manager chat")),
-        Some((_, true, _)) => Err(api::bad("Manager chats run on Claude for now")),
+        Some((_, provider, _)) if provider != MANAGER_PROVIDER_ID => Err(api::bad("Manager chats run on Claude for now")),
         Some((owner, _, _)) if owner != project => Err(api::bad(format!(
             "That chat belongs to another project, not {project}"
         ))),
@@ -519,6 +539,69 @@ fn retire_row(db: &Connection, key: &str) -> rusqlite::Result<bool> {
     Ok(db.execute("DELETE FROM manager_chats WHERE project_key=?", [key])? > 0)
 }
 
+/// Moves the project's manager and its kept settings from the key `old` to `new` (`project_key::rekey`). Of two managers the
+/// one set last stays; the other chat is not touched, it only stops being the manager. Its right to manage specs is not
+/// handed on, and the quieter of two Telegram or digest choices wins: nothing goes out that the user had turned off.
+/// The rules are not decided here (`org::rekey_project_rules`).
+pub(crate) fn rekey_project(tx: &Connection, old: &str, new: &str, notes: &mut Vec<String>) -> Result<(), Failure> {
+    const APPROVES_OFF: &str = "The manager chat's right to manage specs is off now; it can be turned on again in Settings → PPM Assistant → Manager chats.";
+    // (digest, titles only on Telegram, may manage specs)
+    type Choices = (bool, bool, bool);
+    let choices = |table: &str, key: &str| -> rusqlite::Result<Option<Choices>> {
+        tx.query_row(&format!("SELECT digest,telegram_detail='title',approves FROM {table} WHERE project_key=?"), [key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
+    };
+    let quieter = |table: &str, (digest, title, _): Choices| {
+        tx.execute(
+            &format!("UPDATE {table} SET digest=min(digest,?2),telegram_detail=CASE WHEN ?3 THEN 'title' ELSE telegram_detail END WHERE project_key=?1"),
+            params![new, digest, title],
+        )
+    };
+    let manager = |key: &str| {
+        tx.query_row("SELECT session_id,assigned_at FROM manager_chats WHERE project_key=?", [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()
+    };
+    let (was, is) = (manager(old)?, manager(new)?);
+    let mut lost = false;
+    if let (Some((old_id, old_at)), Some((id, at))) = (&was, &is) {
+        let (kept, gone, gone_key) = if old_at > at { (old_id, id, new) } else { (id, old_id, old) };
+        let left = choices("manager_chats", gone_key)?;
+        tx.execute("DELETE FROM manager_chats WHERE project_key=?", [gone_key])?;
+        tx.execute("UPDATE manager_chats SET project_key=?2,project_path=?2 WHERE project_key=?1", [old, new])?;
+        if let Some(left) = left {
+            quieter("manager_chats", left)?;
+            lost = left.2;
+        }
+        notes.push(format!("{new} had two manager chats: {kept}, set last, stays the manager; {gone} is an ordinary chat again"));
+    } else {
+        tx.execute("UPDATE manager_chats SET project_key=?2,project_path=?2 WHERE project_key=?1", [old, new])?;
+    }
+    // Settings kept under one key while the manager is under the other: it never took them over.
+    let missed = match (&was, &is) {
+        (None, Some(_)) => Some(old),
+        (Some(_), None) => Some(new),
+        _ => None,
+    };
+    if let Some(key) = missed {
+        if let Some(kept) = choices("manager_project_settings", key)? {
+            quieter("manager_chats", kept)?;
+            lost = kept.2;
+            tx.execute("DELETE FROM manager_project_settings WHERE project_key=?", [key])?;
+        }
+    }
+    if lost && choices("manager_chats", new)?.is_some_and(|c| !c.2) {
+        notes.push(format!("{new}: {APPROVES_OFF}"));
+    }
+    match (choices("manager_project_settings", old)?, choices("manager_project_settings", new)?) {
+        (Some(kept), Some(_)) => {
+            quieter("manager_project_settings", kept)?;
+            tx.execute("DELETE FROM manager_project_settings WHERE project_key=?", [old])?;
+        }
+        _ => {
+            tx.execute("UPDATE manager_project_settings SET project_key=?2 WHERE project_key=?1", [old, new])?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn forget_session_in_db(db: &Connection, ids: &[String]) -> Result<Vec<String>, Failure> {
     let mut touched = Vec::new();
     for id in ids {
@@ -673,7 +756,7 @@ async fn remove(State(s): State<Server>, Path(project): Path<String>) -> Reply {
 async fn update(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply {
     let v=serde_json::from_slice::<Value>(&raw).ok().filter(Value::is_object).ok_or_else(||api::bad("Body must be a JSON object"))?;
     let revoke=v.get("approves").is_some();
-    if revoke && v["approves"]!=false{return Err(api::bad("approves can only be turned off here; the manager chat asks you on a card to turn it on"));}
+    if revoke && v["approves"]!=false{return Err(api::bad("approves can only be turned off here; turn it on with the switch in Settings → PPM Assistant → Manager chats, or on the card the manager chat shows"));}
     let digest=v.get("digest").map(|d|d.as_bool().ok_or_else(||api::bad("digest must be true or false"))).transpose()?;
     let telegram=v.get("telegramDetail").map(|d|d.as_str().filter(|s|matches!(*s,"title"|"full")).map(str::to_owned).ok_or_else(||api::bad("telegramDetail must be one of full, title"))).transpose()?;
     api::db(s.clone(),move |db|{

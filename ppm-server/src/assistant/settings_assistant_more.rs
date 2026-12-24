@@ -5,8 +5,8 @@
 //! Protection: the provider, the main session and a manager's digest are direct. Adding a folder managers may attach
 //! files from, and showing a manager's messages in full on Telegram, ask with a card (they widen what leaves the host
 //! or reaches the phone); the opposite directions are direct. A manager's spec approvals can only be revoked here:
-//! the manager chat asks the user on a card to grant them, so granting is never the Assistant's.
-use super::settings_catalog::{Entry, Spec, WriteCall};
+//! the user grants them, with the pane's switch or on the card the manager chat shows, never the Assistant.
+use super::settings_catalog::{settings_field, settings_field_link, Entry, Spec, WriteCall};
 use super::settings_entries::{put, write_assistant, Base};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -56,6 +56,8 @@ pub(super) fn assistant_more_rows(db: &Connection) -> Vec<Entry> {
     for (project, detail, digest, approves) in managers(db) {
         let label = |l: &str| format!("PPM Assistant → Manager chats → {project} → {l}");
         let path = format!("/api/assistant/managers/{project}");
+        let approvals_key = format!("managers.{project}.spec_approvals");
+        let reach = spec_approvals_way(&approvals_key);
         let (p1, p2, p3) = (path.clone(), path.clone(), path);
         let (n1, n2, n3) = (project.clone(), project.clone(), project.clone());
         out.push(
@@ -72,12 +74,25 @@ pub(super) fn assistant_more_rows(db: &Connection) -> Vec<Entry> {
                 .with(move |db| manager_field(db, &n2).map(|m| m.1).unwrap_or(json!(digest)), move |_, v| patch(&p2, json!({"digest": v}))),
         );
         out.push(
-            Base::direct(format!("managers.{project}.spec_approvals"), CATEGORY, label("Approves specs for you"), Spec::Boolean)
+            Base::direct(approvals_key, CATEGORY, label("Approves specs for you"), Spec::Boolean)
                 .with(move |db| manager_field(db, &n3).map(|m| m.2).unwrap_or(json!(approves)), move |_, v| patch(&p3, json!({"approves": v})))
-                .never(|v| (v == &json!(true)).then_some("Only the user lets a manager chat approve specs: the manager asks on a card.")),
+                .never(|v| (v == &json!(true)).then_some("Only the user lets a manager chat approve specs."))
+                .reached_by(reach),
         );
     }
     out
+}
+
+/// The two ways the user grants spec approvals. The phone app has the card only, so the link alone is not enough.
+fn spec_approvals_way(key: &str) -> String {
+    format!(
+        "Do not try to turn it on yourself. The user has a switch for it on PPM's web page; hand them this link to it: {}. \
+         If they are at PPM, you may instead open it on their screen with ui_open_tab {{\"kind\":\"settings\",\"section\":\"{CATEGORY}\",\"field\":\"{}\"}}. \
+         If they are not at PPM's web page (the phone app has no switch), write to that project's manager chat with send_to_session and ask for the spec work: \
+         its first manager_spec_review, manager_spec_task, manager_spec_run or manager_spec_setup call shows the user a card there to allow it.",
+        settings_field_link(&format!("{CATEGORY}:managers"), key),
+        settings_field(key)
+    )
 }
 
 /// A form of address as one line, "anh | em | when we joke", for the agent to read and write.
@@ -148,6 +163,12 @@ mod tests {
         assert_eq!((approves.read)(&db), json!(true));
         assert!(approves.never.unwrap()(&json!(true)).is_some(), "granting is never the Assistant's");
         assert!(approves.never.unwrap()(&json!(false)).is_none(), "revoking is allowed");
+        db.execute("UPDATE manager_chats SET approves = 0", []).unwrap();
+        let refused = crate::assistant::settings_tools::plan_set(&db, &json!({"changes":[{"key":"managers.web.spec_approvals","value":true}]})).err().unwrap();
+        assert!(refused.contains("manager chat with send_to_session") && refused.ends_with("Nothing was changed."), "{refused}");
+        assert!(refused.contains("/?openSettings=assistant:managers&settingsField=managers.web.spec_approvals") && refused.contains("ui_open_tab"), "{refused}");
+        let undo = crate::assistant::settings_apply::undo_block_for(&db, &json!({"key":"managers.web.spec_approvals","before":true,"after":false})).unwrap().to_string();
+        assert!(undo.contains("send_to_session") && undo.contains("openSettings=assistant"), "{undo}");
         assert!(matches!(lookup(&db, "managers.api.digest"), Lookup::Unknown));
     }
 

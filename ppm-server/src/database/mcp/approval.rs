@@ -176,6 +176,11 @@ pub(super) async fn ask(
             "`reason` is longer than 2000 characters; say it in a sentence or two.",
         ));
     }
+    // TS `db-approval-broker.ts` (0136cd5d1): a turn PPM opened with nobody in it (a watch report, a deferred
+    // card's outcome) asks nobody, so the change is refused before any card, ahead of the one-card-per-chat check.
+    if s.chats.turn_origin(project, session).is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended) {
+        return Err(bad(crate::assistant::full_mode::UNATTENDED_REFUSAL));
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let (send, recv) = oneshot::channel();
     let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is_empty()});
@@ -447,5 +452,46 @@ mod card_end_tests {
         assert_eq!(crate::chat::card_withdrawal::withdraw_for_typed_reply(&s, &[target]).withdrawn, vec![id.clone()]);
         assert!(task.await.unwrap().unwrap_err().1.starts_with("Interrupted: The user wrote to this chat"));
         assert_eq!(resolved_for_test(&id), vec![("withdrawn", false)]);
+    }
+}
+
+#[cfg(test)]
+mod unattended_tests {
+    use super::*;
+    use crate::assistant::full_mode::{TurnOrigin, UNATTENDED_REFUSAL};
+
+    const CONN: &str = r#"{"id":1,"name":"main","type":"sqlite","readonly":0}"#;
+
+    /// `db_execute`'s approval in a chat whose running turn `origin` opened, with a browser watching it.
+    async fn ask_in(origin: TurnOrigin) -> (tokio::task::JoinHandle<Result<(), Failure>>, broadcast::Receiver<Value>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        s.chats.set_test_origin("demo", "chat-1", Some(origin));
+        let rx = s.chats.test_watch("demo", "chat-1");
+        let conn: Value = serde_json::from_str(CONN).unwrap();
+        let task = tokio::spawn(async move { ask(&s, "demo", "chat-1", &conn, "DELETE FROM users", "tidy up", None, &json!({})).await });
+        (task, rx, tmp)
+    }
+
+    #[tokio::test]
+    async fn a_turn_ppm_opened_with_nobody_in_it_is_refused_with_no_card() {
+        for origin in [TurnOrigin::Unattended, TurnOrigin::Watch] {
+            let (task, mut rx, _tmp) = ask_in(origin).await;
+            let refused = tokio::time::timeout(Duration::from_secs(5), task).await.expect("answered at once").unwrap();
+            assert_eq!(refused.unwrap_err().1, UNATTENDED_REFUSAL, "{origin:?}");
+            assert!(rx.try_recv().is_err(), "{origin:?}: no card was shown");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_the_user_opened_still_shows_the_card() {
+        for origin in [TurnOrigin::Ws, TurnOrigin::Telegram, TurnOrigin::PpmUi] {
+            let (task, mut rx, _tmp) = ask_in(origin).await;
+            let card = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a card").unwrap();
+            assert_eq!(card["type"], "approval_request", "{origin:?}");
+            assert_eq!(card["tool"], "ppm:db_execute", "{origin:?}");
+            assert!(!task.is_finished(), "{origin:?}: the call waits for the user's answer");
+            task.abort();
+        }
     }
 }

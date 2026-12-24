@@ -49,8 +49,12 @@ export function isSuggestionStale(turnId: string | undefined, seenTurnIds: reado
 
 export interface SuggestionVisibility {
   suggestion: ChatSuggestion | null;
-  /** The id of a suggestion this tab already used or dismissed: it is not offered twice. */
-  handledId: string | null;
+  /**
+   * The id of a suggestion this tab hid for good (suggestions were turned off from its chip).
+   * Typing over a suggestion or taking it does not hide it: like Claude Code's, it comes back
+   * whenever the box is empty again, until the next message is sent.
+   */
+  hiddenId: string | null;
   /** The chat runs no turn. */
   idle: boolean;
   /** The composer's text box holds nothing at all (whitespace counts as something). */
@@ -63,8 +67,28 @@ export interface SuggestionVisibility {
 export function suggestionToShow(v: SuggestionVisibility): ChatSuggestion | null {
   const s = v.suggestion;
   if (!s || !v.idle || !v.composerEmpty || v.disabled) return null;
-  if (s.id === v.handledId) return null;
+  if (s.id === v.hiddenId) return null;
   return s;
+}
+
+/** The feedback this tab already sent for one suggestion. */
+export interface SuggestionFeedbackSent {
+  id: string;
+  used: boolean;
+  dismissed: boolean;
+}
+
+/**
+ * Whether `action` on suggestion `id` should be told to the server: the new record when it should,
+ * null when not. A suggestion stays on offer while it is current, so the same one can be typed
+ * over, come back, and be taken: each action goes out once, and nothing after `used`.
+ */
+export function feedbackToSend(
+  sent: SuggestionFeedbackSent | null, id: string, action: "used" | "dismissed",
+): SuggestionFeedbackSent | null {
+  const prev = sent && sent.id === id ? sent : { id, used: false, dismissed: false };
+  if (prev.used || prev[action]) return null;
+  return { ...prev, [action]: true };
 }
 
 export interface SuggestionKey {
@@ -98,7 +122,7 @@ export function acceptsSuggestionKey(k: SuggestionKey): boolean {
   return false;
 }
 
-/** Typing into the box while a suggestion is shown dismisses it (once). */
+/** Typing into the box while a suggestion is shown turns it down; it hides until the box is empty again. */
 export function typingDismissesSuggestion(shown: boolean, nextValue: string): boolean {
   return shown && nextValue !== "";
 }

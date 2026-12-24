@@ -931,9 +931,106 @@ pub(crate) fn last_error_for_traces(db: &Connection, trace_ids: &[&str]) -> rusq
     Ok(best)
 }
 
+/// What `session_status` shows of a chat this process holds no handle for (after a restart, or one nobody opened):
+/// the text of the newest top-level turn that wrote any, in order, and when its newest turn ended. Read from the
+/// trace, never from the transcript, so a chat whose transcript is hundreds of MB costs a few indexed rows.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TraceLastAnswer {
+    pub chunks: Vec<String>,
+    pub ended_at: Option<i64>,
+}
+
+/// The text rows kept per answer: enough for the 300-unit preview however the deltas were coalesced.
+const LAST_ANSWER_MAX_CHUNKS: usize = 64;
+
+const LAST_ANSWER_MAX_BYTES: usize = 4096;
+
+pub(crate) fn last_answer_for_traces(db: &Connection, trace_ids: &[&str]) -> rusqlite::Result<TraceLastAnswer> {
+    use rusqlite::OptionalExtension;
+    const TOP: &str = "json_extract(payload_json, '$.parentToolUseId') IS NULL";
+    const ENDS: &str = "type IN ('done', 'error', 'run_failed', 'turn_aborted')";
+    let mut best = TraceLastAnswer::default();
+    let mut best_text_ts = i64::MIN;
+    let mut seen = Vec::new();
+    for &trace_id in trace_ids {
+        if trace_id.is_empty() || seen.contains(&trace_id) {
+            continue;
+        }
+        seen.push(trace_id);
+        // The same end the chat list dates a chat by, so the two never disagree.
+        let ended = turn_ends_of(db, &[trace_id])?.remove(trace_id);
+        if ended > best.ended_at {
+            best.ended_at = ended;
+        }
+        let newest_text: Option<(i64, i64)> = db
+            .query_row(
+                &format!("SELECT seq, ts FROM session_events WHERE trace_id = ?1 AND type = 'text' AND {TOP} ORDER BY seq DESC LIMIT 1"),
+                [trace_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((text_seq, text_ts)) = newest_text else { continue };
+        if text_ts <= best_text_ts {
+            continue;
+        }
+        let start: i64 = db.query_row(
+            &format!("SELECT coalesce(max(seq), -1) FROM session_events WHERE trace_id = ?1 AND {ENDS} AND {TOP} AND seq < ?2"),
+            params![trace_id, text_seq],
+            |r| r.get(0),
+        )?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT coalesce(json_extract(payload_json, '$.content'), json_extract(payload_json, '$.head'))
+               FROM session_events
+              WHERE trace_id = ?1 AND type = 'text' AND {TOP} AND seq > ?2 AND seq <= ?3
+              ORDER BY seq
+              LIMIT {LAST_ANSWER_MAX_CHUNKS}"
+        ))?;
+        let mut chunks = Vec::new();
+        let mut bytes = 0;
+        for chunk in stmt.query_map(params![trace_id, start, text_seq], |r| r.get::<_, Option<String>>(0))? {
+            let Some(chunk) = chunk? else { continue };
+            bytes += chunk.len();
+            chunks.push(chunk);
+            if bytes >= LAST_ANSWER_MAX_BYTES {
+                break;
+            }
+        }
+        best_text_ts = text_ts;
+        best.chunks = chunks;
+    }
+    Ok(best)
+}
+
 /// A trace time in ms as both the chat list and `session_status` write it (`2026-12-15T06:54:35.770Z`).
 pub(crate) fn iso_ms(ms: i64) -> Option<String> {
     chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+/// When each of `trace_ids`' newest top-level turn ended (done, error, failed run, or the user's Stop), for the chat
+/// list and `session_status` alike: one statement, each id one backward walk of the `(trace_id, seq)` key from its
+/// newest row. Ids with no ended turn are absent. Only the user's Stop (`ws_cancel`) counts among `turn_aborted`s, as
+/// in `last_turn_outcome`: the warm CLI's idle close is no turn's end, and a turn cut by a restart never ended.
+pub(crate) fn turn_ends_of(db: &Connection, trace_ids: &[&str]) -> rusqlite::Result<HashMap<String, i64>> {
+    let ids = serde_json::to_string(trace_ids).unwrap_or_else(|_| "[]".into());
+    let mut stmt = db.prepare(
+        "SELECT j.value,
+                (SELECT ts FROM session_events e
+                  WHERE e.trace_id = j.value
+                    AND (e.type IN ('done', 'error', 'run_failed')
+                         OR (e.type = 'turn_aborted' AND json_extract(e.payload_json, '$.reason') = 'ws_cancel'))
+                    AND json_extract(e.payload_json, '$.parentToolUseId') IS NULL
+                  ORDER BY e.seq DESC
+                  LIMIT 1)
+           FROM json_each(?1) j",
+    )?;
+    let rows = stmt.query_map([ids], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        if let (id, Some(ts)) = row? {
+            out.insert(id, ts);
+        }
+    }
+    Ok(out)
 }
 
 /// Every chat whose turn ended at or after `since_ms`, newest first (`turn-ends-query.ts::turnEndsSince`).

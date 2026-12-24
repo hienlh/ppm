@@ -41,13 +41,18 @@ fn key(item: &Value) -> Option<(&str, &str)> {
         "learn_daily_card" => ("learn", "daily_card"),
         "learn_auto_save" => ("learn", "auto_save"),
         "learn_archive_offers" => ("learn", "archive_offers"),
+        "next_step_fallback" => ("ai", NEXT_STEP_FALLBACK),
         "voice_replies" => ("voice_reply", "enabled"),
         _ => return None,
     })
 }
-/// The feature whose switch is `ai.next_message_suggestions.enabled`, a level deeper than `key` reaches.
+/// The switches kept a level down: `ai.next_message_suggestions.enabled` (TS `answerFromSetting`/`writeSettingAnswer`) and
+/// `ai.next_step_fallback.enabled` (ppm/155).
 const NEXT_MESSAGE_SUGGESTIONS: &str = "next_message_suggestions";
-
+const NEXT_STEP_FALLBACK: &str = "next_step_fallback";
+fn nested(field: &str) -> bool {
+    field == NEXT_MESSAGE_SUGGESTIONS || field == NEXT_STEP_FALLBACK
+}
 fn effective(db: &rusqlite::Connection, item: &Value) -> Result<Option<bool>, api::Failure> {
     if item["setting"] == NEXT_MESSAGE_SUGGESTIONS {
         // Only an explicit choice counts: the resolved default is "off" for every install.
@@ -55,7 +60,9 @@ fn effective(db: &rusqlite::Connection, item: &Value) -> Result<Option<bool>, ap
     }
     if let Some((k, f)) = key(item) {
         let v = read(db, k)?;
-        return Ok(if f == "permission_mode" {
+        return Ok(if nested(f) {
+            v[f]["enabled"].as_bool()
+        } else if f == "permission_mode" {
             match v[f].as_str() {
                 Some("full") => Some(true),
                 Some("ask") => Some(false),
@@ -90,6 +97,14 @@ fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<Vec<String>,
     }
     if let Some((k, f)) = key(item) {
         let mut value = read(db, k)?;
+        if nested(f) {
+            if !value[f].is_object() {
+                value[f] = json!({});
+            }
+            value[f]["enabled"] = json!(on);
+            save(db, k, &value)?;
+            return Ok(vec![]);
+        }
         value[f] = if f == "permission_mode" {
             json!(if on { "full" } else { "ask" })
         } else {
@@ -696,6 +711,31 @@ mod tests {
         // Its own answer writes only the switch.
         set(&db, catalog().iter().find(|i| i["id"] == replies.as_str()).unwrap(), false).unwrap();
         assert_eq!(read(&db, "voice_reply").unwrap(), json!({"enabled": false, "when": "voice"}));
+    }
+
+    #[test]
+    fn the_next_step_box_asks_its_tool_on_and_its_fallback_off_and_neither_runs_before_the_answer() {
+        let (box_id, fallback_id) = ("next-step-box-2026-12", "next-step-fallback-2026-12");
+        let item = |id: &str| catalog().into_iter().find(|i| i["id"] == id).unwrap();
+        assert_eq!((item(box_id)["recommended"].as_str(), item(fallback_id)["recommended"].as_str()), (Some("on"), Some("off")));
+        let (_dir, mut db) = fresh();
+        add_chat(&db);
+        let pending = ids(&view_in(&mut db).unwrap()["pending"]);
+        assert!(pending.contains(&box_id.to_owned()) && pending.contains(&fallback_id.to_owned()), "{pending:?}");
+        // Unanswered: the tool is off and the fallback does not run.
+        let ai = read(&db, "ai").unwrap();
+        assert!(!crate::tab_tools::tool_on(&ai, crate::next_step::TOOL));
+        assert!(!crate::next_step::fallback_from_ai(&ai).enabled);
+        // A cap saved in Settings is no answer; the fallback switch is.
+        save(&db, "ai", &json!({"next_step_fallback": {"daily_budget_usd": 1}})).unwrap();
+        assert!(!settle_decided_in_settings(&mut db).unwrap());
+        // The answers land on the tool switch and on `ai.next_step_fallback.enabled`, keeping the cap.
+        set(&db, &item(box_id), true).unwrap();
+        set(&db, &item(fallback_id), true).unwrap();
+        let ai = read(&db, "ai").unwrap();
+        assert_eq!(ai["next_step_fallback"], json!({"daily_budget_usd": 1, "enabled": true}));
+        assert!(crate::tab_tools::tool_on(&ai, crate::next_step::TOOL));
+        assert!(crate::next_step::fallback_from_ai(&ai).enabled);
     }
 
     fn strs(v: &[&str]) -> Vec<String> {

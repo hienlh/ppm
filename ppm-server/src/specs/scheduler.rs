@@ -178,16 +178,13 @@ pub(super) async fn start(
     if provider.is_empty() {
         let driver = view["sessionId"].as_str().unwrap_or("").to_owned();
         provider = api::db(s.clone(), move |db| {
-            let codex = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
-                [driver],
-                |r| r.get::<_, bool>(0),
-            )?;
-            Ok(if codex { "codex" } else { "claude" }.to_owned())
+            // Each task chat runs on the spec chat's own provider (TS spec-mcp-endpoint.ts:145).
+            Ok(crate::basic::sessions::chat_provider(db, &driver).unwrap_or("claude").to_owned())
         })
         .await?;
     }
-    if !matches!(provider.as_str(), "claude" | "codex") {
+    // TS creates each task chat through the provider registry, so any provider a chat runs on is accepted.
+    if !matches!(provider.as_str(), "claude" | "codex" | "antigravity" | "cursor" | "mock") {
         return Err(api::bad(format!("Provider \"{provider}\" not found")));
     }
     let n = ready(&view)?;
@@ -358,18 +355,18 @@ impl Controller {
             };
             let (name, slug, id) = (self.name.clone(), self.slug.clone(), id.to_owned());
             let title = format!("Task {id} · {}", task["title"].as_str().unwrap());
-            let codex = self.provider == "codex";
+            let provider = self.provider.clone();
             let mode = self.permission.clone();
             let parent=view["sessionId"].as_str().map(str::to_owned);
             let session = api::db(s.clone(), {
                 let name = name.clone();
                 move |db| {
                     let tx = db.transaction()?;
-                    let (session, _) = crate::chat::sessions::insert_session(
+                    let (session, _) = crate::schedules::insert_provider_session(
                         &tx,
                         &name,
                         &title.chars().take(120).collect::<String>(),
-                        codex,
+                        &provider,
                     )?;
                     tx.execute("INSERT INTO session_titles(session_id,title) VALUES(?,?)",rusqlite::params![session,title.chars().take(120).collect::<String>()])?;
                     if let Some(parent)=parent {crate::collab::record_spawn(&tx,&session,&parent,&name)?;}

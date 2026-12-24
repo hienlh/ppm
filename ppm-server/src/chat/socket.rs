@@ -1083,6 +1083,11 @@ impl Chats {
         };
         self.0.lock().unwrap().insert(format!("{project}/{session_id}"), handle);
     }
+    /// A browser watching a chat a test registered: what PPM's own cards need before they show.
+    #[cfg(test)]
+    pub(crate) fn test_watch(&self, project: &str, session_id: &str) -> broadcast::Receiver<Value> {
+        self.handle(&format!("{project}/{session_id}")).expect("a registered chat").events.subscribe()
+    }
     /// Who opened the running turn of any live chat matching `id` (original or canonical).
     pub(crate) fn any_turn_origin(&self, id: &str) -> Option<crate::assistant::full_mode::TurnOrigin> {
         if let Some(origin) = self.turn_origin("__assistant__", id) {
@@ -3261,12 +3266,7 @@ impl Preview {
                 self.full_answer_buf.push(c);
             }
         }
-        for c in chunk.chars() {
-            if self.current.len()>=1204 {break}
-            if c.is_whitespace() {self.space=!self.current.is_empty();continue}
-            if self.space {self.current.push(' ');self.space=false}
-            self.current.push(c);
-        }
+        push_preview(&mut self.current, &mut self.space, chunk);
     }
     fn finish_with_answer(&mut self, record_answer: bool) {
         self.ended=Some(jiff::Timestamp::now().to_string());
@@ -3361,6 +3361,26 @@ fn neutralize_fences(text: &str) -> String {
         }
     }
     quoted
+}
+
+/// A turn's text as its one-line preview gathers it: whitespace runs become one space, at most ~1.2 KB kept.
+fn push_preview(current: &mut String, space: &mut bool, chunk: &str) {
+    for c in chunk.chars() {
+        if current.len()>=1204 {break}
+        if c.is_whitespace() {*space=!current.is_empty();continue}
+        if *space {current.push(' ');*space=false}
+        current.push(c);
+    }
+}
+
+/// The `lastAssistantText` a chat's handle would hold after a turn that wrote `chunks` (`Preview::finish_with_answer`),
+/// for a chat this process has no handle for.
+pub(crate) fn preview_line_of<'a>(chunks: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let (mut current, mut space) = (String::new(), false);
+    for chunk in chunks {
+        push_preview(&mut current, &mut space, chunk);
+    }
+    (!current.is_empty()).then(|| bounded_line(&current, 300))
 }
 
 fn bounded_line(value: &str, limit: usize) -> String {
@@ -3548,8 +3568,8 @@ async fn open_with_grant_scope(s:Server,project:String,session:String,requested:
 }
 #[cfg(test)]
 static HANDOVER_GAP:std::sync::Mutex<Option<(String,Arc<tokio::sync::Notify>,Arc<tokio::sync::Notify>)>>=std::sync::Mutex::new(None);
-pub(super) async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
-    open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },OpenPolicy::Any).await
+pub(super) async fn open(s:Server,project:String,session:String,provider:&str)->Result<Handle,api::Failure>{
+    open_session(s,project,session,Provider::from_param(Some(provider)),OpenPolicy::Any).await
 }
 
 /// The text `Lifecycle::UserMessage` carries for `msg`. A browser's message already ends in its reply block
@@ -4209,8 +4229,8 @@ pub(crate) async fn open_for_delivery_provider(s: Server, project: String, sessi
     open_session(s, project, session, Provider::from_param(Some(provider_id)), OpenPolicy::ExistingProject { allow_design: false }).await.map(DeliveryChat)
 }
 
-pub(crate) async fn open_assistant(s:Server, session:String, codex:bool)->Result<DeliveryChat,api::Failure>{
-    open_session(s,"__assistant__".into(),session,if codex { Provider::Codex } else { Provider::Claude },OpenPolicy::Any).await.map(DeliveryChat)
+pub(crate) async fn open_assistant(s:Server, session:String, provider:&str)->Result<DeliveryChat,api::Failure>{
+    open_session(s,"__assistant__".into(),session,Provider::from_param(Some(provider)),OpenPolicy::Any).await.map(DeliveryChat)
 }
 
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
@@ -4367,11 +4387,11 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
         let canonical_ag:Option<String>=db.query_row("SELECT id FROM antigravity_sessions WHERE acp_id=?",[&session],|r|r.get(0)).optional()?;
         let canonical_cur:Option<String>=db.query_row("SELECT id FROM cursor_sessions WHERE cli_id=?",[&session],|r|r.get(0)).optional()?;
         let session=canonical_codex.or(canonical_ag).or(canonical_cur).unwrap_or(session);
-        let other_provider:Option<String>=db.query_row("SELECT provider FROM other_chat_providers WHERE id=?",[&session],|r|r.get::<_,String>(0)).optional()?;
-        if let Some(ref provider) = other_provider {
-            if provider != "antigravity" && provider != "cursor" {
-                return Err(api::bad(format!("Chat transport for provider \"{provider}\" is unavailable")));
-            }
+        // The provider PPM recorded for this chat (`row_provider` is the one door that infers it from the tables).
+        let recorded=crate::basic::sessions::recorded_provider(db,&session)?;
+        let kind=crate::basic::sessions::known_provider(&recorded);
+        if !matches!(kind,"claude"|"codex"|"antigravity"|"cursor") {
+            return Err(api::bad(format!("Chat transport for provider \"{recorded}\" is unavailable")));
         }
         let assistant=db.query_row("SELECT provider,title FROM assistant_sessions WHERE id=?",[&session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
         // `__internal__` is no project to every door but the folder opener (`chat::internal`); there the row must be internal.
@@ -4410,11 +4430,6 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
                 Err(e) => return Err(e),
             }
         };
-        let registered_codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
-        let registered_ag=other_provider.as_deref() == Some("antigravity")
-            || db.query_row("SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
-        let registered_cur=other_provider.as_deref() == Some("cursor")
-            || db.query_row("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let row:Option<(String,String)>=db.query_row(
             "SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END),title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
@@ -4436,16 +4451,11 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
         }
         let provider = if let Some((ref p, _)) = assistant {
             Provider::from_param(Some(p.as_str()))
-        } else if registered_codex {
-            Provider::Codex
-        } else if registered_ag {
-            Provider::Antigravity
-        } else if registered_cur {
-            Provider::Cursor
-        } else if row.is_none() {
+        } else if kind=="claude" && row.is_none() {
+            // Nothing recorded for the id: the opener's request decides.
             requested
         } else {
-            Provider::Claude
+            Provider::from_param(Some(kind))
         };
         let provider_valid = is_valid_provider_session_id(provider, &session);
         let has_owned_row = row.is_some();
@@ -4523,6 +4533,8 @@ impl Drop for DeviceRegistration{
 async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Provider, assistant: bool) {
     // How the last turn went when it was not clean (ppm/154's scorecard), only while the chat is idle.
     initial["runOutcome"] = crate::learn::greeting_outcome(server, initial["sessionId"].as_str().unwrap_or_default().to_owned(), initial["phase"] == "idle").await;
+    // The next-step box under the last answer, only while the chat is idle (ppm/155).
+    initial["nextStep"] = crate::next_step::live::for_greeting(initial["sessionId"].as_str().unwrap_or_default(), initial["phase"] == "idle");
     // The session's "AI-approved" marks (`aiApprovedMarks`); none when the trace cannot be read.
     let session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
     // The next-message suggestion on screen, only while the chat is idle (`suggestionForGreeting`).
@@ -4942,7 +4954,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             add_effort_status(&server,&h,&mut state).await;
                             add_prompt_cache(&server,&h,&mut state).await;
                             let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
-                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode","runOutcome"]{
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","nextStep","aiApproved","turnBindings","boundPermissionMode","runOutcome"]{
                                 if let Some(value)=state.get(key){reply[key]=value.clone();}
                             }
                             if reply["phase"]!="idle"{reply["turnStop"]=Value::Null;reply["runOutcome"]=Value::Null;}
@@ -5789,6 +5801,14 @@ impl Turn {
     /// PPM answered a request without a card (`resolveApproval` with its reason).
     fn trace_auto_answer(&self, request_id: &str, reason: &str) {
         self.trace.lock().unwrap().server(json!({"type":"approval_resolved","requestId":request_id,"approved":true,"reason":reason}));
+    }
+    /// TS `chat.ts` (0136cd5d1): a turn PPM opened on its own with nobody in it (a watch report, a deferred card's
+    /// outcome) asks the user nothing. A card there would ring on Telegram with nobody having asked, one tap from
+    /// acting on another chat's words. The provider hears a plain denial before Smart, a remembered rule or a card;
+    /// the turn's context already told the model why.
+    fn refuse_unattended_card(&self, tool: &str) {
+        let tool: String = tool.chars().take(60).collect();
+        log_info!("chat", "session={} approval for {tool} refused without asking: {}", self.id, crate::assistant::full_mode::UNATTENDED_REFUSAL);
     }
     /// A card, whose request is already in the trace when `trace` is false (Smart traced it first).
     fn approval_with(&self, mut event:Value, extension:bool, trace:bool) {
@@ -8245,6 +8265,12 @@ impl Turn {
                                     }
                                 }
                             }
+                            if turn_origin.is_unattended() {
+                                self.refuse_unattended_card(tool_name);
+                                let message = if tool_name == "AskUserQuestion" { "User skipped the question" } else { "Denied by user" };
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"deny","message":message}}})).await?;
+                                continue;
+                            }
                             let internal = turn_origin == crate::assistant::full_mode::TurnOrigin::Internal;
                             let legacy_rule = if !restricted && !internal && tool_name != "AskUserQuestion" {
                                 if self.server.chat_approval_rules.saved_approval(
@@ -8447,6 +8473,11 @@ impl Turn {
                             let mut ev = json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"]});
                             if let Some(ref r) = legacy_rule {
                                 ev["rule"] = json!({"label": r.label, "project": !cwd_str.is_empty()});
+                            }
+                            if turn_origin.is_unattended() {
+                                self.refuse_unattended_card(tool_name);
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"User denied tool execution"}}}})).await?;
+                                continue;
                             }
                             // PPM's approval pipeline (`ws/chat.ts`). Smart approvals first: what the fixed
                             // rules and the chat's mode say before any card. A watch turn and an extension's
@@ -10115,17 +10146,21 @@ impl Turn {
                                 let key=uuid::Uuid::new_v4().to_string();
                                 if let Some(item)=p["itemId"].as_str().filter(|item|!item.is_empty()){approval_items.insert(key.clone(),item.to_owned());}
                                 let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input});
+                                if codex_turn_origin.is_unattended() {
+                                    self.refuse_unattended_card(tool_label);
+                                    rpc.send(&json!({"id":f["id"],"result":answer.result(false)})).await?;
+                                    continue;
+                                }
                                 // PPM's approval pipeline (`ws/chat.ts`), as for Claude: Smart first, then a
-                                // remembered rule, then the wider read check or the judge, then the card. A
-                                // watch turn and an extension's turn nobody watches are refused before Smart in
-                                // the reference, so Smart never runs a call for them.
+                                // remembered rule, then the wider read check or the judge, then the card. An
+                                // extension's turn nobody watches gets no Smart answer either: its card is
+                                // declined at once.
                                 let smart = if is_assistant {
                                     None
                                 } else {
                                     super::smart::smart_decision_for(&self.server, &smart_chat, tool_label, &card_input)
                                 };
-                                let acting = !codex_turn_origin.is_unattended()
-                                    && !(is_extension_turn && self.events.receiver_count() == 0);
+                                let acting = !(is_extension_turn && self.events.receiver_count() == 0);
                                 if acting {
                                     if let Some(crate::smart_approval::decision::SmartDecision::Allow { source, reason }) = &smart {
                                         rpc.send(&json!({"id":f["id"],"result":answer.result(true)})).await?;
@@ -10993,6 +11028,7 @@ impl Turn {
         let mut pending_perms: HashMap<String, PendingAgyApproval> = HashMap::new();
         let cwd_str = self.cwd.to_string_lossy().into_owned();
         let is_extension_turn = msg["_extension"].is_string();
+        let unattended_turn = crate::assistant::full_mode::TurnOrigin::of_message(&msg).is_unattended();
         let is_assistant = self.project == "__assistant__";
 
         self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
@@ -11076,6 +11112,13 @@ impl Turn {
                                 continue;
                             }
                             let (tool, input) = acp_tool_card(&params["toolCall"]);
+                            if unattended_turn {
+                                self.refuse_unattended_card(&tool);
+                                if live.client.rpc.respond(req_id, permission_outcome(&options, false)).await.is_err() {
+                                    keep_alive = false;
+                                }
+                                continue;
+                            }
                             let key = uuid::Uuid::new_v4().to_string();
                             if !is_assistant && tool != "AskUserQuestion" {
                                 if let Some(matched) = super::remembered_approvals::rule_for(

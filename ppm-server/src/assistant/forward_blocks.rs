@@ -539,6 +539,7 @@ pub fn with_from_assistant_block(text: &str, from_session_id: &str, from_provide
     let provider = match from_provider_id {
         "codex" => "codex",
         "antigravity" => "antigravity",
+        "cursor" => "cursor",
         _ => "claude",
     };
     let title = normalize_from_session_title(from_title);

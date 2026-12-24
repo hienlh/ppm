@@ -57,7 +57,7 @@ impl View {
     pub(crate) fn boundary_at(&self, offset: u64) -> Option<Boundary<'_>> {
         match self.starts.get(&offset) {
             Some((anchor, prompt)) => Some(Boundary::Turn { anchor, prompt: prompt.as_deref() }),
-            None if self.provider == "codex" => Some(Boundary::Rollback),
+            None if self.provider == "codex" => Some(Boundary::Rollback), // provider-lint: allow(TS session-turn-index.service.ts:96 the turn index has two readers, Claude's and Codex's; a chat on another provider is refused before it gets here)
             None => None,
         }
     }

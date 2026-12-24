@@ -155,6 +155,7 @@ pub async fn add(
         }
         // A schedule's chats in this folder from before it was a project join it (`chat::internal::rehome`).
         let moved=crate::chat::internal::rehome(&tx,name,&path,&home)?;
+        crate::project_key::rekey_after_change(&tx,cfg!(windows))?;
         tx.commit()?;
         live.rehome(&moved,name,&path);
         let _=sender.send(json!({"type":"projects:changed"}).to_string());

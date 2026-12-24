@@ -71,9 +71,11 @@ import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
 import { ChatFooterTools } from "./chat-footer-tools";
 import { ComposerSuggestionChip } from "./composer-suggestion-chip";
-import { suggestionToShow, type ChatSuggestion } from "@/lib/next-message-suggestion";
+import { feedbackToSend, suggestionToShow, type ChatSuggestion, type SuggestionFeedbackSent } from "@/lib/next-message-suggestion";
 
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { nextStepToShow } from "@/lib/next-step";
+import { NextStepBox } from "./next-step-box";
 import { buildMessageWithAttachments } from "./build-message-with-attachments";
 import { NewChatProviderGate, useNewChatPreparation } from "./new-chat-provider-gate";
 import { UserBubble } from "./message-user-bubble";
@@ -633,6 +635,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     runOutcome,
     aiApprovedMarks,
     promptSuggestion,
+    nextStep,
     sessionPermission,
     boundPermissionMode,
     statusMessage,
@@ -894,30 +897,37 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   }, [queuedEdit.cancel]);
 
   // The next-message suggestion: ghost text in the desktop box, a chip in the context row on a
-  // phone. Shown while the chat is idle and the box is empty, and never again once this tab used
-  // or turned it down — feedback for one suggestion goes out once (the ref guards double events).
+  // phone. Shown while the chat is idle and the box is empty — typing hides it and emptying the
+  // box brings it back, as Claude Code does — until the next message replaces it. Only turning
+  // suggestions off hides one for good. Feedback for one suggestion goes out once per action.
   const isMobile = useIsMobile();
   const [composerEmpty, setComposerEmpty] = useState(true);
-  const [handledSuggestionId, setHandledSuggestionId] = useState<string | null>(null);
-  const handledSuggestionRef = useRef<string | null>(null);
+  const [hiddenSuggestionId, setHiddenSuggestionId] = useState<string | null>(null);
+  const feedbackSentRef = useRef<SuggestionFeedbackSent | null>(null);
   // Claude Code's own guess at the next prompt (`prompt_suggestion`) stands in when no PPM
   // suggestion came. It has no server record, so no feedback is sent for it.
   const claudePromptSuggestion = useMemo<ChatSuggestion | null>(
     () => (providerId === "claude" && promptSuggestion ? { id: `${CLAUDE_PROMPT_SUGGESTION_ID}${promptSuggestion}`, text: promptSuggestion } : null),
     [providerId, promptSuggestion],
   );
-  const shownSuggestion = suggestionToShow({
+  // The next-step box under the last answer (ppm/155): its buttons send their label as a message, and while it shows
+  // the suggestion stays hidden — the box's first reply is the AI's own pick for the same moment.
+  const shownNextStep = nextStepToShow({ box: nextStep, idle: phase === "idle", disabled: firstSendPending || !!composerOverride || !isConnected });
+  // Sent the way Continue under a stopped turn is: the label alone, in the chat's mode. The server withdraws the box.
+  const sendNextStepReply = useCallback((label: string) => sendMessage(label, { permissionMode }), [sendMessage, permissionMode]);
+  const shownSuggestion = shownNextStep ? null : suggestionToShow({
     suggestion: suggestion ?? claudePromptSuggestion,
-    handledId: handledSuggestionId,
+    hiddenId: hiddenSuggestionId,
     idle: phase === "idle",
     composerEmpty,
     disabled: firstSendPending || !!composerOverride,
   });
-  const settleSuggestion = useCallback((id: string, action: "used" | "dismissed" | null) => {
-    if (handledSuggestionRef.current === id) return;
-    handledSuggestionRef.current = id;
-    setHandledSuggestionId(id);
-    if (action && !id.startsWith(CLAUDE_PROMPT_SUGGESTION_ID)) sendSuggestionFeedback(id, action);
+  const settleSuggestion = useCallback((id: string, action: "used" | "dismissed") => {
+    if (id.startsWith(CLAUDE_PROMPT_SUGGESTION_ID)) return;
+    const next = feedbackToSend(feedbackSentRef.current, id, action);
+    if (!next) return;
+    feedbackSentRef.current = next;
+    sendSuggestionFeedback(id, action);
   }, [sendSuggestionFeedback]);
   const handleSuggestionUsed = useCallback((id: string) => settleSuggestion(id, "used"), [settleSuggestion]);
   const handleSuggestionDismissed = useCallback((id: string) => settleSuggestion(id, "dismissed"), [settleSuggestion]);
@@ -928,8 +938,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     setRestore({ text: shownSuggestion.text, nonce: Date.now(), replace: true });
   }, [shownSuggestion, settleSuggestion]);
   const hideSuggestionAfterTurnOff = useCallback(() => {
-    if (shownSuggestion) settleSuggestion(shownSuggestion.id, null);
-  }, [shownSuggestion, settleSuggestion]);
+    if (shownSuggestion) setHiddenSuggestionId(shownSuggestion.id);
+  }, [shownSuggestion]);
 
   /**
    * Give an unsent message back to the user.
@@ -1806,6 +1816,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       )}
       {/* What PPM suggested or learned from this chat (ppm/154 phase D3) */}
       {!assistant && <LessonsLine sessionId={sessionId} projectName={projectName} idle={phase === "idle"} />}
+      <NextStepBox box={shownNextStep} onReply={sendNextStepReply} />
 
       {/* MCP servers this session cannot use until someone signs in (a project-scoped flow) */}
       {!assistant && <McpSignInBar key={sessionId ?? "draft"} needsAuth={mcpNeedsAuth} notices={mcpSignInNotices} projectName={projectName || undefined} />}
@@ -2034,6 +2045,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             promptCache={promptCache}
             offline={connectionStage !== "hidden"}
             idlePlaceholder={phase === "idle" && turnStop && isSessionMissingStop(turnStop) ? "Message to start fresh…" : undefined}
+            onQuickReply={shownNextStep ? () => sendNextStepReply(shownNextStep.replies[0]!) : undefined}
             suggestion={shownSuggestion}
             onSuggestionUsed={handleSuggestionUsed}
             onSuggestionDismissed={handleSuggestionDismissed}

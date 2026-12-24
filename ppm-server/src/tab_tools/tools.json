@@ -741,5 +741,43 @@
       "readOnlyHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "next_step",
+    "title": "Show the next-step box",
+    "description": "Fill PPM's next-step box under your answer: a short recap and, when this turn leaves the user a decision to make or a step to take, one short question with one to three reply buttons. The user presses a button instead of typing; its label is sent as their next message. Call it once, as the last tool call of a turn in which you changed files, ran commands or finished a piece of work, then end the turn with your full answer to the user as normal text: PPM shows the box under that answer when the turn ends. The box never replaces the answer, and thinking is not shown to the user; ask the question in your answer too. When the question is about sending, posting or running something, your answer must hold that exact text or command, and the question must say to whom or where. A turn with no answer text after its last tool work gets no box, and any other work after this call drops the box: call next_step again after that work. Skip it for short answers and plain conversation. A turn with nothing pending sends the recap alone, and PPM then draws no box. Never repeat an offer the user passed over. Only the main conversation calls it, never a subagent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "recap": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Two or three short sentences (about 40 words) on what is now true, and what is not done or not verified. Standalone: never point at \"above\"."
+        },
+        "ask": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "The decision alone, one line, with no reason or recommendation and without listing the options the buttons give. Omit it when nothing waits on the user."
+        },
+        "replies": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "string",
+            "maxLength": 24
+          },
+          "description": "One to three buttons of one to three words that answer ask, in the user's language. Your recommendation first."
+        }
+      },
+      "required": [
+        "recap"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
   }
 ]

@@ -227,6 +227,7 @@ fn sort_sessions_by_activity(sessions: &mut [SessionInfo]) {
         stale_key(b)
             .cmp(&stale_key(a))
             .then_with(|| provider_order(&a.provider).cmp(&provider_order(&b.provider)))
+            // provider-lint: allow(TS compareSessionsByActivity: the descending-sessionId tie-break is the Claude SDK's own, sdk.mjs aPe/cPe, so it applies to Claude chats only)
             .then_with(|| if a.provider == "claude" { b.id.cmp(&a.id) } else { std::cmp::Ordering::Equal })
     });
 }
@@ -237,6 +238,7 @@ fn sort_sessions_by_activity(sessions: &mut [SessionInfo]) {
 fn stamp_turns(info: &SessionInfo, messages: &[Value]) -> Vec<Option<(String, i64)>> {
     let mut out = vec![None; messages.len()];
     let Some(path) = &info.path else { return out };
+    // provider-lint: allow(TS stampCodexMessages / stampClaudeMessages: turns are stamped for Codex and Claude chats only, other providers keep no turn index)
     if info.provider == "codex" {
         let Ok(stamps) = crate::tab_tools::codex_turns::turn_stamps(path) else { return out };
         for (at, m) in messages.iter().enumerate() {
@@ -246,6 +248,7 @@ fn stamp_turns(info: &SessionInfo, messages: &[Value]) -> Vec<Option<(String, i6
         }
         return out;
     }
+    // provider-lint: allow(TS stampClaudeMessages: only a Claude chat has a turn index to stamp from)
     if info.provider != "claude" {
         return out;
     }
@@ -559,18 +562,17 @@ fn first_prompt(path: &std::path::Path) -> String {
 fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::Result<Vec<SessionInfo>> {
     let project_path = crate::api::chat_project_path(c, home, name).ok();
     let mut stmt = c.prepare(
-        "SELECT s.id, s.created, c.id IS NOT NULL, ag.id IS NOT NULL, cur.id IS NOT NULL, coalesce(ag.acp_id, cur.cli_id), st.title, s.title, coalesce(o.provider, ''), c.thread_id
+        "SELECT s.id, s.created, coalesce(ag.acp_id, cur.cli_id), st.title, s.title, c.thread_id
          FROM chat_sessions s
          LEFT JOIN codex_sessions c ON c.id=s.id
          LEFT JOIN antigravity_sessions ag ON ag.id=s.id
          LEFT JOIN cursor_sessions cur ON cur.id=s.id
-         LEFT JOIN other_chat_providers o ON o.id=s.id
          LEFT JOIN session_titles st ON st.session_id=coalesce(c.thread_id, ag.acp_id, cur.cli_id, s.id)
          WHERE coalesce(s.project,CASE WHEN s.id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END)=?1 ORDER BY s.rowid",
     )?;
     let rows = stmt
         .query_map([name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(9)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     // Antigravity's sessions on disk, with what the disk says of each (`listSessionsByDir`), and Cursor's that ran in this folder.
@@ -578,12 +580,14 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
     let cursor_disk: Vec<(String, String, String)> = project_path.as_deref().map(crate::cursor::list_project_disk_sessions).unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for (id, created, codex, agy, cursor, mapped, custom, plain, thread) in rows {
-        if agy || cursor {
+    for (id, created, mapped, custom, plain, thread) in rows {
+        // The provider is `row_provider`'s to say, not a test on one provider's table.
+        let chat_kind = crate::basic::sessions::row_provider(c, &id);
+        if matches!(chat_kind, "antigravity" | "cursor") {
             // A chat is the provider's own session under the id that provider gave it; one that never ran has no conversation to find.
             let Some(history_id) = mapped else { continue };
             seen.insert(history_id.clone());
-            let (provider, disk_title, updated) = if agy {
+            let (provider, disk_title, updated) = if chat_kind == "antigravity" {
                 let found = agy_disk.iter().find(|d| d.0 == history_id);
                 ("antigravity", found.map(|d| d.1.clone()), found.map(|d| d.3.clone()))
             } else {
@@ -602,9 +606,11 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
         seen.extend(thread);
         // A name kept beside the conversation (a rename, or the title the first message was sent under), else its opening prompt.
         let stored: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&id], |r| r.get(0)).optional()?;
-        let title = Some(stored.unwrap_or_else(|| titled(path, codex)));
+        let title = Some(stored.unwrap_or_else(|| titled(path, chat_kind == "codex")));
         let updated = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
-        out.push(SessionInfo { history_id: id.clone(), id, provider: if codex { "codex" } else { "claude" }.into(), title, created, updated, path: file });
+        // Reported as recorded: a provider this build does not run keeps its own name, never "claude".
+        let provider = crate::basic::sessions::recorded_provider(c, &id)?;
+        out.push(SessionInfo { history_id: id.clone(), id, provider, title, created, updated, path: file });
     }
     for (id, title, created, updated) in agy_disk {
         if seen.insert(id.clone()) {

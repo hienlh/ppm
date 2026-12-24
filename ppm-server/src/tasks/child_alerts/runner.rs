@@ -101,6 +101,13 @@ impl Runner {
         }
     }
 
+    /// The lifecycle listener missed events: wakes whose answer may have been among them are not told
+    /// ([`super::wake_debts::WakeDebts::lagged`]). Returns how many were dropped.
+    pub(crate) fn on_lagged(&self) -> usize {
+        let env = &*self.env;
+        self.alerts.lock().unwrap_or_else(|e| e.into_inner()).lagged(env)
+    }
+
     fn on_own_wakes(&self, event: &Lifecycle, now: i64) {
         let env = &*self.env;
         let mut w = self.wakes.lock().unwrap_or_else(|e| e.into_inner());

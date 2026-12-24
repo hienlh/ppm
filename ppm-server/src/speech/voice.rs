@@ -2488,7 +2488,7 @@ fn read_bounded_transcript_messages(
                     line_buf.pop();
                 }
 
-                if provider_id == "claude" {
+                if provider_id == "claude" { // provider-lint: allow(TS voice-context.ts:111 the voice tidy reads recent messages of Claude and Codex chats only; any other provider adds none)
                     if let Some(line) = claude_context_line(&line_buf) {
                         while claude_out.len() >= CONTEXT_MESSAGES
                             || claude_acc_bytes.saturating_add(line.len()) > MAX_ACCUMULATED_CONTEXT_BYTES
@@ -2503,7 +2503,7 @@ fn read_bounded_transcript_messages(
                             claude_out.push_back(line);
                         }
                     }
-                } else if provider_id == "codex" {
+                } else if provider_id == "codex" { // provider-lint: allow(TS voice-context.ts:111 the voice tidy reads recent messages of Claude and Codex chats only; any other provider adds none)
                     codex_state.apply_line(&line_buf, records_seen - 1);
                 }
                 line_buf.clear();
@@ -2522,7 +2522,7 @@ fn read_bounded_transcript_messages(
         }
     }
 
-    let messages = if provider_id == "codex" {
+    let messages = if provider_id == "codex" { // provider-lint: allow(TS voice-context.ts:111 the voice tidy reads recent messages of Claude and Codex chats only; any other provider adds none)
         codex_state.finish()
     } else {
         claude_out.into_iter().collect()
@@ -2629,10 +2629,10 @@ async fn session_recent_messages(
     let (Some(sid), Some(prov)) = (session_id, provider_id) else {
         return vec![];
     };
-    if !crate::tab_tools::session_id_ok(sid) || (prov != "claude" && prov != "codex") {
+    if !crate::tab_tools::session_id_ok(sid) || (prov != "claude" && prov != "codex") { // provider-lint: allow(TS voice-context.ts:111 the voice tidy reads recent messages of Claude and Codex chats only; any other provider adds none)
         return vec![];
     }
-    let canonical = if prov == "codex" {
+    let canonical = if prov == "codex" { // provider-lint: allow(TS voice-context.ts:111 the voice tidy reads recent messages of Claude and Codex chats only; any other provider adds none)
         let asked = sid.to_owned();
         api::db(s.clone(), move |db| {
             let thread: Option<String> = db

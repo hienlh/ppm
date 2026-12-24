@@ -10,12 +10,11 @@ import { toast } from "sonner";
 import { Loader2, Undo2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { getManagerSpecActions, revokeManagerSpecs, undoManagerSpecAction } from "@/lib/assistant-settings-client";
+import { when } from "@/lib/manager-spec-time";
 import { MANAGER_SPEC_ACTIONS_CHANGED_EVENT, type ManagerActionRecord } from "../../../../shared/manager-approvals";
 import { AssistantSettingsDialog, DIALOG_BUTTON, DialogActions } from "./assistant-settings-dialog";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-const when = (at: number) => new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 /** Whether the user can take this row back from here. */
 export const canUndoManagerAction = (a: ManagerActionRecord): boolean =>
@@ -78,7 +77,7 @@ export function ManagerSpecHistoryDialog({ projectName, onClose }: { projectName
             <p className="text-sm text-text-secondary" data-manager-approves={data.approves ? "on" : "off"}>
               {data.approves
                 ? "The manager chat manages this project's specs for you: it approves, runs and resets like the Spec pane's buttons."
-                : "The manager chat does not manage specs now. The first time it tries, it asks you on a card in its chat."}
+                : "The manager chat does not manage specs now. Turn on “Approves specs for you” in the manager list, or allow it on the card its chat shows the first time it tries."}
             </p>
             {data.actions.length === 0 ? (
               <p className="text-sm text-text-subtle">Nothing yet.</p>

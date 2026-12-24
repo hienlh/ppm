@@ -570,7 +570,7 @@ impl Relay {
     }
 
     fn view<'a>(card: &'a Value, file_link_base: Option<&'a str>) -> CardView<'a> {
-        CardView { card, ok_offered: card["okOffered"] == true, file_link_base }
+        CardView { card, ok_offered: card["okOffered"] == true, file_link_base, no_manager: !crate::assistant::card_actions::replies_to_manager(card) }
     }
 
     fn superseded_thread(&self, card: &Value, chat: &str) -> Option<(i64, bool)> {
@@ -2184,17 +2184,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("card-files")).unwrap();
         let id = "05".repeat(16);
-        std::fs::write(dir.path().join("card-files").join(format!("{id}.bin")), b"fLaC....").unwrap();
+        std::fs::write(dir.path().join("card-files").join(format!("{id}.bin")), b"ID3\x04\0...").unwrap();
         let mut r = rig(vec!["5"], Detail::Full);
         r.relay.home = Some(dir.path().to_path_buf());
         let mut card = decision("c10");
-        card["payload"] = json!({"files": [{"id": id, "name": "memo.flac", "mime": "application/octet-stream", "kind": "other", "size": 8, "sha256": "0".repeat(64)}]});
+        card["payload"] = json!({"files": [{"id": id, "name": "memo.mp3", "mime": "application/octet-stream", "kind": "other", "size": 8, "sha256": "0".repeat(64)}]});
         r.relay.send(&[card], None);
         r.relay.queue.when_idle().await;
         let audio = r.fake.sent("sendAudio");
         assert_eq!(audio.len(), 1);
-        assert_eq!((audio[0]["filename"].as_str(), audio[0]["mime"].as_str()), (Some("memo.flac"), Some("audio/flac")));
-        assert_eq!(audio[0]["caption"], "📎 memo.flac · 8 B");
+        assert_eq!((audio[0]["filename"].as_str(), audio[0]["mime"].as_str()), (Some("memo.mp3"), Some("audio/mpeg")));
+        assert_eq!(audio[0]["caption"], "📎 memo.mp3 · 8 B");
+    }
+
+    /// TS 1aad36382: a card of TTS clips (Ogg/Opus) goes as one document group from the start, never
+    /// as an audio group Telegram refuses.
+    #[tokio::test]
+    async fn ogg_opus_clips_go_as_one_document_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join("card-files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let mut opus = b"OggS\0\x02".to_vec();
+        opus.resize(26, 0);
+        opus.extend([1, 19]);
+        opus.extend(b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0");
+        let mut payload = Vec::new();
+        for (n, name) in ["07-long.ogg", "05-version-date.ogg"].iter().enumerate() {
+            let id = format!("{:02}", n + 20).repeat(16);
+            std::fs::write(files_dir.join(format!("{id}.bin")), &opus).unwrap();
+            payload.push(json!({"id": id, "name": name, "mime": "audio/ogg", "kind": "other", "size": opus.len(), "sha256": "0".repeat(64)}));
+        }
+        let mut r = rig(vec!["5"], Detail::Full);
+        r.relay.home = Some(dir.path().to_path_buf());
+        let mut card = decision("c11");
+        card["payload"] = json!({"files": payload});
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+        let groups = r.fake.sent("sendMediaGroup");
+        assert_eq!(groups.len(), 1);
+        let types: Vec<&str> = groups[0]["media"].as_array().unwrap().iter().map(|m| m["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["document", "document"]);
+        let names: Vec<&str> = groups[0]["files"].as_array().unwrap().iter().map(|f| f["filename"].as_str().unwrap()).collect();
+        assert_eq!(names, ["07-long.ogg", "05-version-date.ogg"]);
+        assert!(r.fake.sent("sendAudio").is_empty());
     }
 
     #[tokio::test]

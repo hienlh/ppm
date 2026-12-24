@@ -642,9 +642,9 @@ const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
   // (a probe of tools/list answers 200 and the on tools only), and gone once every one is off. Only names and tool lists are compared.
   const TAB_ALL = ["open_file", "open_preview", "open_url", "open_branch_review", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns", "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section", "work_stats"];
   const tabSwitches = (on) => Object.fromEntries(TAB_ALL.map((t) => [t, on.includes(t)]));
-  // Tools only ppm-rs has (docs/deviations.md: list_tabs and close_tabs, ppm/64; ppm_logs_search, ppm/85; usage_breakdown; find_references, ppm/245) are on by default there and the
+  // Tools only ppm-rs has (docs/deviations.md: list_tabs and close_tabs, ppm/64; ppm_logs_search, ppm/85; usage_breakdown; find_references, ppm/245; next_step, ppm/155) are on by default there and the
   // reference has no switch for them, so each step sets them on ppm-rs alone: off with the rest of the tab tools, on when every one is.
-  const RUST_ONLY = ["list_tabs", "close_tabs", "ppm_logs_search", "usage_breakdown", "find_references"];
+  const RUST_ONLY = ["list_tabs", "close_tabs", "ppm_logs_search", "usage_breakdown", "find_references", "next_step"];
   const setTabTools = async (label, on) => {
     const rustOnly = Object.fromEntries(RUST_ONLY.map((t) => [t, on.length === TAB_ALL.length]));
     const ts = await call("ts", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches(on) });

@@ -144,17 +144,13 @@ pub(crate) fn resolve_session_target_in(
     if internal {
         return Err(format!("Session {raw_id} is not a chat of project \"{}\".", project.name));
     }
-    let recorded_codex: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id = ?1 OR thread_id = ?1)",
-            [id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let candidates: Vec<&'static str> = match explicit_provider {
-        Some(p) => vec![p],
-        None if recorded_codex => vec!["codex"],
-        None => vec!["claude", "codex"],
+    let recorded = crate::basic::sessions::chat_provider(db, id);
+    // provider-lint: allow(TS assistant-project-scope.ts:95-97: a recorded claude or codex chat is looked for there only; any other recorded provider tries both, as TS does)
+    let candidates: Vec<&'static str> = match (explicit_provider, recorded) {
+        (Some(p), _) => vec![p],
+        (None, Some("codex")) => vec!["codex"],
+        (None, Some("claude")) => vec!["claude"],
+        (None, _) => vec!["claude", "codex"],
     };
     for cand in candidates {
         let ok = match cand {

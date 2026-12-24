@@ -685,6 +685,73 @@ pub(crate) mod tests {
         }
     }
 
+    /// TS `insertCardRow` + `create`'s status: every column as given, `open` (a `rules_note` is `info`), and an unknown
+    /// kind refused with nothing stored.
+    #[test]
+    fn insert_stores_a_card_as_given_and_refuses_an_unknown_kind() {
+        let db = memory_db();
+        let payload = json!({"detected":true,"tasks":[],"projectName":"demo"});
+        let card = |kind| NewCardRow {
+            kind,
+            project_key: Some("/work/demo"),
+            session_id: Some("mgr-1"),
+            title: "Handed-off work stalled",
+            body: "Body",
+            payload: &payload,
+            wake: "none",
+            at: 42,
+        };
+        let id = insert(&db, &card("needs_decision")).unwrap();
+        let row: (String, String, String, String, String, String, String, String, i64, i64) = db
+            .query_row(
+                "SELECT kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at FROM assistant_cards WHERE id=?",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "needs_decision".into(),
+                "/work/demo".into(),
+                "mgr-1".into(),
+                "Handed-off work stalled".into(),
+                "Body".into(),
+                payload.to_string(),
+                "open".into(),
+                "none".into(),
+                42,
+                42
+            )
+        );
+        let note = insert(&db, &card("rules_note")).unwrap();
+        assert_eq!(db.query_row("SELECT status FROM assistant_cards WHERE id=?", [&note], |r| r.get::<_, String>(0)).unwrap(), "info");
+        assert!(insert(&db, &card("bogus")).unwrap_err().to_string().contains("Unknown card kind \"bogus\""));
+        assert_eq!(db.query_row("SELECT count(*) FROM assistant_cards", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    /// TS b9e6b0a36 (a): a restart settles the copies of requests that died with it, but a deferred card (a script
+    /// schedule allowed only in PPM) outlives it, so its copy stays open.
+    #[test]
+    fn a_restart_keeps_a_deferred_cards_copy_open() {
+        let mut db = memory_db();
+        for (id, payload) in [
+            ("deferred", json!({"requestId":"deferred-1","answerInPpm":"review_in_ppm"})),
+            ("provider", json!({"requestId":"r1"})),
+        ] {
+            db.execute(
+                "INSERT INTO assistant_cards(id,kind,session_id,title,body,payload_json,status,wake,created_at,updated_at) VALUES(?1,'approval','s1','Card','',?2,'open','none',1,1)",
+                params![id, payload.to_string()],
+            )
+            .unwrap();
+        }
+        let swept = sweep_gone_request_cards(&mut db, 10, |_| None).unwrap();
+        let ids: Vec<&str> = swept.iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(ids, vec!["provider"]);
+        assert_eq!(read(&db, "deferred").unwrap().unwrap()["status"], "open");
+        assert_eq!(read(&db, "provider").unwrap().unwrap()["status"], "gone");
+    }
+
     /// Request id → how many of its next `answer_open_request_card` writes fail as SQLite `database is locked`.
     pub(crate) static FAIL_REQUEST_CARD_WRITES: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> =
         std::sync::Mutex::new(None);

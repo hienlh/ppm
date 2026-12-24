@@ -201,16 +201,23 @@ impl CardOps for LiveCards {
 
     fn create(&self, card: NewCard) {
         let Ok(db) = open(&self.s) else { return };
-        let (id, now) = (uuid::Uuid::new_v4().to_string(), now_ms());
         let mut payload = card.payload;
         payload["projectName"] = json!(card.project_name);
-        let stored = db.execute(
-            "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,'open','none',?8,?8)",
-            rusqlite::params![id, card.kind, card.project_key, card.session_id, card.title, card.body, payload.to_string(), now],
+        let stored = super::card_store::insert(
+            &db,
+            &super::card_store::NewCardRow {
+                kind: card.kind,
+                project_key: Some(&card.project_key),
+                session_id: Some(&card.session_id),
+                title: &card.title,
+                body: &card.body,
+                payload: &payload,
+                wake: "none",
+                at: now_ms(),
+            },
         );
         match stored {
-            Ok(_) => {
+            Ok(id) => {
                 log_info!("assistant-cards", "card {id} {} project={}", card.kind, card.project_name);
                 self.tell(&db, &id, None, "created");
             }
@@ -254,21 +261,13 @@ fn main_session(s: &Server) -> Option<String> {
     sessions::main_id(&*open(s).ok()?).ok().flatten()
 }
 
-/// `codex` when a codex thread is behind the id, `claude` for any other chat the database knows, else nothing.
+/// The provider a chat runs on (`basic::sessions::chat_provider`), else nothing.
 fn provider_of(s: &Server, id: &str) -> Option<String> {
     if let Some(p) = s.chats.session_live(id).and_then(|l| l.provider_id) {
         return Some(p);
     }
     let db = open(s).ok()?;
-    let codex: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)", [id], |r| r.get(0)).ok()?;
-    if codex {
-        return Some("codex".into());
-    }
-    if let Ok(Some(p)) = db.query_row("SELECT provider FROM assistant_sessions WHERE id=?1", [id], |r| r.get::<_, String>(0)).optional() {
-        return Some(p);
-    }
-    let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)", [id], |r| r.get(0)).ok()?;
-    known.then(|| "claude".into())
+    crate::basic::sessions::chat_provider(&db, id).map(str::to_owned)
 }
 
 fn title_of(s: &Server, id: &str) -> Option<String> {

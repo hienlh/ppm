@@ -103,7 +103,7 @@ impl Base {
     pub(super) fn with(self, read: impl Fn(&Connection) -> Value + Send + Sync + 'static, write: impl Fn(&Connection, &Value) -> WriteCall + Send + Sync + 'static) -> Entry {
         Entry {
             key: self.key, category: self.category, label: self.label, tier: self.tier, card_reason: None, card_when: None, card_when_text: None, spec: self.spec,
-            read: Box::new(read), write: Box::new(write), expand: None, validate: None, warn: None, note: None, never: None,
+            read: Box::new(read), write: Box::new(write), expand: None, validate: None, warn: None, note: None, never: None, never_way: None,
         }
     }
 }
@@ -118,6 +118,10 @@ impl Entry {
     }
     pub(super) fn never(mut self, f: fn(&Value) -> Option<&'static str>) -> Self {
         self.never = Some(f);
+        self
+    }
+    pub(super) fn reached_by(mut self, way: String) -> Self {
+        self.never_way = Some(way);
         self
     }
     pub(super) fn noted(mut self, note: &'static str) -> Self {
