@@ -472,6 +472,20 @@ function pushThemeToServer(
     .catch(() => {});
 }
 
+/**
+ * "Tool calls in chat" (`shellCommandStyle`) was kept on each device only until it moved to the server's UI prefs, so
+ * the Assistant and every device read one value. The server's value wins; a device that chose a look before the
+ * server had one carries its choice up once, so the move loses nothing.
+ */
+export function toolCallLookFromServer(
+  server: unknown,
+  local: unknown,
+): { apply?: ShellCommandStyle; carryUp?: ShellCommandStyle } {
+  if (server === "card" || server === "terminal") return { apply: server };
+  if (local === "card" || local === "terminal") return { carryUp: local };
+  return {};
+}
+
 /** Apply server-stored UI prefs to the store + localStorage (no re-push). */
 function applyServerUiPrefs(data: Record<string, unknown>) {
   const patch: Partial<PersistedSettings> = {};
@@ -518,6 +532,9 @@ function applyServerUiPrefs(data: Record<string, unknown>) {
   if (dbExplorer) patch.dbExplorer = dbExplorer;
   const lookupDescriptions = sanitizeLookupDescriptions(data.dbLookupDescriptions);
   if (lookupDescriptions) patch.dbLookupDescriptions = lookupDescriptions;
+  const look = toolCallLookFromServer(data.shellCommandStyle, loadPersistedSettings().shellCommandStyle);
+  if (look.apply) patch.shellCommandStyle = look.apply;
+  if (look.carryUp) pushUiPrefsToServer({ shellCommandStyle: look.carryUp });
   if (Object.keys(patch).length === 0) return;
   persistSettings(patch);
   useSettingsStore.setState(patch as Partial<SettingsState>);
@@ -853,7 +870,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   setShellCommandStyle: (style) => {
-    persistDevicePref({ shellCommandStyle: style });
+    persistUiPref({ shellCommandStyle: style });
     set({ shellCommandStyle: style });
   },
   setEscapeStopsTurn: (on) => {
