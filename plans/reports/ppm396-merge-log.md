@@ -437,3 +437,5 @@ Không tool MCP mới. Thêm dòng riêng cho `memory_search/read/write/forget` 
 QL 25/12 04:49: ảnh 390px đợt 1b đúng. Đợt 7: thẻ ppm-specs + đưa tools/list của ppm-specs vào test phủ thẻ nhánh Rust; "Tool calls in chat" lên ui-prefs, Assistant Direct.
 | 25/12 04:58 | Mac `ppm396-6c4c235bb-check1` (cargo check @6c4c235bb) | **FAILED** sau 91 s, 1 lỗi E0425: `live_home_guard.rs:87` gọi `recorded_pid_is_live` (hàm của Thăng, commit ppm/256 đợt 6 kéo theo). Sửa `3a81d5ba3`: dùng `watchdog::is_live_recorded_pid` như dòng 134. Đã báo đợt 4 (sở hữu `live_home_guard`): bản Linux của Thăng (kiểm pid dùng lại sau reboot) đáng cân nhắc |
 | 25/12 05:01 | Mac `ppm396-3a81d5ba3-check2` (cargo check @3a81d5ba3, thêm đợt 1b) | đang chạy, lane a |
+| 25/12 05:10 | Mac `ppm396-3a81d5ba3-check2` (cargo check @3a81d5ba3: đợt 0,1,1b,2,3,6) | **XANH** (101 s, exit 0). Chưa biên dịch code test |
+| 25/12 05:11 | Mac `ppm396-3a81d5ba3-test1` (cargo test, filter `storage::`, `keep_running_choices`, `keep_language_and_business_only`, `once::`) | đang chạy, lane a |
