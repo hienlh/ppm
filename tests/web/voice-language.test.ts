@@ -34,7 +34,8 @@ describe("the chat mic listens for the browser's language", () => {
 
   it("the chat box passes the chosen language to both mic engines", () => {
     const src = readFileSync(join(ROOT, "src/web/components/chat/message-input.tsx"), "utf8");
-    expect(src).toContain("micLanguages(useVoiceMessageSettings(projectName).view?.language)");
+    expect(src).toContain("const voiceView = useVoiceMessageSettings(projectName).view;");
+    expect(src).toContain("micLanguages(voiceView?.language)");
     expect(src).toContain("useVoiceInput({ lang: micLang.locale })");
     expect(src).toContain("useWhisperVoiceInput(micLang.whisper)");
   });

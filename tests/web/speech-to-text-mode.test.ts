@@ -63,5 +63,6 @@ describe("speech to text on the web", () => {
     };
     walk(root);
     expect(hits).toEqual([]);
-  });
+    // Walks every Rust source file: slow on a busy disk.
+  }, 60_000);
 });
