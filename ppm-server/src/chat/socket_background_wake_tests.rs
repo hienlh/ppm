@@ -41,6 +41,8 @@ struct Rig {
     _commands: mpsc::Sender<Value>,
     sid: String,
     output: std::path::PathBuf,
+    /// Every frame the chat's tabs were sent.
+    events: broadcast::Receiver<Value>,
 }
 
 /// Runs one turn against the script `turn` (`OUT` in it is replaced by the task's output file), then waits for the
@@ -63,7 +65,7 @@ async fn run_turn(turn: &str) -> Rig {
     crate::test_fakes::write_fake(&cli_path, &fake_cli(&script));
 
     let sid = uuid::Uuid::new_v4().to_string();
-    let (events_tx, _events_rx) = broadcast::channel(256);
+    let (events_tx, events_rx) = broadcast::channel(1024);
     let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","pendingApproval":null})));
     let cards: Arc<Mutex<Cards>> = Default::default();
     let preview: Arc<Mutex<Preview>> = Default::default();
@@ -130,7 +132,7 @@ async fn run_turn(turn: &str) -> Rig {
         assert!(turn.claude_warm.is_some(), "the CLI is parked after the turn");
         turn.next_idle_command(&mut inbox).await
     });
-    Rig { _tmp: tmp, preview, task, _commands: cmd_tx, sid, output }
+    Rig { _tmp: tmp, preview, task, _commands: cmd_tx, sid, output, events: events_rx }
 }
 
 /// The task fails before the turn's last message; the CLI then opens its own turn to answer it.
@@ -184,4 +186,86 @@ result()";
     assert!(next.is_err(), "nothing was sent to the chat: {next:?}");
     assert!(rig.preview.lock().unwrap().task_ends.is_empty(), "the CLI's own answer settled the end");
     assert!(crate::chat::background_wake::recent().iter().all(|r| r.session_id != rig.sid));
+}
+
+/// The frames the tabs were sent until `until` holds for them, or twenty seconds passed.
+async fn frames_until(events: &mut broadcast::Receiver<Value>, until: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !until(&seen) {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Ok(frame)) => seen.push(frame),
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => break,
+        }
+    }
+    seen
+}
+
+/// What a turn shows first from `from` on: a phase, or one of its own blocks (thinking, a tool, text).
+fn first_sign_after(frames: &[Value], from: usize) -> Option<&Value> {
+    frames[from..].iter().find(|f| {
+        matches!(f["type"].as_str(), Some("phase_changed" | "thinking" | "tool_use" | "text")) && f["parentToolUseId"].is_null()
+    })
+}
+
+/// A turn the CLI opens to answer a background task's end often starts with thinking or a tool, not text. The chat shows
+/// it working from its start (`thinking`), as for a queued message, so the tabs draw it as a turn of its own and offer
+/// Stop, rather than reading idle until its first word.
+#[tokio::test]
+async fn a_turn_the_cli_opens_itself_shows_the_chat_working_before_its_first_block() {
+    let script = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
+assistant('a-1', 'started it')\n\
+result()\n\
+time.sleep(0.3)\n\
+send({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'status': 'completed', 'output_file': 'OUT', 'summary': 'done (exit code 0)', 'session_id': sid})\n\
+send({'type': 'stream_event', 'session_id': sid, 'parent_tool_use_id': None, 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Reading what it printed'}}})\n\
+send({'type': 'assistant', 'session_id': sid, 'parent_tool_use_id': None, 'uuid': 'a-t', 'message': {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'toolu_read', 'name': 'Read', 'input': {'file_path': 'OUT'}}]}})\n\
+send({'type': 'user', 'session_id': sid, 'parent_tool_use_id': None, 'uuid': 'r-t', 'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_read', 'content': 'done'}]}})\n\
+send({'type': 'stream_event', 'session_id': sid, 'parent_tool_use_id': None, 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'it finished'}}})\n\
+assistant('a-2', 'it finished')\n\
+result()";
+    let mut rig = run_turn(script).await;
+    let frames = frames_until(&mut rig.events, |seen| seen.iter().filter(|f| f["type"] == "done").count() >= 2).await;
+    let dones: Vec<usize> = frames.iter().enumerate().filter(|(_, f)| f["type"] == "done").map(|(i, _)| i).collect();
+    assert_eq!(dones.len(), 2, "both turns ended: {frames:?}");
+    let idle = frames[dones[0]..].iter().position(|f| f["type"] == "phase_changed" && f["phase"] == "idle").map(|i| i + dones[0]);
+    let idle = idle.unwrap_or_else(|| panic!("the first turn ended idle: {frames:?}"));
+    assert!(idle < dones[1], "{frames:?}");
+    let first = first_sign_after(&frames, idle + 1).expect("the CLI's own turn showed something");
+    assert_eq!(first, &json!({"type":"phase_changed","phase":"thinking"}), "the chat works before the turn's first block: {frames:?}");
+    let blocks: Vec<&str> = frames[idle + 1..dones[1]]
+        .iter()
+        .filter(|f| f["parentToolUseId"].is_null())
+        .filter_map(|f| f["type"].as_str())
+        .filter(|t| matches!(*t, "thinking" | "tool_use" | "text"))
+        .collect();
+    assert_eq!(blocks.first(), Some(&"thinking"), "the turn opened with thinking, as written: {blocks:?}");
+    assert!(blocks.contains(&"tool_use") && blocks.contains(&"text"), "{blocks:?}");
+    assert!(
+        !frames[idle + 1..dones[1]].iter().any(|f| f["type"] == "phase_changed" && f["phase"] == "idle"),
+        "the chat stays working until the turn's end: {frames:?}"
+    );
+}
+
+/// A prompt the CLI submits itself under the SDK host, bound to a message PPM pushed with no browser message id, opens a
+/// turn with no message of anyone's: the chat shows it working from that turn's start too.
+#[tokio::test]
+async fn a_prompt_turn_with_no_browser_message_shows_the_chat_working_from_its_start() {
+    let script = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
+assistant('a-1', 'started it')\n\
+result()\n\
+time.sleep(1.0)\n\
+send({'type': 'control_request', 'request_id': 'hook-1', 'request': {'subtype': 'hook_callback', 'callback_id': 'prompt-turn', 'input': {'prompt_id': 'cli-own-prompt-1', 'prompt': 'carry on with the check'}}})\n\
+time.sleep(0.3)\n\
+send({'type': 'stream_event', 'session_id': sid, 'parent_tool_use_id': None, 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Checking'}}})\n\
+send({'type': 'stream_event', 'session_id': sid, 'parent_tool_use_id': None, 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'checked'}}})";
+    let mut rig = run_turn(script).await;
+    // A message PPM pushed for this chat with no browser message id: the prompt the CLI submits next binds to it.
+    crate::chat::prompt_turn_binder::register(&rig.sid, "carry on with the check", None);
+    let frames = frames_until(&mut rig.events, |seen| seen.iter().any(|f| f["type"] == "text" && f["content"] == "checked")).await;
+    let started = frames.iter().position(|f| f["type"] == "turn_started" && f["turnId"] == "cli-own-prompt-1");
+    let started = started.unwrap_or_else(|| panic!("the prompt opened a turn: {frames:?}"));
+    let first = first_sign_after(&frames, started + 1).expect("the turn showed something");
+    assert_eq!(first, &json!({"type":"phase_changed","phase":"thinking"}), "the chat works from the turn's start: {frames:?}");
 }
