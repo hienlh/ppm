@@ -106,6 +106,28 @@ m""#, false),
             vec!["rd", "/s", "/q", r"C:\Users\bob", "a^b c", "x"],
         ]
     );
+    // Bash compound-command words lead to the command after them.
+    assert_eq!(
+        simple_commands("if [ -d x ]; then rm -rf x; elif ! rm y; then { rm z; }; fi", false),
+        vec![
+            vec!["[", "-d", "x", "]"],
+            vec!["rm", "-rf", "x"],
+            vec!["rm", "y"],
+            vec!["rm", "z"],
+            vec!["}"],
+            vec!["fi"],
+        ]
+    );
+    // cmd: `@` and `call` lead to the command, the name ends at `/`, and `,` `;` `=` are blanks.
+    assert_eq!(
+        simple_commands_in(r"@rd/s/q C:\x & call del,/q,a.txt & rd;x & C:/tools/rm.exe a", Dialect::Cmd),
+        vec![
+            vec!["rd", "/s", "/q", r"C:\x"],
+            vec!["del", "/q", "a.txt"],
+            vec!["rd", "x"],
+            vec!["rm", "a"],
+        ]
+    );
     // Unquoted, bash still eats every `\`; single quotes keep it.
     assert_eq!(
         simple_commands(r"rm -rf C:\Users\bob 'C:\Users\bob'", false),
@@ -265,6 +287,50 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
     }
     // An ordinary cmd script inside the project stays clear.
     assert!(ps_cats(r#"cmd /c "echo it's fine & del /q build\x.tmp""#, &root, &root, &prod).is_empty());
+
+    // A delete behind bash's `then`, `do`, `else`, `!` or `{` is still judged, on every platform.
+    for cmd in [
+        "if [ -d /opt/app ]; then rm -rf /opt/app; fi",
+        "for d in a b; do rm -rf /opt/app; done",
+        "while true; do rm -rf ~/x; done",
+        "if false; then :; else rm -rf /opt/app; fi",
+        "! rm -rf /opt/app",
+        "{ rm -rf /opt/app; }",
+        "bash -c 'if true; then rm -rf /opt/app; fi'",
+    ] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+    }
+    for cmd in ["if [ -d dist ]; then rm -rf dist; fi", "for d in a b; do rm -rf build/x; done"] {
+        assert!(cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+    // cmd: a delete after `if <condition>`, `for … do`, `@`, `call` or `start ["title"]` is judged, and so are
+    // `rd/s/q` and `rd,/s,/q,` (cmd ends the name at `/` and reads `,` `;` `=` as blanks).
+    for cmd in [
+        r"cmd /c if exist C:\x rd /s /q C:\x",
+        r"cmd /c if not exist C:\keep rd /s /q C:\x",
+        r#"cmd /c "for %d in (a b) do rd /s /q C:\x""#,
+        r"cmd /c @rd /s /q C:\x",
+        r"cmd /c call rd /s /q C:\x",
+        r#"cmd /c start "" cmd /c rd /s /q C:\x"#,
+        r#"cmd /c start "Clean up" /wait cmd /c rd /s /q C:\x"#,
+        r"cmd /c rd/s/q C:\x",
+        r"cmd /c rd,/s,/q,C:\x",
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+    }
+    for cmd in [r#"cmd //c "if exist C:\x rd /s /q C:\x""#, r#"cmd //c "call rd /s /q C:\x""#] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+    }
+    for cmd in [
+        r"cmd /c if exist build\x.tmp del /q build\x.tmp",
+        r"cmd /c if exist build\x echo ok",
+        r"cmd /c @del /q build\x.tmp",
+        r"cmd /c rd/s/q build",
+        r"cmd /c rd,/s,/q,build",
+        r#"cmd /c start "" cmd /c del /q build\x.tmp"#,
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
     // A drive path in double quotes keeps its `\` in bash, so it is still a drive path outside the project.
     for cmd in ["cd / && rm -rf x", "rm -rf /c/Users/bob/stuff", "rm -rf /var/lib/build", r#"rm -rf "C:\Users\PC\Documents""#] {
         assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "cmd={cmd}");

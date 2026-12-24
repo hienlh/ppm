@@ -8,7 +8,7 @@ use super::{
         expand_word, inside_temp, is_abs_like, lexical_resolve, shell_variables, ExpandedWord,
         ShellVar,
     },
-    shell_words::{base_name, simple_commands_in, Dialect},
+    shell_words::{base_name, simple_commands_in, unwrap_in, Dialect},
     js_re::{DOT, NOT_WS, WS, WS_CHARS},
     types::{has_secret_env_ref, is_secret_path, HardLimitCategory, HardLimitHit},
 };
@@ -436,6 +436,26 @@ fn git_args(words: &[String]) -> &[String] {
     }
 }
 
+/// cmd's `if <condition> <command>` and `start ["title"] [/switches] <command>` run the command after them. The
+/// condition and the title have no fixed length (and the title's quotes are gone once a nested script is joined),
+/// so the command is taken from the first word that names a delete program, a shell, `call`, `start` or `if`:
+/// `if exist C:\x rd /s /q C:\x` judges `rd /s /q C:\x`, `start "" cmd /c …` judges `cmd /c …`.
+fn cmd_inner_command(words: Vec<String>) -> Vec<String> {
+    if !matches!(words.first().map(String::as_str), Some("if" | "start")) {
+        return words;
+    }
+    let found = words.iter().skip(1).position(|w| {
+        let name = base_name(w.trim_start_matches('@'));
+        DELETE_PROGRAMS.contains(name.as_str())
+            || NESTED_SHELLS.is_match(&name)
+            || matches!(name.as_str(), "call" | "start" | "if")
+    });
+    match found {
+        Some(at) => cmd_inner_command(unwrap_in(words[at + 1..].to_vec(), Dialect::Cmd)),
+        None => words,
+    }
+}
+
 pub(crate) fn shell_hard_limits(
     command: &str,
     project_root: Option<&str>,
@@ -514,6 +534,7 @@ fn shell_hard_limits_inner(
         LazyLock::new(|| Regex::new(r"(?i-u)approval|permission").unwrap());
 
     for words in simple_commands_in(command, dialect) {
+        let words = if dialect == Dialect::Cmd { cmd_inner_command(words) } else { words };
         let prog = words.first().map(String::as_str).unwrap_or("");
         let sub = words.get(1).map(String::as_str).unwrap_or("");
         let rest = if words.len() > 2 { &words[2..] } else { &[] };

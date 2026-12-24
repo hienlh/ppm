@@ -57,7 +57,7 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
                        in_word: &mut bool| {
         end_word(words, word, in_word);
         if !words.is_empty() {
-            let unwrapped = unwrap(std::mem::take(words));
+            let unwrapped = unwrap_in(std::mem::take(words), dialect);
             if !unwrapped.is_empty() {
                 out.push(unwrapped);
             }
@@ -111,6 +111,12 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
             i += 1;
             continue;
         }
+        if cmd && matches!(ch, ',' | ';' | '=') {
+            // cmd reads `,` `;` `=` outside quotes as blanks: `rd,/s,/q,C:\x` is `rd /s /q C:\x`.
+            end_word(&mut words, &mut word, &mut in_word);
+            i += 1;
+            continue;
+        }
         if matches!(ch, ';' | '|' | '&' | '\n' | '\r' | '(' | ')') {
             end_command(&mut out, &mut words, &mut word, &mut in_word);
             i += 1;
@@ -129,9 +135,35 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
     out
 }
 
-fn unwrap(words: Vec<String>) -> Vec<String> {
+/// Bash words that open or continue a compound command; the command they lead to is the next word, so
+/// `if [ -d /opt/app ]; then rm -rf /opt/app; fi` judges `rm -rf /opt/app`.
+const BASH_KEYWORDS: [&str; 9] = ["then", "do", "else", "elif", "if", "while", "until", "!", "{"];
+
+/// Drops what leads up to a simple command's program (env assignments, wrappers such as `sudo`, bash's
+/// `then`/`do`/…, cmd's `@`, `call`, `do` and `else`) and reduces the program to its base name. For cmd,
+/// `rd/s/q` is `rd /s /q`: cmd ends a command's name at `/`.
+pub(crate) fn unwrap_in(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
     let mut i = 0usize;
     while i < words.len() {
+        if dialect == Dialect::Cmd {
+            // `@` only hides the command's echo.
+            let bare = words[i].trim_start_matches('@').to_owned();
+            if bare.len() != words[i].len() {
+                if bare.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                words[i] = bare;
+            }
+            if matches!(words[i].to_ascii_lowercase().as_str(), "call" | "do" | "else") {
+                i += 1;
+                continue;
+            }
+        }
+        if dialect == Dialect::Bash && BASH_KEYWORDS.contains(&words[i].as_str()) {
+            i += 1;
+            continue;
+        }
         let w = &words[i];
         if ASSIGNMENT.is_match(w) {
             i += 1;
@@ -147,12 +179,34 @@ fn unwrap(words: Vec<String>) -> Vec<String> {
         }
         break;
     }
-    words
-        .into_iter()
-        .skip(i)
+    let mut rest: Vec<String> = words.into_iter().skip(i).collect();
+    if dialect == Dialect::Cmd {
+        split_cmd_name_switches(&mut rest);
+    }
+    rest.into_iter()
         .enumerate()
         .map(|(n, w)| if n == 0 { base_name(&w) } else { w })
         .collect()
+}
+
+/// cmd ends a command's name at `/`: `rd/s/q x` is `rd /s /q x`. Only a plain name is split, so a program
+/// path such as `C:/tools/x.exe` or `./x` is left whole.
+fn split_cmd_name_switches(words: &mut Vec<String>) {
+    let Some(first) = words.first() else {
+        return;
+    };
+    let Some(slash) = first.find('/') else {
+        return;
+    };
+    let name = &first[..slash];
+    let plain = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !plain {
+        return;
+    }
+    let mut parts: Vec<String> = vec![name.to_owned()];
+    parts.extend(first[slash + 1..].split('/').filter(|s| !s.is_empty()).map(|s| format!("/{s}")));
+    let _ = words.splice(0..1, parts);
 }
 
 /// `/usr/bin/rm` and `C:\tools\gh.exe` are `rm` and `gh`.
