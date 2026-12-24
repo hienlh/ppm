@@ -222,6 +222,18 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
         assert!(cats(cmd, &root, &root, &prod).contains(&expected), "cmd={cmd}");
     }
 
+    // A rooted path is outside the project on every platform: `/`, and Git Bash's `/c/...` drive form.
+    for cmd in ["cd / && rm -rf x", "rm -rf /c/Users/bob/stuff", "rm -rf /var/lib/build"] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "cmd={cmd}");
+    }
+    // On Windows a path rooted on the current drive (`\Users\...`, `/var/...`) is absolute too, as Node's win32 rule
+    // says; Rust's `Path::is_absolute` says it is not, which made such deletes count as inside the project.
+    if cfg!(windows) {
+        for cmd in [r"Remove-Item -Recurse \Users\bob\stuff", r"rm -rf \Users\bob\stuff", "cd / ; Remove-Item -Recurse x"] {
+            assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "cmd={cmd}");
+        }
+    }
+
     // Sibling copies and /tmp scratch deletes.
     let project = "/home/u/Projects/nesku";
     assert!(cats("rm -rf /tmp/smb-e-redtree /tmp/smb-e-greentree", project, project, &prod).is_empty());

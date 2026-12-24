@@ -269,7 +269,16 @@ fn isolated_ppm_home(vars: &HashMap<String, ShellVar>) -> bool {
 }
 
 fn is_abs_like(p: &str) -> bool {
-    Path::new(p).is_absolute() || is_git_bash_drive(p) || has_win_drive(p)
+    is_abs_like_on(p, cfg!(windows))
+}
+
+/// Whether `p` names a place outside any relative folder, by Node's rule for the platform (`path.isAbsolute`, as TS
+/// judged it), plus a drive path and Git Bash's `/c/...` on either. Not Rust's `Path::is_absolute`: on Windows that
+/// says `/var/lib/x` and `\Users\bob` are relative, so `rm -rf /var/lib/x` counted as a delete inside the project and
+/// its destructive hard limit never fired.
+fn is_abs_like_on(p: &str, windows: bool) -> bool {
+    let rooted = if windows { super::node_path::win32_is_absolute(p) } else { super::node_path::posix_is_absolute(p) };
+    rooted || is_git_bash_drive(p) || has_win_drive(p)
 }
 
 fn join_and_resolve(base: &str, target: &str) -> String {
@@ -956,4 +965,32 @@ fn shell_hard_limits_inner(
     }
 
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_abs_like_on;
+
+    /// Windows: a path rooted on the current drive (`\x`, `/x`), a drive path and a UNC path are absolute, as Node's
+    /// win32 `isAbsolute` says. Rust's `Path::is_absolute` called the first two relative.
+    #[test]
+    fn windows_rooted_paths_are_absolute() {
+        for p in [r"\Users\bob\stuff", "/var/lib/build", "/", r"\", r"C:\Users\bob", "C:/x", r"\\server\share\x", "/c/Users/bob"] {
+            assert!(is_abs_like_on(p, true), "{p}");
+        }
+        for p in ["x", "./x", r"..\x", r"src\a.ts", "C:relative", ""] {
+            assert!(!is_abs_like_on(p, true), "{p}");
+        }
+    }
+
+    /// POSIX keeps its own rule (`/` only), plus drive and Git Bash forms, as before.
+    #[test]
+    fn posix_rooted_paths_are_absolute() {
+        for p in ["/var/lib/build", "/", "/c/Users/bob", r"C:\Users\bob"] {
+            assert!(is_abs_like_on(p, false), "{p}");
+        }
+        for p in [r"\Users\bob", "x", "./x", ""] {
+            assert!(!is_abs_like_on(p, false), "{p}");
+        }
+    }
 }
