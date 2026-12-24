@@ -213,3 +213,10 @@ Bỏ dấu hiệu: import `Command` không dùng đã xoá ở 5 file curl; `loo
 4. OAuth refresh retry 429/5xx (bf501e883 phần `accounts/oauth.rs`) → đợt 3 nhận.
 5. `WATCHDOG_RUN_LIMIT` 5 phút giết lượt watchdog đang giữ khoá start: đường `stalled_027::finish` + khởi động có thể dài hơn không?
 6. Nhiều commit giữ nguyên tiêu đề rr dù chỉ lấy một phần (06cefdba0, d795eab92, 60f32c209, a55f6aa0a): bảng trên là nguồn đúng.
+
+### Đợt 6 — kiểm trên HIEN-PC (25/12 04:12)
+- `tsc --noEmit -p tsconfig.json`: **0 lỗi** (chạy khi không có tsc nào khác).
+- Test web của đợt (9 file: remote-desktop scale/handoff/handoff-hook, controls-off-picture, console-host add-device/reclaim, service-transport, console-host-passkey, dev-build-note): **103 pass, 0 fail**.
+- Rust: chưa biên dịch. Không có tool MCP mới → không cần `ppm-tool-card-coverage`.
+
+File ngoài vùng đợt 6 mà đợt này chạm (để gộp hợp với các đợt khác): `main.rs` (ShutdownSignals), `assistant/startup.rs` (shutdown), `live_home_guard.rs` (`supervisor_runs`, `same` pub — đợt 4), `chat_session_processes.rs` (`is_ours` pub), `import/adopt.rs` (`system_home` pub), `network/{share_host,share_host_serve,supervisor_state,tunnel,tunnel_registry,named_tunnel,mod}.rs`, `design_share/address.rs`, `web_browser/settings.rs`, `files/system.rs` (`upload_temp`), `hidden_spawn.rs`, `test_fakes.rs`, curl ở `basic/theme_import.rs`, `jira/client.rs`, `loopback.rs`, `lsp/install.rs`, `memory/embedder.rs`, `network/tunnel_spawn.rs`, `notifications/http.rs`, `proxy/upstream.rs`, `remote_desktop/relay.rs`; `scripts/ppm-rs.service`, `src/shared/dev-build.ts`, `src/web/lib/api-share-host.ts`, `review-links-pane.tsx`, 2 file cli-reference.
