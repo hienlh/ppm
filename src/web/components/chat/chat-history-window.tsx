@@ -23,6 +23,7 @@ import type { WindowView } from "@/lib/history-window-model";
 import type { HistoryWindowControls } from "@/hooks/use-history-window";
 import { READER_HELD_EVENT } from "@/components/shared/code-block-keep-line";
 import { useScrollAnchorPin } from "@/hooks/use-scroll-anchor-pin";
+import { useKeepPlaceAcrossLooks } from "@/hooks/use-keep-place-across-looks";
 import { useEdgeSentinels } from "@/hooks/use-edge-sentinels";
 import { useHistoryWindowFocus } from "@/hooks/use-history-window-focus";
 import { GALLERY_ROOT_ATTR } from "@/lib/image-gallery";
@@ -78,6 +79,7 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
   // The window has no bottom follower, so it also keeps the row being read in place while
   // unpinned: an image in an older page decoding after the page landed must not push it down.
   const pin = useScrollAnchorPin(scrollEl, () => setUnpins((n) => n + 1), undefined, READING_ANCHOR);
+  useKeepPlaceAcrossLooks(scrollEl, () => false, pin.keepHere);
   useHistoryWindowFocus(scrollEl);
   useEffect(() => {
     if (!scrollEl) return;
