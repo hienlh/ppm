@@ -82,6 +82,10 @@ pub(crate) trait AlertDeps {
     fn resolve(&self, session_id: &str) -> String;
     /// Whether a turn runs or a card is on screen in the chat now.
     fn busy(&self, session_id: &str) -> bool;
+    /// Whether a turn runs in the chat now (a card on screen does not count). Read only after missed lifecycle events.
+    fn running(&self, session_id: &str) -> bool {
+        self.busy(session_id)
+    }
 }
 
 /// A turn's end, as the lifecycle's `TurnEnded` carries it.
@@ -211,6 +215,11 @@ impl ChatAlerts {
 
     pub(crate) fn card_shown<D: AlertDeps + ?Sized>(&mut self, deps: &D, session_id: &str) {
         self.wakes.card_shown(&deps.resolve(session_id));
+    }
+
+    /// The lifecycle listener missed events; see [`WakeDebts::lagged`].
+    pub(crate) fn lagged<D: AlertDeps + ?Sized>(&mut self, deps: &D) -> usize {
+        self.wakes.lagged(&|id| deps.running(id))
     }
 
     fn chain_of(&mut self, id: &str, since: i64, now: i64) -> MemoryChain {

@@ -141,6 +141,27 @@ impl WakeDebts {
         out
     }
 
+    /// The lifecycle listener missed events (`RecvError::Lagged`): any of them may have been the turn end that paid a
+    /// debt. An untold debt of a chat with no turn running is dropped, since telling it could be a false alarm; one of
+    /// a running chat is kept, and that turn's end pays it whatever it queued behind. Told debts stay as they are.
+    /// Returns how many were dropped.
+    pub(crate) fn lagged(&mut self, running: &dyn Fn(&str) -> bool) -> usize {
+        let before = self.debts.keys().len();
+        let mut keep = Vec::new();
+        for (id, d) in self.debts.iter() {
+            if !d.told && running(id) {
+                keep.push(id.to_owned());
+            }
+        }
+        for id in &keep {
+            if let Some(d) = self.debts.get_mut(id) {
+                d.skip = 0;
+            }
+        }
+        self.debts.retain(|id, d| d.told || keep.iter().any(|k| k == id));
+        before - self.debts.keys().len()
+    }
+
     /// Forgets a debt nobody should hear of.
     pub(crate) fn drop_debt(&mut self, id: &str) {
         self.debts.remove(id);

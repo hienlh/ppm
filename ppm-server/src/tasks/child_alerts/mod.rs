@@ -61,6 +61,9 @@ impl AlertDeps for LiveEnv {
     fn busy(&self, session_id: &str) -> bool {
         self.0.chats.session_live(session_id).is_some_and(|l| l.running || l.card)
     }
+    fn running(&self, session_id: &str) -> bool {
+        self.0.chats.session_live(session_id).is_some_and(|l| l.running)
+    }
 }
 
 impl TellerEnv for LiveEnv {
@@ -215,7 +218,10 @@ pub(crate) fn start(s: Server) {
         loop {
             match events.recv().await {
                 Ok(event) => listener.on_event(&event),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => log_warn!("ppm-tasks", "chat alerts missed {n} chat events"),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    let dropped = listener.on_lagged();
+                    log_warn!("ppm-tasks", "chat alerts missed {n} chat events; {dropped} unanswered wakes dropped");
+                }
                 Err(_) => break,
             }
         }
