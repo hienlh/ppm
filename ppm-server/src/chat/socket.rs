@@ -8911,6 +8911,8 @@ impl Turn {
                         if let Some(pct)=context_pct{done["contextWindowPct"]=json!(pct);}
                         // The last top-level assistant message of the turn, as the reference's done names it.
                         if let Some(uuid)=last_assistant_uuid.take(){done["lastMessageUuid"]=json!(uuid);}
+                        // Warm before the chat shows idle: a mode picked right then goes to the CLI that is kept (ppm/190).
+                        self.preview.lock().unwrap().warm=true;
                         self.claude_done(done);
                         cli_turn_done=true;
                         turn_budget=None;
@@ -8933,8 +8935,8 @@ impl Turn {
                         }
                         ended=true;
                         {
+                            // Set warm before the idle went out (above); a restart decided since may have marked it cold.
                             let mut p = self.preview.lock().unwrap();
-                            p.warm = true;
                             p.background_followup_active = false;
                         }
                         if !live_tasks.is_empty(){send_queued=self.queue_ready();continue;}
