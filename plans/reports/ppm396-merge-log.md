@@ -594,3 +594,179 @@ Test Rust nên chạy (lọc): `next_step::`, `tab_tools::next_step`, `assistant
 
 Việc đợt 7 từ lần gộp này: `cardTakesAnswer` (1b) nên tính cả `cardHasManager` (đợt 4) cho nút Send all; sửa kèm test (fixture thẻ decision-set có thể thiếu `sessionId`).
 Câu hỏi đợt 4 chuyển: (1) bộ kiểm V0 việc giao đi (~2,5k dòng) vào child_alerts? → QL; (2) test cửa Antigravity/can_use_tool lô D (live_mode_tests.rs) → đợt 5; (3) `recorded_pid_is_live` bản Linux → đợt 7; (4) dòng `docs/ts-sync.md` cho lô D, ppm/153, next-step → đợt 7.
+
+
+## Đợt 5 — Lõi chat (nhánh `merge/ppm396-w5`, gốc `0afb01a3f`, chưa biên dịch Rust) — **phần 1** (trừ heavy_gate, trừ ppm/285 + ppm/297)
+
+`6698d4568..HEAD` (64 commit: cherry-pick `-x` hoặc "ported from commit" cho phần chuyển tay). Danh sách xét: 95 dòng đợt 5 + 5 commit memory-guard và 2324a31a4 từ đợt 4 + 5 commit đợt 7a chuyển sang (dec457467, f03295384, 460638a23, 123981a02, 00435e109). Commit có giải xung đột mang đoạn `Merge (ppm/396): …` trong thông điệp.
+
+### Đã xử lý ở đợt khác (không cherry-pick lại)
+- Đợt 1b: 8bed33058, ad6465b1a, 37811891f, 6b143e1c6, a26af1d4a, 42901ad5e, 851751a1e, b57a79d9c, 541cf2b54, f35c355f9 (ppm/289, 319); 34881b1f2, 1d0aa24a2, 0080e9806 (ppm/188, `command-title.ts` trùng tip rr); 1dda501e3 (ppm/228, thay bằng "Tool calls in chat").
+- Đợt 4: 802adbb86, c7ae2d7f9 (đổi đợt sang 4).
+- Đợt 7a: 8b4345abe, a17802c56 (scorecard ppm/168, nửa còn lại của 4ad240a80 — chỉ đúng khi gộp cùng đợt 7a).
+
+### Bảng commit
+
+| rr | nhãn | chọn | ở đây | ghi chú |
+|---|---|---|---|---|
+| 25836b3a5 |  | bỏ | — | bên mình đã có (ppm/237 retry_prompt + cut_turn) |
+| 2fe5c9e77 |  | bỏ | — | bên mình đã có (ANTIGRAVITY_RULE_DIRS + test) |
+| 4692a6f5b |  | bỏ | — | bên mình đã có group T (69eecb641: live_mode.rs, set_permission_mode, takes_effect, mode_change origin, web picker) — live_mode bên mình làm gốc (QL) |
+| f30cbc390 |  | bỏ | — | bên mình đã có (socket_smart_tests: hook hard-limit cài mọi mode, đứng ngoài theo mode; 5 hook) |
+| 0c3af8f44 |  | chuyển tay | 6698d4568 | (user_stop, next_turn sau Stop); phần parked CLI riêng rr |
+| 2dc1878da |  | chuyển tay | 8c1a74c4f | (picker _exceptSocket); ModeAnnounce không lấy |
+| 6d7cfb117 |  | bỏ | — | hàm background_end_detail không có bên mình (đã thay bằng background_wake::task_end_of, không cắt 80 đơn vị) |
+| 2544f739b | ppm/119 | lấy | dcf0260f3 | (agent.rs giữ acquire_slot bên mình; baseline giữ bên mình bỏ 4 dòng proxy/agent.rs) |
+| dae410aae | ppm/119 | lấy | 0901963fe | sạch |
+| 8c210731e | ppm/92 | lấy | e9e89b3e2 | sạch (agy_store mới) |
+| 0986ff897 | ppm/69 | lấy một phần | 83e8e36c0 | (prompt_cache bên mình; lấy connecting+beat, turnBindings, queue rỗng trong greeting; bỏ LastTurn/Extra/background_end_detail) |
+| 985cf7a2b | ppm/128 | lấy | 097e3bd8a | sạch |
+| a16b7b809 | ppm/129 | lấy | cd4b682df | (deviations: dòng agy store lấy bản mới) |
+| 7313bdb1d | ppm/139 | lấy | a15501af0 | sạch |
+| 2947cb7b2 | ppm/140 | lấy | 22d341ffa | (SessionToolGate bên mình bỏ lọc agy; broker card_wait_ms + CardEnd) |
+| 535246774 | ppm/142 | lấy | 14e349723 | (mod agy_vault_tests; test_fakes::write_fake) + 5251eced6 sửa helper test proxy |
+| dec457467 | ppm/69 | lấy | 3ce01ef34 | (unrelated = hợp) |
+| f03295384 | ppm/69 | lấy | 7c671923c |  |
+| fc71e15ed |  | lấy | b07cba7c6 | (chỉ test; code đã có) |
+| 6cd1b59a3 | ppm/160 | lấy | 3147c1acd | sạch |
+| 804e0cfc4 | ppm/168 | lấy | 732c7e1c1 | sạch (đợt 1 bỏ vì chỉ nhắc ppm/154, giờ lấy) |
+| 4ad240a80 | ppm/168 | lấy | 6057521eb | (record bên mình: lấy phần lượt sau insert; test đổi chữ ký TurnFacts; sửa luôn test 804e0cfc4) |
+| 8251b10d4 | ppm/168 | lấy | d72f11b0c | sạch |
+| 672897c90 | ppm/168 | lấy | d2b0d864c | (record bên mình + holds_running_totals; test scorecard TurnFacts) |
+| 460638a23 | ppm/169 | lấy một phần | d6fb11d50 | (claude_usage bên mình — claude_fable thắng; lấy weekly_bucket, đếm ngược weeklyScoped ở chat/usage, nút model trong biểu đồ) |
+| 123981a02 | ppm/169 | lấy | dc6fee3ec | sạch |
+| db347d2e7 | ppm/181 | lấy | 0dee2e1ac | (message-bubble/rows: cộng turnRunning, LateResults 1b + props bookmark) |
+| 88fa23711 | ppm/181 | lấy | 7976e83fa | (message-rows giữ LateResults/silent 1b) |
+| 727794718 | ppm/186 | lấy | 20c7a3275 | (status bên mình + chuẩn hoá caller ACP; bỏ test open_for_user) |
+| 67db1d3ba | ppm/186 | lấy | 03ff09fda | sạch |
+| 34881b1f2 | ppm/188 | bỏ | — | đã xử lý ở đợt 1b (command-title.ts trùng tip rr; bash-block/tool-row đã xoá) |
+| 1d0aa24a2 | ppm/188 | bỏ | — | đã xử lý ở đợt 1b (command-title.ts trùng tip rr; bash-block/tool-row đã xoá) |
+| 0080e9806 | ppm/188 | bỏ | — | đã xử lý ở đợt 1b (command-title.ts trùng tip rr; bash-block/tool-row đã xoá) |
+| dc6131976 | ppm/189 | bỏ | — | test cần fixture live_mode_tests của rr (không có bên mình) |
+| 815577d78 | ppm/189 | chuyển tay | 9619a98fe | (warm trước idle) |
+| 4a9799ac2 | ppm/200 | lấy | 821419e3e | (giữ cap stop + followup_ids ppm/371; open_cli_turn; answer_mark) |
+| 18e0663c8 | ppm/200 | bỏ | — | (hỏi trưởng nhóm) cửa sổ 2 s "CLI còn nợ trả lời nền": cùng lỗi bên mình đã sửa bằng ppm/371 background_wake (PPM nhắc chat khi CLI không tự trả lời); rr đổi đường park của vòng frame + held_done, chồng lên cap stop/ppm/371 — rủi ro cao chưa biên dịch |
+| 3d152a816 | ppm/200 | bỏ | — | theo 18e0663c8 (test held_done) |
+| 88d751dba | ppm/200 | bỏ | — | theo 18e0663c8 (test nợ khi tin đến) |
+| 10fc337a2 | ppm/204 | lấy | 1d636d3a8 | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| 0f319ce85 | ppm/204 | lấy | f2a7739f5 | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| 5cafd6f73 | ppm/204 | lấy | 35b96c71a | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| 730d4f8f8 | ppm/204 | lấy | 9b935dfc5 | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| 9bbb8e6fa | ppm/204 | lấy | c17d60385 | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| 81d0ade1a | ppm/209 | lấy | ddc8fc0ae | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| dd4b451b2 | ppm/204 | lấy | 661297dbc | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| da52caa7c | ppm/209 | lấy | 1e8cb39c6 | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| 6bab31bbb | ppm/204 | lấy | e729d12fd | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| 1d13de55a |  | lấy | 659c7f017 | (web ppm/204/209; xung đột nhỏ: import takePlace, prop actionsLocked, dòng deviations ppm/209) |
+| f5f6052a2 |  | bỏ | — | rỗng (bên mình đã có) |
+| 4c37a2d02 |  | bỏ | — | bên mình đã có live_home_guard.rs (đợt 4: add/add, bên mình thắng; đủ token door, pid dùng lại, chờ server đang tắt) |
+| 70ed407d6 |  | bỏ | — | như trên |
+| 9e53dd477 |  | bỏ | — | bên mình đã có (cùng gốc 4d5cf2ce7; chỉ khác helper test) |
+| 806c4cb9f |  | bỏ | — | bên mình đã có (gốc 864a6530c ở nhánh mình) |
+| 198f9ebb7 |  | lấy | 0414c01c5 | sạch |
+| 1dda501e3 | ppm/228 | bỏ | — | đã xử lý ở đợt 1b (ppm/289/313 thay setting Bash card bằng 'Tool calls in chat'; bash-block.tsx đã xoá) |
+| 07c366611 | ppm/244 | lấy | 4fb5e54fe | (khung code-block 1b; truyền projectName) |
+| 84073cf8f | ppm/247 | lấy | 758a213a1 | (giữ clear_provider_stop + thêm forget_turn_stop; plog turn_started) |
+| db2225f3d | ppm/247 | lấy | 6447b257d | (không owed/held_done; test fixture bên mình + 3 ca ppm/247) |
+| 4a825055e | ppm/247 | lấy | 83cd8a78f | sạch |
+| c31379061 | ppm/255 | lấy | 09a5aa754 | (answer_gate::called_tool = tip rr; test codex_mcp = tip; giữ test đợt 4 codex_calls_are_read_by_their_own_names) |
+| b93be5e64 | ppm/255 | lấy | e38928d65 | (dòng deviations ppm/255 thêm) |
+| 987f75904 | ppm/206 | lấy | a55a13ae5 | (bỏ phần owed/held_done; giữ AUTOCOMPACT bên mình) |
+| 651c40d99 | ppm/253 | lấy | ef1b24871 | (ANTIGRAVITY_RULE_DIRS bên mình; chỉ thêm mod budget_tests; bỏ delegated/reply_language tests) |
+| c454cd84d | ppm/190 | chuyển tay | 8c0b442ca | (antigravity_turn_mode + test đơn vị; test e2e rr cần fixture live_mode_tests) |
+| 6b0de4d73 | ppm/190 | chuyển tay | 1bcd8fb5a | (warm trước claude_done) |
+| 99177d1b0 | ppm/253 | lấy | 938571b39 | sạch |
+| 6ca14946c | ppm/203 | lấy | a746200f2 | (ca ppm/203: ended=false khi mở lượt tin chờ; trace_run_ended; bỏ dòng deviations OWED) |
+| e37e8a5be | ppm/203 | lấy | 6fb3c2b6b | (QL #9: ca ppm/203 ghép vào rebuild bên mình; sửa thứ tự retry_prompt/notification_turn; test rr trừ 19 test owed) |
+| 2324a31a4 | ppm/282 | lấy | 86d37e879 | (UserBubble: hook useMemo trước, peer rồi aiMessages) |
+| f4db8134a | ppm/288 | chuyển tay | 2c76fba6f | (nửa Bypass thật đã có 567fe0c40; thêm hard limit luôn hỏi ở Design + 4 test) |
+| 70a9a2407 | ppm/287 | lấy | 8c4765c6a | (strip_ansi của background_wake; giữ prompt_files, cancel_confirmed) |
+| 330b1eaaf | ppm/288 | lấy | 71c20b7b7 | (dòng deviations Design hard limit — port f4db8134a chưa có dòng này) |
+| 4603251ed | ppm/291 | lấy | c9b4c0bd8 | (excludeTurns; mở lại bằng selected_cli bên mình) |
+| efaf4cd00 | ppm/295 | chuyển tay | 17f2af5b7 | (want_mode/judged_mode/mode_for_call trên Preview; 2 test) |
+| a441e877b | ppm/295 | chuyển tay | 358f1df29 | (store_steered_mode, store_mode ghi state trước, rebuild cli_started) |
+| cc1721043 | ppm/295 | lấy | 82ea15e90 | sạch |
+| 4cebe5640 | ppm/300 | lấy | e1afed394 | sạch |
+| 3989dc2d1 | ppm/300 | lấy | b7541ce39 |  |
+| 77be172ed | ppm/292 | lấy | 12c051c78 | (fork Codex bằng chép rollout; bỏ test thread/fork+rollback bên mình vì Codex 0.177 bỏ rollback) |
+| 69ec680be | ppm/304 | lấy | 4cf76f93b | (bỏ phần live_mode_tests; test_fakes) |
+| dc3090d77 | ppm/303 | bỏ | — | (hỏi trưởng nhóm) Design Codex Smart bỏ qua luật đã nhớ 'như Claude' — bên mình Claude Design TÔN TRỌNG luật đã nhớ (567fe0c40, test design_policy_honors_remembered_approvals...), lấy sẽ lệch hai provider |
+| 2c0e4971c | ppm/303 | bỏ | — | theo dc3090d77 (test) |
+
+| 591fe9055, 34120f517, 9521aaaad, a8bd6b479, f03507c83 | ppm/157 | **để phần 2** | — | đều sửa `memory_guard/heavy_gate.rs`; chờ ppm467 gộp (QL #2) |
+| 3f3af00a4, 931c3cb2c | ppm/285 | **chưa làm** | — | xem "Còn lại" |
+| 496102a89, 9dcaeb92c, ea619307b | ppm/297 | **chưa làm** | — | xem "Còn lại" |
+| 00435e109 | nhóm T | **chưa làm** | — | contract p2-chat-mode so với bản TS chuyển mode CLI đang chạy; làm cùng ppm/297 |
+
+### Hàng đợi tin nhắn khi CLI bị thay (QL #9) — các ca ppm/203 đã thêm
+Gốc bên mình giữ nguyên (danh sách chờ lưu đĩa, ghi chú khi khởi động lại, từ chối sửa tin cũ `edit_refused`, `queue_edit_start`). Ca của Thăng thêm vào (`6fb3c2b6b`, `a746200f2`, test trong `socket_own_turn_tests.rs`):
+| Ca | Test |
+|---|---|
+| Tin gõ trong lượt CLI tự mở được đọc sau 401 | `a_message_typed_during_the_clis_own_turn_is_read_after_a_401` |
+| Tin CLI chưa bắt đầu khi 401 đến được đọc sau | `a_message_the_cli_had_not_begun_when_a_401_came_is_read_after_it` |
+| Tin bắt đầu sau lượt riêng của CLI được gửi lại sau 401 | `a_message_begun_after_the_clis_own_turn_is_sent_again_after_a_401` |
+| Mọi tin sau một lượt im lặng: đọc một lần, đúng thứ tự | `every_message_behind_a_silent_turn_is_read_once_and_in_order_after_a_401` |
+| Tin CLI bị từ chối đã bắt đầu mà không ai nghe vẫn được trả lời | `a_message_the_refused_cli_began_unheard_is_still_answered` |
+| Tin CLI gộp làm một (đã trả lời / bị từ chối / bị cắt) không gửi lại lần hai | `messages_the_refused_cli_took_as_one_are_not_sent_a_second_time` |
+| CLI đang chờ hết lỗi server không chạy tin phía sau | `a_cli_waiting_out_a_server_error_does_not_run_the_message_behind_the_turn` |
+| Qua SDK host, tin gửi lại giữ id lượt đã báo | `messages_sent_again_through_the_host_keep_the_ids_their_turns_are_announced_with` |
+| Tin đã lấy lại trước 401 không bị gửi | `a_message_taken_back_before_a_401_is_not_sent` |
+| Lượt đã nudge bị từ chối lần nữa thì nudge lại | `a_nudged_turn_refused_again_is_nudged_again` |
+| Lượt của tin chờ được đánh dấu chạy từ đầu (`ended=false`) | (6ca14946c; contract account-retry) |
+Sửa kèm (lỗi có sẵn bên mình): `retry_prompt` đọc `notification_turn` **sau** khi đã đặt về false, nên lượt CLI tự mở bị gửi lại prompt cũ (ppm/237 không có tác dụng); giờ đọc trước, tính cả `background_followup_active`.
+
+### live_mode / prompt_cache (bên mình gốc) — ca của Thăng đã thêm
+| Ca rr | Ở đây |
+|---|---|
+| Stop sau khi đã gửi interrupt đổi mode: không interrupt lần hai; đổi mode sau Stop thuộc tin sau (0c3af8f44) | `CodexModeState::user_stop` + 3 test đơn vị |
+| Picker không báo lại tab của chính nó (2dc1878da) | `pick_mode(.., except_socket)` + test |
+| Codex/Claude `warm` trước khi báo idle (815577d78, 6b0de4d73) | sửa thứ tự; test rr cần fixture `live_mode_tests` (không có) |
+| Antigravity: lượt không nêu mode chạy theo mode của chat (c454cd84d) | `antigravity_turn_mode` + test |
+| Hạ quyền có hiệu lực ngay khi chọn, kể cả CLI từ chối; mọi hook của một call cùng một mode (efaf4cd00) | `Preview::want_mode/judged_mode/mode_for_call` + 2 test |
+| Tin đẩy vào CLI không ghi đè mode chọn sau (a441e877b) | `store_steered_mode`, `cli_started` khi dựng lại CLI |
+| Design: hard limit luôn hỏi ở Bypass (f4db8134a) | `smart::bypass_stops_at_limits` + 4 test (nửa "Bypass thật" bên mình đã có, 567fe0c40) |
+| connecting + nhịp 5 s, `turnBindings`, `queue` trong greeting (0986ff897) | `connect_heartbeat.rs`, `add_entry_facts`; `prompt_cache` giữ bên mình |
+Test cửa Antigravity/can_use_tool lô D (câu hỏi đợt 4): **chưa viết** — chung fixture agy với ppm/297, làm cùng phần còn lại.
+
+### `chat/model_change.rs` nhận model CLI báo (việc chuyển từ đợt 3)
+**Chưa làm** trong phần 1 (để cùng phần còn lại).
+
+### Đợt 5 — luật 1 (thẻ)
+Không tool MCP mới. Tên tool Codex MCP đổi từ `MCP` sang `<server>:<tool>` (c31379061): `ppm-tool-card-coverage` (nhánh Rust) **347 pass**; `codex-mcp-result`, `tool-card-mcp-output`, `claude-look-mcp-output` xanh.
+
+### Đợt 5 — luật 2 (Assistant)
+| Tính năng / setting | Assistant | Mức |
+|---|---|---|
+| Hard limit luôn hỏi ở Design Bypass (ppm/288) | Không phải setting (luật cố định theo thẻ 9a62b3e2) | — |
+| Agent proxy cho cursor/antigravity (ppm/119) | Không setting mới | — |
+| Vault tools cho Antigravity (ppm/140) | Công tắc `ai.ppm_tools.vault_*` sẵn có, giờ áp cả Antigravity | Bật = Card, tắt = Direct (sẵn có) |
+| Biểu đồ dùng theo model (ppm/169), bookmark (ppm/181), tìm trong chat (ppm/204), Edit/Fork mờ (ppm/209) | Không setting | — |
+
+### Kiểm TS (HIEN-PC 25/12 ~06:30, commit trống 17 GB, không tsc khác)
+- `bun install --frozen-lockfile` (qua `ak host gate`, C: 21 GB).
+- `tsc --noEmit -p tsconfig.json` (heap 4096): **0 lỗi**.
+- 17 file test (16 web + `scripts/sdk-host/warnings.test.ts`): **471 pass, 0 fail**.
+
+### Rủi ro biên dịch (phần 1; ưu tiên chỗ dễ lỗi)
+1. `chat/socket.rs` rebuild sau 401 (`6fb3c2b6b`): `steered: VecDeque<super::steered::Steered>`, `retry` thành `let mut retry`, dùng `RetryPrompt::{Again,Nudge,Nothing}`, `take_backs.into_values()`, `steered.drain(..gone.taken)`, `conn.cancel()` + `claude_host::wait_for_close`; `queue_edit_start` dùng `sent_as`.
+2. `chat/socket.rs` `Preview` mới: `wanted_mode`, `call_modes: VecDeque<(String,&'static str)>`, `cli_started`, `want_mode`, `judged_mode`, `mode_for_call`, `refresh_cli_bypass`; nhánh `control_request` che `mode`/`design_policy` (đã bỏ `design_policy` ngoài vòng); `mode_switchable`.
+3. `chat/socket.rs` ppm/200-247: `open_cli_turn(&mut self) -> (String, Option<..>)`, `before_own_turn`, `forget_stop`, `forget_turn_stop`; `image_removed` (987f75904).
+4. `basic/turn_usage.rs`: `record` lấy phần lượt sau `insert` (`session_totals` → `(Option<String>, bool, Totals)`, `holds_running_totals`, `own_parts`, `turn_parts` thành `#[cfg(test)]`); test `totals_result`, `cold_facts`.
+5. `claude.rs` (70a9a2407): `Proc::Cli { child, stderr, pid, tree }`, `StderrTail`, `UpdateHint`; `cancel_confirmed` khớp `..`; `chat::background_wake::strip_ansi`; `crate::ops::upgrade::compare_semver`, `crate::codex::cli::version`.
+6. `vault/broker.rs`: `card_wait_ms` + `collab::capped_wait`, `CardEnd::Expired` ở nhánh `caller_deadline`. `specs/mcp.rs`: `SessionToolGate` bỏ field `antigravity`.
+7. `chat/smart.rs`: `bypass_stops_at_limits(Option<&Connection>, bool)`, `limits_in_bypass(server, design)` — 3 chỗ gọi trong socket; `open_known(..).ok().as_deref()` cần `Db: Deref<Target=Connection>`.
+8. `accounts/claude_usage.rs::weekly_bucket` (mới) gọi từ `chat/usage.rs`.
+9. `basic/chat_fork.rs` (77be172ed) viết lại (fork Codex = chép rollout): `platform::open_regular_nofollow`, `protected::Protected::refuses`, `redact_jsonl_file`.
+10. `chat/socket.rs` `add_entry_facts`, `turn_bindings`, `MAX_TURN_BINDINGS`, `connect_heartbeat::Heartbeat` (biến `connecting` trong `execute_with_cli`).
+11. Test mới cần chạy: `chat::socket::own_turn_tests`, `mode_tests`, `phase_tests`, `agy_vault_tests`, `codex_vault_tests`, `codex_resume_tests`, `restart_cut_tests`, `image_removed_tests`, `smart_tests` (4 test Design), `live_mode::tests`, `basic::turn_usage`, `tab_tools::work_stats`, `learn::scorecard`, `shared_context::budget_tests`, `basic::chat_fork`, `vault::agy_store`, `vault::redactor`, `vault::broker`, `proxy::agent`, `collab::agy_caller_tests`, `specs::mcp`, `chat::usage`, `accounts::claude_usage`, `chat::remembered_approvals`, `chat::codex_events`, `chat::codex_history`, `next_step::`, `chat::shared_context`, `chat::socket::a_rename_reaches_the_title_a_live_chat_greets_with`, `claude::`, `claude_host::`.
+12. `provider_lint` baseline: 4 dòng `proxy/agent.rs` đã bỏ; sinh lại trên Mac (cùng việc của đợt 4).
+
+### Còn lại của đợt 5
+1. **ppm/285** (3f3af00a4, 931c3cb2c): lượt CLI kept tự mở khi session Claude Code khác gửi tin — chạy trên CLI đó; origin không còn là của người dùng. rr dựng trên `Parked { live, account, origin, own_turn }`, `Idle::OwnTurn`, `Connection::unread`; xung đột 16 chỗ trong `socket.rs` + `claude_warm.rs` (bên mình có `call_facts`, `task_notification` giữa lượt ppm/371).
+2. **ppm/297** (496102a89, 9dcaeb92c, ea619307b) + 00435e109: mode chọn giữ cho tin chờ và lượt Antigravity đang chạy (đếm pick, tin nhớ pick cuối nó đi sau). Dựng trên ppm/285, 465 dòng `socket.rs`.
+3. Test cửa Antigravity/can_use_tool lô D; `model_change.rs` nhận model CLI báo.
+4. **Phần 2**: heavy_gate (5 commit ppm/157) sau khi ppm467 gộp.
+
+### Câu hỏi còn mở (đợt 5)
+1. **18e0663c8 (ppm/200, CLI "còn nợ" trả lời nền 2 s)** + 3d152a816, 88d751dba: bỏ vì bên mình đã sửa cùng lỗi bằng `background_wake` (ppm/371: PPM nhắc chat khi CLI không tự trả lời) và rr đổi đường park của vòng frame. Giữ quyết định bỏ, hay muốn cả hai cơ chế?
+2. **dc3090d77 (ppm/303)**: Design Codex ở Smart bỏ qua luật đã nhớ "như Claude"; bên mình Claude Design **tôn trọng** luật đã nhớ (567fe0c40, test `design_policy_honors_remembered_approvals_across_pre_tool_use_and_can_use_tool`). Đang bỏ để hai provider như nhau. Đồng ý?
