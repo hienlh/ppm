@@ -107,7 +107,7 @@ mod tests {
     async fn the_live_cli_is_asked_for_that_one_call() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        crate::test_fake_script::write_fake_script(&cli, r#"#!/usr/bin/env python3
+        crate::test_fakes::write_fake(&cli, r#"#!/usr/bin/env python3
 import json, sys
 for line in sys.stdin:
     f = json.loads(line)
