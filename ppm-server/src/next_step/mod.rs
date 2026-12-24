@@ -3,12 +3,13 @@
 //! message; Ctrl/⌘+Enter presses the first one while the composer is empty; Telegram gets the same buttons.
 //!
 //! Two ways a box comes about:
-//! - the chat's AI calls `next_step` on PPM's tab tools server (`tab_tools/next_step.rs`) at the end of its turn, which
-//!   works the same for Claude, Codex and Antigravity;
+//! - the chat's AI calls `next_step` on PPM's tab tools server (`tab_tools/next_step.rs`) as the last tool of its turn,
+//!   then writes its answer, which works the same for Claude, Codex and Antigravity;
 //! - when it did not and its answer ends on a question, a cheap one-shot reads the last exchange and fills the box
 //!   (`service.rs`, on the next-message suggestions' provider and model, with a daily cap of its own).
 //!
-//! The box is held in memory per chat, shown once its turn ends cleanly, and withdrawn the moment anything newer happens
+//! The box is held in memory per chat, shown once its turn ends cleanly under an answer the person can read
+//! (`answer_gate.rs`), and withdrawn the moment anything newer happens
 //! in the chat. Nothing is written to the database: a server restart drops the box, the tool card in the history keeps
 //! what it said.
 use crate::suggestions::{utf16_len, DAILY_BUDGET_USD};

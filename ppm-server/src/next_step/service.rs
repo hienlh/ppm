@@ -1,8 +1,9 @@
 //! The next-step box per chat. Listens to the chat lifecycle like the next-message suggestions do, and reuses their
 //! parts: the exchange buffer, the gate, the provider pick, the one-shot and the scrubber.
 //!
-//! - `next_step` called during a turn → [`Service::record`] keeps it as the turn's box; it is shown when the turn ends
-//!   cleanly (done, not cancelled, nothing still running), whoever started the turn.
+//! - `next_step` called during a turn → [`Service::hold`] keeps it as the turn's box; it is shown when the turn ends
+//!   cleanly (done, not cancelled, nothing still running) with its answer in the chat (`answer_gate.rs`), whoever started
+//!   the turn.
 //! - A turn that ended without the call, on a question, a turn a person typed and nothing else waiting on them (the
 //!   suggestions' gate) → the fallback one-shot fills the box, within its own daily cap.
 //! - A person's message, a new turn or a rename moves or withdraws it.
@@ -22,10 +23,6 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
 pub(crate) const ONE_SHOT_TIMEOUT_MS: u64 = 20_000;
-
-/// What the AI is told when it asks for a box before writing its answer. The web finds this refusal by how it opens
-/// (`NEXT_STEP_NO_ANSWER`, `src/shared/next-step.ts`), and so do chats saved before the rest was reworded.
-const ANSWER_FIRST: &str = "your turn has no answer text after its last tool call. This is not a PPM error: do not tell the user the box is broken. The user has not seen your answer, and may never have seen a draft you remember: what was only in your thinking, or from before a compaction, may not have been shown. Write your full answer now as normal text, with the exact text of any draft, message or command your question refers to (never write \"above\" in its place), then call next_step again";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shown {
@@ -60,6 +57,12 @@ pub(crate) enum News {
 pub(crate) enum Skip {
     NotDone,
     RecapOnly,
+    /// The turn itself never called `next_step` (a subagent did), or PPM did not see it do so.
+    NotAsked,
+    /// Real work after the call: the question may be out of date.
+    WorkedAfter,
+    /// No text the person can read since the turn's last real work.
+    NoAnswer,
     Off,
     Gate(crate::suggestions::Skip),
     NoQuestion,
@@ -77,13 +80,13 @@ struct Inner {
     buffer: Buffer,
     budget: Budget,
     targets: Targets,
-    /// The box the running turn's AI asked for.
+    /// The box the running turn's AI asked for, held until the turn ends.
     pending: HashMap<String, Step>,
     shown: HashMap<String, Shown>,
     inflight: HashMap<String, watch::Sender<bool>>,
     last_skip: HashMap<String, Skip>,
     enabled_cache: Option<(i64, bool)>,
-    /// Whether each running turn has written its answer since its last real tool call (`answer_gate.rs`).
+    /// Whether each running turn may show the box it asks for (`answer_gate.rs`).
     gate: AnswerGate,
 }
 
@@ -127,26 +130,25 @@ impl Service {
         self.inner.lock().unwrap().last_skip.get(session_id).copied()
     }
 
-    /// The chat's AI called `next_step`: the running turn's box, shown when the turn ends. A later call replaces it.
-    pub(crate) fn record(&self, session_id: &str, step: Step) {
-        self.inner.lock().unwrap().pending.insert(session_id.to_owned(), step);
+    /// The chat's AI called `next_step`: its box is held until the turn ends. A later call replaces it. Answers whether
+    /// the person can already read words of this turn, which decides what the AI is told to do next.
+    pub(crate) fn hold(&self, session_id: &str, step: Step) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending.insert(session_id.to_owned(), step);
+        inner.gate.answered(session_id)
     }
 
-    /// Whether the running turn has put its answer into the chat as text since its last real tool call. `false` means a
-    /// box would point at words nobody wrote; a turn this service did not see start counts as answered.
-    pub(crate) fn answered(&self, session_id: &str) -> bool {
-        self.inner.lock().unwrap().gate.answered(session_id)
+    /// A call with arguments the box cannot hold: the turn meant to replace the box it held, so that one goes.
+    pub(crate) fn drop_held(&self, session_id: &str) {
+        self.inner.lock().unwrap().pending.remove(session_id);
     }
 
-    /// The chat's AI called `next_step`: the box it asked for, or the reason it is refused so the AI can fix it and call
-    /// again. A box needs the turn's answer in the chat first; a recap alone draws nothing and needs no answer.
-    pub(crate) fn accept(&self, session_id: &str, step: Step) -> Result<(), String> {
-        if step.has_box() && !self.answered(session_id) {
-            log_warn!("next-step", "session={session_id} box refused: no answer text since the turn's last tool call");
-            return Err(ANSWER_FIRST.to_owned());
-        }
-        self.record(session_id, step);
-        Ok(())
+    /// Chat events were lost, a tool call or a message perhaps: what the running turns did is no longer known, so no box
+    /// held now is shown. A call made after this is judged on what followed it, all of which is seen.
+    pub(crate) fn lagged(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending.clear();
+        inner.gate.forget_all();
     }
 
     fn skip(&self, session_id: &str, reason: Skip) {
@@ -174,8 +176,12 @@ impl Service {
                     let now = self.deps.now();
                     self.inner.lock().unwrap().buffer.user_message(session_id, text, trace_origin.is_some(), now);
                 }
-                // Words typed into a running turn make a box asked for before them out of date.
-                self.inner.lock().unwrap().pending.remove(session_id);
+                // Words typed into a running turn make a box asked for, or an answer written, before them out of date.
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.pending.remove(session_id);
+                    inner.gate.forget(session_id);
+                }
                 self.withdraw(session_id);
             }
             Lifecycle::Stream { session_id, event } => {
@@ -191,8 +197,8 @@ impl Service {
             }
             Lifecycle::TurnEnded { session_id, outcome, cancelled_by, turn_still_running, origin, .. } => {
                 if !*turn_still_running {
-                    self.inner.lock().unwrap().gate.turn_ended(session_id);
-                    self.turn_ended(session_id, outcome.clone(), cancelled_by.is_some(), origin.clone()).await;
+                    let verdict = self.inner.lock().unwrap().gate.close(session_id);
+                    self.turn_ended(session_id, outcome.clone(), cancelled_by.is_some(), origin.clone(), verdict).await;
                 }
             }
             Lifecycle::Migrated { old_session_id, new_session_id } => self.renamed(old_session_id, new_session_id),
@@ -200,7 +206,7 @@ impl Service {
         }
     }
 
-    async fn turn_ended(self: &Arc<Self>, sid: &str, outcome: Outcome, cancelled: bool, origin: Option<String>) {
+    async fn turn_ended(self: &Arc<Self>, sid: &str, outcome: Outcome, cancelled: bool, origin: Option<String>, verdict: Result<(), Skip>) {
         let fallback = (self.fallback)().await;
         let now = self.deps.now();
         let (pending, closed) = {
@@ -220,6 +226,10 @@ impl Service {
             // The AI said what it wanted: a recap alone means nothing waits on the person, so no fallback either.
             if !step.has_box() {
                 return self.skip(sid, Skip::RecapOnly);
+            }
+            if let Err(reason) = verdict {
+                log_info!("next-step", "session={sid} held box dropped: {reason:?}");
+                return self.skip(sid, reason);
             }
             return self.show(sid, turn_id, step, "tool");
         }

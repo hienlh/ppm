@@ -45,10 +45,10 @@ The tools are on PPM's tab tools MCP server: ppm-tabs in Claude, where they are 
 pub(crate) const NEXT_STEP_GUIDE: &str = "\
 <ppm_next_step_guide>
 PPM draws a next-step box under your answer: a short recap and, when the turn leaves the user a decision or a step to take, one short question with one to three reply buttons they can press instead of typing.
-- Close every turn in which you changed files, ran commands or finished a piece of work with one next_step call, after your full answer (the box never replaces it). Skip it for short answers and plain conversation.
+- Close every turn in which you changed files, ran commands or finished a piece of work with one next_step call as your last tool call, then end the turn with your full answer as normal text. Skip it for short answers and plain conversation.
 - recap: two or three short sentences on what is now true and what is not done or not verified.
-- Your full answer must be written as normal text after your last tool call (thinking is not shown to the user); next_step is refused until it is.
-- ask (only when something waits on the user): the decision alone, no reason, no recommendation, no list of the options. Ask it in your answer too. If it is about sending, posting or running something, that exact text or command must already be in your answer, and the ask must say to whom or where. replies: one to three buttons of one to three words that answer it, in the user's language, your recommendation first.
+- PPM shows the box under that answer when the turn ends. The box never replaces the answer, and thinking is not shown to the user: a turn with no answer text after its last tool work gets no box. Any other work after next_step drops the box too: call it again after that work.
+- ask (only when something waits on the user): the decision alone, no reason, no recommendation, no list of the options. Ask it in your answer too. If it is about sending, posting or running something, that exact text or command must be in your answer, and the ask must say to whom or where. replies: one to three buttons of one to three words that answer it, in the user's language, your recommendation first.
 - A turn with nothing pending sends the recap alone, and PPM then draws no box. Never repeat an offer the user passed over.
 The tool is on PPM's tab tools MCP server: mcp__ppm-tabs__next_step in Claude (load it with ToolSearch if it is deferred); ppm_tabs in Codex.
 </ppm_next_step_guide>";
