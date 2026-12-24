@@ -5,6 +5,8 @@
  */
 import { useState, useMemo } from "react";
 import { ArrowRight, CheckCircle2, ChevronRight, Circle, ListTodo, Square } from "@/lib/icons";
+import { useClaudeCodeLook } from "./classic/status";
+import { ClassicTasksBar } from "./classic/tasks";
 import { cn } from "@/lib/utils";
 import type { ChatMessage } from "../../../types/chat";
 import type { TaskItem } from "../../../shared/claude-task-items";
@@ -83,10 +85,13 @@ export function TaskTracker({
 /** The bar itself: closed, it names the task in progress; open, it lists them all. */
 export function TasksBar({ tasks }: { tasks: TaskItem[] }) {
   const [open, setOpen] = useState(false);
+  const classic = useClaudeCodeLook();
   const completed = tasks.filter((t) => t.status === "completed").length;
   const total = tasks.length;
   const current = tasks.find((t) => t.status === "in_progress");
   const pct = total ? Math.round((completed / total) * 100) : 0;
+
+  if (classic) return <ClassicTasksBar tasks={tasks} open={open} onToggle={() => setOpen((v) => !v)} />;
 
   return (
     <div className="shrink-0 border-b border-border bg-panel-2" data-tasks-bar="">

@@ -5,9 +5,10 @@
  * that takes the user to that session. `session_status` lists each session it asked about.
  */
 import { useState, type ReactNode } from "react";
-import { MessageSquare, Search, UserPlus } from "@/lib/icons";
+import { CheckCircle2, MessageSquare, Search, UserPlus } from "@/lib/icons";
 import type { ToolStatus } from "@/lib/tool-status";
-import { ToolLine } from "./tool-line";
+import { ToolLine, statusWord } from "./tool-line";
+import { CardChevron, CardStatusIcon, useClaudeCodeLook } from "./classic/status";
 import { cn } from "@/lib/utils";
 import { useSessionListStore } from "@/stores/session-list-store";
 import { openLinkedSession, providerLabel, stopWaiting } from "@/lib/session-collab-client";
@@ -47,6 +48,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   projectName?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const classic = useClaudeCodeLook();
   const chat = useAgentSessionContext();
   const project = chat?.projectName || projectName || "";
   const result = output === undefined || isError ? null : sessionCollabToolResult(output);
@@ -88,6 +90,111 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   ].filter(Boolean);
   const hasUnder = waiting || sent || !!result?.routed || (isError && !!rawText) || (!!reply && !reply.replied) || stopped || !!reply?.replied;
 
+  // What stays in sight under the header whether or not the card is open.
+  const under = hasUnder && (
+    <div className={classic ? "space-y-2 px-2.5 pb-2" : "tl-below"}>
+      {waiting && (
+        <WaitingLine
+          // A create's new session is not known until it answers: Stop waiting then ends every wait of this chat.
+          onStop={chat?.sessionId && project ? () => stopWaiting(project, chat.sessionId, call.tool === "send_to_session" ? call.sessionId : undefined) : undefined}
+        />
+      )}
+      {sent && <p className="md:hidden text-text-subtle">Sent · awaiting reply. Its answer comes in as a message.</p>}
+      {result?.routed && (
+        <p className="text-warning break-words select-text" data-collab-routed="">Asked for on Codex, started on Claude: the Codex week is down to its reserve for images, video and scripts. {result.routed.reason}</p>
+      )}
+      {isError && rawText && <p className="text-error whitespace-pre-wrap break-words select-text">{rawText}</p>}
+      {reply && !reply.replied && <p className="text-text-subtle" data-collab-no-reply={reply.reason}>{waitEndedText(reply)}</p>}
+      {stopped && (
+        <p className="text-text-subtle" {...(stoppedWait ? { "data-collab-no-reply": "cancelled" } : { "data-collab-no-result": "" })}>
+          {stoppedCallText(call)}
+        </p>
+      )}
+      {reply?.replied && (
+        <ReplyBlock text={reply.text} projectName={project}
+          onOpen={targetId ? () => open(targetId, providerId, title, reply.turnId) : undefined} />
+      )}
+    </div>
+  );
+  const details = (
+    <>
+      {role && (
+        <p className="text-text-subtle" data-collab-role="">
+          Agent role: <span className="text-text">{role.title}</span>{role.department ? ` · ${role.department}` : ""}
+          {result && !result.agent && " · not made an agent"}
+        </p>
+      )}
+      {call.tool === "create_session" && call.task && <Excerpt label="Task" text={call.task} />}
+      {role?.rules && <Excerpt label="Rules" text={role.rules} />}
+      {result?.note && <p className="text-warning whitespace-pre-wrap break-words" data-collab-note="">{result.note}</p>}
+      {call.tool === "send_to_session" && call.message && <Excerpt label="Message" text={call.message} />}
+      {result?.status && call.tool !== "session_status" && <StatusLine status={result.status} />}
+      {result?.sessions?.map((s) => (
+        <StatusLine key={s.sessionId} status={s} onOpen={() => open(s.sessionId, s.providerId, s.title)} />
+      ))}
+      {!result && !isError && rawText && <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-text-subtle">{rawText}</pre>}
+    </>
+  );
+
+  if (classic) {
+    const card = (
+      <div data-tool-ref={toolUseId} data-tool-status={status} data-session-collab-card={call.tool} className="rounded-[11px] border border-info/30 overflow-hidden text-xs bg-panel">
+        <div className="flex items-center min-w-0">
+          <button
+            type="button"
+            onClick={() => setExpanded(!expanded)}
+            aria-expanded={expanded}
+            className="flex items-center gap-2.5 px-2.5 py-2 flex-1 min-w-0 text-left can-hover:hover:bg-panel-2/40 transition-colors max-md:min-h-11"
+          >
+            <span className="inline-flex items-center justify-center size-6 rounded-[7px] shrink-0 bg-info/15 text-info">
+              <Icon className="size-3.5" />
+            </span>
+            <span className="flex min-w-0 items-center gap-1.5 text-text font-medium">
+              <span className="shrink-0">{verb}</span>
+              {call.tool !== "session_status" && title && <span className="min-w-0 truncate text-text-subtle">{title}</span>}
+              {call.tool !== "session_status" && providerId && <ProviderBadge providerId={providerId} />}
+              {pick && <span data-collab-pick="" className="shrink-0 truncate text-[10px] text-text-subtle">{pick}</span>}
+              {kind && (
+                <span data-collab-kind={kind} className="shrink-0 rounded-full border border-border px-1.5 text-[10px] leading-4 text-text-subtle">{kind}</span>
+              )}
+              {call.tool === "session_status" && result?.sessions && (
+                <span className="text-text-subtle">· {result.sessions.length} {result.sessions.length === 1 ? "session" : "sessions"}</span>
+              )}
+            </span>
+            <span className="ml-auto flex items-center gap-2 shrink-0">
+              {/* Below md the header has no room for a label beside the title and badge (it ran over
+                  the badge): each state says itself in the line under the header there instead. */}
+              {sent && <span className="text-[10px] text-text-subtle max-md:hidden" data-collab-sent="">sent · awaiting reply</span>}
+              {reply?.replied && <span className="text-[10px] text-success max-md:hidden">replied</span>}
+              {interrupted && <span className="text-[10px] text-text-subtle max-md:hidden">stopped waiting</span>}
+              {reply && !reply.replied && !interrupted && <span className="text-[10px] text-warning max-md:hidden">no reply</span>}
+              {(stopped || status === "stopped" || status === "no-result") && (
+                <span className="text-[10px] text-warning max-md:hidden">{stoppedWait ? "wait cancelled" : statusWord(status) ?? "Stopped"}</span>
+              )}
+              {stopped ? <CardStatusIcon status="stopped" />
+                : status !== "error" && (sent || interrupted) ? <CheckCircle2 className="size-3.5 text-text-3" />
+                  : <CardStatusIcon status={status} />}
+              <CardChevron open={expanded} />
+            </span>
+          </button>
+          {targetId && (
+            <button
+              type="button"
+              onClick={() => open(targetId, providerId, title)}
+              title={`Open ${title ?? "the session"}`}
+              className="shrink-0 mr-1 px-2.5 h-7 rounded-md text-primary font-medium can-hover:hover:bg-accent-wash transition-colors max-md:h-11 max-md:min-w-11"
+            >
+              Open session
+            </button>
+          )}
+        </div>
+        {under}
+        {expanded && <div className="px-2.5 pb-2 space-y-1.5 select-text">{details}</div>}
+      </div>
+    );
+    return below ? <div>{card}{below}</div> : card;
+  }
+
   return (
     <ToolLine
       icon={Icon}
@@ -116,54 +223,9 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
           Open session
         </button>
       ) : undefined}
-      below={hasUnder || below ? (
-        <>
-          {hasUnder && (
-            <div className="tl-below">
-      {waiting && (
-        <WaitingLine
-          // A create's new session is not known until it answers: Stop waiting then ends every wait of this chat.
-          onStop={chat?.sessionId && project ? () => stopWaiting(project, chat.sessionId, call.tool === "send_to_session" ? call.sessionId : undefined) : undefined}
-        />
-      )}
-      {sent && <p className="md:hidden text-text-subtle">Sent · awaiting reply. Its answer comes in as a message.</p>}
-      {result?.routed && (
-        <p className="text-warning break-words select-text" data-collab-routed="">Asked for on Codex, started on Claude: the Codex week is down to its reserve for images, video and scripts. {result.routed.reason}</p>
-      )}
-      {isError && rawText && <p className="text-error whitespace-pre-wrap break-words select-text">{rawText}</p>}
-      {reply && !reply.replied && <p className="text-text-subtle" data-collab-no-reply={reply.reason}>{waitEndedText(reply)}</p>}
-      {stopped && (
-        <p className="text-text-subtle" {...(stoppedWait ? { "data-collab-no-reply": "cancelled" } : { "data-collab-no-result": "" })}>
-          {stoppedCallText(call)}
-        </p>
-      )}
-      {reply?.replied && (
-        <ReplyBlock text={reply.text} projectName={project}
-          onOpen={targetId ? () => open(targetId, providerId, title, reply.turnId) : undefined} />
-      )}
-            </div>
-          )}
-          {below && <div className="tl-mark">{below}</div>}
-        </>
-      ) : undefined}
+      below={under || below ? <>{under}{below && <div className="tl-mark">{below}</div>}</> : undefined}
     >
-        <div className="tl-section space-y-1.5">
-          {role && (
-            <p className="text-text-subtle" data-collab-role="">
-              Agent role: <span className="text-text">{role.title}</span>{role.department ? ` · ${role.department}` : ""}
-              {result && !result.agent && " · not made an agent"}
-            </p>
-          )}
-          {call.tool === "create_session" && call.task && <Excerpt label="Task" text={call.task} />}
-          {role?.rules && <Excerpt label="Rules" text={role.rules} />}
-          {result?.note && <p className="text-warning whitespace-pre-wrap break-words" data-collab-note="">{result.note}</p>}
-          {call.tool === "send_to_session" && call.message && <Excerpt label="Message" text={call.message} />}
-          {result?.status && call.tool !== "session_status" && <StatusLine status={result.status} />}
-          {result?.sessions?.map((s) => (
-            <StatusLine key={s.sessionId} status={s} onOpen={() => open(s.sessionId, s.providerId, s.title)} />
-          ))}
-          {!result && !isError && rawText && <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-text-subtle">{rawText}</pre>}
-        </div>
+      <div className="tl-section space-y-1.5">{details}</div>
     </ToolLine>
   );
 }

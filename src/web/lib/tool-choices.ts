@@ -3,9 +3,17 @@
  * under another id when its turn ends and when history is read back, which mounts its lines anew.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useChatViewMode } from "@/stores/chat-view-mode-store";
 
 const choices = new Map<string, boolean>();
 const MAX_CHOICES = 200;
+
+// A line on screen resets itself; this also forgets the choices of the look that is not being drawn.
+useChatViewMode.subscribe(({ mode }, { mode: before }) => {
+  const verbose = (mode === "verbose") !== (before === "verbose");
+  const thinking = (mode !== "normal") !== (before !== "normal");
+  for (const key of choices.keys()) if (key.includes("thinking:") ? thinking : verbose) choices.delete(key);
+});
 
 /** For tests, which reuse call ids across files. */
 export function forgetToolChoices(): void {
