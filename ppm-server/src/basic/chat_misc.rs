@@ -113,6 +113,19 @@ fn known(c: &Connection, home: &std::path::Path, id: &str) -> rusqlite::Result<O
     .optional()
 }
 
+/// The provider chat `id` (its row id or a Codex thread id) runs on: `row_provider` for a chat row, which tells Antigravity
+/// and Cursor chats apart from Claude's as `Known.codex` cannot, else what an Assistant-only row records.
+fn provider_of(c: &Connection, id: &str) -> rusqlite::Result<&'static str> {
+    let row: Option<String> = c
+        .query_row("SELECT s.id FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1", [id], |r| r.get(0))
+        .optional()?;
+    if let Some(row) = row {
+        return Ok(crate::basic::sessions::row_provider(c, &row));
+    }
+    let own: Option<bool> = c.query_row("SELECT provider='codex' FROM assistant_sessions WHERE id=?1", [id], |r| r.get(0)).optional()?;
+    Ok(if own == Some(true) { "codex" } else { "claude" })
+}
+
 fn claude_root() -> Option<PathBuf> {
     // `HOME`, else `USERPROFILE` (Windows has no `HOME`).
     crate::platform::claude_config_dir().map(|d| d.join("projects"))
@@ -244,7 +257,8 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
         if !truthy(&body["accountId"]) {
             return Err(bad("accountId is required"));
         }
-        let provider=if known(c,&home,&id)?.is_some_and(|k|k.codex){"codex"}else{"claude"};
+        // The chat's own provider, so an Antigravity chat is switched (and its group caps checked) as Antigravity.
+        let provider=provider_of(c,&id)?;
         let account_id=body["accountId"].as_str().unwrap_or_default();
         if let Some(expected)=body.get("expectedAccountId") {
             let current=crate::accounts::session_status::read(c,&id,provider)?;
@@ -896,6 +910,28 @@ mod tests {
         }
         assert!(call("demo",json!({"accountId":"a"})).await.unwrap_err().1.contains("95%"));
         assert!(call("demo",json!({"accountId":"absent"})).await.is_err());
+    }
+
+    /// An Antigravity chat is switched as Antigravity: its account is looked up among Antigravity's and bound there, so
+    /// the switch checks that account's group caps (before, every chat that was not Codex's was taken for Claude's).
+    #[tokio::test]
+    async fn an_antigravity_chat_is_switched_onto_an_antigravity_account() {
+        let dir=tempfile::tempdir().unwrap();
+        let server=crate::test_server(dir.path());
+        let sid={
+            let db=server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",[dir.path().join("demo").to_string_lossy()]).unwrap();
+            let sid=crate::chat::sessions::insert_session(&db,"demo","test",false).unwrap().0;
+            db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES(?1,'acp-1')",[&sid]).unwrap();
+            db.execute("INSERT INTO antigravity_accounts(id,label,home,status) VALUES('g1','Lan','/h','active')",[]).unwrap();
+            assert_eq!(provider_of(&db,&sid).unwrap(),"antigravity");
+            assert_eq!(provider_of(&db,"no-such-chat").unwrap(),"claude");
+            sid
+        };
+        account(State(server.clone()),Path(("demo".to_owned(),sid.clone())),Bytes::from(json!({"accountId":"g1"}).to_string())).await.unwrap();
+        let db=server._db_anchor.lock().unwrap();
+        let bound:String=db.query_row("SELECT account FROM managed_session_accounts WHERE session=?1 AND provider='antigravity'",[&sid],|r|r.get(0)).unwrap();
+        assert_eq!(bound,"g1");
     }
 
     /// A manual switch counts the Fable cap only for a chat on a Fable model: such a chat could otherwise be moved onto an
