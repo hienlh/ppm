@@ -823,3 +823,7 @@ Test Rust nên chạy thêm: `supervisor::autostart`, `app_files`, `ops::release
 | 25/12 05:45 | Gộp nửa 2 đợt 7a (`merge/ppm396-w7a` @cd6021876) | merge --no-ff `022c12fb2`; xung đột `main.rs` (next_step::live::start + learn::daily::start, giữ cả hai), deviations + merge log (hợp) |
 | 25/12 05:47 | Giao đợt 4b cho chat đợt 4 (453379c1), nhánh `merge/ppm396-w4b` gốc 022c12fb2 | 11 commit 7a chuyển sang đợt 4 + phần assistant/ của 61f653308, turn_usage của af04b3760, bf9cb406f; **các hàng Assistant luật 2** (update_channel, autostart, learn.*, Qua đêm, rail, shellCommandStyle, cài model giọng); `cardTakesAnswer` + `cardHasManager`. Đợt 7b của trưởng nhóm chỉ còn: biên dịch/test toàn bộ, merge ghi lịch sử, beta |
 | 25/12 05:47 | Báo đợt 5 thêm 5 commit từ 7a | dec457467, f03295384, 460638a23, 123981a02, 00435e109 |
+
+QL 25/12 05:45:
+- **ppm/233 (AccountCard chung cho Codex/Antigravity: 9edd773a6, 3c32acc33, 9c9afb623): bỏ, có lý do.** Refactor giao diện; rủi ro mất dòng credit hold và chip loại tài khoản của thẻ Codex bên mình; Thăng đã dừng nên không ai sửa tiếp trên AccountCard của Thăng.
+- **Nhánh khác vào 0.28.1:** `fix/ppm470-reset-expiry` (tip 16c3de618, từ 5a367397c) sửa `account-resets.tsx`, `account-usage-extras.tsx`, `codex-reset-credit-button.tsx`, `switch-account-view.tsx`, thêm `reset-expiry-format.ts`. Bước gộp các nhánh 0.28.1 phải có nó (chồng vùng settings/accounts của đợt 3).
