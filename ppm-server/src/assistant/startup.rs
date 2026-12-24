@@ -976,6 +976,8 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     queue.tick();
     // A card about a task follows the task: told it was closed, and kept until the user dismisses it.
     let task_closure = super::card_task_closure::start(s.clone());
+    // Snoozed cards come back when due; the first pass catches up what fell due while PPM was off.
+    let snooze_wake = super::card_snooze_service::spawn_wake_loop(s.clone());
 
     let digest = Digest::new(digest_deps(&s, queue.clone()));
     digest.start();
@@ -987,7 +989,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     });
 
     stop_on_signals(s.clone());
-    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure]) });
+    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure, snooze_wake]) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
 }

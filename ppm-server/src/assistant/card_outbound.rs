@@ -32,6 +32,16 @@ pub trait Sink: Send + Sync {
     /// A card waiting on the user was held for the end of quiet hours: listed on the pinned desk now,
     /// which an edit does without a sound, so it is not out of sight until the window ends.
     fn list_held(&self, _card: &Value) {}
+    /// The user snoozed a card: its copies keep their text, lose the buttons that answer, say until when, and offer
+    /// Show now; it leaves the pinned desk. Nothing rings.
+    fn snoozed(&self, _card: &Value) {}
+    /// A snoozed card came back: the copies already on the phone point at the new message about to ring.
+    fn resurfaced(&self, _card: &Value) {}
+}
+
+/// A snoozed card: it rings for nothing until it comes back (`card_snooze.rs`).
+fn is_snoozed(card: &Value) -> bool {
+    card["snoozedUntil"].is_number()
 }
 
 pub type Listener = Arc<dyn Fn(&Value, &str) + Send + Sync>;
@@ -161,6 +171,9 @@ impl CardOutbound {
 
     /// A queued card reached the front of its chat: it goes out now, as a new card would.
     fn on_shown(self: &Arc<Self>, card: &Value) {
+        if is_snoozed(card) {
+            return;
+        }
         if matches!(self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref(), Some("sent" | "held")) {
             return;
         }
@@ -169,7 +182,7 @@ impl CardOutbound {
 
     /// A card left unanswered too long: rung once more, or sent now if it never went out.
     fn on_overdue(self: &Arc<Self>, card: &Value) {
-        if !shown(&card["status"]) {
+        if !shown(&card["status"]) || is_snoozed(card) {
             return;
         }
         let Some(sink) = self.ready_sink() else { return };
@@ -203,9 +216,47 @@ impl CardOutbound {
         self.on_created(card);
     }
 
+    /// The user snoozed a card. Copies on the phone say so; one held for quiet hours is no longer owed (it is owed again
+    /// when it comes back), so the end of the window does not send it.
+    fn on_snoozed(self: &Arc<Self>, card: &Value) {
+        let id = card["id"].as_str().unwrap_or("");
+        let outbound = self.outbound_of(id);
+        if outbound.as_deref() == Some("held") {
+            self.deps.set_outbound(id, "skipped", self.deps.clock().now());
+        }
+        if matches!(outbound.as_deref(), Some("sent" | "held")) {
+            if let Some(sink) = self.sink() {
+                sink.snoozed(card);
+            }
+        }
+    }
+
+    /// A snoozed card came back: a new message rings, as a new card would (quiet hours hold it, an urgent card rings).
+    fn on_resurfaced(self: &Arc<Self>, card: &Value) {
+        if shown(&card["status"]) && !is_snoozed(card) {
+            if let Some(sink) = self.sink() {
+                sink.resurfaced(card);
+            }
+            self.on_created(card);
+        }
+    }
+
+    /// The user's own Show now: the copies get their buttons back; nothing new is sent.
+    fn on_unsnoozed(self: &Arc<Self>, card: &Value) {
+        if self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref() != Some("sent") {
+            return;
+        }
+        if let Some(sink) = self.ready_sink() {
+            sink.updated(card);
+        }
+    }
+
     fn on_changed(self: &Arc<Self>, card: &Value) {
         let outbound = self.outbound_of(card["id"].as_str().unwrap_or(""));
         let sent = outbound.as_deref() == Some("sent");
+        if is_snoozed(card) && shown(&card["status"]) {
+            return;
+        }
         // Answered on the phone, then opened again because the words never arrived: the copy there has lost its buttons, so
         // the card goes out once more, saying why.
         if card["status"] == "open" && truthy(&card["answer"]["note"]) {
@@ -237,7 +288,12 @@ impl CardOutbound {
             return;
         }
         if let Some(sink) = self.ready_sink() {
-            sink.updated(card);
+            // A snoozed card rewritten by its manager stays snoozed: its copies keep saying so, without answer buttons.
+            if is_snoozed(card) {
+                sink.snoozed(card);
+            } else {
+                sink.updated(card);
+            }
         }
     }
 
@@ -321,6 +377,9 @@ impl CardOutbound {
                 "overdue" => gate.on_overdue(card),
                 "restored" => gate.on_restored(card),
                 "updated" => gate.on_updated(card),
+                "snoozed" => gate.on_snoozed(card),
+                "resurfaced" => gate.on_resurfaced(card),
+                "unsnoozed" => gate.on_unsnoozed(card),
                 _ => gate.on_changed(card),
             }));
             self.st.lock().unwrap().off = Some(off);
@@ -434,7 +493,12 @@ mod card_outbound_trace {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|r| matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && r["kind"].as_str().is_some_and(|k| super::super::card_store::WAITING_CARD_KINDS.contains(&k)) && !truthy(&r["payload"]["queued"]))
+                .filter(|r| {
+                    let kind = r["kind"].as_str().unwrap_or("");
+                    let owed = super::super::card_store::WAITING_CARD_KINDS.contains(&kind)
+                        || (r["resurfacedAt"].is_number() && super::super::card_store::REPORT_CARD_KINDS.contains(&kind));
+                    matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && r["snoozedUntil"].is_null() && owed && !truthy(&r["payload"]["queued"])
+                })
                 .cloned()
                 .collect();
             rows.sort_by_key(|r| (r["createdAt"].as_i64(), r["order"].as_i64()));
@@ -474,6 +538,9 @@ mod card_outbound_trace {
         }
         fn list_held(&self, card: &Value) {
             self.0.calls.lock().unwrap().push(json!({"listHeld":card["id"]}));
+        }
+        fn snoozed(&self, card: &Value) {
+            self.0.calls.lock().unwrap().push(json!({"snoozed":card["id"]}));
         }
     }
 

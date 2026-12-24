@@ -1470,6 +1470,12 @@ impl Inbound {
         // A card's buttons: answered first and quickly, the toast says what happened. The card spends its own codes
         // and rewrites its own message, so nothing is stripped here.
         if let Action::Card(press) = &action {
+            // "⏰ Later", its times, "‹ Back" and Show now: the card stays open whichever is pressed.
+            if super::card_snooze_buttons::handles(&press.op) {
+                let toast = self.press_snooze(chat, press, &group, cq).await;
+                let _ = client.answer_callback_query(id, Some(&toast)).await;
+                return;
+            }
             // Ticking an option decides nothing: the card stays open and keeps its codes.
             if press.op == "toggle" {
                 let toast = self.toggle_choice(chat, press, cq);
@@ -1704,6 +1710,81 @@ impl Inbound {
             0 => "Nothing ticked.".into(),
             n => format!("{n} ticked."),
         }
+    }
+
+    /// "⏰ Later" swaps a copy's buttons for the snooze times, "‹ Back" puts them back, a time snoozes the card (the relay
+    /// then rewrites every copy) and Show now brings a snoozed card back. The toast to show.
+    async fn press_snooze(self: &Arc<Self>, chat: &str, press: &CardPress, group: &str, cq: &Value) -> String {
+        use super::card_snooze_buttons as snooze;
+        let message_id = cq["message"]["message_id"].as_i64();
+        match press.op.as_str() {
+            "snooze_menu" => {
+                let Some(message_id) = message_id else { return "This button is no longer valid.".into() };
+                let choices = match self.deps.backend.snooze_choices(&press.card_id).await {
+                    Ok(choices) if !choices.is_empty() => choices,
+                    Ok(_) => return "No time is left to offer now; snooze it in PPM.".into(),
+                    Err(e) => return e,
+                };
+                let card_id = press.card_id.clone();
+                let rev = press.rev;
+                let back = self.mint(chat, group, Action::Card(CardPress { card_id: card_id.clone(), op: "snooze_back".into(), ..CardPress::default() }));
+                let rows = snooze::menu_rows(
+                    &choices,
+                    |choice| self.mint(chat, group, Action::Card(CardPress { card_id: card_id.clone(), op: "snooze".into(), option_id: Some(choice.to_owned()), rev, ..CardPress::default() })),
+                    back,
+                );
+                snooze::keep_keyboard(chat, message_id, cq["message"]["reply_markup"].clone());
+                self.set_buttons(chat, message_id, Some(json!({"inline_keyboard": rows})));
+                snooze::MENU_TOAST.into()
+            }
+            "snooze_back" => match message_id.and_then(|m| snooze::take_keyboard(chat, m).map(|k| (m, k))) {
+                Some((message_id, keyboard)) => {
+                    self.set_buttons(chat, message_id, Some(keyboard));
+                    "Back.".into()
+                }
+                None => "This button is no longer valid.".into(),
+            },
+            "snooze" => {
+                let choice = press.option_id.clone().unwrap_or_default();
+                match self.deps.backend.snooze_card(&press.card_id, &choice, press.rev).await {
+                    Ok(card) => {
+                        if let Some(m) = message_id {
+                            snooze::take_keyboard(chat, m);
+                        }
+                        let now = jiff::Timestamp::now().as_millisecond();
+                        let until = card["snoozedUntil"].as_i64().unwrap_or(now);
+                        format!("Snoozed until {}.", snooze::until_text(until, now, self.deps.backend.assistant_zone().as_deref()))
+                    }
+                    Err(e) => e,
+                }
+            }
+            _ => match self.deps.backend.unsnooze_card(&press.card_id).await {
+                Ok(_) => "Back in Waiting on you.".into(),
+                Err(e) => e,
+            },
+        }
+    }
+
+    /// Replaces a message's buttons (`None` takes them away).
+    fn set_buttons(&self, chat: &str, message_id: i64, markup: Option<Value>) {
+        use super::send_queue::{Outcome, Task};
+        let chat_s = chat.to_owned();
+        let task = Task {
+            key: None,
+            final_: false,
+            label: "snooze buttons".into(),
+            run: Arc::new(move |client: Arc<Client>| {
+                let (chat, markup) = (chat_s.clone(), markup.clone());
+                Box::pin(async move {
+                    match client.edit_message_reply_markup(&chat, message_id, markup.as_ref()).await {
+                        Ok(_) => Outcome::Done,
+                        Err(f) => Outcome::Failed(format!("{} {}", f.error_code.map(|c| c.to_string()).unwrap_or_default(), f.description)),
+                    }
+                })
+            }),
+            on_dropped: None,
+        };
+        self.deps.queue.enqueue(chat, task);
     }
 
     fn remove_buttons(&self, chat: &str, message_id: i64) {

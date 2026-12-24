@@ -123,8 +123,10 @@ pub(crate) fn cas_in(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &
             stored[key] = kept.clone();
         }
     }
+    // A change of status ends any snooze: a card answered, withdrawn or replaced while snoozed never comes back, and one
+    // restored waits now rather than at the old time (`card_snooze.rs`).
     let changed = tx.execute(
-        "UPDATE assistant_cards SET status=?,answer_json=?,updated_at=? WHERE id=? AND status=?",
+        "UPDATE assistant_cards SET status=?,answer_json=?,updated_at=?,snoozed_until=NULL,resurfaced_at=NULL WHERE id=? AND status=?",
         params![to, (!stored.is_null()).then(|| stored.to_string()), now, id, from],
     )?;
     if changed == 0 {

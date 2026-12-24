@@ -631,6 +631,14 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name='outbound_error')", [], |r| r.get::<_, bool>(0))? {
         db.execute("ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT", [])?;
     }
+    // A card's snooze (`assistant/card_snooze.rs`). The index goes after the columns: in `schema.sql` it would fail on a
+    // database that does not have them yet.
+    for (column, definition) in crate::assistant::card_snooze::SNOOZE_COLUMNS {
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name=?1)", [column], |r| r.get::<_, bool>(0))? {
+            db.execute(&format!("ALTER TABLE assistant_cards ADD COLUMN {column} {definition}"), [])?;
+        }
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_assistant_cards_snoozed ON assistant_cards(snoozed_until) WHERE snoozed_until IS NOT NULL;")?;
     db.execute_batch(include_str!("vault/schema.sql"))?;
     db.execute_batch(include_str!("proxy/schema.sql"))?;
     db.execute_batch(include_str!("jira/schema.sql"))?;

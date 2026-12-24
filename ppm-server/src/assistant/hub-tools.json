@@ -2,7 +2,7 @@
   {
     "name": "chats_attention",
     "title": "What needs the user",
-    "description": "Overview of what waits on the user across projects: waitingCounts (decisions and unseen reports as \"Waiting on you\" counts them, chats' own cards, tasks waiting on the user, and tasks of those with no card), the PPM Assistant's own cards still open (assistantCards: a manager's needs-decision or urgent report, a manager chat's approval or question, a held rules change, a paused budget; id, project, kind, title, when it was sent; any age, `since` does not apply), the done and failed reports the user has not dismissed (unseenReports; a card that answers a reply the user typed on an older card names it in replyTo: cardId, replyId and that card's title, and one PPM filed itself because the manager's turn ended without a card has filedByPpm), the replies still owed an answer by a manager (owedAnswers: the older card, reply id, title, project, when the user replied and how many minutes ago; owedAnswersCount is the whole count), the open tasks marked as waiting on the user per project (waitingTasks: total, covered by a card or decision, uncovered, and the oldest uncovered), then the user's chats, open or not: cards waiting for an answer (with what each would run), chats running, cards lost to a restart, chats stopped on an error, finished chats not yet read, and finished ones already read. Each group lists at most 20. Never asks.",
+    "description": "Overview of what waits on the user across projects: waitingCounts (decisions and unseen reports as \"Waiting on you\" counts them, chats' own cards, tasks waiting on the user, and tasks of those with no card; `snoozed` counts the cards the user snoozed, which are not in the other counts), the cards the user snoozed (snoozed: id, kind, title, project, until, snoozedAt and who snoozed it; a snoozed card still holds its chat, but rings for nothing until its time), the PPM Assistant's own cards still open (assistantCards: a manager's needs-decision or urgent report, a manager chat's approval or question, a held rules change, a paused budget; id, project, kind, title, when it was sent; any age, `since` does not apply), the done and failed reports the user has not dismissed (unseenReports; a card that answers a reply the user typed on an older card names it in replyTo: cardId, replyId and that card's title, and one PPM filed itself because the manager's turn ended without a card has filedByPpm), the replies still owed an answer by a manager (owedAnswers: the older card, reply id, title, project, when the user replied and how many minutes ago; owedAnswersCount is the whole count), the open tasks marked as waiting on the user per project (waitingTasks: total, covered by a card or decision, uncovered, and the oldest uncovered), then the user's chats, open or not: cards waiting for an answer (with what each would run), chats running, cards lost to a restart, chats stopped on an error, finished chats not yet read, and finished ones already read. Each group lists at most 20. Never asks.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -183,6 +183,47 @@
         }
       },
       "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "card_snooze",
+    "title": "Snooze cards, or bring them back",
+    "description": "When the user asks to be reminded of waiting cards later (\"nhắc lại thẻ deploy lúc 8h tối\"): snoozes them until a time, or brings snoozed ones back now with `unsnooze`. A snooze answers nothing: the chat or manager that asked keeps waiting. The card leaves Waiting on you and its counts, then comes back on top at that time and rings on Telegram again; withdrawn, replaced or answered meanwhile, it never comes back. `choice` names one of the times the menus offer (1h, 3h, evening = 19:00 today, tomorrow = 09:00 tomorrow, monday = 09:00 next Monday, before_deadline = 10 minutes before the card expires), in the user's time zone; `until` names any other time. Snoozing runs only in a turn the user spoke in; bringing back runs in any turn. A card that expires before the time is refused unless `pastDeadline` is true, which only the user may decide. chats_attention lists the snoozed cards (snoozed) with their times.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cards": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "maxItems": 20,
+          "description": "Card ids, whole or their first 8 characters (from chats_attention or card_lookup)."
+        },
+        "choice": {
+          "type": "string",
+          "enum": ["1h", "3h", "evening", "tomorrow", "monday", "before_deadline"],
+          "description": "One of the offered times. A time already past, or less than half an hour away, is not offered and is refused."
+        },
+        "until": {
+          "type": "string",
+          "description": "Any other time, ISO 8601 with its offset (2026-12-25T19:00:00+00:00). At least a minute from now."
+        },
+        "unsnooze": {
+          "type": "boolean",
+          "description": "Bring the named snoozed cards back into Waiting on you now (Show now). Nothing rings."
+        },
+        "pastDeadline": {
+          "type": "boolean",
+          "description": "Snooze past the card's deadline anyway (it is refused when it expires). Only when the user said so."
+        }
+      },
+      "required": ["cards"],
       "additionalProperties": false
     },
     "annotations": {

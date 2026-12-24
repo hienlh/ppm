@@ -18,6 +18,7 @@ pub mod card_move;
 pub mod card_relay;
 pub mod card_reminders;
 pub mod card_replies;
+pub mod card_snooze_buttons;
 pub mod client;
 pub mod commands;
 pub mod connect;

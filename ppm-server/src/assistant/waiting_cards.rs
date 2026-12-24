@@ -146,6 +146,10 @@ pub fn promote_queued(card: &Value, session_id: &str, ops: &dyn CardOps) -> bool
 /// once more each time. A round already told is not told twice (TS `markOverdueCard`).
 pub fn mark_overdue(session_id: &str, request_id: &str, shown_at: i64, scheduled: bool, round: u32, ops: &dyn CardOps) {
     let Some(row) = ops.open_request_card(Some(session_id), request_id) else { return };
+    // The user snoozed it: nothing rings until it comes back (`card_snooze.rs`).
+    if row["snoozedUntil"].is_number() {
+        return;
+    }
     // A later reminder (20 minutes, an hour) rings again; a round already told is not told twice.
     if !row["payload"]["waitingSince"].is_null() && u64::from(round) <= row["payload"]["overdueRound"].as_u64().unwrap_or(0) {
         return;

@@ -133,6 +133,8 @@ mod card_images;
 pub(crate) mod card_store;
 pub(crate) mod card_snooze;
 pub(crate) mod card_snooze_choices;
+pub(crate) mod card_snooze_service;
+pub(crate) mod card_snooze_tool;
 #[cfg(test)]
 mod card_snooze_tests;
 #[cfg(test)]

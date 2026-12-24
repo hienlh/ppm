@@ -349,6 +349,18 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
                 }
             }
         }
+        // Cards the user snoozed: not in the counts above, back on top at their time.
+        let mut snoozed: Vec<Value> = match super::card_snooze::list_snoozed(db) {
+            Ok(mut list) => {
+                list.retain(|card| project_filter.as_ref().is_none_or(|f| card["projectName"].as_str() == Some(f.as_str())));
+                list.iter().map(super::card_snooze_service::snoozed_row).collect()
+            }
+            Err(_) => {
+                notes.push("The snoozed cards could not be read.".into());
+                Vec::new()
+            }
+        };
+        waiting_counts["snoozed"] = json!(snoozed.len());
 
         let unread_rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = db
             .prepare("SELECT session_id, type, project, title FROM session_unread WHERE count>0")?
@@ -537,6 +549,7 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
             ("recentlyAnswered", &mut recently_answered),
             ("assistantCards", &mut assistant_cards),
             ("unseenReports", &mut unseen_reports),
+            ("snoozed", &mut snoozed),
             ("waitingTasks", &mut waiting_tasks),
             ("needsDecision", &mut needs_decision),
             ("running", &mut running),
@@ -559,6 +572,7 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
             "waitingCounts": waiting_counts,
             "assistantCards": assistant_cards,
             "unseenReports": unseen_reports,
+            "snoozed": snoozed,
             "owedAnswers": owed_answers,
             "owedAnswersCount": owed_count,
             "needsDecision": needs_decision,
