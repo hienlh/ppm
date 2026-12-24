@@ -5,17 +5,16 @@
 use super::{
     pr_discussion::PR_API_COMMENT_PATH,
     shell_temp_paths::{
-        expand_word, has_win_drive, inside_temp, is_git_bash_drive, lexical_resolve,
-        shell_variables, ExpandedWord, ShellVar,
+        expand_word, inside_temp, is_abs_like, lexical_resolve, shell_variables, ExpandedWord,
+        ShellVar,
     },
-    shell_words::{base_name, simple_commands},
+    shell_words::{base_name, simple_commands_in, unwrap_in, Dialect},
     js_re::{DOT, NOT_WS, WS, WS_CHARS},
     types::{has_secret_env_ref, is_secret_path, HardLimitCategory, HardLimitHit},
 };
 use regex::Regex;
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
     sync::LazyLock,
 };
 
@@ -131,8 +130,10 @@ static NESTED_SHELLS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(bash|sh|zsh|dash|ksh|fish|pwsh|powershell|cmd)$").unwrap()
 });
 
+/// The flag before a nested shell's script. cmd takes `/r` as `/c` (an old spelling still accepted); `//c`, `//k` and
+/// `//r` are how Git Bash spells them (a single `/c` would be rewritten into a path by MSYS).
 static NESTED_FLAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i-u)^(-c|-lc|-ic|-command|-c:|/c|/k)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)^(-c|-lc|-ic|-command|-c:|/c|/k|/r|//c|//k|//r)$").unwrap());
 
 static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
@@ -266,10 +267,6 @@ fn isolated_ppm_home(vars: &HashMap<String, ShellVar>) -> bool {
         ShellVar::Path(val) => inside_temp(val),
         ShellVar::Unknown => false,
     }
-}
-
-fn is_abs_like(p: &str) -> bool {
-    Path::new(p).is_absolute() || is_git_bash_drive(p) || has_win_drive(p)
 }
 
 fn join_and_resolve(base: &str, target: &str) -> String {
@@ -439,20 +436,41 @@ fn git_args(words: &[String]) -> &[String] {
     }
 }
 
+/// cmd's `if <condition> <command>` and `start ["title"] [/switches] <command>` run the command after them. The
+/// condition and the title have no fixed length (and the title's quotes are gone once a nested script is joined),
+/// so the command is taken from the first word that names a delete program, a shell, `call`, `start` or `if`:
+/// `if exist C:\x rd /s /q C:\x` judges `rd /s /q C:\x`, `start "" cmd /c …` judges `cmd /c …`.
+fn cmd_inner_command(words: Vec<String>) -> Vec<String> {
+    if !matches!(words.first().map(String::as_str), Some("if" | "start")) {
+        return words;
+    }
+    let found = words.iter().skip(1).position(|w| {
+        let name = base_name(w.trim_start_matches('@'));
+        DELETE_PROGRAMS.contains(name.as_str())
+            || NESTED_SHELLS.is_match(&name)
+            || matches!(name.as_str(), "call" | "start" | "if")
+    });
+    match found {
+        Some(at) => cmd_inner_command(unwrap_in(words[at + 1..].to_vec(), Dialect::Cmd)),
+        None => words,
+    }
+}
+
 pub(crate) fn shell_hard_limits(
     command: &str,
     project_root: Option<&str>,
     cwd: Option<&str>,
     powershell: bool,
 ) -> Vec<HardLimitHit> {
-    shell_hard_limits_inner(command, project_root, cwd, powershell, 0)
+    let dialect = if powershell { Dialect::PowerShell } else { Dialect::Bash };
+    shell_hard_limits_inner(command, project_root, cwd, dialect, 0)
 }
 
 fn shell_hard_limits_inner(
     command: &str,
     project_root: Option<&str>,
     cwd: Option<&str>,
-    powershell: bool,
+    dialect: Dialect,
     depth: usize,
 ) -> Vec<HardLimitHit> {
     let mut hits: Vec<HardLimitHit> = Vec::new();
@@ -515,7 +533,8 @@ fn shell_hard_limits_inner(
     static APPROVAL_PERM_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i-u)approval|permission").unwrap());
 
-    for words in simple_commands(command, powershell) {
+    for words in simple_commands_in(command, dialect) {
+        let words = if dialect == Dialect::Cmd { cmd_inner_command(words) } else { words };
         let prog = words.first().map(String::as_str).unwrap_or("");
         let sub = words.get(1).map(String::as_str).unwrap_or("");
         let rest = if words.len() > 2 { &words[2..] } else { &[] };
@@ -559,12 +578,19 @@ fn shell_hard_limits_inner(
             if let Some(flag_idx) = args.iter().position(|a| NESTED_FLAG.is_match(a)) {
                 let script = args[flag_idx + 1..].join(" ");
                 if !script.is_empty() {
-                    let nested_ps = matches!(prog, "pwsh" | "powershell");
+                    // Each nested shell's script is split by its own quoting. PowerShell and cmd keep `\` as a
+                    // path separator, or `cmd /c rd /s /q C:\Users\bob` reads as `C:Usersbob`, a name inside the
+                    // project; cmd also has no `'` quote and escapes with `^`.
+                    let nested = match prog {
+                        "pwsh" | "powershell" => Dialect::PowerShell,
+                        "cmd" => Dialect::Cmd,
+                        _ => Dialect::Bash,
+                    };
                     for h in shell_hard_limits_inner(
                         &script,
                         project_root,
                         base.as_deref(),
-                        nested_ps,
+                        nested,
                         depth + 1,
                     ) {
                         add(h.category, h.reason);
@@ -577,7 +603,7 @@ fn shell_hard_limits_inner(
                 &args.join(" "),
                 project_root,
                 base.as_deref(),
-                false,
+                Dialect::Bash,
                 depth + 1,
             ) {
                 add(h.category, h.reason);
@@ -956,4 +982,32 @@ fn shell_hard_limits_inner(
     }
 
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::shell_temp_paths::is_abs_like_on;
+
+    /// Windows: a path rooted on the current drive (`\x`, `/x`), a drive path and a UNC path are absolute, as Node's
+    /// win32 `isAbsolute` says. Rust's `Path::is_absolute` called the first two relative.
+    #[test]
+    fn windows_rooted_paths_are_absolute() {
+        for p in [r"\Users\bob\stuff", "/var/lib/build", "/", r"\", r"C:\Users\bob", "C:/x", r"\\server\share\x", "/c/Users/bob"] {
+            assert!(is_abs_like_on(p, true), "{p}");
+        }
+        for p in ["x", "./x", r"..\x", r"src\a.ts", "C:relative", ""] {
+            assert!(!is_abs_like_on(p, true), "{p}");
+        }
+    }
+
+    /// POSIX keeps its own rule (`/` only), plus drive and Git Bash forms, as before.
+    #[test]
+    fn posix_rooted_paths_are_absolute() {
+        for p in ["/var/lib/build", "/", "/c/Users/bob", r"C:\Users\bob"] {
+            assert!(is_abs_like_on(p, false), "{p}");
+        }
+        for p in [r"\Users\bob", "x", "./x", ""] {
+            assert!(!is_abs_like_on(p, false), "{p}");
+        }
+    }
 }

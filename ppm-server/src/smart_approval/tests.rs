@@ -4,7 +4,7 @@ use super::{
     hard_limits_in_bypass::{hard_limits_in_bypass, set_hard_limits_in_bypass},
     project_settings::{clean_markers, project_settings_patch_error},
     read_only_tools::is_read_only_tool,
-    shell_words::simple_commands,
+    shell_words::{simple_commands, simple_commands_in, Dialect},
     smart_call::claude_smart_call,
     types::{is_waivable_hard_limit, HardLimitCategory},
     upgrade::apply_smart_approvals_upgrade,
@@ -21,12 +21,14 @@ use serde_json::json;
 use std::{collections::HashMap, path::PathBuf};
 
 fn fixture_dirs() -> (tempfile::TempDir, tempfile::TempDir, String, PathBuf) {
+    // A project root is a plain path, as PPM stores it: on Windows `canonicalize` gives the verbatim `\\?\C:\…`
+    // form, which the read-only check rightly refuses as a device path.
     let root_tmp = tempfile::tempdir().unwrap();
-    let root = root_tmp.path().canonicalize().unwrap();
+    let root = crate::storage::without_verbatim_prefix(root_tmp.path().canonicalize().unwrap());
     std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(root.join("src/a.ts"), "x").unwrap();
+    std::fs::write(root.join("src").join("a.ts"), "x").unwrap();
     let home_tmp = tempfile::tempdir().unwrap();
-    let home = home_tmp.path().canonicalize().unwrap();
+    let home = crate::storage::without_verbatim_prefix(home_tmp.path().canonicalize().unwrap());
     let root_str = root.to_string_lossy().replace('\\', "/");
     (root_tmp, home_tmp, root_str, home)
 }
@@ -90,6 +92,58 @@ fn shell_words_splits_and_unwraps_wrappers() {
             vec!["sub"],
             vec!["remove-item", r#"$s\m7.csv"#],
         ]
+    );
+    // Bash inside "...": `\` is dropped only before `$`, `` ` ``, `"`, `\` and a newline, and kept anywhere else.
+    assert_eq!(
+        simple_commands(r#"rm -rf "C:\Users\bob" "a\$b" "q\"x" "s\\t" "l\
+m""#, false),
+        vec![vec!["rm", "-rf", r"C:\Users\bob", "a$b", "q\"x", r"s\t", "lm"]]
+    );
+    // cmd: only `"` quotes (`'` is a plain character), `^` escapes the next character outside quotes and stays
+    // inside them, `\` is a path separator.
+    assert_eq!(
+        simple_commands_in(r#"echo Don't & r^d /s /q C^:\Users\bob "a^b c" x^"#, Dialect::Cmd),
+        vec![
+            vec!["echo", "Don't"],
+            vec!["rd", "/s", "/q", r"C:\Users\bob", "a^b c", "x"],
+        ]
+    );
+    // Bash compound-command words lead to the command after them.
+    assert_eq!(
+        simple_commands("if [ -d x ]; then rm -rf x; elif ! rm y; then { rm z; }; fi", false),
+        vec![
+            vec!["[", "-d", "x", "]"],
+            vec!["rm", "-rf", "x"],
+            vec!["rm", "y"],
+            vec!["rm", "z"],
+            vec!["}"],
+            vec!["fi"],
+        ]
+    );
+    // cmd: `@` and `call` lead to the command, the name ends at `/`, and `,` `;` `=` are blanks.
+    assert_eq!(
+        simple_commands_in(r"@rd/s/q C:\x & call del,/q,a.txt & rd;x & C:/tools/rm.exe a", Dialect::Cmd),
+        vec![
+            vec!["rd", "/s", "/q", r"C:\x"],
+            vec!["del", "/q", "a.txt"],
+            vec!["rd", "x"],
+            vec!["rm", "a"],
+        ]
+    );
+    // PowerShell: a script block's `{` `}` cut commands and `try`/`catch`/… lead to the next word; `${…}` and
+    // `@{…}` stay one word.
+    assert_eq!(
+        simple_commands(r"try { Remove-Item -Recurse C:\x } catch {}; Remove-Item ${env:TEMP}\a; $h = @{a=1}", true),
+        vec![
+            vec!["remove-item", "-Recurse", r"C:\x"],
+            vec!["remove-item", r"${env:TEMP}\a"],
+            vec!["$h", "=", "@{a=1}"],
+        ]
+    );
+    // Unquoted, bash still eats every `\`; single quotes keep it.
+    assert_eq!(
+        simple_commands(r"rm -rf C:\Users\bob 'C:\Users\bob'", false),
+        vec![vec!["rm", "-rf", "C:Usersbob", r"C:\Users\bob"]]
     );
     // Multi-byte UTF-8 words never panic.
     assert_eq!(
@@ -222,9 +276,114 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
         assert!(cats(cmd, &root, &root, &prod).contains(&expected), "cmd={cmd}");
     }
 
-    // Sibling copies and /tmp scratch deletes.
+    // A rooted path is outside the project on every platform: `/`, and Git Bash's `/c/...` drive form.
+    // cmd's script is split without bash escapes, from PowerShell (`/c`) and from Git Bash (`//c`).
+    for cmd in [r"cmd /c rd /s /q C:\Users\bob", r"cmd.exe /k del /q C:\Users\bob\x.txt"] {
+        assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+    }
+    for cmd in [r#"cmd //c "rd /s /q C:\\Users\\bob""#, r#"cmd /c "rd /s /q C:\Users\bob""#] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+    }
+    // cmd has no `'` quote, so a lone apostrophe does not hide the delete after `&`; `^` escapes are undone, so
+    // `r^d` and `C^:` are still `rd` and `C:`; `/r` (`//r` from Git Bash) runs a script like `/c`.
+    for cmd in [
+        r#"cmd /c "echo Don't worry & rd /s /q C:\Users\PC\old""#,
+        r"cmd /c r^d /s /q C:\Users\bob",
+        r"cmd /c rd /s /q C^:\Users\bob",
+        r"cmd /r rd /s /q C:\Users\bob",
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+    }
+    for cmd in [r#"cmd //c "echo it's & rd /s /q C:\Users\bob""#, r#"cmd //r "rd /s /q C:\Users\bob""#] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+    }
+    // An ordinary cmd script inside the project stays clear.
+    assert!(ps_cats(r#"cmd /c "echo it's fine & del /q build\x.tmp""#, &root, &root, &prod).is_empty());
+
+    // A delete inside a PowerShell script block (`if`, `try`, `ForEach-Object`, `foreach`, `& { }`) is judged.
+    for cmd in [
+        r"if (Test-Path C:\x) { Remove-Item -Recurse -Force C:\x }",
+        r"try { Remove-Item -Recurse C:\x } catch {}",
+        r"Get-ChildItem C:\x | ForEach-Object { Remove-Item $_ -Recurse }",
+        r"foreach ($f in $l) { Remove-Item -Recurse C:\x }",
+        r"& { Remove-Item -Recurse C:\x }",
+        r"try{Remove-Item -Recurse C:\x}finally{}",
+        r#"powershell -Command "if (Test-Path C:\x) { Remove-Item -Recurse C:\x }""#,
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+    }
+    for cmd in [
+        r"if (Test-Path build) { Remove-Item -Recurse build }",
+        r"try { Remove-Item -Recurse build\x } catch { Write-Host $_ }",
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+
+    // A delete behind bash's `then`, `do`, `else`, `!` or `{` is still judged, on every platform.
+    for cmd in [
+        "if [ -d /opt/app ]; then rm -rf /opt/app; fi",
+        "for d in a b; do rm -rf /opt/app; done",
+        "while true; do rm -rf ~/x; done",
+        "if false; then :; else rm -rf /opt/app; fi",
+        "! rm -rf /opt/app",
+        "{ rm -rf /opt/app; }",
+        "bash -c 'if true; then rm -rf /opt/app; fi'",
+    ] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+    }
+    for cmd in ["if [ -d dist ]; then rm -rf dist; fi", "for d in a b; do rm -rf build/x; done"] {
+        assert!(cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+    // cmd: a delete after `if <condition>`, `for … do`, `@`, `call` or `start ["title"]` is judged, and so are
+    // `rd/s/q` and `rd,/s,/q,` (cmd ends the name at `/` and reads `,` `;` `=` as blanks).
+    for cmd in [
+        r"cmd /c if exist C:\x rd /s /q C:\x",
+        r"cmd /c if not exist C:\keep rd /s /q C:\x",
+        r#"cmd /c "for %d in (a b) do rd /s /q C:\x""#,
+        r"cmd /c @rd /s /q C:\x",
+        r"cmd /c call rd /s /q C:\x",
+        r#"cmd /c start "" cmd /c rd /s /q C:\x"#,
+        r#"cmd /c start "Clean up" /wait cmd /c rd /s /q C:\x"#,
+        r"cmd /c rd/s/q C:\x",
+        r"cmd /c rd,/s,/q,C:\x",
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+    }
+    for cmd in [r#"cmd //c "if exist C:\x rd /s /q C:\x""#, r#"cmd //c "call rd /s /q C:\x""#] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+    }
+    for cmd in [
+        r"cmd /c if exist build\x.tmp del /q build\x.tmp",
+        r"cmd /c if exist build\x echo ok",
+        r"cmd /c @del /q build\x.tmp",
+        r"cmd /c rd/s/q build",
+        r"cmd /c rd,/s,/q,build",
+        r#"cmd /c start "" cmd /c del /q build\x.tmp"#,
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+    // A drive path in double quotes keeps its `\` in bash, so it is still a drive path outside the project.
+    for cmd in ["cd / && rm -rf x", "rm -rf /c/Users/bob/stuff", "rm -rf /var/lib/build", r#"rm -rf "C:\Users\PC\Documents""#] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "cmd={cmd}");
+    }
+    // On Windows a path rooted on the current drive (`\Users\...`, `/var/...`) is absolute too, as Node's win32 rule
+    // says; Rust's `Path::is_absolute` says it is not, which made such deletes count as inside the project.
+    // PowerShell keeps `\` as a path separator; bash (Git Bash) eats an unquoted `\`, so its cases are written with `/`
+    // or single quotes, which keep it.
+    if cfg!(windows) {
+        for cmd in [r"Remove-Item -Recurse \Users\bob\stuff", r"rm -r -fo \Users\bob\stuff", "cd / ; Remove-Item -Recurse x", r"cd \ ; Remove-Item -Recurse x"] {
+            assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+        }
+        for cmd in ["rm -rf /Users/bob/stuff", r"rm -rf '\Users\bob\stuff'", "cd / && rm -rf x"] {
+            assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+        }
+    }
+
+    // Sibling copies and /tmp scratch deletes. On Windows `/tmp/...` (Git Bash) is a scratch folder too: it must be
+    // judged absolute by the same rule as the destructive check, or it reads as a delete outside the project.
     let project = "/home/u/Projects/nesku";
     assert!(cats("rm -rf /tmp/smb-e-redtree /tmp/smb-e-greentree", project, project, &prod).is_empty());
+    assert!(cats("rm -rf /tmp/build-123", &root, &root, &prod).is_empty());
     assert!(cats("cd /home/u/Projects/nesku-smb-e && rm -rf .smb-pkg/x", project, project, &prod).is_empty());
     assert!(cats("unlink target/debug/nesku-netfs", project, "/home/u/Projects/nesku-smb-c", &prod).is_empty());
     assert!(cats("rm -rf /home/u/Projects/nesku-smb-c/target", project, project, &prod).is_empty());
@@ -293,6 +452,33 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
     assert!(cats(r#"gh api repos/o/r/issues/12/comments -f body='Done in 0.26.52.'"#, &root, &root, &prod).is_empty());
     assert!(cats(r#"gh api graphql -f query='mutation { addComment(input:{subjectId:"x", body:"hi"}) { clientMutationId } }'"#, &root, &root, &prod).contains(&"message"));
     assert!(cats("gh api -X POST repos/o/r/issues -f title=x -f body=y", &root, &root, &prod).contains(&"message"));
+}
+
+/// An edit to a drive-rooted path (`/Users/...`, and on Windows `\Users\...` and the Startup folder) is outside the
+/// project, so acceptEdits never auto-approves it: on Windows Rust's `Path::is_absolute` called these relative and
+/// joined them under the root. Kept apart so no other assert can hide it.
+#[test]
+fn an_edit_to_a_drive_rooted_path_is_not_a_project_edit() {
+    let (_rt, _ht, root, home) = fixture_dirs();
+    let prod = prod_markers();
+    let env = HashMap::new();
+    let ctx = SmartContext {
+        project_root: Some(&root),
+        cwd: Some(&root),
+        production: Some(&prod),
+        home: Some(&home),
+        ppm_dir: Some(&home.join(".ppm")),
+        env: Some(&env),
+    };
+    let edit_facts = |file: &str| smart_facts(&claude_smart_call("Edit", &json!({"file_path": file}), None), &ctx);
+    assert!(edit_facts("src/a.ts").project_edit.is_some(), "a relative path inside the project is a project edit");
+    assert!(edit_facts("/Users/x/y.ts").project_edit.is_none());
+    if cfg!(windows) {
+        assert!(edit_facts(r"\Users\x\y.ts").project_edit.is_none());
+        let startup = "/Users/PC/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.bat";
+        assert!(edit_facts(startup).project_edit.is_none());
+        assert!(smart_facts(&claude_smart_call("Write", &json!({"file_path": startup, "content": "x"}), None), &ctx).project_edit.is_none());
+    }
 }
 
 #[test]

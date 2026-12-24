@@ -121,6 +121,19 @@ pub(crate) fn lexical_resolve(p: &str) -> String {
     }
 }
 
+pub(crate) fn is_abs_like(p: &str) -> bool {
+    is_abs_like_on(p, cfg!(windows))
+}
+
+/// Whether `p` names a place outside any relative folder, by Node's rule for the platform (`path.isAbsolute`, as TS
+/// judged it), plus a drive path and Git Bash's `/c/...` on either. Not Rust's `Path::is_absolute`: on Windows that
+/// says `/var/lib/x` and `\Users\bob` are relative, so `rm -rf /var/lib/x` counted as a delete inside the project and
+/// its destructive hard limit never fired. Every smart-approval path judgement uses this one rule.
+pub(crate) fn is_abs_like_on(p: &str, windows: bool) -> bool {
+    let rooted = if windows { super::node_path::win32_is_absolute(p) } else { super::node_path::posix_is_absolute(p) };
+    rooted || is_git_bash_drive(p) || has_win_drive(p)
+}
+
 pub(crate) fn has_win_drive(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
@@ -172,11 +185,11 @@ fn temp_roots() -> Vec<String> {
     roots
 }
 
-/// Whether `path` (absolute) lies strictly inside a temporary folder.
+/// Whether `path` (absolute) lies strictly inside a temporary folder. Absolute by the same rule as the hard limits
+/// ([`is_abs_like`]): judged by Rust's rule, Git Bash's `/tmp/x` on Windows was "not absolute", so a scratch delete
+/// there fell through to the outside-the-project check and was called destructive.
 pub(crate) fn inside_temp(path: &str) -> bool {
-    if path.is_empty()
-        || (!Path::new(path).is_absolute() && !is_git_bash_drive(path) && !has_win_drive(path))
-    {
+    if path.is_empty() || !is_abs_like(path) {
         return false;
     }
     if path.split(['/', '\\']).any(|seg| seg == "..") {

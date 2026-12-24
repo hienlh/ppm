@@ -84,21 +84,29 @@ pub(crate) fn not_found(message: impl Into<String>) -> Failure {
 }
 
 /// Node's `path.resolve`: absolute against the working directory, with `.` and `..` folded away.
+///
+/// The drive (`C:`) and the root are kept: built from `/` and the normal parts only, a Windows path lost its drive,
+/// so a project on D: read from a server started on C: pointed at the wrong drive (`\work\proj`), and so did a
+/// project path changed in Settings. `..` never climbs above the root, as in Node.
 pub(crate) fn resolve(p: &str) -> PathBuf {
     let base = if Path::new(p).is_absolute() {
         PathBuf::new()
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
     };
-    let mut out = PathBuf::from("/");
+    let mut out = PathBuf::new();
     for part in base.join(p).components() {
         match part {
+            Component::Prefix(_) | Component::RootDir => out.push(part.as_os_str()),
             Component::ParentDir => {
                 out.pop();
             }
             Component::Normal(x) => out.push(x),
-            _ => (),
+            Component::CurDir => (),
         }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
     }
     out
 }
@@ -138,4 +146,38 @@ pub(crate) fn announce_list(s: &crate::Server, project: &str, renamed: Option<Va
 /// Where a Claude chat's conversation file would be, or None for an id that cannot name one.
 pub(crate) fn transcript_of(project_path: &str, id: &str) -> Option<PathBuf> {
     crate::chat::history::transcript_path(project_path, id).ok()
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::resolve;
+    use std::path::PathBuf;
+
+    /// `.` and `..` fold away and never climb above the root.
+    #[test]
+    fn resolve_folds_dots_and_stops_at_the_root() {
+        if cfg!(windows) {
+            assert_eq!(resolve(r"C:\a\b\..\c\.\d"), PathBuf::from(r"C:\a\c\d"));
+            assert_eq!(resolve(r"C:\..\..\x"), PathBuf::from(r"C:\x"));
+        } else {
+            assert_eq!(resolve("/a/b/../c/./d"), PathBuf::from("/a/c/d"));
+            assert_eq!(resolve("/../../x"), PathBuf::from("/x"));
+            assert_eq!(resolve("/"), PathBuf::from("/"));
+        }
+    }
+
+    /// Windows: the drive is kept, a path on another drive stays on it, and a drive-rooted path (`\x`) takes the
+    /// working directory's drive, as Node's `path.resolve` does.
+    #[cfg(windows)]
+    #[test]
+    fn resolve_keeps_the_drive_on_windows() {
+        assert_eq!(resolve(r"D:\work\proj"), PathBuf::from(r"D:\work\proj"));
+        assert_eq!(resolve(r"D:\work\proj\..\other"), PathBuf::from(r"D:\work\other"));
+        let cwd = std::env::current_dir().unwrap();
+        let drive = cwd.components().next().unwrap().as_os_str().to_owned();
+        let mut want = PathBuf::from(&drive);
+        want.push(r"\Users\bob");
+        assert_eq!(resolve(r"\Users\bob"), want);
+        assert_eq!(resolve("rel"), cwd.join("rel"));
+    }
 }

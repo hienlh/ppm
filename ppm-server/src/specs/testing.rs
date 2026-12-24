@@ -74,14 +74,27 @@ impl Drop for Active {
 /// custom summary last) and a valid red read as "broken — exited 101" (2026-12-07). The stored
 /// record is still cut to 12 KB by the judge script.
 const JUDGE_OUTPUT_CAP: crate::terminal::run::OutputCap = crate::terminal::run::OutputCap::Bytes(4 * 1024 * 1024);
+/// The shell a spec's test command runs in: `/bin/sh -c` on Unix, as before; on Windows, which has no `/bin/sh` (every
+/// spec test run there failed to start), `%COMSPEC%` (cmd.exe) with `/C`, as a chat's Run does (`terminal::run`).
+fn test_shell() -> (tokio::process::Command, &'static str) {
+    #[cfg(windows)]
+    {
+        (tokio::process::Command::new(std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into())), "/C")
+    }
+    #[cfg(not(windows))]
+    {
+        (tokio::process::Command::new("/bin/sh"), "-c")
+    }
+}
+
 async fn report(s: &Server, path: &str, command: &str, seconds: u64) -> Result<Value, Failure> {
-    let mut cmd = tokio::process::Command::new("/bin/sh");
+    let (mut cmd, flag) = test_shell();
     cmd.env("CI", "1").env("FORCE_COLOR", "0");
     let mut output = crate::terminal::run::run_command(
         s,
         path,
         cmd,
-        "-c",
+        flag,
         command,
         Duration::from_secs(seconds),
         JUDGE_OUTPUT_CAP,
@@ -409,8 +422,23 @@ echo "RC 101"
 exit 101
 "#;
 
+    /// A spec's test command runs in the platform's shell: on Windows there is no `/bin/sh`, and every run failed to
+    /// start. `echo` works in both shells.
+    #[tokio::test]
+    async fn a_test_command_runs_in_the_platform_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let (cmd, flag) = test_shell();
+        let out = run_command(&s, dir.path().to_str().unwrap(), cmd, flag, "echo spec-shell-ok", Duration::from_secs(60), JUDGE_OUTPUT_CAP)
+            .await
+            .unwrap();
+        assert_eq!(out["exitCode"], json!(0), "the shell started and ran it: {out}");
+        assert!(out["output"].as_str().unwrap_or_default().contains("spec-shell-ok"), "{out}");
+    }
     /// Goes through `report`, the path task_red/task_green/suite_check take: if its cap went back to
     /// a chat Run's, this test fails.
+    // POSIX shell script (sh, head, tr, sed): the judging it checks is the same on Windows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_cargo_red_whose_results_sit_mid_output_is_fail_not_broken() {
         let dir = tempfile::tempdir().unwrap();
@@ -436,6 +464,8 @@ exit 101
         assert_eq!((before["outcome"].as_str(), before["reason"].as_str()), (Some("broken"), Some("exited 101")), "{before}");
     }
 
+    // POSIX shell script (sh, head, tr, sed): the judging it checks is the same on Windows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_compile_error_is_still_broken() {
         let dir = tempfile::tempdir().unwrap();
@@ -448,6 +478,8 @@ exit 101
 
     /// The judge's budget is bytes of UTF-8, cut on character boundaries: 4 MiB of `é` (2 bytes
     /// each) is 2 Mi characters per end, not 4 Mi.
+    // POSIX shell script (sh, head, tr, sed): the judging it checks is the same on Windows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_judge_keeps_four_mib_of_utf8_at_each_end() {
         let dir = tempfile::tempdir().unwrap();

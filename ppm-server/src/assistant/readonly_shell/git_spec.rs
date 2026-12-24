@@ -481,7 +481,9 @@ fn judge_repository(dir: Option<&str>, ctx: &PolicyContext) -> ShellVerdict {
     } else {
         PathBuf::from(start)
     };
-    let Some(real) = canonical_path(&expanded) else {
+    // On Windows `canonicalize` gives the verbatim form (`\\?\C:\…`), which the path judge refuses as a network or
+    // device path, so every git read in a project asked. Its plain form names the same folder.
+    let Some(real) = canonical_path(&expanded).map(crate::storage::without_verbatim_prefix) else {
         return ShellVerdict::ask(format!("{start} cannot be resolved"));
     };
     let roots = assistant_read_roots(&ctx.project_roots, &ctx.places, &ctx.install_root);

@@ -330,6 +330,7 @@ mod tests {
         let (_home, server, work) = setup();
         let item = json!({"type":"fileChange","status":{"type":"completed"},"changes":[{"path":"src/new.ts","kind":{"type":"add"},"diff":"x\n"}]});
         record_file_change_baselines(&server, SESSION, &item, work.path());
-        assert_eq!(baseline(&server, &work.path().join("src/new.ts")).unwrap()["existed"], false);
+        // The record is named after the resolved path, which uses the platform's separator.
+        assert_eq!(baseline(&server, &work.path().join("src").join("new.ts")).unwrap()["existed"], false);
     }
 }
