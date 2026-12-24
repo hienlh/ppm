@@ -51,7 +51,7 @@ import {
   DatabaseZap,
   FileDiff,
 } from "@/lib/icons";
-import { ImagePlus, ShieldCheck } from "@/lib/icons";
+import { ImagePlus, ListTodo, ShieldCheck } from "@/lib/icons";
 
 /** What a closed line says about a failure: the first line that is more than its exit code. */
 function failureLine(output: string): string {
@@ -664,7 +664,7 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
       const label = firstLine || basename(s(input.file_path));
       return (
         <>
-          Image
+          {icon(ImagePlus)}Image
           <span className="text-text-subtle"> {truncate(label, 50)}</span>
         </>
       );
@@ -677,7 +677,7 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
       const task = truncate(s(input.description || input.prompt), handle ? 44 : 60);
       return (
         <>
-          {name}{" "}
+          {!handle && icon(Bot)}{name}{" "}
           {handle && <span className="text-text-primary font-medium">{handle}</span>}
           <span className="text-text-subtle">{handle ? ` · ${task}` : task}</span>
         </>
@@ -688,7 +688,7 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
     case "TodoWrite": {
       const todos = Array.isArray(input.todos) ? input.todos as Array<{ content: string; status: string }> : [];
       const done = todos.filter((t) => t.status === "completed").length;
-      return <>{name} <span className="text-text-subtle">{done}/{todos.length} done</span></>;
+      return <>{icon(ListTodo)}{name} <span className="text-text-subtle">{done}/{todos.length} done</span></>;
     }
     case "AskUserQuestion": {
       const qs = Array.isArray(input.questions) ? input.questions as Array<{ question: string }> : [];
@@ -696,13 +696,13 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
       return <>{name} <span className="text-text-subtle">{qs.length} question{qs.length !== 1 ? "s" : ""}{hasAns ? " ✓" : ""}</span></>;
     }
     case "ScheduleWakeup":
-      return <>{name} <span className="text-text-subtle">in {formatDelay(Number(input.delaySeconds))}{input.reason ? ` — ${truncate(s(input.reason), 50)}` : ""}</span></>;
+      return <>{icon(Clock)}{name} <span className="text-text-subtle">in {formatDelay(Number(input.delaySeconds))}{input.reason ? ` — ${truncate(s(input.reason), 50)}` : ""}</span></>;
     case "TaskCreate":
-      return <>{name} <span className="text-text-subtle">{truncate(s(input.subject), 60)}</span></>;
+      return <>{icon(ListTodo)}{name} <span className="text-text-subtle">{truncate(s(input.subject), 60)}</span></>;
     case "TaskUpdate":
-      return <>{name} <span className="text-text-subtle">#{s(input.taskId)} → {s(input.status)}</span></>;
+      return <>{icon(ListTodo)}{name} <span className="text-text-subtle">#{s(input.taskId)} → {s(input.status)}</span></>;
     case "TaskStop":
-      return <>{name} <span className="text-text-subtle">#{s(input.taskId)} stopped</span></>;
+      return <>{icon(ListTodo)}{name} <span className="text-text-subtle">#{s(input.taskId)} stopped</span></>;
     default:
       return <>{name}</>;
   }
