@@ -11,7 +11,18 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 /// The interface preferences a settings write may send, as `(catalog key, category, label, ui-pref key, spec)`.
-pub(crate) const UI_PREF_WRITES: [&str; 7] = ["tabWrap", "wordWrap", "gutterChanges", "editorTabStyle", "explorerSkin", "keepScreenAwake", "designWindows"];
+pub(crate) const UI_PREF_WRITES: [&str; 10] = [
+    "tabWrap",
+    "wordWrap",
+    "gutterChanges",
+    "editorTabStyle",
+    "explorerSkin",
+    "keepScreenAwake",
+    "designWindows",
+    "railClassic",
+    "railPlacements",
+    "shellCommandStyle",
+];
 
 fn ui_pref(db: &Connection, key: &str) -> Value {
     db.query_row("SELECT value FROM settings WHERE key='ui_prefs'", [], |r| r.get::<_, String>(0))
@@ -56,6 +67,7 @@ pub(super) fn misc_rows(_db: &Connection) -> Vec<Entry> {
         ("appearance.gutter_changes", "appearance", "Appearance → Changed lines in the gutter", "gutterChanges"),
         ("general.keep_screen_awake", "general", "General → Keep the screen awake", "keepScreenAwake"),
         ("design.open_in_window", "design", "Design → Open designs in a window", "designWindows"),
+        ("appearance.rail_classic", "appearance", "Appearance → Classic rail (every item on the left rail)", "railClassic"),
     ] {
         out.push(Base::direct(key, category, label, bool_spec()).with(move |db| ui_pref(db, pref), move |_, v| put("/api/settings/ui-prefs", json!({ pref: v }))));
     }
@@ -72,6 +84,18 @@ pub(super) fn misc_rows(_db: &Connection) -> Vec<Entry> {
             labels: &[("auto", "Follow the system"), ("windows", "Windows"), ("macos", "macOS")],
         })
         .with(|db| ui_pref(db, "explorerSkin"), |_, v| put("/api/settings/ui-prefs", json!({"explorerSkin": v}))),
+    );
+    // Where the user moved left-rail items (`src/web/lib/rail/rail-model.ts`); the whole map is written at once.
+    out.push(
+        Base::direct("appearance.rail_placements", "appearance", "Appearance → Where each left-rail item sits", Spec::PlaceMap { max_items: 200, places: &["rail", "more", "hidden"] })
+            .with(|db| ui_pref(db, "railPlacements"), |_, v| put("/api/settings/ui-prefs", json!({"railPlacements": v}))),
+    );
+    out.push(
+        Base::direct("general.tool_calls_in_chat", "general", "General → Tool calls in chat", Spec::Enum {
+            values: vec!["card".into(), "terminal".into()],
+            labels: &[("card", "Blocks"), ("terminal", "Claude Code")],
+        })
+        .with(|db| ui_pref(db, "shellCommandStyle"), |_, v| put("/api/settings/ui-prefs", json!({"shellCommandStyle": v}))),
     );
     // File Filters → Project scope: a project's own filters, over the global ones ("Not set" = the global list).
     let projects: Vec<String> = _db
@@ -187,6 +211,31 @@ mod tests {
         assert_eq!(change_tier(&source, &json!("local"), &json!("api")), Tier::Card);
         assert_eq!(change_tier(&source, &json!("api"), &json!("off")), Tier::Direct);
         assert_eq!(change_tier(&entry(&db, "appearance.tab_wrap"), &json!(true), &json!(false)), Tier::Direct);
+    }
+
+    /// The rail and "Tool calls in chat" are the user's own look: direct both ways, and only their own key is sent.
+    #[test]
+    fn the_rail_and_tool_call_look_are_direct_and_write_their_own_key() {
+        let db = scratch();
+        let classic = entry(&db, "appearance.rail_classic");
+        assert_eq!(change_tier(&classic, &json!(false), &json!(true)), Tier::Direct);
+        assert_eq!((classic.write)(&db, &json!(true)).body, json!({"railClassic": true}));
+        let look = entry(&db, "general.tool_calls_in_chat");
+        assert_eq!(change_tier(&look, &json!("card"), &json!("terminal")), Tier::Direct);
+        assert_eq!(change_tier(&look, &json!("terminal"), &json!("card")), Tier::Direct);
+        assert!(crate::assistant::settings_catalog::check_value(&look, &json!("rows")).is_err());
+        let places = entry(&db, "appearance.rail_placements");
+        assert_eq!(change_tier(&places, &json!({}), &json!({"journal": "hidden"})), Tier::Direct);
+        let map = json!({"journal": "rail", "w:logs": "hidden"});
+        assert_eq!(crate::assistant::settings_catalog::check_value(&places, &map), Ok(map.clone()));
+        assert!(crate::assistant::settings_catalog::check_value(&places, &json!({"journal": "pinned"})).is_err());
+        assert!(crate::assistant::settings_catalog::check_value(&places, &json!({"": "rail"})).is_err());
+        let write = (places.write)(&db, &map);
+        assert_eq!((write.path.as_str(), &write.body), ("/api/settings/ui-prefs", &json!({"railPlacements": map})));
+        for body in [json!({"railClassic": true}), json!({"railPlacements": {}}), json!({"shellCommandStyle": "card"})] {
+            assert_eq!(body_refusal("/api/settings/ui-prefs", &body), None, "{body}");
+        }
+        assert!(body_refusal("/api/settings/ui-prefs", &json!({"sidebarWidth": 300})).is_some());
     }
 
     /// Switching tool pass-through on hands raw subscription use to the proxy key's holder: a card. Off is direct.

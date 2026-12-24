@@ -70,6 +70,7 @@ fn allowed(entry: &Entry) -> Value {
         Spec::Text { max_length, multiline } => json!({"text":{"maxLength":max_length,"multiline":multiline}}),
         Spec::StringList { max_items, .. } => json!({"listOfStrings":{"maxItems":max_items}}),
         Spec::IdList { max_items } => json!({"listOfIds":{"maxItems":max_items}}),
+        Spec::PlaceMap { max_items, places } => json!({"mapOfPlaces":{"maxItems":max_items,"places":places}}),
         Spec::Boolean => json!("boolean"),
         Spec::Time => json!("time"),
     }

@@ -29,6 +29,8 @@ pub enum Spec {
     Text { max_length: usize, multiline: bool },
     StringList { max_items: usize, max_length: usize },
     IdList { max_items: usize },
+    /// An object of item id → one of `places` (where the user moved each left-rail item).
+    PlaceMap { max_items: usize, places: &'static [&'static str] },
 }
 
 /// The route call that stores a value.
@@ -187,6 +189,16 @@ pub fn check_value(entry: &Entry, raw: &Value) -> Result<Value, String> {
                 None => bad(format!("a list of at most {max_items} positive ids")),
             }
         }
+        Spec::PlaceMap { max_items, places } => {
+            let ok = raw.as_object().is_some_and(|m| {
+                m.len() <= *max_items && m.iter().all(|(id, at)| !id.is_empty() && len16(id) <= 200 && at.as_str().is_some_and(|p| places.contains(&p)))
+            });
+            if ok {
+                Ok(raw.clone())
+            } else {
+                bad(format!("an object of at most {max_items} item ids, each set to one of: {}", places.join(", ")))
+            }
+        }
     }
 }
 
@@ -236,6 +248,10 @@ pub fn format_value(entry: &Entry, value: &Value) -> String {
         Spec::Text { .. } => if value == &json!("") { "(empty)".into() } else { js_text(value) },
         Spec::StringList { .. } | Spec::IdList { .. } => match value.as_array() {
             Some(items) if !items.is_empty() => items.iter().map(js_text).collect::<Vec<_>>().join(", "),
+            _ => "(none)".into(),
+        },
+        Spec::PlaceMap { .. } => match value.as_object() {
+            Some(m) if !m.is_empty() => m.iter().map(|(id, at)| format!("{id} → {}", js_text(at))).collect::<Vec<_>>().join(", "),
             _ => "(none)".into(),
         },
     }
@@ -345,6 +361,11 @@ mod tests {
         assert_eq!(format_value(&entry(Spec::Text { max_length: 9, multiline: false }), &json!("")), "(empty)");
         assert_eq!(format_value(&entry(Spec::IdList { max_items: 3 }), &json!([])), "(none)");
         assert_eq!(format_value(&entry(Spec::IdList { max_items: 3 }), &json!([1, 2])), "1, 2");
+        let places = entry(Spec::PlaceMap { max_items: 2, places: &["rail", "hidden"] });
+        assert_eq!(format_value(&places, &json!({})), "(none)");
+        assert_eq!(format_value(&places, &json!({"git": "hidden"})), "git → hidden");
+        assert!(check_value(&places, &json!({"a": "rail", "b": "rail", "c": "rail"})).is_err(), "too many");
+        assert!(check_value(&places, &json!(["git"])).is_err(), "not an object");
         assert!(same_value(&json!(3), &json!(3.0)));
         assert!(!same_value(&json!([1, 2]), &json!([2, 1])));
     }
