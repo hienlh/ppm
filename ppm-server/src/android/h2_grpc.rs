@@ -1191,7 +1191,7 @@ fn pb_read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
-fn pb_read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, u32, PbVal<'a>)> {
+pub(crate) fn pb_read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, u32, PbVal<'a>)> {
     if *pos >= buf.len() {
         return None;
     }
@@ -1209,7 +1209,7 @@ fn pb_read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, u32, PbVal<
         }
         2 => {
             let len = pb_read_varint(buf, pos)? as usize;
-            if *pos + len > buf.len() {
+            if len > buf.len() - *pos {
                 return None;
             }
             let s = &buf[*pos..*pos + len];
@@ -1228,7 +1228,7 @@ fn pb_read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, u32, PbVal<
     Some((field, wire, val))
 }
 
-enum PbVal<'a> {
+pub(crate) enum PbVal<'a> {
     Varint(u64),
     Fixed64,
     Bytes(&'a [u8]),
