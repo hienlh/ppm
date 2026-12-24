@@ -140,7 +140,7 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
         }
     };
     let bypass = chat.mode == Some("bypassPermissions");
-    if bypass && !hard_limits_in_bypass(&db) {
+    if bypass && !bypass_stops_at_limits(Some(&db), chat.design) {
         return None;
     }
     if chat.design && !bypass {
@@ -160,8 +160,15 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
 
 /// `hardLimitsInBypass()` with the server's database: unreadable settings are Bypass as the user
 /// chose it, with no card.
-pub(crate) fn limits_in_bypass(server: &Server) -> bool {
-    crate::storage::open_known(&server.home, Some(server.db_id)).is_ok_and(|db| hard_limits_in_bypass(&db))
+pub(crate) fn limits_in_bypass(server: &Server, design: bool) -> bool {
+    bypass_stops_at_limits(crate::storage::open_known(&server.home, Some(server.db_id)).ok().as_deref(), design)
+}
+
+/// Whether Bypass stops at the hard limits: the user's "Always-ask limits also in Bypass" switch (`hardLimitsInBypass()`),
+/// and always in a Design chat, whatever the switch says and whether or not it can be read (ppm/288, card 9a62b3e2; TS
+/// follows the switch there too).
+fn bypass_stops_at_limits(db: Option<&rusqlite::Connection>, design: bool) -> bool {
+    design || db.is_some_and(hard_limits_in_bypass)
 }
 
 /// `claudeHardLimits` with the server's database: a call that cannot be checked is a hard limit, never

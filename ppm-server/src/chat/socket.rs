@@ -8541,7 +8541,7 @@ impl Turn {
                             if limit_hook {
                                 // Bypass's check only: outside Bypass the permission hook covers the hard limits, and with the
                                 // switch off (read per call) it asks about nothing.
-                                if mode != "bypassPermissions" || tool_name.is_empty() || tool_name == "AskUserQuestion" || !super::smart::limits_in_bypass(&self.server) {
+                                if mode != "bypassPermissions" || tool_name.is_empty() || tool_name == "AskUserQuestion" || !super::smart::limits_in_bypass(&self.server,design) {
                                     conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                     continue;
                                 }
@@ -9728,7 +9728,7 @@ impl Turn {
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         self.preview.lock().unwrap().start_turn_mode(live_mode_of(&self.project,active_mode));
         // Bypass brings its commands to PPM for the hard limits only while the switch is on when the thread starts.
-        let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server);
+        let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server, design);
         // The machine guard needs Codex's commands brought to PPM in Bypass too; when only the guard brings them, a
         // command it lets through is accepted at once, as Bypass would have run it.
         let codex_guard_on = crate::machine_guard::settings_now(&self.server).any_on();
@@ -10193,7 +10193,7 @@ impl Turn {
                     // The chat's mode changed while this turn runs: codex fixes a turn's policy when it starts, so the turn is
                     // stopped at the first safe point (checked at the top of the loop) and the chat goes on in the new mode.
                     use super::live_mode::{LiveSwitch,TakesEffect};
-                    let policy=crate::codex::permission(Some(&json!(request.mode)),None,false,super::smart::limits_in_bypass(&self.server)||crate::machine_guard::settings_now(&self.server).any_on());
+                    let policy=crate::codex::permission(Some(&json!(request.mode)),None,false,super::smart::limits_in_bypass(&self.server,design)||crate::machine_guard::settings_now(&self.server).any_on());
                     let waiting_items:std::collections::HashSet<String>=approval_items.iter()
                         .filter(|(request,_)|pending.contains_key(*request)||smart_waiting.contains_key(*request))
                         .map(|(_,item)|item.clone()).collect();
