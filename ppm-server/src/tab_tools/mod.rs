@@ -9,7 +9,7 @@ mod browser;
 pub(crate) mod codex_turns;
 mod journal;
 mod memory;
-mod next_step;
+pub(crate) mod next_step;
 mod open;
 mod open_branch_review;
 mod open_url;
