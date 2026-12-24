@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 /// Idle stall limit matching TS `whisper-download.ts` (`STALL_TIMEOUT_MS = 60_000`).
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -367,7 +366,7 @@ where
     let part = PathBuf::from(format!("{}.part", dest.to_string_lossy()));
     let _ = std::fs::remove_file(&part);
 
-    let mut child = Command::new("curl")
+    let mut child = crate::hidden_spawn::tokio_command("curl")
         .args([
             "-q",
             "--silent",
@@ -553,7 +552,7 @@ async fn extract_archive(
             ],
         )
     };
-    let out = Command::new(program)
+    let out = crate::hidden_spawn::tokio_command(program)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -574,7 +573,7 @@ async fn extract_archive(
 }
 
 async fn verify_binary_runs(path: &Path) -> Result<(), String> {
-    let mut child = Command::new(path)
+    let mut child = crate::hidden_spawn::tokio_command(path)
         .arg("--help")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
