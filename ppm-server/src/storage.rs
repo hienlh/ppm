@@ -4,6 +4,7 @@ pub(crate) mod busy_wait;
 pub(crate) mod write_guard;
 pub(crate) mod keep_language_and_business_only;
 mod keep_running_choices;
+pub(crate) mod once;
 
 use rusqlite::Connection;
 use std::{
@@ -14,8 +15,10 @@ use std::{
 };
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
-// Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 12;
+// Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations. The merged schema starts at
+// `once::MERGED_SCHEMA_FIRST` (20), above the 0.28 line's 12 and `rust-rewrite`'s 13, whose numbers 5 to 12 meant
+// different changes; data migrations are decided by name in `once`, never by comparing this number.
+pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -525,6 +528,8 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
         return Ok(db);
     }
     crate::database::backup::backup_before_migrations(&db, path, version, SCHEMA_VERSION);
+    // Before anything is created: the merged schema makes the table that tells the lines apart on every database.
+    let line = once::Line::of(&db, version)?;
     db.query_row("PRAGMA journal_mode=WAL;", [], |_| Ok(()))?;
     db.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL, image TEXT, filters TEXT);
@@ -635,9 +640,6 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     db.execute_batch(include_str!("proxy/schema.sql"))?;
     db.execute_batch(include_str!("jira/schema.sql"))?;
     db.execute_batch(include_str!("tasks/schema.sql"))?;
-    if version < 9 {
-        crate::assistant::card_reply_migration::repair_text_answers(&db, jiff::Timestamp::now().as_millisecond())?;
-    }
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {
         db.execute("ALTER TABLE manager_chats ADD COLUMN approves INTEGER NOT NULL DEFAULT 0", [])?;
     }
@@ -668,26 +670,50 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
              COMMIT;",
         )?;
     }
-    // Version 5: a Windows database imported from TS keyed its projects in TS's lower-cased spelling.
-    if version < 5 {
-        let changed = normalize_project_keys(&db)?;
-        if changed > 0 {
-            log_info!("storage", "{changed} row(s) keyed by a lower-cased project folder now use the project's own path");
-        }
-    }
-    // Version 11: a database that ran the previous release keeps the values it ran on where defaults changed.
-    if version == keep_running_choices::FROM_VERSION {
-        keep_running_choices::keep(&db)?;
-    }
-    // Version 12: the recording language and the "Business accounts only" rule become settings; an earlier database
-    // keeps Vietnamese recordings and its Nxsys projects' Business-only fallback.
-    if keep_language_and_business_only::applies(version) {
-        keep_language_and_business_only::keep(&db)?;
-    }
+    once::ensure_table(&db)?;
+    run_once_migrations(&db, line)?;
     if version < SCHEMA_VERSION {
         db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
     }
     Ok(db)
+}
+
+/// The one-time data migrations, each decided once per database (`once`). Which of them a database needs depends on the
+/// line it came from: the 0.28 line's own numbers as before, and for a `rust-rewrite` database every 0.28-line fix its
+/// build never had and whose old behaviour it also ran on (see each arm). A merged database needs none of them.
+fn run_once_migrations(db: &Connection, line: once::Line) -> Result<()> {
+    use once::Line::{Line028, Merged, Rewrite};
+    // 0.28 line's version 5: a Windows database imported from TS keyed its projects in TS's lower-cased spelling.
+    // `rust-rewrite` never had this fix, so its databases need it too.
+    let applies = match line { Line028(v) => v < 5, Rewrite => true, Merged => false };
+    once::decide(db, "normalize_project_keys", applies, || -> Result<()> {
+        let changed = normalize_project_keys(db)?;
+        if changed > 0 {
+            log_info!("storage", "{changed} row(s) keyed by a lower-cased project folder now use the project's own path");
+        }
+        Ok(())
+    })?;
+    // 0.28 line's version 9: decision cards wrongly closed by a text reply open again. `rust-rewrite` has no card
+    // replies table, so on its databases this finds nothing; it is run for the same answer either way.
+    let applies = match line { Line028(v) => v < 9, Rewrite => true, Merged => false };
+    once::decide(db, "card_reply_repair", applies, || -> Result<()> {
+        crate::assistant::card_reply_migration::repair_text_answers(db, jiff::Timestamp::now().as_millisecond())?;
+        Ok(())
+    })?;
+    // 0.28 line's version 11: the unattended budget off and the fixed 15/10 GB memory floors stay for a database that ran
+    // on them. `rust-rewrite` has no unattended budget and fixed 15/10 GB floors, so its databases ran on them too.
+    let applies = match line { Line028(v) => v == keep_running_choices::FROM_VERSION, Rewrite => true, Merged => false };
+    once::decide(db, "keep_running_choices", applies, || -> Result<()> { Ok(keep_running_choices::keep(db)?) })?;
+    // 0.28 line's version 12, first half: recordings stay Vietnamese. `rust-rewrite` sends `vi` when none is named.
+    let applies = match line { Line028(v) => keep_language_and_business_only::applies(v), Rewrite => true, Merged => false };
+    once::decide(db, "keep_voice_language", applies, || -> Result<()> {
+        Ok(keep_language_and_business_only::keep_voice_language(db)?)
+    })?;
+    // Second half: Nxsys projects stay Business-only. `rust-rewrite` never had the built-in Nxsys rule, so its databases
+    // keep what they ran on: no restriction.
+    let applies = match line { Line028(v) => keep_language_and_business_only::applies(v), Rewrite | Merged => false };
+    once::decide(db, "keep_business_only", applies, || -> Result<()> { Ok(keep_language_and_business_only::keep_business_only(db)?) })?;
+    Ok(())
 }
 
 /// Tables keyed by `project_key` that hold TS's lower-cased spelling on purpose (`remembered_approvals::project_key`).
@@ -1126,7 +1152,7 @@ mod tests {
                 VALUES('repair','needs_decision','/repair','manager','Choose','answered',?1,?2,?2,'sent')",
                 rusqlite::params![serde_json::json!({"by":"user","note":"You replied in PPM"}).to_string(),now]).unwrap();
             crate::assistant::card_reply_requests::create(&db,"repair","reply","manager",&serde_json::json!({"channel":"ppm"}),"Why?",now).unwrap();
-            db.execute_batch("PRAGMA user_version=8").unwrap();
+            once::make_pre_merge(&db, 8, false);
         }
         {
             let db=open_known(dir.path(),None).unwrap();

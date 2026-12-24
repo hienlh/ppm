@@ -1,5 +1,5 @@
-//! Version 12: two choices that used to be built in for everyone become settings, and a database that ran an earlier
-//! build keeps what it ran on.
+//! The 0.28 line's version 12 (decided once by name since the merged schema, `storage::once`): two choices that used
+//! to be built in for everyone become settings, and a database that ran an earlier build keeps what it ran on.
 //!
 //! - Voice recordings were sent as Vietnamese (`vi`) whenever the browser or Telegram named no language. New installs
 //!   now follow the browser's language (and let Whisper detect it on the server and Telegram), so an existing database
@@ -20,7 +20,9 @@ pub(super) fn applies(version: i64) -> bool {
     (1..TO_VERSION).contains(&version)
 }
 
-/// Both changes in one transaction: a failure leaves the database as it was, and the next start tries again.
+/// Both changes in one transaction: a failure leaves the database as it was. `storage::run_once_migrations` decides the
+/// two halves apart (a `rust-rewrite` database needs only the first), so this pair is kept for the tests below.
+#[cfg(test)]
 pub(super) fn keep(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     keep_voice_language(&tx)?;
@@ -54,7 +56,7 @@ pub(crate) fn keep_voice_language(db: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Turns `codexBusinessOnly` on for each project whose name contains "nxsys" (any case) that has not set it.
-fn keep_business_only(db: &Connection) -> rusqlite::Result<()> {
+pub(super) fn keep_business_only(db: &Connection) -> rusqlite::Result<()> {
     let names: Vec<String> = db
         .prepare("SELECT name FROM projects WHERE lower(name) LIKE '%nxsys%'")?
         .query_map([], |r| r.get(0))?
@@ -104,7 +106,7 @@ mod tests {
         project(&db, "ppm", "/fixture/ppm");
         db.execute("INSERT INTO project_settings(name,extra) VALUES('Nxsys','{\"codexFallbackAccounts\":[\"work\"]}')", []).unwrap();
         db.execute("INSERT INTO settings(key,value) VALUES('voice_message','{\"enabled\":true,\"words\":[\"PPM\"]}')", []).unwrap();
-        db.execute_batch(&format!("PRAGMA user_version={version};")).unwrap();
+        crate::storage::once::make_pre_merge(&db, version, false);
     }
 
     #[test]
@@ -153,10 +155,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let db = open_known(dir.path(), None).unwrap();
-            db.execute_batch("PRAGMA user_version=10;").unwrap();
+            crate::storage::once::make_pre_merge(&db, 10, false);
         }
         let db = open_known(dir.path(), None).unwrap();
         assert_eq!(setting(&db, "voice_message").unwrap(), json!({"language": "vi"}));
+    }
+
+    /// A `rust-rewrite` database (its marker table, at one of its own versions) ran with `vi` recordings, fixed 15/10 GB
+    /// memory floors and no Nxsys rule: it keeps the first two and is not given the third.
+    #[test]
+    fn a_rust_rewrite_database_keeps_vietnamese_and_its_floors_but_gets_no_business_only_rule() {
+        for version in [10, 13] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let db = open_known(dir.path(), None).unwrap();
+                project(&db, "Nxsys", "/fixture/nxsys");
+                db.execute("INSERT INTO settings(key,value) VALUES('ai','{}')", []).unwrap();
+                crate::storage::once::make_pre_merge(&db, version, true);
+            }
+            let db = open_known(dir.path(), None).unwrap();
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+            assert_eq!(setting(&db, "voice_message").unwrap()["language"], json!("vi"), "version {version}");
+            assert!(extra(&db, "Nxsys").is_none(), "version {version}: no Business-only flag");
+            let ai = setting(&db, "ai").unwrap();
+            assert_eq!((ai["memory_warn_free_gb"].as_f64(), ai["memory_block_free_gb"].as_f64()), (Some(15.0), Some(10.0)));
+        }
+    }
+
+    /// The 0.28.0 release's databases are at 12: none of these migrations runs, and once decided, a lowered
+    /// `user_version` does not make one run later.
+    #[test]
+    fn a_0_28_0_database_runs_none_and_a_decided_database_never_decides_again() {
+        let dir = tempfile::tempdir().unwrap();
+        database_at(dir.path(), TO_VERSION);
+        {
+            let db = open_known(dir.path(), None).unwrap();
+            assert!(setting(&db, "voice_message").unwrap().get("language").is_none());
+            assert!(extra(&db, "Nxsys").unwrap().get("codexBusinessOnly").is_none());
+            db.execute_batch("PRAGMA user_version=11;").unwrap();
+        }
+        let db = open_known(dir.path(), None).unwrap();
+        assert!(setting(&db, "voice_message").unwrap().get("language").is_none(), "decided at 12, not again at 11");
+        assert_eq!(crate::storage::once::ran(&db, "keep_voice_language"), Some(false));
     }
 
     #[test]

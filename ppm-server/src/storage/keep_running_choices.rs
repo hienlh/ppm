@@ -58,7 +58,7 @@ mod tests {
         let db = open_known(dir, None).unwrap();
         put(&db, "assistant", json!({"instructions": "mine", "quiet_hours": {"enabled": true}}));
         put(&db, "ai", json!({"default_provider": "claude"}));
-        db.execute_batch(&format!("PRAGMA user_version={version};")).unwrap();
+        crate::storage::once::make_pre_merge(&db, version, false);
     }
 
     #[test]
