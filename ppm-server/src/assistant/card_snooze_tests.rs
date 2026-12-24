@@ -104,6 +104,7 @@ fn a_snooze_is_refused_for_a_closed_card_a_missing_one_a_misclick_and_a_stale_pr
     assert_eq!(card_snooze::snooze(&mut db, &closed, &req(NOW + HOUR), NOW).unwrap(), Err(Refused::NotOpen));
     assert_eq!(card_snooze::snooze(&mut db, &id(99), &req(NOW + HOUR), NOW).unwrap(), Err(Refused::NoSuchCard));
     assert_eq!(card_snooze::snooze(&mut db, &open, &req(NOW + 30_000), NOW).unwrap(), Err(Refused::TooSoon));
+    assert_eq!(card_snooze::snooze(&mut db, &open, &req(NOW + 400 * 24 * HOUR), NOW).unwrap(), Err(Refused::TooFar));
     let stale = SnoozeReq { rev: Some(2), ..req(NOW + HOUR) };
     assert_eq!(card_snooze::snooze(&mut db, &open, &stale, NOW).unwrap(), Err(Refused::Stale));
     let fresh = SnoozeReq { rev: Some(3), ..req(NOW + HOUR) };
@@ -242,13 +243,40 @@ fn an_urgent_card_that_replaces_a_snoozed_one_waits_at_once_and_the_old_one_neve
 }
 
 #[test]
+fn a_report_filed_again_wakes_an_urgent_snoozed_card_and_tells_the_manager_about_any_other() {
+    let mut db = memory_db();
+    let urgent = card(&db, 1, "urgent", json!({}), MIN);
+    let decision = card(&db, 2, "needs_decision", json!({}), MIN);
+    snooze(&mut db, &urgent, NOW + 3 * HOUR);
+    snooze(&mut db, &decision, NOW + 3 * HOUR);
+    let back = card_snooze::wake_refiled_urgent(&db, &read(&db, &urgent), NOW + MIN).unwrap().expect("urgent comes back");
+    assert!(back["snoozedUntil"].is_null());
+    assert!(card_snooze::wake_refiled_urgent(&db, &read(&db, &decision), NOW + MIN).unwrap().is_none());
+    let note = super::card_snooze_service::snoozed_note(&db, &read(&db, &decision), NOW + MIN).expect("the manager is told");
+    assert!(note.contains("snoozed that card until"), "{note}");
+    assert!(super::card_snooze_service::snoozed_note(&db, &back, NOW + MIN).is_none());
+}
+
+#[test]
+fn a_card_back_from_a_snooze_stays_on_top_for_twelve_hours_only() {
+    let mut db = memory_db();
+    let older = card(&db, 1, "needs_decision", json!({}), 5 * HOUR);
+    let c = card(&db, 2, "needs_decision", json!({}), MIN);
+    snooze(&mut db, &c, NOW + HOUR);
+    card_snooze::resurface_due(&mut db, NOW + HOUR).unwrap();
+    assert_eq!(ids(&list_waiting(&db, NOW + 2 * HOUR, false).unwrap()), [c.clone(), older.clone()]);
+    assert_eq!(ids(&list_waiting(&db, NOW + 14 * HOUR, false).unwrap()), [older, c], "back in its usual place");
+}
+
+#[test]
 fn the_assistant_has_a_card_snooze_tool_it_may_call_without_asking() {
     let tools: Value = serde_json::from_str(include_str!("hub-tools.json")).unwrap();
     let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "card_snooze").expect("card_snooze is listed");
     let props = tool["inputSchema"]["properties"].as_object().unwrap();
-    for key in ["cards", "until", "choice", "unsnooze", "pastDeadline"] {
+    for key in ["cards", "until", "choice", "unsnooze"] {
         assert!(props.contains_key(key), "card_snooze takes `{key}`");
     }
+    assert!(!props.contains_key("pastDeadline"), "the Assistant never snoozes a card past its deadline");
     assert_eq!(tool["annotations"]["destructiveHint"], false, "a snooze decides nothing and can be undone");
     assert!(super::tool_policy::OWN_MCP_TOOLS.contains("mcp__ppm-assistant__card_snooze"));
     let attention = tools.as_array().unwrap().iter().find(|t| t["name"] == "chats_attention").unwrap();

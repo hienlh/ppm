@@ -4,7 +4,7 @@
  * a row, the header's summary line and the keys the list answers to. Nothing here reads a store, so
  * every rule can be tested on its own.
  */
-import type { AssistantCard } from "../../../../shared/assistant-cards";
+import { reminderSince, type AssistantCard } from "../../../../shared/assistant-cards";
 import { hasReplyRequest, isReportCard, waitingSplit } from "@/stores/assistant-open-cards-store";
 import { waitingView, type WaitingKind } from "./window-model";
 
@@ -16,9 +16,8 @@ export const WAITING_GROUPS: ReadonlyArray<readonly [WaitingGroupId, string]> = 
   ["reminder", "Reminders"], ["urgent", "Urgent"], ["answer", "Needs your answer"], ["read", "To read"], ["result", "Waiting for result"],
 ];
 
-/** When an open card came back from a snooze, or null. */
-export const resurfacedAt = (card: AssistantCard): number | null =>
-  card.status === "open" && typeof card.resurfacedAt === "number" ? card.resurfacedAt : null;
+/** When an open card came back from a snooze, while it still sits on top; else null. */
+export const resurfacedAt = (card: AssistantCard): number | null => reminderSince(card);
 
 export function waitingGroupOf(card: AssistantCard): WaitingGroupId {
   // A card already answered that is only waiting for the manager's result is not waiting on the user.

@@ -14,6 +14,12 @@ use serde_json::{json, Value};
 /// The shortest snooze accepted: anything nearer is a misclick, not a reminder.
 pub const MIN_SNOOZE_MS: i64 = 60_000;
 
+/// The longest: a year. Further out is a slip of the date picker, and a card that would come back after it was pruned.
+pub const MAX_SNOOZE_MS: i64 = 365 * 24 * 60 * 60_000;
+
+/// How long a card back from a snooze stays on top of Waiting on you ("Reminders"); after that it takes its usual place.
+pub const REMINDER_ON_TOP_MS: i64 = 12 * 60 * 60_000;
+
 /// The columns a snooze keeps on `assistant_cards`, as `storage.rs` adds them to a database from before them.
 pub const SNOOZE_COLUMNS: [(&str, &str); 6] = [
     ("snoozed_until", "INTEGER"),
@@ -40,6 +46,8 @@ pub enum Refused {
     NotSnoozable,
     /// `until` is less than [`MIN_SNOOZE_MS`] away.
     TooSoon,
+    /// `until` is more than [`MAX_SNOOZE_MS`] away.
+    TooFar,
     /// The card expires before `until` and the caller did not confirm.
     PastDeadline { expires_at: i64 },
     /// The press was made on an older version of the card (`payload.rev`).
@@ -54,6 +62,7 @@ impl Refused {
             Refused::NotOpen => "This card no longer waits on you, so there is nothing to snooze.".into(),
             Refused::NotSnoozable => "This card cannot be snoozed.".into(),
             Refused::TooSoon => "Pick a time at least a minute from now.".into(),
+            Refused::TooFar => "Pick a time within a year.".into(),
             Refused::PastDeadline { .. } => "This card expires before that time; confirm to snooze it past its deadline.".into(),
             Refused::Stale => "This card changed meanwhile; look at it again.".into(),
         }
@@ -64,7 +73,7 @@ impl Refused {
         match self {
             Refused::NoSuchCard => 404,
             Refused::NotOpen | Refused::Stale | Refused::PastDeadline { .. } => 409,
-            Refused::NotSnoozable | Refused::TooSoon => 400,
+            Refused::NotSnoozable | Refused::TooSoon | Refused::TooFar => 400,
         }
     }
 }
@@ -122,6 +131,9 @@ pub fn snooze(db: &mut Connection, id: &str, req: &SnoozeReq<'_>, now: i64) -> r
     }
     if req.until < now + MIN_SNOOZE_MS {
         return Ok(Err(Refused::TooSoon));
+    }
+    if req.until > now + MAX_SNOOZE_MS {
+        return Ok(Err(Refused::TooFar));
     }
     if let Some(expires_at) = deadline_of(&card).filter(|at| *at < req.until && !req.confirm_past_deadline) {
         return Ok(Err(Refused::PastDeadline { expires_at }));
@@ -206,6 +218,15 @@ fn resurface_in(db: &Connection, id: &str, now: i64, due_only: bool) -> rusqlite
         return Ok(None);
     }
     card_store::read(db, id)
+}
+
+/// A manager filed the same urgent report again while the user had it snoozed: it comes back now and rings. `None` for
+/// any other card (not urgent, or not snoozed).
+pub fn wake_refiled_urgent(db: &Connection, card: &Value, now: i64) -> rusqlite::Result<Option<Value>> {
+    if !wakes_on_update(card) {
+        return Ok(None);
+    }
+    resurface_now(db, card["id"].as_str().unwrap_or(""), now)
 }
 
 /// Whether a manager's rewrite of this card (`report_update`) brings it back from its snooze: an urgent card never

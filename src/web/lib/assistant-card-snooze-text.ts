@@ -14,11 +14,18 @@ function parts(ms: number, zone?: string) {
   return { ymd: `${p.year}-${p.month}-${p.day}`, weekday: p.weekday ?? "", day: p.day ?? "", month: p.month ?? "", clock: `${p.hour}:${p.minute}` };
 }
 
+/** The calendar day after `ms`'s day in `zone`, as `parts` names a day (counted in days, not 24 hours: a clock change
+ * makes a day 23 or 25 hours long). */
+function tomorrowYmd(ms: number, zone?: string): string {
+  const [y, m, d] = wallTimeFields(ms, zone)[0].split("-").map(Number);
+  return parts(Date.UTC(y!, m! - 1, d! + 1, 12), "UTC").ymd;
+}
+
 /** When a snooze ends, as a phrase: "16:30 today", "tomorrow at 09:00", "Mon 28 Dec 09:00". */
 export function snoozeUntilPhrase(until: number, now: number, zone?: string): string {
   const then = parts(until, zone);
   if (then.ymd === parts(now, zone).ymd) return `${then.clock} today`;
-  if (then.ymd === parts(now + 86_400_000, zone).ymd) return `tomorrow at ${then.clock}`;
+  if (then.ymd === tomorrowYmd(now, zone)) return `tomorrow at ${then.clock}`;
   return `${then.weekday} ${Number(then.day)} ${then.month} ${then.clock}`;
 }
 

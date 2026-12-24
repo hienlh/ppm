@@ -194,7 +194,7 @@
   {
     "name": "card_snooze",
     "title": "Snooze cards, or bring them back",
-    "description": "When the user asks to be reminded of waiting cards later (\"nhắc lại thẻ deploy lúc 8h tối\"): snoozes them until a time, or brings snoozed ones back now with `unsnooze`. A snooze answers nothing: the chat or manager that asked keeps waiting. The card leaves Waiting on you and its counts, then comes back on top at that time and rings on Telegram again; withdrawn, replaced or answered meanwhile, it never comes back. `choice` names one of the times the menus offer (1h, 3h, evening = 19:00 today, tomorrow = 09:00 tomorrow, monday = 09:00 next Monday, before_deadline = 10 minutes before the card expires), in the user's time zone; `until` names any other time. Snoozing runs only in a turn the user spoke in; bringing back runs in any turn. A card that expires before the time is refused unless `pastDeadline` is true, which only the user may decide. chats_attention lists the snoozed cards (snoozed) with their times.",
+    "description": "When the user asks to be reminded of waiting cards later (\"nhắc lại thẻ deploy lúc 8h tối\"): snoozes them until a time, or brings snoozed ones back now with `unsnooze`. A snooze answers nothing: the chat or manager that asked keeps waiting. The card leaves Waiting on you and its counts, then comes back on top at that time and rings on Telegram again; withdrawn, replaced or answered meanwhile, it never comes back. `choice` names one of the times the menus offer (1h, 3h, evening = 19:00 today, tomorrow = 09:00 tomorrow, monday = 09:00 next Monday, before_deadline = 10 minutes before the card expires), in the user's time zone; `until` names any other time. Snoozing runs only in a turn the user spoke in; bringing back runs in any turn. A card that expires before the time is always refused: snoozing past a deadline is the user's own choice, made on the card in PPM or Telegram. chats_attention lists the snoozed cards (snoozed) with their times.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -217,10 +217,6 @@
         "unsnooze": {
           "type": "boolean",
           "description": "Bring the named snoozed cards back into Waiting on you now (Show now). Nothing rings."
-        },
-        "pastDeadline": {
-          "type": "boolean",
-          "description": "Snooze past the card's deadline anyway (it is refused when it expires). Only when the user said so."
         }
       },
       "required": ["cards"],

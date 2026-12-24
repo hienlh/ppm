@@ -114,9 +114,20 @@ pub async fn snooze_card(s: &Server, id: &str, ask: Ask) -> Result<Value, Refusa
     })
     .await
     .map_err(|e| Refusal::failed(e.1))??;
-    card_store::announce(s, &out, true, "snoozed").await;
+    // Told as the card is now: an answer that landed meanwhile has been told already and must not be undone by this.
+    if let Some(now) = fresh(s, &out, |c| c["snoozedUntil"].is_number()).await {
+        card_store::announce(s, &now, true, "snoozed").await;
+    }
     wake().notify_one();
     Ok(out)
+}
+
+/// The card as stored now, when it is still open and `still` holds of it; `None` once something else changed it (an
+/// answer, a withdrawal, another snooze), whose own announcement then stands.
+async fn fresh(s: &Server, card: &Value, still: fn(&Value) -> bool) -> Option<Value> {
+    let id = card["id"].as_str().unwrap_or_default().to_owned();
+    let now = crate::api::db(s.clone(), move |db| Ok(card_store::read(db, &id)?)).await.ok().flatten()?;
+    (now["status"] == "open" && still(&now)).then_some(now)
 }
 
 /// Show now / Undo: the card waits again at once, on top; nothing new rings.
@@ -131,7 +142,9 @@ pub async fn unsnooze_card(s: &Server, id: &str) -> Result<Value, Refusal> {
     })
     .await
     .map_err(|e| Refusal::failed(e.1))??;
-    card_store::announce(s, &out, true, "unsnoozed").await;
+    if let Some(now) = fresh(s, &out, |c| !c["snoozedUntil"].is_number()).await {
+        card_store::announce(s, &now, true, "unsnoozed").await;
+    }
     wake().notify_one();
     Ok(out)
 }
@@ -139,12 +152,23 @@ pub async fn unsnooze_card(s: &Server, id: &str) -> Result<Value, Refusal> {
 /// Brings back what is due now; the next time to look.
 async fn sweep(s: &Server) -> Option<i64> {
     let now = now_ms();
-    let out = crate::api::db(s.clone(), move |db| Ok((card_snooze::resurface_due(db, now)?, card_snooze::next_due(db)?))).await;
+    // A read first: the write (and its lock) only when something is due.
+    let out = crate::api::db(s.clone(), move |db| {
+        let back = match card_snooze::next_due(db)? {
+            Some(at) if at <= now => card_snooze::resurface_due(db, now)?,
+            _ => Vec::new(),
+        };
+        Ok((back, card_snooze::next_due(db)?))
+    })
+    .await;
     match out {
         Ok((back, next)) => {
             for card in &back {
                 log_info!("assistant-cards", "card {} back from its snooze", card["id"].as_str().unwrap_or(""));
-                card_store::announce(s, card, true, "resurfaced").await;
+                // Skipped when it was answered or snoozed again since: that change was told on its own.
+                if let Some(now) = fresh(s, card, |c| !c["snoozedUntil"].is_number()).await {
+                    card_store::announce(s, &now, true, "resurfaced").await;
+                }
             }
             next
         }
@@ -167,6 +191,14 @@ pub fn spawn_wake_loop(s: Server) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+/// What a manager is told when what it filed is a card the user snoozed: until when, in the user's zone.
+pub fn snoozed_note(db: &Connection, card: &Value, now: i64) -> Option<String> {
+    let until = card["snoozedUntil"].as_i64()?;
+    let zone = user_zone(db);
+    let when = super::telegram::card_snooze_buttons::until_text(until, now, Some(&zone));
+    Some(format!("The user snoozed that card until {when} ({zone}): it comes back to them on its own then, so expect no answer before."))
 }
 
 /// A snoozed card as the Assistant's tools and the Telegram desk name it.

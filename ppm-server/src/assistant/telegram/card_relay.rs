@@ -738,10 +738,6 @@ impl Relay {
             rows.push(Value::Array(others));
         }
         let mut html = formatted.html;
-        // Back from a snooze the user set: said first, so the ring is not mistaken for a new card.
-        if card["resurfacedAt"].is_number() && !card["snoozedUntil"].is_number() {
-            html = format!("{}\n{html}", super::card_snooze_buttons::REMINDER_HEAD);
-        }
         if let Some(extras) = extras {
             let (extra_rows, inline) =
                 super::task_card_extras::task_card_rows(extras, id, chat, &html, codes);
@@ -1454,6 +1450,36 @@ impl Sink for Relay {
             let show = self.codes.mint(&chat, &group_of(&id, &chat), Action::Card(CardPress { card_id: id.clone(), op: "unsnooze".into(), ..CardPress::default() }));
             let markup = json!({"inline_keyboard": [[{"text": super::card_snooze_buttons::SHOW_NOW, "callback_data": show}]]});
             self.queue.enqueue(&chat, edit_message_task(&chat, message_id, html.clone(), Some(markup), SendTaskOptions::new("card snoozed"), false));
+        }
+    }
+
+    /// The user brought a snoozed card back with Show now: every copy gets its answer buttons back, edited in place with
+    /// no line under it and no sound (unlike a manager's rewrite, nothing new is said).
+    fn unsnoozed(&self, card: &Value) {
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        let kind = card["kind"].as_str().unwrap_or_default();
+        if (kind == "approval" || kind == "question") && !is_link_only_card(card) {
+            return;
+        }
+        let reachable = (self.recipients)();
+        let detail = (self.detail_of)(card);
+        let base = self.base_for(card);
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
+        let extras = self.task_extras.as_ref().and_then(|f| f(card));
+        let refs = self.store.refs(&id);
+        let chats: std::collections::BTreeSet<&String> = refs.iter().map(|(chat, _)| chat).collect();
+        for chat in chats {
+            self.codes.drop_group(&group_of(&id, chat));
+        }
+        for (chat, message_id) in refs.iter().cloned() {
+            if !reachable.contains(&chat) {
+                continue;
+            }
+            let (html, rows, _) = self.message(&chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
+            let markup = (!rows.is_empty()).then(|| json!({"inline_keyboard": rows}));
+            self.queue.enqueue(&chat, edit_message_task(&chat, message_id, html, markup, SendTaskOptions::new("card back"), false));
         }
     }
 

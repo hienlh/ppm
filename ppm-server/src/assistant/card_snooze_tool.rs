@@ -3,7 +3,7 @@
 //! Protection:
 //! - Snoozing: direct, only in a turn the user spoke in. A snooze answers nothing and Show now undoes it, so no card
 //!   asks; but a turn PPM started on its own never hides the user's cards. A card that expires before the time is
-//!   refused unless `pastDeadline` is set (only when the user said so).
+//!   always refused: letting an approval expire unseen is the user's own choice, made on the card in PPM or Telegram.
 //! - Bringing back (`unsnooze`): direct, in any turn: it only shows the user their cards again.
 use super::card_snooze_service::{self, Ask};
 use super::card_store;
@@ -87,12 +87,21 @@ pub(crate) async fn call(s: &Server, caller: &str, args: &Value) -> Result<Value
         let result = if unsnooze {
             card_snooze_service::unsnooze_card(s, &id).await
         } else {
-            let ask = Ask { choice: choice.clone(), until, rev: None, confirm_past_deadline: args["pastDeadline"] == true, by: "assistant", channel: "chat" };
+            let ask = Ask { choice: choice.clone(), until, rev: None, confirm_past_deadline: false, by: "assistant", channel: "chat" };
             card_snooze_service::snooze_card(s, &id, ask).await
         };
         match result {
             Ok(card) => done.push(row(&card)),
-            Err(r) => refused.push(json!({"card": id, "error": r.error, "expiresAt": r.expires_at})),
+            Err(r) => {
+                let error = match r.expires_at {
+                    Some(at) => format!(
+                        "It expires at {} (before that time) and is refused then. Snoozing past its deadline is the user's own choice: tell them, and they can do it on the card in PPM or on Telegram, or pick a time before (choice before_deadline).",
+                        crate::design_crud::jsdate::iso(at)
+                    ),
+                    None => r.error,
+                };
+                refused.push(json!({"card": id, "error": error, "expiresAt": r.expires_at}));
+            }
         }
     }
     let mut out = json!({

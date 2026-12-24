@@ -87,12 +87,19 @@ export function CardSnoozeMenu({ card, sheet, floating, onClose, onSnoozed, onEr
       <div className="flex flex-wrap justify-end gap-1.5">
         {before ? <button type="button" className={cn(TEXT_BUTTON, "border border-border bg-panel")} disabled={busy} onClick={() => void snooze({ choice: before.id })}>Remind me at {before.detail}</button>
           : <button type="button" className={cn(TEXT_BUTTON, "border border-border bg-panel")} onClick={() => setConfirm(null)}>Back</button>}
-        <button type="button" className={cn(TEXT_BUTTON, "bg-primary text-primary-foreground")} disabled={busy} data-snooze-confirm-go="" onClick={() => void snooze({ choice: confirm.id }, true)}>Snooze to {confirm.detail}</button>
+        <button type="button" className={cn(TEXT_BUTTON, "bg-primary text-primary-foreground")} disabled={busy} data-snooze-confirm-go=""
+          onClick={() => void snooze(confirm.id ? { choice: confirm.id } : { until: confirm.at }, true)}>Snooze to {confirm.detail}</button>
       </div>
     </div>
   ) : picking && offer ? (
-    <SnoozePickDateTime zone={offer.zone} now={now} busy={busy} onBack={() => setPicking(false)}
-      onPick={until => void snooze({ until }, offer.expiresAt !== null && until > offer.expiresAt)} expiresAt={offer.expiresAt} />
+    <SnoozePickDateTime zone={offer.zone} now={now} busy={busy} onBack={() => setPicking(false)} expiresAt={offer.expiresAt}
+      onPick={until => {
+        // A time after the deadline asks once, as a listed time does.
+        if (offer.expiresAt !== null && until > offer.expiresAt) {
+          setPicking(false);
+          setConfirm({ id: "", at: until, label: "", detail: snoozeUntilPhrase(until, now, offer.zone), afterDeadline: true });
+        } else void snooze({ until });
+      }} />
   ) : (
     <div className="flex flex-col p-1" role="menu" aria-label="Snooze until">
       <p className={cn("px-2 pb-1 pt-0.5 font-semibold text-text-secondary", sheet ? "text-[15px] text-text" : "text-[12px]")}>Remind me again…</p>

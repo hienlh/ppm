@@ -11,8 +11,6 @@ pub const LATER: &str = "⏰ Later";
 pub const SHOW_NOW: &str = "Show now";
 pub const BACK: &str = "‹ Back";
 pub const MENU_TOAST: &str = "Remind you again when?";
-/// The first line of a card back from a snooze.
-pub const REMINDER_HEAD: &str = "⏰ <b>Reminder you set</b>";
 /// What an older copy says once the card rang again in a new message.
 pub const REMINDED_BELOW: &str = "<i>⏰ Reminded again below.</i>";
 
@@ -66,9 +64,12 @@ pub fn button_text(choice: &Value) -> String {
 }
 
 /// The times as keyboard rows: "before it expires" alone first, the rest three to a row, then "‹ Back". `mint` makes a
-/// time's code from its id.
-pub fn menu_rows(choices: &[Value], mut mint: impl FnMut(&str) -> String, back: String) -> Vec<Value> {
-    let key = |c: &Value, mint: &mut dyn FnMut(&str) -> String| json!({"text": button_text(c), "callback_data": mint(c["id"].as_str().unwrap_or(""))});
+/// time's code from its id and whether the button says "after expiry" (pressing such a button is the confirmation; any
+/// other press is refused if its time has slid past the deadline since the keyboard was drawn).
+pub fn menu_rows(choices: &[Value], mut mint: impl FnMut(&str, bool) -> String, back: String) -> Vec<Value> {
+    let key = |c: &Value, mint: &mut dyn FnMut(&str, bool) -> String| {
+        json!({"text": button_text(c), "callback_data": mint(c["id"].as_str().unwrap_or(""), c["afterDeadline"] == true)})
+    };
     let mut rows = Vec::new();
     let (first, rest): (Vec<&Value>, Vec<&Value>) = choices.iter().partition(|c| c["id"] == "before_deadline");
     for c in first {
@@ -131,7 +132,7 @@ mod tests {
             json!({"id": "evening", "detail": "19:00"}),
             json!({"id": "tomorrow", "detail": "Fri 09:00"}),
         ];
-        let rows = menu_rows(&choices, |id| format!("code-{id}"), "code-back".into());
+        let rows = menu_rows(&choices, |id, past| format!("code-{id}{}", if past { "-past" } else { "" }), "code-back".into());
         let shape: Vec<usize> = rows.iter().map(|r| r.as_array().unwrap().len()).collect();
         assert_eq!(shape, [1, 3, 1, 1]);
         assert_eq!(rows[0][0]["callback_data"], "code-before_deadline");

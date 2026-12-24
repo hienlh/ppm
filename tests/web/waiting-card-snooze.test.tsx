@@ -76,14 +76,17 @@ describe("which cards wait", () => {
     expect(snoozedStore.isSnoozedCard(card("x", "needs_decision", { snoozedUntil: NOW + HOUR, status: "answered" }))).toBe(false);
   });
 
-  it("a card that came back is stepped through first, the newest reminder first", () => {
+  it("a card that came back is stepped through first, the newest reminder first, for 12 hours", () => {
+    const now = Date.now();
     const ordered = store.orderWaitingCards([
       card("u", "urgent"),
-      card("old-back", "done", { resurfacedAt: NOW - 10_000 }),
+      card("old-back", "done", { resurfacedAt: now - 10_000 }),
       card("d", "needs_decision"),
-      card("new-back", "needs_decision", { resurfacedAt: NOW }),
+      card("new-back", "needs_decision", { resurfacedAt: now }),
+      card("long-back", "needs_decision", { resurfacedAt: now - 13 * HOUR, createdAt: NOW - 2 * HOUR }),
     ]);
-    expect(ordered.map(c => c.id)).toEqual(["new-back", "old-back", "u", "d"]);
+    // Back 13 hours ago: no longer on top, just the oldest decision.
+    expect(ordered.map(c => c.id)).toEqual(["new-back", "old-back", "u", "long-back", "d"]);
   });
 
   it("the Snoozed list keeps open snoozed cards, the soonest back first", () => {

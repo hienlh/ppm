@@ -37,7 +37,12 @@ pub trait Sink: Send + Sync {
     fn snoozed(&self, _card: &Value) {}
     /// A snoozed card came back: the copies already on the phone point at the new message about to ring.
     fn resurfaced(&self, _card: &Value) {}
+    /// The user brought a snoozed card back themselves: its copies get their buttons back, edited without a sound.
+    fn unsnoozed(&self, _card: &Value) {}
 }
+
+/// The line a card back from a snooze rings under.
+pub const REMINDER_HEADER: &str = "⏰ Reminder you set";
 
 /// A snoozed card: it rings for nothing until it comes back (`card_snooze.rs`).
 fn is_snoozed(card: &Value) -> bool {
@@ -145,6 +150,11 @@ impl CardOutbound {
     }
 
     fn on_created(self: &Arc<Self>, card: &Value) {
+        self.deliver(card, None);
+    }
+
+    /// Sends a card now, under `header` when there is one, unless quiet hours hold it for their end.
+    fn deliver(self: &Arc<Self>, card: &Value, header: Option<&str>) {
         // A card waiting behind another of its chat has no buttons yet: it goes out once in front.
         if truthy(&card["payload"]["queued"]) {
             return;
@@ -166,7 +176,15 @@ impl CardOutbound {
             return;
         }
         self.deps.set_outbound(id, "sent", now);
-        sink.send(std::slice::from_ref(card), None);
+        sink.send(std::slice::from_ref(card), header);
+    }
+
+    /// The card as it is stored now, when it still waits and is not snoozed: an event read before a later answer or
+    /// snooze must not ring for a card that no longer waits.
+    fn still_back(&self, card: &Value) -> bool {
+        let row = self.deps.row(card["id"].as_str().unwrap_or(""));
+        let row = row.as_ref().unwrap_or(card);
+        shown(&row["status"]) && !is_snoozed(row)
     }
 
     /// A queued card reached the front of its chat: it goes out now, as a new card would.
@@ -231,23 +249,24 @@ impl CardOutbound {
         }
     }
 
-    /// A snoozed card came back: a new message rings, as a new card would (quiet hours hold it, an urgent card rings).
+    /// A snoozed card came back: a new message rings under "⏰ Reminder you set", as a new card would (quiet hours hold
+    /// it, an urgent card rings).
     fn on_resurfaced(self: &Arc<Self>, card: &Value) {
-        if shown(&card["status"]) && !is_snoozed(card) {
+        if shown(&card["status"]) && !is_snoozed(card) && self.still_back(card) {
             if let Some(sink) = self.sink() {
                 sink.resurfaced(card);
             }
-            self.on_created(card);
+            self.deliver(card, Some(REMINDER_HEADER));
         }
     }
 
-    /// The user's own Show now: the copies get their buttons back; nothing new is sent.
+    /// The user's own Show now: the copies get their buttons back, silently; nothing new is sent.
     fn on_unsnoozed(self: &Arc<Self>, card: &Value) {
-        if self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref() != Some("sent") {
+        if self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref() != Some("sent") || !self.still_back(card) {
             return;
         }
         if let Some(sink) = self.ready_sink() {
-            sink.updated(card);
+            sink.unsnoozed(card);
         }
     }
 
@@ -542,6 +561,9 @@ mod card_outbound_trace {
         fn snoozed(&self, card: &Value) {
             self.0.calls.lock().unwrap().push(json!({"snoozed":card["id"]}));
         }
+        fn unsnoozed(&self, card: &Value) {
+            self.0.calls.lock().unwrap().push(json!({"unsnoozed":card["id"]}));
+        }
     }
 
     fn replay(source: &str) -> Value {
@@ -690,7 +712,20 @@ mod card_outbound_trace {
         );
         assert_eq!(got[2]["calls"], json!([{"snoozed":"A"}]), "the copies say it is snoozed; nothing new is sent");
         assert_eq!(sends(&got[3]), vec![json!(["A"])], "back: a new message rings");
+        assert!(got[3]["calls"].as_array().unwrap().iter().any(|c| c["header"] == REMINDER_HEADER), "under its reminder line");
         assert_eq!(got[3]["outbound"]["A"], "sent");
+    }
+
+    #[test]
+    fn a_card_answered_before_its_reminder_went_out_rings_for_nothing() {
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"A","kind":"needs_decision","outbound":"sent"},
+                {"op":"attach"},
+                {"op":"event","card":"A","change":"resurfaced","fields":{"status":"answered","resurfacedAt":5000,"outbound":"pending"}}
+            ]}"#,
+        );
+        assert!(sends(&got[2]).is_empty());
     }
 
     #[test]
@@ -722,7 +757,7 @@ mod card_outbound_trace {
                 {"op":"event","card":"A","change":"unsnoozed","fields":{"snoozedUntil":null,"resurfacedAt":2000}}
             ]}"#,
         );
-        assert!(sends(&got[2]).is_empty());
+        assert_eq!(got[2]["calls"], json!([{"unsnoozed":"A"}]), "the copies get their buttons back, silently; nothing new");
         assert_eq!(got[2]["outbound"]["A"], "sent");
     }
 

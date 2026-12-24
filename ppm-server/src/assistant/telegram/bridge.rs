@@ -619,7 +619,8 @@ impl Bridge {
                     crate::storage::open_known(&open_server.home, Some(open_server.db_id))
                         .ok()
                         .and_then(|db| crate::assistant::card_store::read(&db, id).ok().flatten())
-                        .is_some_and(|c| c["status"] == "open")
+                        // A snoozed card does not wait on the user now: no reminder, no place on the desk.
+                        .is_some_and(|c| c["status"] == "open" && !c["snoozedUntil"].is_number())
                 })),
                 open_cards: Some(Arc::new(move || {
                     let Ok(db) = crate::storage::open_known(&open_list_server.home, Some(open_list_server.db_id)) else {

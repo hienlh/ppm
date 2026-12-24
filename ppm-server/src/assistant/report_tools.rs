@@ -2105,6 +2105,10 @@ fn execute_report_tx(
             )
             .optional()?;
         if let Some(same) = same_urgent {
+            // Filed again while the user had snoozed it: an urgent card never stays hidden, it comes back and rings.
+            if let Some(back) = super::card_snooze::wake_refiled_urgent(&tx, &same, now)? {
+                announcements.push((back, true, "resurfaced"));
+            }
             return finish(
                 tx,
                 same["id"].as_str().unwrap_or("").to_owned(),
@@ -2289,14 +2293,22 @@ fn execute_report_tx(
             &open["payload"],
         ) == target_key
         {
+            // The user may have snoozed it: an urgent one comes back now; any other stays snoozed and the manager is
+            // told until when, so it does not believe the user is looking at it.
+            let mut same_note = SAME_REPORT_NOTE.to_owned();
+            if let Some(back) = super::card_snooze::wake_refiled_urgent(&tx, &open, now)? {
+                announcements.push((back, true, "resurfaced"));
+            } else if let Some(said) = super::card_snooze_service::snoozed_note(&tx, &open, now) {
+                same_note = format!("{same_note} {said}");
+            }
             return finish(
                 tx,
                 open["id"].as_str().unwrap_or("").to_owned(),
                 kind,
                 open["title"].as_str().unwrap_or("").to_owned(),
                 Some(match link_note {
-                    Some(ln) => format!("{SAME_REPORT_NOTE} {ln}"),
-                    None => SAME_REPORT_NOTE.into(),
+                    Some(ln) => format!("{same_note} {ln}"),
+                    None => same_note,
                 }),
                 false,
                 taken_files,

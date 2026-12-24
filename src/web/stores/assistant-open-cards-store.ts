@@ -15,7 +15,7 @@ import { create } from "zustand";
 import {
   ASSISTANT_CARD_EVENT, ASSISTANT_WAITING_EVENT, cardFromEvent, fetchOpenAssistantCards,
 } from "@/lib/assistant-cards-api";
-import { REPORT_CARD_KINDS, SHOWN_WAITING_CARD_KINDS, type AssistantCard } from "../../shared/assistant-cards";
+import { REPORT_CARD_KINDS, SHOWN_WAITING_CARD_KINDS, reminderSince, type AssistantCard } from "../../shared/assistant-cards";
 import { announceWithdrawal } from "@/lib/card-withdrawal-toast";
 
 /** A press on a red count: show that project's (or every) waiting card. `nonce` makes each press new. */
@@ -73,7 +73,7 @@ export function applyOpenCard(cards: readonly AssistantCard[], card: AssistantCa
  * it now), then urgent, then the decisions, then the reports, each the one that has waited longest first.
  */
 export function orderWaitingCards(cards: readonly AssistantCard[]): AssistantCard[] {
-  const back = (c: AssistantCard) => (typeof c.resurfacedAt === "number" ? c.resurfacedAt : null);
+  const back = (c: AssistantCard) => reminderSince(c);
   const rank = (c: AssistantCard) => (back(c) !== null ? -1 : c.kind === "urgent" ? 0 : isReportCard(c) ? 2 : 1);
   return [...cards].sort((a, b) => rank(a) - rank(b) || (back(b) ?? 0) - (back(a) ?? 0) || byAge(a, b));
 }

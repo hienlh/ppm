@@ -1730,7 +1730,7 @@ impl Inbound {
                 let back = self.mint(chat, group, Action::Card(CardPress { card_id: card_id.clone(), op: "snooze_back".into(), ..CardPress::default() }));
                 let rows = snooze::menu_rows(
                     &choices,
-                    |choice| self.mint(chat, group, Action::Card(CardPress { card_id: card_id.clone(), op: "snooze".into(), option_id: Some(choice.to_owned()), rev, ..CardPress::default() })),
+                    |choice, past| self.mint(chat, group, Action::Card(CardPress { card_id: card_id.clone(), op: "snooze".into(), option_id: Some(choice.to_owned()), rev, confirmed: past, ..CardPress::default() })),
                     back,
                 );
                 snooze::keep_keyboard(chat, message_id, cq["message"]["reply_markup"].clone());
@@ -1746,7 +1746,7 @@ impl Inbound {
             },
             "snooze" => {
                 let choice = press.option_id.clone().unwrap_or_default();
-                match self.deps.backend.snooze_card(&press.card_id, &choice, press.rev).await {
+                match self.deps.backend.snooze_card(&press.card_id, &choice, press.rev, press.confirmed).await {
                     Ok(card) => {
                         if let Some(m) = message_id {
                             snooze::take_keyboard(chat, m);

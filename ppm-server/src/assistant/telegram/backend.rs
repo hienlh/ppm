@@ -34,9 +34,9 @@ pub trait Backend: Send + Sync {
     fn snooze_choices(&self, _id: &str) -> BoxFut<Result<Vec<Value>, String>> {
         Box::pin(async { Err("Snooze is unavailable".into()) })
     }
-    /// Snoozes a card to one of those times. A time after the card's deadline is pressed on a button that says so, which
-    /// is the confirmation.
-    fn snooze_card(&self, _id: &str, _choice: &str, _rev: Option<i64>) -> BoxFut<Result<Value, String>> {
+    /// Snoozes a card to one of those times. `past_deadline` is set only by a button drawn as "after expiry": pressing it
+    /// is the confirmation; any other time that now falls after the deadline is refused.
+    fn snooze_card(&self, _id: &str, _choice: &str, _rev: Option<i64>, _past_deadline: bool) -> BoxFut<Result<Value, String>> {
         Box::pin(async { Err("Snooze is unavailable".into()) })
     }
     /// Show now: the card waits again at once.
@@ -156,10 +156,10 @@ impl Backend for ServerBackend {
             Ok(choices.iter().map(|c| c.to_json()).collect())
         })
     }
-    fn snooze_card(&self, id: &str, choice: &str, rev: Option<i64>) -> BoxFut<Result<Value, String>> {
+    fn snooze_card(&self, id: &str, choice: &str, rev: Option<i64>, past_deadline: bool) -> BoxFut<Result<Value, String>> {
         let (s, id, choice) = (self.0.clone(), id.to_owned(), choice.to_owned());
         Box::pin(async move {
-            let ask = crate::assistant::card_snooze_service::Ask { choice: Some(choice), until: None, rev, confirm_past_deadline: true, by: "user", channel: "telegram" };
+            let ask = crate::assistant::card_snooze_service::Ask { choice: Some(choice), until: None, rev, confirm_past_deadline: past_deadline, by: "user", channel: "telegram" };
             crate::assistant::card_snooze_service::snooze_card(&s, &id, ask).await.map_err(|r| r.error)
         })
     }

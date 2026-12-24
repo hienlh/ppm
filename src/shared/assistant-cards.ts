@@ -468,6 +468,15 @@ export interface AssistantCardPayload {
   taskClosed?: { closedAs: "done" | "dropped" | null; at: number };
 }
 
+/** How long a card back from a snooze stays on top ("Reminders"); after that it takes its usual place (server: `card_snooze.rs`). */
+export const REMINDER_ON_TOP_MS = 12 * 60 * 60_000;
+
+/** When an open card came back from a snooze, while it is still on top (within `REMINDER_ON_TOP_MS`); else null. */
+export function reminderSince(card: Pick<AssistantCard, "status" | "resurfacedAt">, now = Date.now()): number | null {
+  const at = card.resurfacedAt;
+  return card.status === "open" && typeof at === "number" && at >= now - REMINDER_ON_TOP_MS ? at : null;
+}
+
 export interface AssistantCard {
   id: string;
   kind: AssistantCardKind;
