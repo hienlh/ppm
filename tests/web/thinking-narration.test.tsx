@@ -51,18 +51,24 @@ const show = async (events: ChatEvent[], isStreaming = false) => {
 const text = () => view!.container.textContent ?? "";
 const button = (label: RegExp) => [...view!.container.querySelectorAll("button")].find((b) => label.test(b.textContent ?? ""));
 const thoughtRows = () => [...view!.container.querySelectorAll("[data-thinking-block]")];
+/** The sentences drawn outside the thinking; their "· summary" is drawn by the stylesheet. */
+const sentences = () => [...view!.container.querySelectorAll("[data-narration]")].map((n) => n.textContent);
 
 describe("the Claude Code look", () => {
   it("shows the sentence outside the thinking, marked summary", async () => {
     await show([block(REASON, { ms: 2400 }), block(SAY, { narration: true, ms: 1 }), tool]);
-    expect(text()).toContain(SAY);
-    expect(text()).toContain("summary");
+    expect(sentences()).toEqual([SAY]);
     expect(text()).not.toContain(REASON);
     expect(text()).toContain("Thought for 2s");
     expect(thoughtRows()).toHaveLength(1);
     // Above its call, below the thinking.
     expect(text().indexOf("Thought for 2s")).toBeLessThan(text().indexOf(SAY));
     expect(text().indexOf(SAY)).toBeLessThan(text().indexOf("a.ts"));
+  });
+
+  it("labels that sentence summary from the stylesheet, outside its copyable text", async () => {
+    const css = await Bun.file(new URL("../../src/web/styles/globals.css", import.meta.url)).text();
+    expect(css).toMatch(/\[data-narration\] \.markdown-content > p:last-child::after,[^{]*\{\s*content: " · summary";/);
   });
 
   it("opens the thinking on a press, and keeps it open in the Thinking view mode", async () => {
@@ -81,8 +87,7 @@ describe("the Claude Code look", () => {
     expect(text()).toContain("Thinking…");
     expect(text()).not.toContain(SAY);
     await show([...streamed, mark({ narration: true, ms: 1 })], true);
-    expect(text()).toContain(SAY);
-    expect(text()).toContain("summary");
+    expect(sentences()).toEqual([SAY]);
     expect(thoughtRows()).toHaveLength(0);
     expect(text()).not.toContain("Thinking…");
   });
@@ -112,7 +117,7 @@ describe("the Claude Code look", () => {
   it("draws nothing for a mark with nothing open", async () => {
     await show([mark({ narration: true }), tool, mark({ ms: 900 })]);
     expect(thoughtRows()).toHaveLength(0);
-    expect(text()).not.toContain("summary");
+    expect(sentences()).toEqual([]);
   });
 
   it("gives each block its own row, and rounds a short one up to 1s", async () => {
