@@ -107,10 +107,8 @@ async fn press_card(s: &Server, card: &str, option: &str, tab: Option<&str>) -> 
     use tower::ServiceExt;
     let mut body = json!({"optionId": option});
     if let Some(tab) = tab {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         // The tab stays connected for the rest of the test.
-        std::mem::forget(rx);
-        s.open_for_user.globals.register(tab.to_owned(), None, tx);
+        std::mem::forget(crate::assistant::user_devices::TABS.register(tab.to_owned(), None));
         body["clientId"] = json!(tab);
     }
     let req = axum::http::Request::post(format!("/api/assistant/cards/{card}/choose"))
@@ -173,7 +171,7 @@ fn cli_for(root: &Path, name: &str, folder: &Path, script: Value) -> PathBuf {
     let dir = root.join("cli").join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
-    crate::test_fake_script::write_fake_script(&dir.join("fake-claude.py"), FAKE_CLI);
+    crate::test_fakes::write_fake(&dir.join("fake-claude.py"), FAKE_CLI);
     crate::chat::socket::set_test_cli(folder, dir.join("fake-claude.py").as_os_str());
     dir
 }

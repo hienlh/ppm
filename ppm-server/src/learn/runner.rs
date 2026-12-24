@@ -119,7 +119,7 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
         _ => Vec::new(),
     };
     // What leaves the machine: vault values held for the chat, then anything shaped like a secret (as suggestions do).
-    let clean = |t: &str| crate::logs::redact::redact_log_text_keeping_chats(&s.vault.scrubber.scrub(t, Some(&ask.session)));
+    let clean = |t: &str| crate::logs::redact::redact_log_text_keep_chats(&s.vault.scrubber.scrub(t, Some(&ask.session)));
     let next = turn.next_message.as_deref().map(clean);
     // The lessons and rules quoted back are PPM's own text, but a person may have pasted anything into them.
     let in_force_ids: Vec<String> = in_force.iter().map(|(id, _)| id.clone()).collect();

@@ -261,9 +261,7 @@ mod route_tests {
 
     /// A press from an open PPM window: the tab is registered as connected to `/ws/global` and names itself.
     async fn press(s: &Server, card: &str, option: &str) -> (StatusCode, Value) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        std::mem::forget(rx);
-        s.open_for_user.globals.register("route-test-tab".into(), None, tx);
+        std::mem::forget(crate::assistant::user_devices::TABS.register("route-test-tab".into(), None));
         press_as(s, card, option, json!({"optionId": option, "clientId": "route-test-tab"})).await
     }
 
