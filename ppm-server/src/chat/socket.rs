@@ -1630,6 +1630,9 @@ impl Chats {
                     return None;
                 }
                 let wire = cli_mode(design, mode);
+                // Picked from this moment: a call the running CLI asks about before it answers is already decided by it
+                // when it lowers the mode (ppm/295).
+                handle.preview.lock().unwrap().want_mode(wire);
                 let asked = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     controller.request(json!({"subtype": "set_permission_mode", "mode": wire}), true),
@@ -2237,7 +2240,14 @@ struct Preview {
     /// The mode the chat's Claude CLI is in now: the one it started in, then the one `set_permission_mode` put it in. The CLI's
     /// hooks and `canUseTool` answers read it per call (`cli_mode_now`).
     cli_mode: Option<&'static str>,
-    /// `cli_mode` is Bypass, readable without this lock by the CLI's shell capture (`ShellCapture`).
+    /// The mode last picked for the chat while its Claude CLI runs, until the CLI takes it (ppm/295). Calls are decided in
+    /// the stricter of this and `cli_mode`: a lowering holds from the moment it is picked, even if the CLI refuses it
+    /// (it is then restarted at its first idle moment); a raise only once the CLI took it.
+    wanted_mode: Option<&'static str>,
+    /// The mode each recent tool call was decided in, by `tool_use_id`, oldest first: the CLI asks several hooks about one
+    /// call, each standing aside in the modes it is not for, and a change between two must not leave none asking.
+    call_modes: std::collections::VecDeque<(String, &'static str)>,
+    /// The mode calls are decided in is Bypass, readable without this lock by the CLI's shell capture (`ShellCapture`).
     cli_bypass: Arc<std::sync::atomic::AtomicBool>,
     /// Mode changes for the Codex turn that is running: its loop owns the tool calls and the approvals a safe point is judged by.
     codex_mode: Option<mpsc::UnboundedSender<super::live_mode::CodexModeRequest>>,
@@ -2339,7 +2349,7 @@ impl Drop for CodexModeSlot {
 
 /// The mode the chat's Claude CLI is in now, which its hooks and approval answers follow (`LivePermissionMode.mode`).
 fn cli_mode_now(preview: &Mutex<Preview>, started_in: &'static str) -> &'static str {
-    preview.lock().unwrap().cli_mode.unwrap_or(started_in)
+    preview.lock().unwrap().judged_mode(started_in)
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -3251,10 +3261,49 @@ impl Preview {
         self.live_mode = Some(live);
         self.pending_live_mode = None;
     }
-    /// The Claude CLI is in `mode` now.
+    /// The Claude CLI is in `mode` now: a pick it took is no longer waiting.
     fn set_cli_mode(&mut self, mode: &'static str) {
         self.cli_mode = Some(mode);
-        self.cli_bypass.store(mode == "bypassPermissions", std::sync::atomic::Ordering::SeqCst);
+        if self.wanted_mode == Some(mode) {
+            self.wanted_mode = None;
+        }
+        self.refresh_cli_bypass();
+    }
+    /// A Claude CLI newly started in `mode` takes the old one's place, picks and calls included.
+    fn cli_started(&mut self, mode: &'static str) {
+        self.wanted_mode = None;
+        self.call_modes.clear();
+        self.set_cli_mode(mode);
+    }
+    /// A pick, recorded before the running CLI is asked to take it (ppm/295).
+    fn want_mode(&mut self, mode: &'static str) {
+        self.wanted_mode = (self.cli_mode != Some(mode)).then_some(mode);
+        self.refresh_cli_bypass();
+    }
+    /// The mode calls are decided in now: the stricter of the CLI's (`started_in` until it says otherwise) and the pick.
+    fn judged_mode(&self, started_in: &'static str) -> &'static str {
+        let cli = self.cli_mode.unwrap_or(started_in);
+        match self.wanted_mode {
+            Some(wanted) if super::permission_mode::rank(Some(wanted)) < super::permission_mode::rank(Some(cli)) => wanted,
+            _ => cli,
+        }
+    }
+    /// The mode one tool call is decided in: the one its first hook got, for every hook of the call (ppm/295).
+    fn mode_for_call(&mut self, call: Option<&str>, now: &'static str) -> &'static str {
+        const CALLS_KEPT: usize = 256;
+        let Some(call) = call.filter(|c| !c.is_empty()) else { return now };
+        if let Some((_, mode)) = self.call_modes.iter().find(|(id, _)| id == call) {
+            return mode;
+        }
+        if self.call_modes.len() >= CALLS_KEPT {
+            self.call_modes.pop_front();
+        }
+        self.call_modes.push_back((call.to_owned(), now));
+        now
+    }
+    fn refresh_cli_bypass(&self) {
+        let bypass = self.cli_mode.is_some_and(|cli| self.judged_mode(cli) == "bypassPermissions");
+        self.cli_bypass.store(bypass, std::sync::atomic::Ordering::SeqCst);
     }
     /// `mode_applied`: the turn that kept the old policy is over, so the mode it was waiting for is in force.
     fn mode_applied(&mut self) {
@@ -7204,7 +7253,7 @@ impl Turn {
         // The CLI is in this turn's mode from here until `set_permission_mode` moves it: its hooks and approval answers read
         // that per call, and so does the shell capture (through the flag).
         let live_bypass=self.preview.lock().unwrap().cli_bypass.clone();
-        self.preview.lock().unwrap().set_cli_mode(super::live_mode::static_mode(mode));
+        self.preview.lock().unwrap().cli_started(super::live_mode::static_mode(mode));
         conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), live_bypass.clone()));
         self.preview.lock().unwrap().claude_control = Some(conn.controller());
         let mut turn = uuid::Uuid::new_v4().to_string();
@@ -7351,7 +7400,6 @@ impl Turn {
             // The mode the CLI is in now: a chat's mode can change while its CLI runs (`set_permission_mode`), and every
             // decision below (Bypass or not, the design policy, what Smart reads) follows it, not the mode the turn began in.
             let mode:&'static str=cli_mode_now(&self.preview,super::live_mode::static_mode(mode));
-            let design_policy=design_capable && mode=="acceptEdits";
             smart_chat.mode=Some(mode);
             tokio::select! {
                 _ = nested_tick.tick(), if nested_spy.as_ref().is_some_and(|s| !s.is_empty()) => {
@@ -8355,6 +8403,12 @@ impl Turn {
                     }
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
+                        // Every hook of one tool call is decided in one mode, the one its first hook got: a mode changed
+                        // between two of them must not leave both standing aside (ppm/295).
+                        let call_id=f["request"]["input"]["tool_use_id"].as_str().or(f["request"]["tool_use_id"].as_str());
+                        let mode:&'static str=self.preview.lock().unwrap().mode_for_call(call_id,mode);
+                        let design_policy=design_capable && mode=="acceptEdits";
+                        smart_chat.mode=Some(mode);
                         if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]==crate::claude_host::PROMPT_TURN_HOOK {
                             // TS `userPromptSubmitHook`: the CLI is starting a turn for a prompt; its `prompt_id` is the turn's id.
                             if let Some((turn_id,client_id))=super::prompt_turn_binder::bind(&self.id,&f["request"]["input"]["prompt_id"],&f["request"]["input"]["prompt"]){
