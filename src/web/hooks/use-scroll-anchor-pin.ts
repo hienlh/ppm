@@ -40,7 +40,7 @@
  * changes its id when it is finalised, and a history read replaces every row the browser made.
  */
 import { useLayoutEffect, useMemo, useRef } from "react";
-import { readingAnchorAt, restoreReadingAnchor, type ReadingAnchor } from "@/components/chat/scroll-row-anchor";
+import { readingAnchorAt, restoreReadingAnchor, takePlace, type ReadingAnchor } from "@/components/chat/scroll-row-anchor";
 
 export interface ScrollAnchorPinOptions {
   /**
@@ -138,6 +138,7 @@ export class ScrollAnchorPin {
   }
 
   pin(target: HTMLElement): void {
+    takePlace(this.el);
     this.target = target;
     this.apply();
   }
@@ -155,6 +156,7 @@ export class ScrollAnchorPin {
    * latest): the place kept so far is let go, so its return is not taken for a layout taking over.
    */
   follow(): void {
+    takePlace(this.el);
     this.reading = null;
     this.readingWasOn = false;
   }

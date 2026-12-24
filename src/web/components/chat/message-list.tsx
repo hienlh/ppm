@@ -37,9 +37,10 @@ import { READER_HELD_EVENT } from "@/components/shared/code-block-keep-line";
 import { HistoryWindowPendingPrompts } from "./history-window-pending-prompts";
 import { lastLocalSendId, pendingAsyncQuestion } from "@/lib/history-window-live-signals";
 import { ChatHistoryWindow, type HistoryWindowHandle, type MergeAnchor } from "./chat-history-window";
-import { attrSelector, restoreRow, rowContentTop } from "./scroll-row-anchor";
+import { attrSelector, restoreRow, takePlace } from "./scroll-row-anchor";
 import { useHistoryWindow } from "@/hooks/use-history-window";
 import { useScrollAnchorPin, type AnchorPinHandle } from "@/hooks/use-scroll-anchor-pin";
+import { useKeepPlaceAcrossLooks } from "@/hooks/use-keep-place-across-looks";
 import { rowKind, watchScrollJumps, type ScrollJumpContext } from "@/lib/scroll-jump-log";
 import { useChatTurnJump } from "@/hooks/use-chat-turn-jump";
 import { canMergeToLive } from "@/lib/history-window-model";
@@ -155,7 +156,7 @@ function PreCompactSkeleton() {
 
 /** A row's distance from the top of the scroller's content, whatever the scroll position. */
 function contentTop(scroller: HTMLElement, row: HTMLElement): number {
-  return rowContentTop(row) - scroller.getBoundingClientRect().top + scroller.scrollTop;
+  return row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
 }
 
 /** The topmost row of the scroller and its `contentTop`, or null when no row is drawn. */
@@ -479,6 +480,7 @@ export function MessageList({
     const target = el?.querySelector<HTMLElement>(`[data-msg-index="${index}"]`);
     if (!el || !target) return false;
     stopScroll();
+    takePlace(el);
     replyFlashCleanup.current?.();
     el.scrollTo({ top: el.scrollTop + target.getBoundingClientRect().top - el.getBoundingClientRect().top - 24, behavior: "smooth" });
     target.classList.add("bg-primary/10", "ring-1", "ring-primary/40");
@@ -510,6 +512,7 @@ export function MessageList({
   const readingWhileAway = useCallback(() => !stickState.isAtBottom, [stickState]);
   const livePin = useScrollAnchorPin(scrollEl, undefined, stopScroll, { readingAnchor: readingWhileAway, onLayoutTookOver: stopScroll });
   livePinRef.current = livePin;
+  useKeepPlaceAcrossLooks(scrollEl, () => stickState.isAtBottom, livePin.keepHere);
   /** The bottom button and its kin: following again is what the reader asked for. */
   const followBottom = useCallback((options?: Parameters<typeof scrollToBottom>[0]) => {
     livePin.follow();
@@ -539,7 +542,10 @@ export function MessageList({
     if (!el || !anchor || !row) return false;
     stopScroll();
     if (anchor.pinned) livePin.pin(row);
-    else restoreRow(el, anchor, "data-turn-start");
+    else {
+      takePlace(el);
+      restoreRow(el, anchor, "data-turn-start");
+    }
     exitWindow();
     return true;
   }, [stopScroll, livePin, exitWindow]);

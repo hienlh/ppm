@@ -1,8 +1,9 @@
 /**
- * Thinking as one of the chat's lines, the rows the frame of lines is built from, and the Tasks bar
- * (ppm/289). The join itself is CSS and is measured in a browser.
+ * Thinking as one of the chat's lines, the rows the lines sit in, and the Tasks bar (ppm/289).
+ * Blocks never join into one frame (ppm/313); the gaps themselves are measured in a browser.
  */
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
 import { act } from "react";
 import { click, installDom, mount, uninstallDom, type Mounted } from "./helpers/react-dom";
 import type { ChatEvent, ChatMessage } from "../../src/types/chat";
@@ -79,7 +80,7 @@ const rows = (list: ChatMessage[]) => (
   <MessageRows rows={list} userOrdinals={list.map(() => 0)} userOrdinalOffset={0} historyPredecessorId={null} isStreaming={false} />
 );
 
-describe("the rows a frame of lines is built from", () => {
+describe("the rows the lines sit in", () => {
   it("draws no row for a part that only brought a result back", async () => {
     view = await mount(rows([msg("1", "assistant", [use("a")]), msg("2", "assistant", [res("a")]), msg("3", "assistant", [use("b"), res("b")])]));
     expect([...document.querySelectorAll("[data-msg-id]")].map((r) => r.getAttribute("data-msg-id"))).toEqual(["1", "3"]);
@@ -87,7 +88,7 @@ describe("the rows a frame of lines is built from", () => {
 
   it("puts each line straight into the message, with no empty text between two", async () => {
     view = await mount(rows([msg("1", "assistant", [use("a"), res("a"), { type: "text", content: "\n\n" } as ChatEvent, use("b"), res("b")])]));
-    const body = document.querySelector("[data-msg-id] > .msg-events")!;
+    const body = document.querySelector("[data-msg-id] .tool-line")!.parentElement!;
     const lines = [...body.querySelectorAll(":scope > .tool-line")];
     expect(lines.length).toBe(2);
     expect(lines[0]!.nextElementSibling).toBe(lines[1]!);
@@ -118,16 +119,22 @@ describe("the Tasks bar", () => {
   });
 });
 
-// A row's top padding goes away when older history joins it to the lines above; what it shows must not move.
-describe("the reader's place when a row is joined to the frame above", () => {
-  const box = (el: Element, top: () => number) => { el.getBoundingClientRect = () => ({ top: top(), bottom: top() + 100 }) as DOMRect; };
+// Each block is a frame of its own, whatever sits next to it (ppm/313).
+describe("blocks do not run together", () => {
+  it("has no rule that styles one line by what is next to it", () => {
+    const css = readFileSync(new URL("../../src/web/styles/globals.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const selectors = [...css.matchAll(/([^{}]+)\{/g)].flatMap((m) => m[1]!.split(",")).map((s) => s.trim());
+    expect(selectors.filter((s) => s.includes(".tool-line") && /\.tool-line[^ >]*\s*[+~]|:has\(/.test(s))).toEqual([]);
+  });
 
+  const box = (el: Element, top: () => number) => { el.getBoundingClientRect = () => ({ top: top(), bottom: top() + 100 }) as DOMRect; };
   for (const [name, read] of [
     ["the first visible row", (c: HTMLElement) => firstVisibleRow(c)!],
     ["the turn at the top", (c: HTMLElement) => turnStartAt(c)!],
     ["the reading anchor", (c: HTMLElement) => readingAnchorAt(c)!.rows[0]!],
   ] as const) {
-    it(`keeps the content of ${name} where it was`, () => {
+    // Every row keeps its padding now, so the reader's place is the row's own edge again.
+    it("keeps " + name + " at the row's edge", () => {
       const container = document.createElement("div");
       const row = document.createElement("div");
       row.setAttribute("data-msg-id", "m1");
@@ -137,11 +144,7 @@ describe("the reader's place when a row is joined to the frame above", () => {
       box(container, () => 0);
       box(row, () => 40 - container.scrollTop);
       document.body.append(container);
-      const anchor = read(container);
-      row.style.paddingTop = "0px";
-      restoreRow(container, anchor);
-      // The content was 56px down; without its padding the row has to sit there itself.
-      expect(row.getBoundingClientRect().top).toBe(56);
+      expect(read(container).offset).toBe(40);
       container.remove();
     });
   }

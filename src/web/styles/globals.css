@@ -1216,32 +1216,6 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
   .tool-line .tl-foot { height: 45px; padding: 0 2px; }
 }
 
-/* Lines that follow one another read as one frame, within a message and from one message's end to
-   the next one's start. Only what is drawn decides: text, a card or an action bar between two ends it. */
-.tool-line:has(+ .tool-line),
-[data-msg-id]:has(+ [data-msg-id] > .msg-events:first-child > .tool-line:first-child) > .msg-events:last-child > .tool-line:last-child {
-  margin-bottom: 0;
-  border-bottom: 0;
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
-}
-.tool-line + .tool-line,
-[data-msg-id]:has(> .msg-events:last-child > .tool-line:last-child) + [data-msg-id] > .msg-events:first-child > .tool-line:first-child {
-  border-top-color: var(--border-soft);
-  border-top-left-radius: 0;
-  border-top-right-radius: 0;
-}
-/* The message's own gap between its parts. */
-.msg-events > .tool-line + .tool-line { margin-top: -8px; }
-[data-msg-id]:has(> .msg-events:last-child > .tool-line:last-child) + [data-msg-id]:has(> .msg-events:first-child > .tool-line:first-child) { padding-top: 0; }
-
-/* A jump lands on a line inside the frame: an outer glow would be painted over by the next one. */
-.tool-line[data-flash] {
-  outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
-  outline-offset: -2px;
-  box-shadow: none;
-}
-
 .tool-line[data-tool-status="error"] > .tl-body { background: var(--panel-2); }
 /* What a line opens to was drawn for a lighter card: its quiet and status colours are read here on the frame's ground. */
 .tool-line .tl-body :is(.text-text-subtle, .text-text-3) { color: var(--text-2); }

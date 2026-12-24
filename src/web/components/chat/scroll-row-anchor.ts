@@ -34,16 +34,15 @@ export function attrSelector(attr: string, value: string): string {
   return `[${attr}="${value.replace(/["\\]/g, "\\$&")}"]`;
 }
 
-function topOf(el: Element): number {
-  return el.getBoundingClientRect().top;
+/** Said by whatever moves the reader on purpose (a jump, the bottom button): a place kept elsewhere is stale. */
+export const PLACE_TAKEN_EVENT = "ppm:place-taken";
+
+export function takePlace(node: Element): void {
+  node.dispatchEvent(new Event(PLACE_TAKEN_EVENT, { bubbles: true }));
 }
 
-/**
- * Where a row's content starts. A row loses its top padding when the lines above it join it into one
- * frame (ppm/289), so the reader's place is kept by what the row shows, not by its edge.
- */
-export function rowContentTop(row: Element): number {
-  return topOf(row) + (parseFloat(getComputedStyle(row).paddingTop) || 0);
+function topOf(el: Element): number {
+  return el.getBoundingClientRect().top;
 }
 
 /** Index of the first row whose bottom is below `top`: rows are in document order, so a binary search. */
@@ -64,7 +63,7 @@ export function firstVisibleRow(container: HTMLElement): RowAnchor | null {
   const rows = container.querySelectorAll<HTMLElement>("[data-msg-id]");
   const i = firstBelow(rows, top);
   const row = rows[i];
-  return row ? { key: row.dataset.msgId!, offset: rowContentTop(row) - top } : null;
+  return row ? { key: row.dataset.msgId!, offset: topOf(row) - top } : null;
 }
 
 /** How many rows above the first visible one are kept as fallbacks. */
@@ -83,7 +82,7 @@ export function readingAnchorAt(container: HTMLElement): ReadingAnchor | null {
   const kept: ReadingAnchor["rows"] = [];
   const take = (row: HTMLElement) => {
     const userKey = row.dataset.anchorKey;
-    kept.push({ key: row.dataset.msgId!, offset: rowContentTop(row) - top, ...(userKey ? { userKey } : {}) });
+    kept.push({ key: row.dataset.msgId!, offset: topOf(row) - top, ...(userKey ? { userKey } : {}) });
     return !!userKey;
   };
   let sawUser = false;
@@ -104,7 +103,7 @@ export function restoreRow(container: HTMLElement, anchor: RowAnchor, attr: "dat
   // The same text can be sent twice; the reader is nearer the end of the list.
   const row = all[all.length - 1];
   if (!row) return false;
-  const drift = rowContentTop(row) - topOf(container) - anchor.offset;
+  const drift = topOf(row) - topOf(container) - anchor.offset;
   // Under a pixel is rounding; writing it anyway is a scroll a bottom follower reads as the reader's.
   if (Math.abs(drift) >= 1) container.scrollTop += drift;
   return true;
@@ -151,7 +150,7 @@ export function turnStartAt(container: HTMLElement): RowAnchor | null {
   for (const row of container.querySelectorAll<HTMLElement>("[data-turn-start]")) {
     const offset = topOf(row) - top;
     if (offset > 1 && found) break;
-    found = { key: row.dataset.turnStart!, offset: rowContentTop(row) - top };
+    found = { key: row.dataset.turnStart!, offset: topOf(row) - top };
     if (offset > 1) break;
   }
   return found;

@@ -3,6 +3,7 @@ import { ChevronUp, ChevronDown, ChevronsDown, ChevronsUpDown } from "@/lib/icon
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { ownsGlobalShortcut } from "@/lib/owns-global-shortcut";
+import { takePlace } from "./scroll-row-anchor";
 
 /** Collapse delay after opening or after the last navigation. */
 const AUTO_COLLAPSE_MS = 3200;
@@ -142,6 +143,7 @@ export function ChatScrollNav({ scrollElement, userIndices, scrollToBottom, hide
       if (t < top - 4) target = t; // ascending — keep the last one still above
       else break;
     }
+    takePlace(el);
     if (target != null) el.scrollTo({ top: target, behavior: "auto" });
     afterJump();
   }, [scrollElement, userRows, afterJump]);
@@ -152,6 +154,7 @@ export function ChatScrollNav({ scrollElement, userIndices, scrollToBottom, hide
     const top = el.scrollTop;
     const elTop = el.getBoundingClientRect().top;
     const next = userRows(el).map((r) => rowTop(el, r, elTop)).find((t) => t > top + 4);
+    takePlace(el);
     if (next != null) el.scrollTo({ top: next, behavior: "auto" });
     else scrollToBottom({ animation: "instant" });
     afterJump();

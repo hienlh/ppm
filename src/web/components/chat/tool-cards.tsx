@@ -10,7 +10,7 @@ import { ToolOutput } from "./tool-output";
 import { ShellBackgroundContext, ShellCommand } from "./shell-command";
 import { TaskRows } from "./task-tracker";
 import { commandTitle } from "@/lib/command-title";
-import { mcpLabel, mcpToolName, textBlocksOf } from "@/lib/tool-row";
+import { usesToolRow, mcpLabel, mcpToolName, textBlocksOf } from "@/lib/tool-row";
 import { toolStatus, type ToolStatus } from "@/lib/tool-status";
 import { useToolChoice } from "@/lib/tool-choices";
 import { groupEvents, type ToolItem } from "@/lib/chat-run";
@@ -51,7 +51,7 @@ import {
   DatabaseZap,
   FileDiff,
 } from "@/lib/icons";
-import { ImagePlus, ShieldCheck } from "@/lib/icons";
+import { ImagePlus, ListTodo, ShieldCheck } from "@/lib/icons";
 
 /** What a closed line says about a failure: the first line that is more than its exit code. */
 function failureLine(output: string): string {
@@ -143,6 +143,11 @@ import { PpmToolLinks, PpmToolSummaryText, ppmToolChip } from "./ppm-tool-header
 import { DB_EXECUTE_TOOL } from "../../../shared/db-ai-tools";
 import { OPEN_BRANCH_REVIEW_TOOL, OPEN_URL_TOOL } from "../../../shared/tab-open-protocol";
 import { AgentCardSummary } from "./agent-card-summary";
+import { useClaudeCodeLook } from "./classic/status";
+import { BashBlock } from "./classic/bash-block";
+import { ToolRow } from "./classic/tool-row";
+import { ClassicToolCard, CollapsibleOutput, toolChipClass } from "./classic/tool-card";
+import { ClassicTodoList } from "./classic/tasks";
 import { useOpenAgentSession } from "./use-open-agent-session";
 import { useAgentSessionContext, normalizeProviderId } from "./agent-session-context";
 import { agentStepInfo, formatStepCount, mergeFallbackEvents } from "@/lib/agent-step-summary";
@@ -216,6 +221,7 @@ export function ToolCard({
   variant?: "chat" | "window";
 }) {
   const verbose = useChatViewMode((s) => s.mode === "verbose");
+  const classic = useClaudeCodeLook();
   const moveToBackground = useContext(ShellBackgroundContext);
   const [moving, setMoving] = useState(false);
   useEffect(() => {
@@ -238,12 +244,15 @@ export function ToolCard({
     return !!imageReadPath(tool);
   };
   // The Verbose view mode opens every card; a change of mode puts each back the way it starts.
-  const [expanded, choose, chosen] = useToolChoice(callKey, verbose || openByDefault());
+  const lineChoice = useToolChoice(callKey, verbose || openByDefault());
+  const cardChoice = useToolChoice(callKey && `classic:${callKey}`, verbose || openByDefault());
+  const [expanded, choose, chosen] = classic ? cardChoice : lineChoice;
   const firstMode = useRef(true);
   useEffect(() => {
     if (firstMode.current) { firstMode.current = false; return; }
-    choose(undefined);
-  }, [verbose, choose]);
+    lineChoice[1](undefined);
+    cardChoice[1](undefined);
+  }, [verbose, lineChoice[1], cardChoice[1]]);
   // A command opens once it starts printing and stays open when it ends, so nothing below it moves.
   useEffect(() => {
     if (partial && !chosen) choose(true);
@@ -420,7 +429,7 @@ export function ToolCard({
         {expanded && (
           <div className="px-2 pb-2 space-y-1.5 select-text">
             <ToolDetails name={toolName} input={input} projectName={projectName} toolUseId={toolUseId} />
-            {hasResult && <ToolResultView toolName={toolName} output={rawOutput ?? ""} projectName={projectName} />}
+            {hasResult && <ToolResultView toolName={toolName} output={rawOutput ?? ""} projectName={projectName} classic={classic} />}
           </div>
         )}
       </div>
@@ -438,7 +447,7 @@ export function ToolCard({
         {expanded && (
           <div className="space-y-1.5 select-text">
             <ToolDetails name={toolName} input={input} projectName={projectName} toolUseId={toolUseId} />
-            {hasResult && <ToolResultView toolName={toolName} output={rawOutput ?? ""} projectName={projectName} />}
+            {hasResult && <ToolResultView toolName={toolName} output={rawOutput ?? ""} projectName={projectName} classic={classic} />}
           </div>
         )}
       </div>
@@ -474,6 +483,7 @@ export function ToolCard({
 
   const badge = ppmSummary?.badge ?? dbBadge;
   const word = statusWord(status);
+  const move = canMove ? () => { setMoving(true); moveToBackground!(toolUseId!); } : undefined;
   const meta = [
     badge && status !== "stopped" ? <span key="badge" data-ppm-tool-badge="">{badge}</span> : null,
     background ? <span key="background">in background</span> : null,
@@ -494,6 +504,60 @@ export function ToolCard({
     : answer == null ? "" : textBlocksOf(JSON.stringify(answer)) ?? JSON.stringify(answer, null, 2);
   const showResult = hasResult && !(isFileMutation && !isError) && !(resultIsImage && !isError)
     && !(previewIsTheResult && !isError);
+
+  if (classic) {
+    const note = ranReadOnlyUnasked ? (spacing: string) => (
+      <p className={`flex items-center gap-1 text-[10px] text-text-3 ${spacing}`} data-testid="tool-ran-readonly">
+        <ShieldCheck className="size-3 shrink-0" />{READONLY_UNASKED_NOTE}
+      </p>
+    ) : undefined;
+    // A shell command: the terminal block on a timeline.
+    if (tool.type === "tool_use" && isShell) {
+      return marked(
+        <BashBlock toolName={toolName} command={command} description={said || undefined} background={background}
+          output={rawOutput} streaming={partial?.content} status={status} exitCode={exitCode} note={note?.("-mt-0.5 mb-1")}
+          toolUseId={toolUseId} projectName={projectName} moving={moving} onMove={move} />
+      );
+    }
+    // MCP, web and Grep calls: one row and their output's first lines. Only text output: a raw block array gets the card.
+    const textAnswer = answer == null || typeof answer === "string";
+    if (textAnswer && tool.type === "tool_use" && !ppmSummary && !dbToolOf(toolName) && !deviceToolOf(toolName) && usesToolRow(toolName)) {
+      return marked(
+        <ToolRow toolName={toolName} summary={<ToolSummary name={toolName} input={input} />}
+          request={<ToolDetails name={toolName} input={input} projectName={projectName} toolUseId={toolUseId} />}
+          output={rawOutput} status={status} exitCode={exitCode} note={note?.("-mt-0.5 mb-1 ml-3.5")}
+          toolUseId={toolUseId} projectName={projectName} />
+      );
+    }
+    return marked(
+      <ClassicToolCard
+        icon={ppmIcon ? ppmToolChip(ppmIcon).Icon : toolIcon(toolName, !!addressableAgentName(toolName, input))}
+        chipClass={ppmIcon ? ppmToolChip(ppmIcon).cls : toolChipClass(toolName, isError, !!addressableAgentName(toolName, input))}
+        name={ppmSummary ? <PpmToolSummaryText summary={ppmSummary} /> : <ToolSummary name={toolName} input={input} />}
+        extras={<>
+          {badge && status !== "stopped" && <span className="text-[10px] text-text-3" data-ppm-tool-badge="">{badge}</span>}
+          {word && <span className="text-[10px] text-warning" data-ppm-tool-stopped={ppmSummary && status === "stopped" ? "" : undefined}>{word}</span>}
+          {hasChildren && <span className="text-[10px] text-text-3 font-mono">{formatStepCount(children!.length)}</span>}
+          {bgRunning && <span className="text-[10px] text-primary">running…</span>}
+          {exitCode != null && <span className={`text-[10px] font-mono ${exitCode === 0 ? "text-text-3" : "text-error"}`}>exit {exitCode}</span>}
+        </>}
+        status={status}
+        open={expanded}
+        onToggle={() => choose(!expanded)}
+        toolUseId={toolUseId}
+        ppmTool={ppmSummary ? toolName : undefined}
+        links={ppmSummary ? <PpmToolLinks summary={ppmSummary} projectName={projectName} /> : undefined}
+        interactive={!!isSubagent}
+        errorLine={ppmSummary ? errorText : undefined}
+        note={note?.("-mt-1 px-2.5 pb-1.5")}
+      >
+        <ToolDetails name={toolName} input={input} projectName={projectName} toolUseId={toolUseId} />
+        {hasChildren && <SubagentChildren events={children!} projectName={projectName} variant={variant} running={status === "running"} />}
+        {imagePath && <ToolImagePreview filePath={imagePath} projectName={projectName ?? ""} />}
+        {showResult && <ToolResultView toolName={toolName} output={answerText} projectName={projectName} classic />}
+      </ClassicToolCard>
+    );
+  }
 
   return (
     <ToolLine
@@ -516,7 +580,7 @@ export function ToolCard({
             <button
               type="button"
               disabled={moving}
-              onClick={() => { setMoving(true); moveToBackground!(toolUseId!); }}
+              onClick={move}
               className="tl-act"
               data-bash-background=""
             >
@@ -564,6 +628,8 @@ export function ToolCard({
 /** Render one-line summary per tool type */
 function ToolSummary({ name, input }: { name: string; input: Record<string, unknown> }) {
   const s = (v: unknown) => String(v ?? "");
+  const classic = useClaudeCodeLook();
+  const icon = (Icon: React.ElementType) => classic ? <><Icon className="size-3 inline" />{" "}</> : null;
   const dbCall = dbToolCall(name, input);
   if (dbCall) return <DbToolSummary call={dbCall} />;
   const deviceCall = deviceToolCall(name, input);
@@ -585,11 +651,11 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
     case "Grep":
       return <>{name} <span className="font-mono text-text-subtle">{truncate(s(input.pattern), 40)}</span></>;
     case "WebSearch":
-      return <>{name} <span className="text-text-subtle">{truncate(s(input.query), 50)}</span></>;
+      return <>{icon(Search)}{name} <span className="text-text-subtle">{truncate(s(input.query), 50)}</span></>;
     case "WebFetch":
-      return <>{name} <span className="text-text-subtle">{truncate(s(input.url), 50)}</span></>;
+      return <>{icon(Globe)}{name} <span className="text-text-subtle">{truncate(s(input.url), 50)}</span></>;
     case "ToolSearch":
-      return <>{name} <span className="text-text-subtle">{truncate(s(input.query), 50)}</span></>;
+      return <>{icon(Search)}{name} <span className="text-text-subtle">{truncate(s(input.query), 50)}</span></>;
     case "ImageGen": {
       // The revised prompt codex generated is long and multi-line ("Use case:…
       // Subject:… Lighting:…"); its first line is the useful label. The
@@ -598,7 +664,7 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
       const label = firstLine || basename(s(input.file_path));
       return (
         <>
-          Image
+          {icon(ImagePlus)}Image
           <span className="text-text-subtle"> {truncate(label, 50)}</span>
         </>
       );
@@ -611,7 +677,7 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
       const task = truncate(s(input.description || input.prompt), handle ? 44 : 60);
       return (
         <>
-          {name}{" "}
+          {!handle && icon(Bot)}{name}{" "}
           {handle && <span className="text-text-primary font-medium">{handle}</span>}
           <span className="text-text-subtle">{handle ? ` · ${task}` : task}</span>
         </>
@@ -622,7 +688,7 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
     case "TodoWrite": {
       const todos = Array.isArray(input.todos) ? input.todos as Array<{ content: string; status: string }> : [];
       const done = todos.filter((t) => t.status === "completed").length;
-      return <>{name} <span className="text-text-subtle">{done}/{todos.length} done</span></>;
+      return <>{icon(ListTodo)}{name} <span className="text-text-subtle">{done}/{todos.length} done</span></>;
     }
     case "AskUserQuestion": {
       const qs = Array.isArray(input.questions) ? input.questions as Array<{ question: string }> : [];
@@ -630,13 +696,13 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
       return <>{name} <span className="text-text-subtle">{qs.length} question{qs.length !== 1 ? "s" : ""}{hasAns ? " ✓" : ""}</span></>;
     }
     case "ScheduleWakeup":
-      return <>{name} <span className="text-text-subtle">in {formatDelay(Number(input.delaySeconds))}{input.reason ? ` — ${truncate(s(input.reason), 50)}` : ""}</span></>;
+      return <>{icon(Clock)}{name} <span className="text-text-subtle">in {formatDelay(Number(input.delaySeconds))}{input.reason ? ` — ${truncate(s(input.reason), 50)}` : ""}</span></>;
     case "TaskCreate":
-      return <>{name} <span className="text-text-subtle">{truncate(s(input.subject), 60)}</span></>;
+      return <>{icon(ListTodo)}{name} <span className="text-text-subtle">{truncate(s(input.subject), 60)}</span></>;
     case "TaskUpdate":
-      return <>{name} <span className="text-text-subtle">#{s(input.taskId)} → {s(input.status)}</span></>;
+      return <>{icon(ListTodo)}{name} <span className="text-text-subtle">#{s(input.taskId)} → {s(input.status)}</span></>;
     case "TaskStop":
-      return <>{name} <span className="text-text-subtle">#{s(input.taskId)} stopped</span></>;
+      return <>{icon(ListTodo)}{name} <span className="text-text-subtle">#{s(input.taskId)} stopped</span></>;
     default:
       return <>{name}</>;
   }
@@ -922,19 +988,23 @@ function TaskStatusBadge({ status }: { status: string }) {
 
 /** Todo list display with checkboxes */
 function TodoDetails({ todos }: { todos: Array<{ content: string; status: string }> }) {
+  if (useClaudeCodeLook()) return <ClassicTodoList todos={todos} />;
   return <TaskRows rows={todos.map((todo, i) => ({ key: String(i), status: todo.status, text: todo.content }))} />;
 }
 
 /** Render tool result with smart formatting — markdown for Agent, collapsible JSON for others */
-function ToolResultView({ toolName, output, isError, title = `${toolName} output`, projectName, choiceKey }: {
+function ToolResultView({ toolName, output, isError, title = `${toolName} output`, projectName, choiceKey, classic }: {
   toolName: string;
   output: string;
   isError?: boolean;
   title?: string;
   projectName?: string;
   choiceKey?: string;
+  /** The "Claude Code" look: a rule above each part, and its own folding of raw output. */
+  classic?: boolean;
 }) {
   const [showRaw, setShowRaw] = useState(false);
+  const section = classic ? "border-t border-border pt-1.5" : "tl-section";
 
   // For Agent/Task results: try to extract text content from JSON array result
   const agentContent = useMemo(() => {
@@ -961,13 +1031,13 @@ function ToolResultView({ toolName, output, isError, title = `${toolName} output
   // a raw dump would be JSON inside JSON, so collapse it to one delivery line.
   // Declared after every hook above so the hook order stays stable.
   if (toolName === "SendMessage" && parseSendMessageResult(output)) {
-    return <div className="tl-section"><SendMessageOutcomeView output={output} /></div>;
+    return classic ? <SendMessageOutcomeView output={output} /> : <div className="tl-section"><SendMessageOutcomeView output={output} /></div>;
   }
 
   // Agent with extracted markdown content
   if (agentContent) {
     return (
-      <div className="tl-section space-y-1">
+      <div className={`${section} space-y-1`}>
         <MiniMarkdown content={agentContent} maxHeight="max-h-60" />
         {/* Toggle to show raw JSON */}
         <button
@@ -987,6 +1057,7 @@ function ToolResultView({ toolName, output, isError, title = `${toolName} output
     );
   }
 
+  if (classic) return <CollapsibleOutput output={output} />;
   return <ToolOutput output={output} error={isError} title={title} projectName={projectName} choiceKey={choiceKey} />;
 }
 
