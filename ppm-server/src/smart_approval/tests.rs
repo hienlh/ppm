@@ -91,6 +91,17 @@ fn shell_words_splits_and_unwraps_wrappers() {
             vec!["remove-item", r#"$s\m7.csv"#],
         ]
     );
+    // Bash inside "...": `\` is dropped only before `$`, `` ` ``, `"`, `\` and a newline, and kept anywhere else.
+    assert_eq!(
+        simple_commands(r#"rm -rf "C:\Users\bob" "a\$b" "q\"x" "s\\t" "l\
+m""#, false),
+        vec![vec!["rm", "-rf", r"C:\Users\bob", "a$b", "q\"x", r"s\t", "lm"]]
+    );
+    // Unquoted, bash still eats every `\`; single quotes keep it.
+    assert_eq!(
+        simple_commands(r"rm -rf C:\Users\bob 'C:\Users\bob'", false),
+        vec![vec!["rm", "-rf", "C:Usersbob", r"C:\Users\bob"]]
+    );
     // Multi-byte UTF-8 words never panic.
     assert_eq!(
         simple_commands("./éé --flag 'tiếng Việt'", false),

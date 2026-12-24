@@ -50,9 +50,17 @@ pub(crate) fn simple_commands(command: &str, powershell: bool) -> Vec<Vec<String
         if let Some(q) = quote {
             if ch == q {
                 quote = None;
-            } else if escapes && ch == '\\' && q == '"' && i + 1 < chars.len() {
+            } else if escapes
+                && ch == '\\'
+                && q == '"'
+                && matches!(chars.get(i + 1), Some('$' | '`' | '"' | '\\' | '\n'))
+            {
+                // Inside "...", bash drops `\` only before `$`, `` ` ``, `"`, `\` and a newline; anywhere else it
+                // stays, so `rm -rf "C:\Users\bob"` deletes `C:\Users\bob`, not `C:Usersbob`.
                 i += 1;
-                word.push(chars[i]);
+                if chars[i] != '\n' {
+                    word.push(chars[i]);
+                }
             } else {
                 word.push(ch);
             }
