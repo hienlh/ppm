@@ -865,7 +865,7 @@ Tool schema `settings-tools.json` thêm `tts` (2 enum); contract `p8-assistant-t
 ### Rủi ro biên dịch Rust (ưu tiên chỗ dễ lỗi)
 1. `assistant/settings_overnight.rs` (mới) + `settings_overnight_tests.rs`: closure `.when(move |b, a| loosens(field, b, a))`, `.validates(|_, after, before| …format!("… {TYPED}"))`; `crate::overnight::{settings, store}` (`load_settings`, `ensure_schema` trong test); `pointer_mut`.
 2. `settings_entries.rs`: `validates` thành `pub(super)`; `all_settings` gọi `settings_learn_and_update_channel::rows`, `settings_overnight::overnight_rows`; `assistant/mod.rs` khai 2 mod.
-3. `settings_catalog.rs` `Spec::PlaceMap` (match ở `check_value`, `format_value`, `settings_tools::spec_json`) — match nào khác trên `Spec` sẽ báo thiếu nhánh.
+3. `settings_catalog.rs` `Spec::PlaceMap` (match ở `check_value`, `format_value`, `settings_tools::allowed`) — match nào khác trên `Spec` sẽ báo thiếu nhánh.
 4. `settings_route.rs`: `.merge(crate::learn::routes())`, `.merge(crate::overnight::routes())`, `.route(CHANNEL_ROUTE, put(crate::ops::upgrade::set_channel))` (trùng route → axum panic lúc chạy, không lúc biên dịch: chạy `settings_route::tests` + một test `in_process`).
 5. `settings_tools.rs` nhánh `pending` (biến `done` move sau `applied(&done)`).
 6. `settings_install_tools.rs` + `settings_install_voice_reply.rs` (`#[path]` mod con, dùng `InstallOption`/`ComponentStatus`/`RunningProgress`/`mb`/`exact_fact` riêng của cha; `const` trong pattern `voice_reply::COMPONENT`; `let args = &voice_reply::split(args)`).
