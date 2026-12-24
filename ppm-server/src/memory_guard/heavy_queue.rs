@@ -449,10 +449,18 @@ pub fn heavy_processes() -> Vec<HeavyProc> {
         .collect()
 }
 
+/// Reads free memory (MB) and the heavy processes running: the machine's own unless a test stands in.
+type MachineReader = fn() -> (Option<i64>, Vec<HeavyProc>);
+
+fn read_machine() -> (Option<i64>, Vec<HeavyProc>) {
+    (read_system_commit().map(|c| c.free_mb), heavy_processes())
+}
+
 #[derive(Default)]
 struct Inner {
     ledger: std::sync::Mutex<Ledger>,
     changed: Notify,
+    machine: Option<MachineReader>,
 }
 
 /// The live, machine-wide heavy-job queue (one per server; every chat's shell calls go through it).
@@ -475,6 +483,12 @@ impl Drop for InQueue<'_> {
 }
 
 impl HeavyCommandGate {
+    /// A gate that reads the machine through `reader` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_machine(reader: MachineReader) -> HeavyCommandGate {
+        HeavyCommandGate(Arc::new(Inner { machine: Some(reader), ..Default::default() }))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.0.ledger.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -514,9 +528,8 @@ impl HeavyCommandGate {
             })
             .await
             .unwrap_or((super::config::DEFAULT_MEMORY_BLOCK_FREE_GB, DEFAULT_HEAVY_MAX_PARALLEL));
-            let (free_mb, procs) = tokio::task::spawn_blocking(|| (read_system_commit().map(|c| c.free_mb), heavy_processes()))
-                .await
-                .unwrap_or((None, Vec::new()));
+            let reader = self.0.machine.unwrap_or(read_machine);
+            let (free_mb, procs) = tokio::task::spawn_blocking(reader).await.unwrap_or((None, Vec::new()));
             if *cancel.borrow() {
                 return None;
             }
@@ -833,6 +846,105 @@ mod tests {
         assert!(line.contains("kind=TypeCheck"), "{line}");
         assert!(line.contains("estimate=3 GB held=72s why=done"), "{line}");
         assert!(line.contains("free 14.0 GB at start, lowest 11.0 GB (drop 3.0 GB)"), "{line}");
+    }
+
+    fn roomy() -> (Option<i64>, Vec<HeavyProc>) {
+        (Some(30 * GB), Vec::new())
+    }
+
+    fn ask(session: &str, call: &str, command: &str) -> HeavyRequest {
+        HeavyRequest { command: command.into(), ..req(session, call) }
+    }
+
+    /// The live gate: of two chats asking together only one goes; its result lets the other start; a chat's end lets
+    /// its leases go.
+    #[tokio::test]
+    async fn the_live_gate_lets_one_through_and_the_result_lets_the_next_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let gate = HeavyCommandGate::with_machine(roomy);
+        let (_cancel, rx) = watch::channel(false);
+
+        assert_eq!(gate.check(&server, ask("s1", "c1", "npx tsc --noEmit"), rx.clone()).await, None);
+        let (g2, s2, rx2) = (gate.clone(), server.clone(), rx.clone());
+        let second = tokio::spawn(async move { g2.check(&s2, ask("s2", "c2", "npx jest"), rx2).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!second.is_finished(), "one heavy job at a time");
+        let snap = gate.snapshot(&[], Some(30 * GB), 10.0, 1);
+        assert_eq!(snap["running"][0]["sessionId"], "s1");
+        assert_eq!(snap["waiting"][0]["sessionId"], "s2");
+        assert_eq!(snap["running"][0]["command"], "npx tsc --noEmit");
+
+        gate.call_finished("s1", "c1");
+        let answer = tokio::time::timeout(Duration::from_secs(5), second).await.expect("woken by the release").unwrap();
+        assert_eq!(answer, None);
+        assert_eq!(gate.lock().leases.len(), 1);
+        assert!(gate.lock().waiting.is_empty());
+
+        gate.release_session("s2", "test");
+        assert!(gate.lock().leases.is_empty());
+        // A light command takes nothing.
+        assert_eq!(gate.check(&server, ask("s3", "c3", "git status"), rx.clone()).await, None);
+        assert!(gate.lock().leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_or_a_dropped_chat_leaves_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let gate = HeavyCommandGate::with_machine(roomy);
+        let (_keep, rx) = watch::channel(false);
+        assert_eq!(gate.check(&server, ask("s1", "c1", "npx tsc"), rx).await, None);
+
+        let (cancel, rx) = watch::channel(false);
+        let (g2, s2) = (gate.clone(), server.clone());
+        let waiting = tokio::spawn(async move { g2.check(&s2, ask("s2", "c2", "npx tsc"), rx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(gate.lock().waiting.len(), 1);
+        cancel.send(true).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap(), None);
+        assert!(gate.lock().waiting.is_empty());
+
+        // The chat's loop drops its sender without a word: the waiter leaves too, it does not spin.
+        let (sender, rx) = watch::channel(false);
+        let (g3, s3) = (gate.clone(), server.clone());
+        let waiting = tokio::spawn(async move { g3.check(&s3, ask("s3", "c3", "npx tsc"), rx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(sender);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap(), None);
+        assert!(gate.lock().waiting.is_empty());
+
+        // `SessionLeases` lets a chat's leases go when its loop ends.
+        drop(SessionLeases { gate: gate.clone(), session_id: "s1".into() });
+        assert!(gate.lock().leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn under_the_floor_the_live_gate_refuses_with_memory_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let gate = HeavyCommandGate::with_machine(|| (Some(4 * GB), Vec::new()));
+        let (_keep, rx) = watch::channel(false);
+        let reason = gate.check(&server, ask("s1", "c1", "npx vitest run"), rx).await.expect("refused");
+        assert!(reason.contains("only 4.0 GB of memory free (under 10 GB)"), "{reason}");
+        assert!(reason.contains("memory_wait"), "{reason}");
+        assert!(gate.lock().leases.is_empty());
+        assert!(gate.lock().waiting.is_empty());
+    }
+
+    #[test]
+    fn a_shell_request_names_its_folder_call_and_background() {
+        let chat = std::path::Path::new("/w/chat");
+        let r = shell_request(&json!({"command": "npx jest", "run_in_background": true}), Some("toolu_1"), chat, Some("/w/sub"), "s", "p", "claude")
+            .unwrap();
+        assert_eq!(r.cwd.as_deref(), Some(std::path::Path::new("/w/sub")));
+        assert_eq!(r.call_id.as_deref(), Some("toolu_1"));
+        assert!(r.background);
+        let r = shell_request(&json!({"command": "git commit -m x"}), None, chat, Some(""), "s", "p", "codex").unwrap();
+        assert_eq!(r.cwd.as_deref(), Some(chat));
+        assert!(!r.background && r.call_id.is_none());
+        assert!(shell_request(&json!({"command": "ls"}), None, chat, None, "s", "p", "claude").is_none());
+        assert!(shell_request(&json!({"file_path": "x"}), None, chat, None, "s", "p", "claude").is_none());
     }
 
     #[test]
