@@ -2,7 +2,7 @@
 //! app, and the dispatcher that fans an event out to them.
 pub(crate) mod chat_notify;
 pub(crate) mod connect;
-mod dispatcher;
+pub(crate) mod dispatcher;
 pub(crate) mod feed;
 pub(crate) mod format;
 pub(crate) mod http;

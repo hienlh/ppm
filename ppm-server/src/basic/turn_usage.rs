@@ -202,6 +202,7 @@ pub(crate) fn turn_part(earlier: &[Totals], now: Totals) -> Totals {
 }
 
 /// Every turn's part of a chat's totals, oldest first (`turn_part` of each row against the rows before it).
+#[allow(dead_code)] // The usage list's per-turn figures (ppm/168) read it; the scorecard reads `turn_part`.
 pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
     (0..rows.len()).map(|k| turn_part(&rows[..k], rows[k])).collect()
 }
@@ -210,7 +211,7 @@ pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
 /// (a Claude chat can run any model; a Codex chat imported from the TS server holds `gpt-…` rows). Only Claude's
 /// `modelUsage` and `total_cost_usd` count the chat's whole life; every other provider's rows hold each turn's own figures,
 /// and a part taken from those would subtract one turn from another. A chat the database cannot place is not read as
-/// Claude's (`UNKNOWN_PROVIDER` rule of `basic::sessions`).
+/// Claude's.
 pub(crate) fn runs_totals(provider: Option<&str>) -> bool {
     // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
     provider == Some("claude")
