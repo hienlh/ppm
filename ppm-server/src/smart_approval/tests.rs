@@ -228,9 +228,14 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
     }
     // On Windows a path rooted on the current drive (`\Users\...`, `/var/...`) is absolute too, as Node's win32 rule
     // says; Rust's `Path::is_absolute` says it is not, which made such deletes count as inside the project.
+    // PowerShell keeps `\` as a path separator; bash (Git Bash) eats an unquoted `\`, so its cases are written with `/`
+    // or single quotes, which keep it.
     if cfg!(windows) {
-        for cmd in [r"Remove-Item -Recurse \Users\bob\stuff", r"rm -rf \Users\bob\stuff", "cd / ; Remove-Item -Recurse x"] {
-            assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "cmd={cmd}");
+        for cmd in [r"Remove-Item -Recurse \Users\bob\stuff", r"rm -r -fo \Users\bob\stuff", "cd / ; Remove-Item -Recurse x", r"cd \ ; Remove-Item -Recurse x"] {
+            assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+        }
+        for cmd in ["rm -rf /Users/bob/stuff", r"rm -rf '\Users\bob\stuff'", "cd / && rm -rf x"] {
+            assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
         }
     }
 
