@@ -726,8 +726,9 @@ impl Relay {
                 project: card["projectName"].as_str().map(str::to_owned), page: 0, dismiss: Some(id.to_owned()),
             })}));
         }
-        // Snooze: the times replace these buttons in place (`card_snooze_buttons.rs`); a snoozed card shows none of them.
-        if card["status"] == "open" && !card["snoozedUntil"].is_number() && crate::assistant::card_snooze::snoozable(card) {
+        // Snooze: the times replace these buttons in place (`card_snooze_buttons.rs`); a snoozed card shows none of them,
+        // and a title-only copy (a project that sends titles only) shows no buttons at all.
+        if detail == Detail::Full && card["status"] == "open" && !card["snoozedUntil"].is_number() && crate::assistant::card_snooze::snoozable(card) {
             others.push(json!({"text":super::card_snooze_buttons::LATER,"callback_data":codes.mint(chat, &group, Action::Card(CardPress {
                 card_id:id.into(), op:"snooze_menu".into(), rev:Some(card["payload"]["rev"].as_i64().unwrap_or(0)), ..CardPress::default()
             }))}));
@@ -2401,9 +2402,11 @@ mod tests {
         assert_eq!(sent.len(), 2);
 
         let row0 = sent[0]["reply_markup"]["inline_keyboard"][0].as_array().unwrap();
-        assert_eq!(row0.len(), 2);
+        // Approve, Revert, then "⏰ Later" (a held rules change can be snoozed like any card that waits).
+        assert_eq!(row0.len(), 3);
         assert_eq!(row0[0]["text"], "Approve change");
         assert_eq!(row0[1]["text"], "Revert");
+        assert_eq!(row0[2]["text"], super::super::card_snooze_buttons::LATER);
         let app_code = row0[0]["callback_data"].as_str().unwrap();
         let rev_code = row0[1]["callback_data"].as_str().unwrap();
         assert!(matches!(
