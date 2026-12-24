@@ -594,3 +594,8 @@ Test Rust nên chạy (lọc): `next_step::`, `tab_tools::next_step`, `assistant
 
 Việc đợt 7 từ lần gộp này: `cardTakesAnswer` (1b) nên tính cả `cardHasManager` (đợt 4) cho nút Send all; sửa kèm test (fixture thẻ decision-set có thể thiếu `sessionId`).
 Câu hỏi đợt 4 chuyển: (1) bộ kiểm V0 việc giao đi (~2,5k dòng) vào child_alerts? → QL; (2) test cửa Antigravity/can_use_tool lô D (live_mode_tests.rs) → đợt 5; (3) `recorded_pid_is_live` bản Linux → đợt 7; (4) dòng `docs/ts-sync.md` cho lô D, ppm/153, next-step → đợt 7.
+| 25/12 05:33 | Mac `ppm396-3a81d5ba3-test1` (test filter schema @da1c51086) | **FAILED** sau 165 s: 9 lỗi biên dịch **code test** (chữ ký kiểu rr): `card_replies.rs` test thẻ lesson (đợt 1) gọi `press` thiếu `mint`; test shutdown của đợt 6 trong `assistant/startup.rs`, `main.rs` gọi `record_server_start`/`describe_start` thiếu `given`. Sửa `0afb01a3f` |
+| 25/12 05:35 | Mac `ppm396-0afb01a3f-test2` (test filter schema @0afb01a3f, đã có đợt 4 + 7a nửa 1) | đang chạy, lane a |
+| 25/12 05:37 | Mở đợt 5 (chat d11d26e0, Opus 5.5, gốc 0afb01a3f) | lõi chat; heavy_gate giữ bên mình, phần heavy_gate để cuối sau khi ppm467 gộp (QL 25/12 05:26) |
+
+QL 25/12 05:26: bộ kiểm V0 việc giao đi của Thăng (~2,5k dòng) **bỏ, có lý do**: PPM Tasks đã kiểm "chat được giao việc bị đứng / xong mà không báo" và báo manager qua news; thêm bộ thứ hai là trùng, tăng nhiễu. Sau beta thấy PPM Tasks sót ca nào thì lấy đúng ca đó.
