@@ -65,6 +65,8 @@ pub(crate) mod settings_accounts;
 mod settings_codex_credits;
 pub(crate) mod settings_assistant_more;
 pub(crate) mod settings_misc;
+pub(crate) mod settings_learn_and_update_channel;
+pub(crate) mod settings_overnight;
 pub(crate) mod settings_actions;
 #[allow(dead_code)]
 pub(crate) mod settings_refused;

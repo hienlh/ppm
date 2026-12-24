@@ -40,6 +40,8 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/codex-accounts/strategy"),
     ("PUT", "/api/codex-fallback"),
     ("PUT", "/api/antigravity-accounts/strategy"),
+    ("PUT", "/api/settings/learn"),
+    ("PUT", crate::assistant::settings_learn_and_update_channel::CHANNEL_ROUTE),
     ("POST", "/api/speech/install"),
     ("POST", "/api/speech/uninstall"),
     ("POST", "/api/speech/gpu"),
@@ -68,6 +70,9 @@ fn route_allowed(method: &str, path: &str) -> bool {
         return true;
     }
     if crate::assistant::settings_misc::route_allowed(method, path) {
+        return true;
+    }
+    if crate::assistant::settings_overnight::route_allowed(method, path) {
         return true;
     }
     if crate::assistant::settings_actions::route_allowed(method, path) {
@@ -138,6 +143,9 @@ fn check(method: &str, path: &str, body: Option<&Value>) -> Result<Option<String
     if let Some(refused) = crate::assistant::settings_misc::body_refusal(path, &body) {
         return Err(RouteResult::refused(refused));
     }
+    if let Some(refused) = crate::assistant::settings_overnight::body_refusal(path, &body) {
+        return Err(RouteResult::refused(refused));
+    }
     let text = body.to_string();
     if text.len() > MAX_BODY_BYTES {
         return Err(RouteResult::refused("The body is too large"));
@@ -162,6 +170,10 @@ fn app(s: &Server) -> Router {
         .merge(crate::antigravity::routes())
         .merge(crate::memory::routes())
         .merge(crate::design_crud::routes())
+        .merge(crate::learn::routes())
+        .merge(crate::overnight::routes())
+        // Only the channel switch of the upgrade routes: the rest of them replaces this build.
+        .route(crate::assistant::settings_learn_and_update_channel::CHANNEL_ROUTE, axum::routing::put(crate::ops::upgrade::set_channel))
         // Declared in main.rs, not in a module router: the same handler, reached here only for the catalog's keys.
         .route("/api/settings/ui-prefs", axum::routing::put(crate::api::prefs))
         .merge(crate::voice_settings::routes())
@@ -257,6 +269,13 @@ mod tests {
         assert!(check("PUT", "/api/settings/ui-prefs", Some(&json!({"tabWrap":true}))).is_ok());
         assert!(check("PUT", "/api/settings/ui-prefs", Some(&json!({"tabWrap":true,"recentOpen":[]}))).is_err(), "only the catalog's keys");
         assert!(check("PUT", "/api/memory/settings", Some(&json!({"enabled":true}))).is_ok());
+        assert!(check("PUT", "/api/settings/learn", Some(&json!({"reflector":false}))).is_ok());
+        assert!(check("PUT", "/api/upgrade/channel", Some(&json!({"channel":"stable"}))).is_ok());
+        assert!(check("POST", "/api/upgrade/apply", Some(&json!({}))).is_err(), "upgrading is the user's");
+        assert!(check("PUT", "/api/overnight/projects/web/settings", Some(&json!({"enabled":false}))).is_ok());
+        assert!(check("PUT", "/api/overnight/projects/web/settings", Some(&json!({"enabled":true,"confirm":"web"}))).is_err(), "the typed name is the user's");
+        assert!(check("POST", "/api/overnight/nights/n1/stop", Some(&json!({}))).is_err());
+        assert!(check("PUT", "/api/settings/ui-prefs", Some(&json!({"railClassic":true,"shellCommandStyle":"terminal"}))).is_ok());
         assert!(check("PATCH", "/api/projects/web/settings", Some(&json!({"files":{"filesExclude":["dist"]}}))).is_ok());
         assert!(check("PATCH", "/api/projects/web/settings", Some(&json!({"files":{"filesExclude":[]},"prodKeywords":["x"]}))).is_err(), "nothing but file filters");
         assert!(check("PATCH", "/api/projects/a/b/settings", Some(&json!({"files":{"useIgnoreFiles":true}}))).is_err());

@@ -1014,7 +1014,7 @@ where
     .into_response()
 }
 
-async fn set_channel(State(s): State<Server>, raw: Bytes) -> Response {
+pub(crate) async fn set_channel(State(s): State<Server>, raw: Bytes) -> Response {
     set_channel_with(s, raw, |ch| get_latest_published_version(true, ch)).await
 }
 
