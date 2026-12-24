@@ -8155,6 +8155,7 @@ impl Turn {
                     // notification: a CLI that never opens it leaves the chat idle.
                     if notification_turn && matches!(f["type"].as_str(),Some("stream_event"|"assistant")) && f["parent_tool_use_id"].as_str().is_none_or(str::is_empty) {
                         self.queued_turn_started();
+                    }
                     // The turn's first frame ends `connecting`: any system frame (init, a hook, a status) moves it to
                     // `thinking` while a turn is in flight (TS: a system event promotes it only off `idle`, so a CLI's
                     // between-turns chatter never strands the chat non-idle); the first content frame does as well.
