@@ -24,6 +24,7 @@ pub mod projects;
 pub mod schema;
 pub mod sessions;
 pub mod settings_access;
+pub(crate) mod thinking_block;
 pub mod settings_ai;
 pub mod settings_config;
 pub mod settings_mcp;

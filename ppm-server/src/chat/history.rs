@@ -114,13 +114,23 @@ fn claude_history_from_host(path: &std::path::Path, id: &str) -> Vec<Value> {
 /// messages dropped.
 fn finish_claude_history(path: &std::path::Path, messages: &[Value], file: Option<&std::fs::File>, from_byte: u64) -> Vec<Value> {
     use crate::basic::jsonl_parse::{merge_tool_results, nest_across_messages, parse_sdk_message, Msg};
-    let parsed: Vec<Msg> = messages.iter().map(parse_sdk_message).collect();
+    let facts = file.map(|f| super::claude_messages::tail_facts(f, from_byte)).unwrap_or_default();
+    let parsed: Vec<Msg> = messages
+        .iter()
+        .map(|m| match m["uuid"].as_str().and_then(|uuid| facts.thinking_ms.get(uuid)) {
+            Some(ms) => {
+                let mut timed = m.clone();
+                timed["thinkingDurationMs"] = ms.clone();
+                parse_sdk_message(&timed)
+            }
+            None => parse_sdk_message(m),
+        })
+        .collect();
     let mut merged = merge_tool_results(parsed);
     nest_across_messages(&mut merged);
     crate::basic::subagent_merge::merge_subagent_children_msgs(&path.with_extension(""), &mut merged);
-    let found = file.map(|f| super::claude_messages::compactions_from(f, from_byte)).unwrap_or_default();
     for msg in merged.iter_mut() {
-        if let Some(info) = found.get(&msg.id) {
+        if let Some(info) = facts.compactions.get(&msg.id) {
             msg.compaction = Some(info.clone());
         }
     }
@@ -966,6 +976,45 @@ mod tests {
         assert!(found.contains_key("s0000000-0000-4000-8000-000000000002"));
         // And an offset past the end (a shorter file renamed in) reads nothing, without an error.
         assert!(super::super::claude_messages::compactions_from(&file, 1 << 20).is_empty());
+    }
+
+    /// ppm/319: the SDK's messages carry no `thinkingDurationMs`, whether PPM's own reader answers them or the SDK
+    /// host does, so a reload takes each block's seconds from the transcript by record uuid.
+    #[test]
+    fn a_reloaded_chat_says_how_long_each_thinking_block_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "5e550000-0000-4000-8000-000000000319";
+        let path = dir.path().join(format!("{id}.jsonl"));
+        let at = "2026-12-24T00:00:00.000Z";
+        let record = |uuid: &str, parent: Option<&str>, kind: &str, message: Value| {
+            json!({"type": kind, "uuid": uuid, "parentUuid": parent, "sessionId": id, "isSidechain": false, "timestamp": at, "message": message})
+        };
+        let user = record("u0000000-0000-4000-8000-000000000001", None, "user", json!({"role": "user", "content": "go"}));
+        let block = |text: &str| json!({"id": "msg_1", "role": "assistant", "content": [{"type": "thinking", "thinking": text, "signature": "c2ln"}]});
+        let mut first = record("a0000000-0000-4000-8000-000000000001", user["uuid"].as_str(), "assistant", block("weighing it"));
+        first["thinkingDurationMs"] = json!(2400);
+        let second = record("a0000000-0000-4000-8000-000000000002", first["uuid"].as_str(), "assistant", block("and again"));
+        std::fs::write(&path, format!("{user}\n{first}\n{second}\n")).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let seconds = |history: Vec<Value>| -> Vec<(Value, Value)> {
+            history
+                .iter()
+                .flat_map(|m| m["events"].as_array().cloned().unwrap_or_default())
+                .filter(|e| e["type"] == "thinking")
+                .map(|e| (e["content"].clone(), e["ms"].clone()))
+                .collect()
+        };
+        let expected = vec![(json!("weighing it"), json!(2400)), (json!("and again"), Value::Null)];
+        // PPM's own reader.
+        let size = std::fs::metadata(&path).unwrap().len();
+        let (own, from) = super::super::claude_messages::read_session_messages(&file, size, id).unwrap();
+        assert_eq!(seconds(finish_claude_history(&path, &own, Some(&file), from)), expected);
+        // The SDK host answers only these keys of a record.
+        let host: Vec<Value> = [&user, &first, &second]
+            .iter()
+            .map(|r| json!({"type": r["type"], "uuid": r["uuid"], "session_id": id, "message": r["message"], "parent_tool_use_id": null, "timestamp": at}))
+            .collect();
+        assert_eq!(seconds(finish_claude_history(&path, &host, Some(&file), 0)), expected);
     }
 
     /// Corpus diff for step 2 (docs/design/sdk-host.md §6): every transcript under `PPM_RS_SDK_CORPUS` (a Claude

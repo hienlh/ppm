@@ -236,10 +236,10 @@ describe("thinking", () => {
   const think = [{ type: "thinking", content: "Look at the list first." }] as ChatEvent[];
   const block = () => document.querySelector("[data-thinking-block]")!;
 
-  it("is the old box, and does not open by itself while it runs", async () => {
+  it("is a row of its own, and does not open by itself while it runs", async () => {
     view = await mount(<InterleavedEvents events={think} isStreaming />);
     expect(isLine()).toBe(false);
-    expect(block().textContent).toContain("Thinking...");
+    expect(block().textContent).toContain("Thinking…");
     expect(block().hasAttribute("data-expanded")).toBe(false);
     await click(block().querySelector("button"));
     expect(block().textContent).toContain("Look at the list first.");

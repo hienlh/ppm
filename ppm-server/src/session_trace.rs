@@ -1733,6 +1733,9 @@ impl Recorder {
         if let Some(tally) = run.tally.as_mut() {
             tally.see(event);
         }
+        if kind == "thinking" && event["content"] == "" {
+            return;
+        }
         if matches!(kind.as_str(), "text" | "thinking") && event["content"].is_string() {
             let parent = event["parentToolUseId"].as_str().map(str::to_owned);
             let content = event["content"].as_str().unwrap_or("");
@@ -2068,6 +2071,21 @@ mod tests {
         assert!(rows[4..].iter().all(|r| r.1.as_deref() == Some(second.as_str())));
         assert_ne!(first, second);
         assert_eq!((rows[0].2.as_str(), rows[1].2.as_str(), rows[5].2.as_str(), rows[0].3.as_str()), ("server", "agent", "server", "ws"));
+    }
+
+    #[test]
+    fn a_thinking_blocks_end_marker_writes_no_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = recorder(dir.path(), "s-mark");
+        trace.user_message(&json!({"content": "hi"}), "ws");
+        trace.observe(&json!({"type": "thinking", "content": "weighing it"}));
+        // Another event closed the block before its marker came.
+        trace.observe(&json!({"type": "tool_use", "tool": "Read", "input": {}, "toolUseId": "t1"}));
+        trace.observe(&json!({"type": "thinking", "content": "", "end": true}));
+        trace.observe(&json!({"type": "done", "sessionId": "s-mark"}));
+        let rows = stored(dir.path(), 4);
+        let kinds: Vec<_> = rows.iter().map(|r| r.4.as_str()).collect();
+        assert_eq!(kinds, ["user_message", "thinking", "tool_use", "done"]);
     }
 
     #[test]

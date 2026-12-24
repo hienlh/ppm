@@ -469,7 +469,9 @@ export type ChatEvent =
   | { type: "text"; content: string; parentToolUseId?: string; arrivalSeq?: number }
   /** Claude's own guess at the person's next message (opt-in `promptSuggestions`), after the turn's `done`. */
   | { type: "prompt_suggestion"; text: string }
-  | { type: "thinking"; content: string; parentToolUseId?: string; arrivalSeq?: number }
+  // `end`: the block is over (with no content: the one streamed just before). `narration`: it was a sentence for
+  // the user, not reasoning. `ms`: how long it took, when Claude Code recorded it.
+  | { type: "thinking"; content: string; parentToolUseId?: string; arrivalSeq?: number; end?: boolean; narration?: boolean; ms?: number }
   | {
       type: "tool_use"; tool: string; input: unknown; toolUseId?: string; parentToolUseId?: string; children?: ChatEvent[];
       /** Codex: the spawned agent was interrupted before it reported. */
