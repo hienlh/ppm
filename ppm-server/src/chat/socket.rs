@@ -17146,6 +17146,10 @@ mod narration_tests;
 mod agy_vault_tests;
 
 #[cfg(all(test, unix))]
+#[path = "socket_agy_door_tests.rs"]
+mod agy_door_tests;
+
+#[cfg(all(test, unix))]
 #[path = "socket_codex_vault_tests.rs"]
 mod codex_vault_tests;
 
