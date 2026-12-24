@@ -6,7 +6,7 @@
 //   - POST /api/feature-intros/answers (the one screen's Save) and /skip (its "Later"): validation, registry order,
 //     what changed, what each feature's setting holds afterwards, a late repeat changing nothing;
 //   - `tunnelRunning` in the named-tunnel status;
-//   - GET /api/speech/tts/status answers in TS's shape (ppm-rs: supported false until Batch 3).
+//   - GET /api/speech/tts/status answers as TS's on a fresh home (ppm/89 H1).
 // TS also asks "voice-replies-2026-12" (Batch 3 ports it); it is left out of every comparison.
 // Each scenario uses homes of its own; between runs the scratch databases are edited directly.
 
@@ -208,7 +208,15 @@ try {
   check("named tunnel status: tunnelRunning is false", tunnel.rs.json?.data?.tunnelRunning === false);
   const tts = await call("rs", "GET", "/api/speech/tts/status");
   const ttsTs = await call("ts", "GET", "/api/speech/tts/status");
-  check("tts status: RS answers supported false", tts.status === 200 && tts.json?.data?.supported === false && tts.json?.data?.installed === false);
+  // `settings.enabled` is left out: TS settles the voice-replies question on a new install, which ppm/89 H3 ports.
+  // `settings.engine` is ppm-rs only (ppm/156: which voice reads, the browser's by default); checked on its own below.
+  const ttsSame = (d) => d && { supported: d.supported, installed: d.installed, modelId: d.modelId, downloadBytes: d.downloadBytes, license: d.license, licenseAccepted: d.licenseAccepted, job: d.job, voices: d.voices, restrictions: d.restrictions, settings: { ...d.settings, enabled: undefined, engine: undefined } };
+  check("tts status: RS reads with the browser's voice on a fresh home (ppm/156)", tts.json?.data?.settings?.engine === "browser", JSON.stringify(tts.json?.data?.settings));
+  check(
+    "tts status: RS answers as TS on a fresh home",
+    tts.status === ttsTs.status && deepEq(ttsSame(tts.json?.data), ttsSame(ttsTs.json?.data)),
+    "ts=" + JSON.stringify(ttsSame(ttsTs.json?.data)) + " rs=" + JSON.stringify(ttsSame(tts.json?.data)),
+  );
   check(
     "tts status: RS has every key TS has",
     Object.keys(ttsTs.json?.data ?? {}).every((k) => k in (tts.json?.data ?? {})),

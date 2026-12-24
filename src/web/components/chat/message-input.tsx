@@ -5,6 +5,8 @@ import { useState, useRef, useCallback, useEffect, useId, memo, type KeyboardEve
 import { ArrowUp, Square, Paperclip, Loader2, Mic, MicOff, Bot, X } from "@/lib/icons";
 import { useVoiceInput } from "@/hooks/use-voice-input";
 import { useWhisperVoiceInput } from "@/hooks/use-whisper-voice-input";
+import { effectiveVoiceEngine, micRecordsVoiceMessage, shouldSuggestWhisper, type MicFacts } from "@/lib/speech-to-text-mode";
+import { suggestWhisperOnce } from "@/lib/suggest-whisper-hint";
 import { useVoiceMessageComposer } from "@/hooks/use-voice-message-composer";
 import { useVoiceMessageSettings } from "@/hooks/use-voice-message-settings";
 import { autoSendStep, composeVoiceContent } from "@/lib/voice-message-compose";
@@ -16,7 +18,7 @@ import { downscaleImage } from "@/lib/image-resize";
 import { convertToWebImage, conversionKind } from "@/lib/image-convert";
 import { INLINE_IMAGE_LIMITS } from "@/lib/image-resize-limits";
 import { cn, randomId } from "@/lib/utils";
-import { autoListenReady, voiceEngineInstalled } from "@/lib/voice-reply-client";
+import { autoListenReady, noteDictated, voiceEngineInstalled } from "@/lib/voice-reply-client";
 import { ensureVoiceReplyListening, primeVoiceReplyAudio } from "@/lib/voice-reply-store";
 import { ownsGlobalShortcut } from "@/lib/owns-global-shortcut";
 import { SEND_TO_CHAT_EVENT, SEND_TO_CHAT_ACK_EVENT, type SendToChatAck, type SendToChatDetail } from "@/lib/send-to-chat";
@@ -407,13 +409,17 @@ export const MessageInput = memo(function MessageInput({
   // Voice input. Two engines behind the same button: the browser's own
   // recogniser (text appears as you speak, but Chrome/Edge/Safari only) and
   // Whisper running on the PPM host (any browser, answers once at the end).
-  // Settings picks, per device; an engine the device cannot do falls back.
-  const voiceEngine = useSettingsStore((s) => s.voiceEngine);
+  // The device's choice in Settings wins; with none, Whisper on the host when it is installed, else the browser's
+  // recogniser (`speech-to-text-mode.ts`). An engine the device cannot do falls back.
+  const savedVoiceEngine = useSettingsStore((s) => s.voiceEngine);
   const escapeStops = useSettingsStore((s) => s.escapeStopsTurn);
   // The language chosen in Settings → Voice, else the browser's (`micLanguages`).
-  const micLang = micLanguages(useVoiceMessageSettings(projectName).view?.language);
+  const voiceView = useVoiceMessageSettings(projectName).view;
+  const micLang = micLanguages(voiceView?.language);
   const browserVoice = useVoiceInput({ lang: micLang.locale });
   const whisperVoice = useWhisperVoiceInput(micLang.whisper);
+  const micFacts: MicFacts = { saved: savedVoiceEngine, whisperReady: voiceView?.whisperReady, browserRecognizer: browserVoice.supported };
+  const voiceEngine = effectiveVoiceEngine(micFacts);
   const useWhisper = voiceEngine === "whisper" && whisperVoice.supported;
   const voice = useWhisper ? whisperVoice : browserVoice;
   const isTranscribing = useWhisper && whisperVoice.isTranscribing;
@@ -423,6 +429,10 @@ export const MessageInput = memo(function MessageInput({
     project: projectName, sessionId, providerId, getTyped: () => valueRef.current, uploadFile, discardUpload,
     onPersist: onVoiceDraftChange,
   });
+  // Speech to text is this device's choice (Settings → Voice), else the machine's: with "Browser" the mic dictates
+  // into the box even while voice messages are on; with Whisper on the host (chosen, or the default where it is
+  // installed) or a browser with no recogniser it records a voice message.
+  const voiceMsgOn = micRecordsVoiceMessage({ voiceMessagesOn: voiceMsg.enabled, engine: voiceEngine });
   // Known before the first Send or mic tap, which is when audio for an Auto-listen reply is unlocked;
   // and reply events heard from now on, so a new chat's first reply can start before any Listen exists.
   useEffect(() => { void voiceEngineInstalled(); ensureVoiceReplyListening(); }, []);
@@ -432,6 +442,8 @@ export const MessageInput = memo(function MessageInput({
     const prefix = preVoiceTextRef.current;
     const newValue = prefix ? prefix + " " + text : text;
     writeTextareas(newValue);
+    // A message dictated with the mic counts as spoken for Auto-listen ("after a voice message").
+    noteDictated();
     // Auto-resize textarea (only when CSS field-sizing is unsupported)
     if (needsJsResize.current) {
       requestAnimationFrame(() => {
@@ -446,15 +458,16 @@ export const MessageInput = memo(function MessageInput({
   const handleVoiceToggle = useCallback(() => {
     // The shortcut reaches this while Whisper is still working on the last
     // recording, where the button is already disabled.
-    if (voiceMsg.enabled) { void voiceMsg.toggle(); return; }
+    if (voiceMsgOn) { void voiceMsg.toggle(); return; }
     if (isTranscribing) return;
     if (voice.isListening) {
       voice.stop();
     } else {
       preVoiceTextRef.current = valueRef.current.trim();
       voice.start(voiceResultCb);
+      suggestWhisperOnce(shouldSuggestWhisper(micFacts));
     }
-  }, [voice.isListening, voice.start, voice.stop, voiceResultCb, isTranscribing, voiceMsg.enabled, voiceMsg.toggle]);
+  }, [voice.isListening, voice.start, voice.stop, voiceResultCb, isTranscribing, voiceMsgOn, voiceMsg.toggle, micFacts.saved, micFacts.whisperReady, micFacts.browserRecognizer]);
 
   const micLabel = isTranscribing
     ? "Transcribing"
@@ -465,13 +478,13 @@ export const MessageInput = memo(function MessageInput({
   // mounted, so an unguarded listener toggles the mic in all of them at once.
   useEffect(() => {
     const handler = () => {
-      if (!voice.supported && !voiceMsg.enabled) return;
+      if (!voice.supported && !voiceMsgOn) return;
       if (!ownsGlobalShortcut(getVisibleTextarea())) return;
       handleVoiceToggle();
     };
     window.addEventListener("toggle-voice-input", handler);
     return () => window.removeEventListener("toggle-voice-input", handler);
-  }, [voice.supported, voiceMsg.enabled, handleVoiceToggle, getVisibleTextarea]);
+  }, [voice.supported, voiceMsgOn, handleVoiceToggle, getVisibleTextarea]);
 
   // "Send to Chat" (terminal output, other tabs) — add as an attachment chip.
   // Every chat tab stays mounted, so the event is addressed: only the tab it names
@@ -1375,7 +1388,7 @@ export const MessageInput = memo(function MessageInput({
           )}
           <span className="min-w-1 flex-1 !shrink" />
           <PromptCacheChip promptCache={promptCache ?? null} />
-          {voiceMsg.enabled ? (
+          {voiceMsgOn ? (
             <button
               type="button"
               onClick={(e) => {
@@ -1396,7 +1409,12 @@ export const MessageInput = memo(function MessageInput({
           ) : voice.supported && (
             <button
               type="button"
-              onClick={(e) => { e.stopPropagation(); handleVoiceToggle(); }}
+              onClick={(e) => {
+                e.stopPropagation();
+                // The tap a dictated message's Auto-listen answer will need (iOS speaks only after one).
+                if (autoListenReady()) primeVoiceReplyAudio();
+                handleVoiceToggle();
+              }}
               disabled={disabled || isTranscribing}
               className={voice.isListening ? `${SQUARE_BUTTON} !bg-error !text-white animate-pulse` : SQUARE_BUTTON}
               aria-label={micLabel}

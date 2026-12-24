@@ -11,6 +11,8 @@ export interface VoiceReplyEntry {
   lang: string;
   sid: number;
   createdAt: string;
+  /** The model it was read with (ppm-rs, ppm/177); absent for Supertonic 3. */
+  model?: string;
 }
 
 /**
@@ -99,4 +101,36 @@ export const VOICE_REPLY_STARTED_EVENT = "voice-reply:started";
 export type VoiceReplyStreamLine =
   | { pcm: string; sr: number }
   | { done: VoiceReplyEntry; keys: string[] }
-  | { error: string; status: number };
+  | { error: string; status: number; reason?: VoiceReplyRefusal; lang?: string };
+
+/**
+ * Why no installed voice model reads an answer (ppm-rs, ppm/177): `language` (with the answer's
+ * `lang`) or `not_installed`. It ends a followed stream, whoever opened it, and comes with
+ * `voice-reply:skipped` when Auto-listen made no reply.
+ */
+export type VoiceReplyRefusal = "language" | "not_installed";
+
+/** Auto-listen made no reply: no installed model reads the answer (`voice-reply:skipped`). */
+export interface VoiceReplySkippedEvent {
+  sessionId: string;
+  keys: string[];
+  reason: VoiceReplyRefusal;
+  lang: string;
+}
+
+export const VOICE_REPLY_SKIPPED_EVENT = "voice-reply:skipped";
+
+/** The language's English name ("Chinese"), or its code when the browser has no name for it. */
+export function languageName(lang: string): string {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "language" }).of(lang) ?? lang;
+  } catch {
+    return lang;
+  }
+}
+
+/** What Listen shows when a stream ends with `{ error }`: why no voice reads it, when the server said. */
+export function streamErrorMessage(line: { error: string; reason?: VoiceReplyRefusal; lang?: string }): string {
+  if (line.reason === "language" && line.lang) return `No installed voice reads ${languageName(line.lang)}`;
+  return line.error;
+}

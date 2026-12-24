@@ -27,6 +27,7 @@ import {
 import {
   clampCustomScale, parseViewStyle, type ViewStyle,
 } from "@/components/remote-desktop/remote-desktop-view-style";
+import { savedVoiceEngine } from "@/lib/speech-to-text-mode";
 
 export type GitStatusViewMode = "flat" | "tree";
 /** Chat History: every chat on its own row, or AI-opened chats folded under their creator. */
@@ -85,12 +86,13 @@ interface SettingsState {
    */
   lspEnabled: boolean;
   /**
-   * Which engine the chat mic uses. Device-local for the same reason as
-   * `lspEnabled`: it answers "what can this browser do" — Firefox and Brave
-   * have no Web Speech API at all — and a phone must not be switched to the
-   * browser engine because a desktop Chrome preferred it.
+   * The engine this device chose for the chat mic, or null when it never chose
+   * (`speech-to-text-mode.ts` then picks by what the machine has). Device-local
+   * for the same reason as `lspEnabled`: it answers "what can this browser do"
+   * — Firefox and Brave have no Web Speech API at all — and a phone must not be
+   * switched to the browser engine because a desktop Chrome preferred it.
    */
-  voiceEngine: VoiceEngine;
+  voiceEngine: VoiceEngine | null;
   tabWrap: boolean;
   editorTabStyle: EditorTabStyle;
   sidebarActiveTab: SidebarActiveTab;
@@ -237,7 +239,8 @@ interface SettingsState {
   toggleWordWrap: () => void;
   toggleMobileWordWrap: () => void;
   setLspEnabled: (enabled: boolean) => void;
-  setVoiceEngine: (engine: VoiceEngine) => void;
+  /** `null` forgets the choice: the mic goes back to choosing by what the machine has. */
+  setVoiceEngine: (engine: VoiceEngine | null) => void;
   toggleTabWrap: () => void;
   setEditorTabStyle: (style: EditorTabStyle) => void;
   setSidebarActiveTab: (tab: SidebarActiveTab) => void;
@@ -559,7 +562,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   remoteDesktopCodec: typeof _initial.remoteDesktopCodec === "string" ? _initial.remoteDesktopCodec : null,
   mobileWordWrap: _initial.mobileWordWrap ?? true,
   lspEnabled: _initial.lspEnabled ?? false,
-  voiceEngine: _initial.voiceEngine === "whisper" ? "whisper" : "browser",
+  voiceEngine: savedVoiceEngine(_initial.voiceEngine),
   tabWrap: _initial.tabWrap ?? false,
   editorTabStyle: (_initial.editorTabStyle === "boxed" || _initial.editorTabStyle === "pill") ? _initial.editorTabStyle : "default",
   sidebarActiveTab: isValidSidebarTab(_initial.sidebarActiveTab) ? _initial.sidebarActiveTab : "history",
@@ -733,7 +736,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   setVoiceEngine: (engine) => {
-    persistDevicePref({ voiceEngine: engine });
+    // An undefined value drops the key when the preferences are written out, which is "never chose".
+    persistDevicePref({ voiceEngine: engine ?? undefined });
     set({ voiceEngine: engine });
   },
 

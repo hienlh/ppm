@@ -274,6 +274,9 @@ fn main() -> storage::Result<()> {
     let _ = PROCESS_STARTED.set(std::time::Instant::now());
     plog::install_panic_hook();
     supervisor::sd_notify::capture_shim_launch();
+    if std::env::args().nth(1).as_deref() == Some(speech::tts::synth::SENTINEL) {
+        speech::tts::synth::main();
+    }
     if std::env::args().nth(1).as_deref() == Some("__memory__") {
         return memory::host::run_stdio_worker();
     }
@@ -604,7 +607,9 @@ async fn run() -> storage::Result<()> {
     );
     assistant::provenance::start((*root).clone());
     speech::voice_chat_learning::start((*root).clone());
-    speech::tts::start((*root).clone());
+    // Before anything reads which voice models are installed: an install a crash cut is finished or undone.
+    speech::tts::install::recover_at_start(&root.home);
+    speech::voice_reply::follower::start((*root).clone());
     suggestions::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     // ppm/154: rough runs reviewed once their chat has been quiet (only with Learn from rough runs on).

@@ -99,6 +99,66 @@ Brief các đợt 2–6 phải có hai luật này và tự lập bảng như tr
 - Toàn bộ `tests/web` + `tests/unit/web` trong một tiến trình: 684 pass, 4 fail, 2 lỗi "window is not defined". Bốn file hỏng (`card-reply-result-controls`, `miu-inline-waiting-cards`, `previous-card-section`) chạy riêng đều **xanh** → do trạng thái dùng chung giữa các file khi chạy gộp, không phải do gộp nhánh. Chưa so với nền 0.28.0 chạy gộp cùng kiểu.
 - Rust: chưa biên dịch (chờ Mac, lịch 21:25 UK).
 
+## Đợt 2 — Giọng nói (nhánh `merge/ppm396-w2`, gốc `754ecfe84`, chưa biên dịch Rust)
+
+Cách làm: 35 commit rr cherry-pick `-x` theo thứ tự rr (lô H của ppm/89 xen với ppm/156, 177, 211); 1 commit rr (`62a0f3119`) **không lấy**, viết mới. `docs/ts-sync.md` xung đột ở gần mọi commit docs → giữ bản mình lúc cherry-pick, gom dòng giọng nói vào **một** commit docs ở cuối (`77c1f2667`). `Cargo.lock` giữ bản mình (không sửa tay): phải sinh lại trên Mac. rr tip vẫn `47c59f516` (`ls-remote` 25/12 04:00 giờ VN).
+
+| Tính năng | Commit rr | Commit ở đây | Chọn bên / bỏ / lý do |
+|---|---|---|---|
+| Native `__tts_synth__` (sherpa-onnx dlopen), cài có thử + khoá model | fe9f51d31, 0e1b61e2c | e40f8d73f, 2db86fe90 | **Bên Thăng** cho `speech/tts/{catalog,install,mod,runner}.rs` (add/add: lấy bản rr nguyên). `main.rs` thêm nhánh `__tts_synth__` + `tts::install::recover_at_start`; `speech/mod.rs` thêm `SpeechState.tts_job`. `tts_stub.rs` bên Thăng xoá: bên mình không có file này. |
+| Voice reply (Listen, Auto-listen, stream, spoken text, index, audio) | 574455a41, 67fcd8d7b, 03de02165, 31f64bb08, 0a3fa4d4e | 647d3e2ce, 591f9fa44, ea70e918e, 8193eeb12, e10120832 | **Bên Thăng**: `speech/voice_reply/*`. `main.rs` xung đột: `speech::tts::start` (bên mình) → `speech::voice_reply::follower::start`, giữ `suggestions::start` của mình. `tab_tools/mod.rs`: giữ `references` của đợt 1 + `session_history` thành `pub(crate)`. |
+| Telegram voice note | 9c42af3cb, 4aa94d77c | 871c352a0, 7862cda04 | **Bên Thăng**: `telegram/voice_reply.rs`, `sendVoice` có `duration`, `note_answer_turn`, `SenderBlocks`. `chat/rollout.rs` xung đột: giữ dòng `ai_messages::block` của mình và đặt nó ở đầu `decode_message_blocks`. |
+| systemd scope cho tiến trình đọc | 8348804dc | 5c4d8941f | Lấy rồi **thay bằng bản tip rr** (`git checkout 47c59f516 -- speech/tts/runner.rs` trong 3ea8bcfac): dùng `crate::user_scope` như QL dặn. |
+| ppm/156: giọng trình duyệt mặc định cho Listen/Auto-listen, đọc cả câu trả lời, Haiku theo 3 mảnh | 22cdfd8a3, a1179b9fd, ff6a7afd3, ea062bb8a, 26e8b948e, f639c3a76, 56f3c2853 | f822e0363, 691de41bf, bfa0d5b28, 01c51a02f, 32ad952bb, 7439b5d95, 619d0abd9 | Lấy nguyên. `message-input.tsx`: giữ `cn` của mình + thêm `noteDictated`. `p8-assistant-settings.mjs`: giữ danh sách `RUST_ONLY_INTROS` (hợp) + thêm `OWN_TEXT_INTROS`. |
+| **Mic web mặc định (#11)** | 9f8579731 (lấy), **62a0f3119 (bỏ)** | 547fe76df; viết mới **057223955**, 5b781d9bf | 9f8579731 hiện lại bộ chọn Browser / PPM. 62a0f3119 (trình duyệt cho mọi máy) **không lấy**. Viết mới `speech-to-text-mode.ts`: máy chưa chọn → Whisper nếu host đã cài, chưa cài → nhận dạng trình duyệt + gợi ý (toast một lần mỗi lần mở trang, nút mở Settings → Voice Input; một dòng trong mục Speech to text); đã chọn rõ → giữ; engine không dùng được thì lùi sang cái kia (Firefox, Whisper đã gỡ). `voiceEngine` trong store thành `VoiceEngine \| null`; mục Settings có nút "Choose automatically"; bỏ chỗ ép về "browser" khi Whisper gỡ (lùi qua hàm thuần). Test `tests/web/speech-to-text-mode.test.ts`: ca có Whisper / không Whisper / đã chọn rõ + ca lùi + máy chủ không đọc cài đặt này. |
+| Whisper nghe theo ngôn ngữ đã đặt, nhớ ngôn ngữ nghe được cho voice reply | 2839bce78 | 1dad8364f | **Giữ bên mình**: `voice_settings.rs` lấy nguyên bản mình (`chosen_language`, `keep_voice_language`, `language` null = theo trình duyệt); bản Thăng (`is_voice_language`, mặc định `auto`/`vi` theo hàng cũ) bỏ. **Lấy thêm** từ commit: `-oj` của Whisper CLI đọc ngôn ngữ nghe được (`TranscribeResult.language`), `VoiceMessageOutput.lang` + `lang` trong phản hồi, `lang_memo::remember` sau khi có transcript (bên mình chỉ nhớ khi ngôn ngữ ≠ auto). Giữ `ran_on`, log thời gian, GPU của mình. |
+| ppm/177: nhiều model cùng lúc (Supertonic 3, VieNeu, Korva), txn cài, khoá model, chọn model trong Settings, int8 cần VNNI | 3d8ca6658, 101f76f68, 29446b3c1, ca85b4a2d, a7b059b1a, 60c206c23, e5716f1fc, 9751561da, 18080af16, 142e316f9, 476699d47, 2d4575448, 5f12012a1, b73d4e95b | 29db93fa5 … 179411709 (14 commit, cùng thứ tự) | Lấy nguyên. `Cargo.lock`: giữ bản mình. `ppm-server/Cargo.toml`: thêm `ort =2.0.0-rc.15` (load-dynamic), `tokenizers 0.22` (fancy-regex), `sea-g2p-rs` (path `../vendor/sea-g2p`). |
+| ppm/211: Listen báo "trình duyệt không có giọng" + mở Settings → Voice Input | 9cf1cd385 | 5a61b3b05 | Lấy nguyên. |
+| `docs` | 676f466cf | f39ee2d9f (+ 77c1f2667) | `deviations.md`: bỏ dòng `ppm __tts_synth__` (đã có lệnh). `ts-sync.md`: giữ bản mình, thêm hàng H + 9 hàng khác biệt có chủ ý + hàng mic mới; bỏ 2 dòng cũ về `tts_stub` và "không có intro voice-replies". |
+
+**Bỏ phía mình (QL: TTS lấy bản Thăng):** 9 file `speech/tts/{audio,follower,index,paths,reply_keys,reply_settings,spoken,spoken_strip,stream}.rs` (đường chạy `bun <app>/scripts/tts-synth/main.js` trong `runner.rs` cũ); 2 lời gọi `tts::index::delete` ở `basic/sessions.rs` (×2) và `assistant/sessions.rs` (Thăng đã gọi `voice_reply::index::delete_all`); `Client::send_voice` cũ (không có `duration`) + `send_voice_reply_to_session` / `send_voice_reply` trong `telegram/bridge.rs`. Commit gom: **3ea8bcfac**. **Không còn ai gọi** đường bun trong Rust. `scripts/tts-synth/*.ts` và `scripts/npm-packages.ts` giữ nguyên (máy chủ TS dùng; ppm-rs không gọi).
+**Giữ của mình, không đổi:** `speech/ogg_opus.rs` (giải mã Ogg/Opus thuần Rust), log thời gian các bước giọng nói (`speech/voice.rs`), `voice_settings::chosen_language` + migration `keep_voice_language`, Whisper GPU (`speech/gpu.rs`).
+**Sửa tên cho nhánh này:** `test_fake_script::write_fake_script` → `test_fakes::write_fake`; `redact_log_text_keeping_chats` → `redact_log_text_keep_chats` (1fe3d6cf4).
+
+**Giấy phép `vendor/sea-g2p`:** `Cargo.toml` `license = "Apache-2.0"`, `LICENSE` là Apache 2.0 nguyên văn của upstream (pnnbao97/sea-g2p v0.11.0, `b98ca19…`), `PPM-PATCH.md` ghi mọi thay đổi (chỉ `Cargo.toml`: bỏ PyO3, `crate-type = rlib`, khai `license`). Apache-2.0 cho phép phân phối kèm với điều kiện giữ LICENSE và ghi thay đổi: **đạt**. Từ điển 63 MB (`sea_g2p.bin`) không nằm trong repo, tải lúc chạy như component có SHA-256. Model VieNeu có chú ý riêng trong `catalog.rs` (NOTICE, caveats). Không cần dừng phần nào.
+
+### Đợt 2 — luật 1 (thẻ)
+Không có tool MCP mới của PPM trong đợt này (cả 35 commit lấy không thêm tool vào `ppm-sessions`, `ppm-tabs`, `ppm-db`, `ppm-design`, `ppm-assistant`). `ppm-tool-card-coverage` không cần chạy lại cho đợt này.
+
+### Đợt 2 — luật 2 (Assistant)
+| Tính năng / setting | Assistant hiện có? | Làm trong đợt / việc đợt 7 | Mức bảo vệ |
+|---|---|---|---|
+| `voice_reply.enabled`, `when`, `sid`, `speed`, `quality` | Có sẵn (`voice.reply.*` trong `settings_voice.rs`) | Đợt 2 chuyển đọc sang `speech::tts::settings::read` (bản Thăng) | Direct (như cũ) |
+| `voice_reply.engine` (`browser` / `host`, mặc định `browser`) | Không → **đã thêm** `voice.reply.engine` | — | `browser` = Direct; chuyển sang `host` = **Card** (mỗi câu trả lời một lần Haiku + một tiến trình đọc trên máy) |
+| `voice_reply.model` (Supertonic 3, VieNeu, VieNeu int8, Korva) | Không → **đã thêm** `voice.reply.model` | — | Direct (chọn trong số model đã cài; bản này chọn model chưa cài thì route trả lỗi) |
+| `voice.reply.voice` (số giọng) | Có, tối đa 9 | Nâng `max` lên 24 (VieNeu có 25 giọng); `normalize` cắt theo model | Direct |
+| **Cài / gỡ model giọng đọc** (tải 0.3–2 GB, `/api/speech/tts/install`, `/uninstall`) | **Không** (`settings_install` chỉ có component `whisper`) | **Đợt 7:** thêm component `tts:<model>` vào `settings_install` (kèm đồng ý giấy phép) | Cài = **Card** (tốn băng thông + đĩa, có điều khoản giấy phép); gỡ = Direct |
+| Mic web "tự chọn theo máy" (`voiceEngine`, bộ chọn giọng trình duyệt theo máy) | **Không áp dụng**: thuộc thiết bị (localStorage, hạt `persistDevicePref`), Assistant không thấy máy khách | — | — |
+| `voice-replies-2026-12` (câu hỏi tính năng) | Qua `bootstrap/choices.rs` (`voice_replies` → `voice_reply.enabled`) | — | như `voice.reply.enabled` |
+
+### Kiểm TS (HIEN-PC, 25/12 03:40–04:10 giờ VN, không tsc nào khác chạy, commit trống 19–20 GB)
+- `bun install --frozen-lockfile` trong worktree: 1053 gói.
+- `tsc --noEmit -p tsconfig.json`: **0 lỗi** (code web ở `057223955`, sau đó chỉ sửa test và Rust).
+- Test web từng file: `speech-to-text-mode` 5/5, `browser-voice` 12/12, `spoken-text-strip` 4/4, `voice-language` 5/5 (sau khi sửa dòng đọc mã nguồn cho khớp composer mới), `voice-reply-refusal` 3/3, `listen-no-voice` 2/2, `voice-model-settings` 10/10. Không có tool mới nên không chạy `ppm-tool-card-coverage`.
+- Rust: **chưa biên dịch** (QL gom job Mac).
+
+### Rủi ro biên dịch (đợt 2) — ưu tiên theo độ dễ lỗi
+1. **`Cargo.lock` giữ bản đợt 1**: thiếu `ort`, `tokenizers`, `sea-g2p-rs` và các crate kéo theo (`memmap2`, `fancy-regex` 0.13 + 0.14, `bit-set`…) → `cargo` phải sinh lại; không dùng `--locked` ở lượt đầu. `ort =2.0.0-rc.15` `load-dynamic` và `tokenizers 0.22` không `onig`.
+2. `speech/tts/vieneu/**` (rr: ~3 500 dòng, spike + parity chạy trên Linux với Python reference), `ffi.rs` (`dlopen`), `synth.rs`: Thăng viết, chưa chạy ở nhánh này. Test parity thật (`parity.rs`) đã `#[ignore]` (tải VieNeu ~760 MB, cần `PPM_RS_TTS_SPIKE_HOME`, `PPM_RS_TTS_GOLDEN_ARRAYS`): không chạy trên Mac mặc định. Phần còn lại dùng `tests/fixtures/tts/*` (có trong commit); Mac nên chạy `cargo test -p ppm-server speech::`, `assistant::telegram`, `bootstrap::choices`, `assistant::settings_voice`.
+3. `speech/voice.rs`: `transcript.language` (trường mới trong `TranscribeResult`), `said`, `lang_memo::remember`, `VoiceMessageOutput.lang` (4 chỗ dựng). `transcribe.rs`: `build_args` thêm tham số `json_base` (2 chỗ gọi + 2 test).
+4. `assistant/telegram/bridge.rs`: `voice_reply::spawn(queue.clone(), backend.clone())`, trường `Running.voice_replies` (abort khi stop) — tên biến `queue`, `backend` lấy từ bridge của mình, auto-merge sạch nhưng chưa xem kiểu. `client.rs`: `Upload.duration` thêm vào cả 4 chỗ dựng `Upload` (+ `fake`); `send_voice` bản mới 6 tham số. `own_answers.rs`: `AnswerTurn::key`, `note_answer_turn`, `anchor_answer_turn`; `mirror.rs`: gọi `note_answer_turn`.
+5. `chat/rollout.rs`: `decode_message_blocks`, `SenderBlocks` (mới) — `strip_message_blocks` giờ gọi `decode_message_blocks(text).0`; dòng `ai_messages::block` của mình nằm đầu hàm mới.
+6. `assistant/settings_voice.rs`: hàng mới `voice.reply.engine` (dùng `.reason(..).when(..)`, bất biến "có `card_when` thì có `card_reason`"), `voice.reply.model` (`values` lấy từ `catalog::MODELS`); test `the_rows_read_their_defaults…` thêm ca engine/model.
+7. `bootstrap/choices.rs`: `voice_replies` + `askable` + test `auto_listen_waits_for_voice_messages…` (dùng `add_chat`, `settle_decided_in_settings`, `set`, `catalog` của file mình).
+8. `main.rs`: `speech::tts::synth::main()` chạy trước các sentinel khác; thứ tự khởi động `recover_at_start` → `follower::start` → `suggestions::start`.
+9. `tests` dùng `crate::test_fakes::write_fake` (warm-up chạy script một lần với `--ppm-warm-up`): các fake trong `tts/install.rs`, `runner.rs`, `parity.rs`, `voice_reply/audio.rs`, `speak.rs` đọc stdin hoặc `touch` marker — dòng guard của `write_fake` thoát trước code fake nên không ảnh hưởng; nếu test nào đếm số lần chạy, xem lại.
+10. Test `ts-parity` (`tests/contracts/p89-feature-intros.mjs`: "tts status: RS answers as TS" với `settings.engine`, `models`…): cần máy chủ TS tham chiếu; chưa chạy.
+
+### Câu hỏi còn mở (đợt 2)
+- `docs/release-0.28-checklist.md` không có trên nhánh này, nên dòng ghi chú phát hành của `62a0f3119` ("mic web dùng trình duyệt mặc định, audio đi tới hãng trình duyệt") **không** thêm. Bản gộp có chính sách khác (theo máy); ai viết ghi chú phát hành cần dòng mới.
+- Thẻ Assistant cài model giọng (bảng luật 2, dòng "Cài / gỡ model") để đợt 7.
+- Tên `voice.reply.engine` là tên **mới** bên mình (rr không có hàng Assistant nào cho giọng đọc): nếu muốn khớp một quy ước khác, đổi trước khi đợt 7 gắn thêm.
+
 ## Theo dõi `origin/rust-rewrite` (luật QL 25/12: fetch và so với `ce884da84` trước mỗi đợt và trước merge cuối)
 | Lúc (giờ VN) | Tip rr | Commit mới | Ghi chú |
 |---|---|---|---|

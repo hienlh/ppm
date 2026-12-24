@@ -207,7 +207,6 @@ pub(crate) async fn remove(s: Server, id: String, raw: Option<String>) -> Reply 
     }
     for sid in &deleted_ids {
         events.chats.delete_session(PROJECT, sid).await;
-        crate::speech::tts::index::delete(&events.home, sid);
         events.assistant_tokens.revoke(sid);
         events
             .vault
@@ -218,6 +217,8 @@ pub(crate) async fn remove(s: Server, id: String, raw: Option<String>) -> Reply 
         events.shared_context.forget_session_all_providers(sid);
     }
     crate::tab_tools::delete_turn_grants(&events.home, &deleted_ids);
+    // Their voice replies' audio and index go with them.
+    crate::speech::voice_reply::index::delete_all(&events.home, &deleted_ids);
     crate::basic::announce_list(&events, PROJECT, None);
     Ok(api::ok(json!({"deleted":requested})))
 }

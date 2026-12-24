@@ -620,6 +620,16 @@ async fn list(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failur
     Ok(text_result(&format!("{head}\n{}{older}", fenced(&body)), false))
 }
 
+/// The id of the session's newest turn in its turn index (a voice reply's `turn:` key, TS `newestTurnId`); None for a
+/// session with no index, or none this project owns.
+pub(crate) async fn newest_turn_id(s: &Server, project_name: &str, session_id: &str) -> Option<String> {
+    let (home, name) = (s.home.clone(), project_name.to_owned());
+    let path = api::db(s.clone(), move |db| api::chat_project_path(db, &home, &name)).await.ok()?;
+    let target = resolve_in(s, &Listed { name: project_name.to_owned(), path }, session_id, None).await.ok()?;
+    let (provider, path) = (target.provider, target.path);
+    tokio::task::spawn_blocking(move || scan_view(provider, &path).ok().and_then(|v| v.turns.last().map(|t| t.id.clone()))).await.ok().flatten()
+}
+
 /// Whether a turn of the session is in flight, under any id the chat is known by.
 fn running_now(s: &Server, target: &Target) -> bool {
     target.aliases.iter().any(|id| s.chats.live(&target.project_name, id).is_some_and(|l| l.running))

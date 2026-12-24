@@ -79,6 +79,15 @@
     "recommended": "on"
   },
   {
+    "id": "voice-replies-2026-12",
+    "title": "Auto-listen to answers",
+    "body": "Every answer has a Listen button beside Reply that reads it aloud with your browser's or phone's own voice, with nothing to install (or with the PPM voice on this computer, if you install it in Settings → Voice). Turn this on to have the answer to each voice message read aloud by itself, in the tab you sent it from. Voice notes on the PPM Assistant's Telegram bot need the PPM voice. The written answer stays as it is.",
+    "tools": [],
+    "setting": "voice_replies",
+    "since": "2026-12",
+    "recommended": "off"
+  },
+  {
     "id": "assistant-settings-tools-2026-11",
     "title": "PPM Assistant changes settings for you",
     "body": "Ask the Assistant to change PPM's settings — voice, notifications, theme, its own schedule — or to install Whisper or a language server. In Full mode ordinary settings change without a card; security, permissions, accounts and installs always ask, and tokens and passwords are never read. Every change can be undone in Settings → PPM Assistant → Changes. It stays off until you choose.",

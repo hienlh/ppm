@@ -2792,6 +2792,9 @@ pub struct VoiceMessageOutput {
     /// Where whisper ran: "gpu" or "cpu".
     pub ran_on: &'static str,
     pub review_before_send: bool,
+    /// The language that was spoken: what Whisper said it heard (setting `auto`), or the language it was set to. Voice
+    /// replies read the answer in it when nothing better is known.
+    pub lang: Option<String>,
 }
 
 pub struct VoiceMessageError {
@@ -2942,10 +2945,6 @@ async fn process_voice_message_steps(
         .unwrap_or("auto")
         .to_owned();
     let lang = lang.as_str();
-    // The voice reply to this message reads its answer in the same language (TS `rememberSpokenLanguage`).
-    if let Some(session) = input.session_id.as_deref().filter(|_| lang != "auto") {
-        crate::speech::tts::spoken::remember_spoken_language(session, lang, jiff::Timestamp::now().as_millisecond());
-    }
     let prompt_list = voice_settings::prompt_words(&lists.whisper);
     let prompt_str = prompt_list.join(", ");
     let cleanup_on = cfg["transcript_fix"][input.surface] == "haiku";
@@ -2979,6 +2978,11 @@ async fn process_voice_message_steps(
         VoiceMessageError { status, code: Some(code), message: msg }
     })?;
 
+    let said = transcript.language.clone().or_else(|| (lang != "auto").then(|| lang.to_owned()));
+    // The voice reply to this message reads its answer in the same language (`voice_reply`).
+    if let (Some(spoken), Some(sid)) = (said.as_deref(), input.session_id.as_deref()) {
+        crate::speech::voice_reply::lang_memo::remember(sid, spoken, jiff::Timestamp::now().as_millisecond());
+    }
     let heard = transcript.text.trim();
     let raw = if !heard.is_empty() && looks_like_prompt_echo(heard, &prompt_list) {
         String::new()
@@ -3000,6 +3004,7 @@ async fn process_voice_message_steps(
             ran_on: transcript.ran_on,
             cleanup_ms: 0,
             review_before_send,
+            lang: said.clone(),
         });
     }
 
@@ -3026,6 +3031,7 @@ async fn process_voice_message_steps(
             ran_on: transcript.ran_on,
             cleanup_ms: 0,
             review_before_send,
+            lang: said.clone(),
         });
     };
 
@@ -3103,6 +3109,7 @@ async fn process_voice_message_steps(
             ran_on: transcript.ran_on,
                 cleanup_ms,
                 review_before_send,
+                lang: said.clone(),
             })
         }
         Err(err_msg) => {
@@ -3128,6 +3135,7 @@ async fn process_voice_message_steps(
             ran_on: transcript.ran_on,
                 cleanup_ms,
                 review_before_send,
+                lang: said.clone(),
             })
         }
     }
@@ -3440,6 +3448,9 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
             map.insert("convertMs".into(), json!(out.convert_ms));
             map.insert("transcribeMs".into(), json!(out.transcribe_ms));
             map.insert("cleanupMs".into(), json!(out.cleanup_ms));
+            if let Some(lang) = &out.lang {
+                map.insert("lang".into(), json!(lang));
+            }
             if !out.fixes.is_empty() {
                 map.insert("fixes".into(), json!(out.fixes));
             }

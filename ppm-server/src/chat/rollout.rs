@@ -148,6 +148,27 @@ fn strip_trailing_tagged_block<'a>(content: &'a str, start: &str, end: &str) -> 
 /// order (`reply` → `turnrefs` → `taskref` → `from-session` → `assistant-provenance` →
 /// `card-context` → `user-words` → `schedule-run` → `voice-hints`).
 pub(crate) fn strip_message_blocks(text: &str) -> String {
+    decode_message_blocks(text).0
+}
+
+/// Which server-written blocks a user message carried: words that are not the user typing here (another chat's
+/// message, a card's forwarded reply and its card, a schedule's prompt).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SenderBlocks {
+    pub from_session: bool,
+    pub card_context: bool,
+    pub user_words: bool,
+    pub schedule_run: bool,
+}
+
+impl SenderBlocks {
+    pub(crate) fn any(self) -> bool {
+        self.from_session || self.card_context || self.user_words || self.schedule_run
+    }
+}
+
+/// [`strip_message_blocks`], also saying which sender blocks it found.
+pub(crate) fn decode_message_blocks(text: &str) -> (String, SenderBlocks) {
     // The messages from manager chats PPM appends to an Assistant wake turn's opener (`ai_messages::block`).
     let (text, _) = strip_trailing_tagged_block(text, crate::ai_messages::block::START, crate::ai_messages::block::END);
     let (after_reply, _) = crate::assistant::provenance::decode_reply(text);
@@ -172,12 +193,14 @@ pub(crate) fn strip_message_blocks(text: &str) -> String {
     } else {
         after_from
     };
+    let mut card_context = false;
     let (after_words, had_words) = if !had_from {
-        let (after_card, _) = strip_trailing_tagged_block(
+        let (after_card, had_card) = strip_trailing_tagged_block(
             after_prov,
             "\n\n<ppm-card-context-v1>\n",
             "\n</ppm-card-context-v1>",
         );
+        card_context = had_card;
         strip_trailing_tagged_block(
             after_card,
             "\n\n<ppm-user-words-v1>\n",
@@ -208,7 +231,7 @@ pub(crate) fn strip_message_blocks(text: &str) -> String {
     } else {
         after_run
     };
-    final_body.to_owned()
+    (final_body.to_owned(), SenderBlocks { from_session: had_from, card_context, user_words: had_words, schedule_run: had_run })
 }
 
 fn plain_codex_path(raw: &str) -> String {

@@ -6,6 +6,7 @@ pub mod install;
 pub mod ogg_opus;
 pub mod transcribe;
 pub mod tts;
+pub mod voice_reply;
 pub mod voice;
 pub mod voice_chat_learning;
 pub mod voice_hints;
@@ -40,6 +41,8 @@ pub struct SpeechState {
     pub install: Arc<Mutex<InstallSlot>>,
     pub probing: Arc<AtomicBool>,
     pub nvidia_cache: Arc<tokio::sync::Mutex<Option<(Instant, Option<gpu::NvidiaGpu>)>>>,
+    /// The voice reply engine's install, running or last finished.
+    pub(crate) tts_job: tts::install::JobSlot,
 }
 
 pub fn routes() -> Router<Server> {

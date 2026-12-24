@@ -1,10 +1,12 @@
 /**
- * Voice Input settings: which engine the chat mic uses, and the install button
- * for the one that runs on the host.
+ * Voice Input settings: which engine the chat mic uses (this device's choice), and the install
+ * button for the one that runs on the host.
  *
- * "Whisper on this host" only becomes selectable once it is actually installed
- * — offering an engine that answers 409 would be a setting that silently does
- * nothing. Until then this pane is the install screen for it.
+ * "PPM on this computer" (Whisper) only becomes selectable once it is actually installed —
+ * offering an engine that answers 409 would be a setting that silently does nothing. Until then
+ * this pane is the install screen for it. The choice is always shown: while voice messages were
+ * on it used to be hidden and the mic always recorded one, so the browser's recogniser was out of
+ * reach (ppm/156).
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -15,6 +17,9 @@ import { Separator } from "@/components/ui/separator";
 import { api } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 import { useSettingsStore, type VoiceEngine } from "@/stores/settings-store";
+import { browserRecognizerSupported } from "@/hooks/use-voice-input";
+import { TEXT_BUTTON } from "@/lib/control-size";
+import { effectiveVoiceEngine, shouldSuggestWhisper, type MicFacts } from "@/lib/speech-to-text-mode";
 import { RunInTerminalButton } from "./run-in-terminal-button";
 import { VoiceMessageSettings } from "./voice-message-settings";
 import { VoiceReplySettings } from "./voice-reply-settings";
@@ -91,11 +96,6 @@ export function VoiceSettingsSection() {
     return () => { clearInterval(timer); clearTimeout(stop); };
   }, [awaitingTool, toolArrived, load]);
 
-  // An engine that was removed must not stay selected.
-  useEffect(() => {
-    if (status && !status.ready && voiceEngine === "whisper") setVoiceEngine("browser");
-  }, [status, voiceEngine, setVoiceEngine]);
-
   const build = status ? chosenBuild(status, pickedBuild) : null;
   const install = async () => {
     if (!selectedModel) return;
@@ -115,7 +115,6 @@ export function VoiceSettingsSection() {
     setBusy(true);
     try {
       await api.post("/api/speech/uninstall");
-      setVoiceEngine("browser");
       await load();
     } catch (e) {
       toast.error("Could not remove Whisper", { description: e instanceof Error ? e.message : String(e) });
@@ -140,39 +139,67 @@ export function VoiceSettingsSection() {
         ? `Switch to the ${buildName}`
         : "Installed";
   const insecure = typeof window !== "undefined" && !window.isSecureContext;
+  const recognizer = browserRecognizerSupported();
+  // What the mic does on this device now: its choice, else what the machine has, else the engine that can work
+  // (`speech-to-text-mode.ts`, the same decision `message-input.tsx` makes).
+  const micFacts: MicFacts = { saved: voiceEngine, whisperReady: status ? status.ready : undefined, browserRecognizer: recognizer };
+  const effective: VoiceEngine = effectiveVoiceEngine(micFacts);
 
   return (
     <div className="space-y-6">
       <VoiceMessageSettings onEnabledChange={setVoiceMessagesOn} />
-      {/* Replies answer voice messages: without them there is nothing to answer. */}
-      {voiceMessagesOn && <VoiceReplySettings />}
+      {/* Listen works on every answer, voice messages or not (the browser's voice needs nothing). */}
+      <VoiceReplySettings />
 
-      {!voiceMessagesOn && (
       <section className="space-y-3">
         <div>
           <h3 className="text-sm font-medium">Speech to text</h3>
           <p className="text-xs text-muted-foreground">
             What the mic button in the chat box uses. This device only.
+            {voiceEngine === null
+              ? " Nothing is chosen here, so it uses PPM on this computer once Whisper is installed, and the browser until then."
+              : ""}
           </p>
         </div>
         <div className="flex flex-col sm:flex-row gap-2">
           <EngineOption
             label="Browser"
-            note="Text appears as you speak. Chrome, Edge and Safari only — the audio goes to their servers."
+            note={recognizer
+              ? "Text appears as you speak, straight into the box. The audio goes to the browser maker's servers (Google, Apple, Microsoft)."
+              : "This browser has no speech recogniser of its own (Firefox has none). Use Chrome, Edge or Safari, or PPM on this computer."}
             value="browser"
-            current={voiceEngine}
+            current={effective}
+            disabled={!recognizer}
             onChange={setVoiceEngine}
           />
-          {status?.ready && (
-            <EngineOption
-              label="Whisper on this host"
-              note="Works in any browser and the audio never leaves your machine. Text arrives when you stop talking."
-              value="whisper"
-              current={voiceEngine}
-              onChange={setVoiceEngine}
-            />
-          )}
+          <EngineOption
+            label="PPM on this computer"
+            note={!status?.ready
+              ? "Whisper on the PPM host: any browser, nothing leaves your machine. Install it below first."
+              : voiceMessagesOn
+                ? "The mic records a voice message: Whisper on the PPM host writes it down and it is tidied before sending. Works in any browser."
+                : "Whisper on the PPM host writes down what you said when you stop talking. Any browser; the audio never leaves your machine."}
+            value="whisper"
+            current={effective}
+            disabled={!status?.ready}
+            onChange={setVoiceEngine}
+          />
         </div>
+        {voiceEngine !== null && (
+          <Button variant="outline" className={TEXT_BUTTON} onClick={() => setVoiceEngine(null)}>
+            Choose automatically
+          </Button>
+        )}
+        {shouldSuggestWhisper(micFacts) && (
+          <p className="text-xs text-muted-foreground">
+            Dictation goes through the browser maker's servers now. Install Whisper below to have PPM write it down on this computer instead.
+          </p>
+        )}
+        {voiceMessagesOn && effective === "browser" && (
+          <p className="text-xs text-muted-foreground">
+            Voice messages are on, but with Browser the mic dictates into the box. Choose PPM on this computer to record voice messages on this device.
+          </p>
+        )}
         {insecure && (
           <p className="text-xs text-warning">
             This page is on plain HTTP, where browsers block the microphone entirely. Open PPM over HTTPS or on
@@ -180,7 +207,6 @@ export function VoiceSettingsSection() {
           </p>
         )}
       </section>
-      )}
 
       <Separator />
 
@@ -302,21 +328,25 @@ export function VoiceSettingsSection() {
 }
 
 function EngineOption({
-  label, note, value, current, onChange,
+  label, note, value, current, disabled, onChange,
 }: {
   label: string;
   note: string;
   value: VoiceEngine;
   current: VoiceEngine;
+  disabled?: boolean;
   onChange: (engine: VoiceEngine) => void;
 }) {
   const active = current === value;
   return (
     <button
       type="button"
+      role="radio"
+      aria-checked={active}
+      disabled={disabled}
       onClick={() => onChange(value)}
       className={cn(
-        "flex-1 rounded-lg border px-4 py-3 text-left transition-colors",
+        "flex-1 rounded-lg border px-4 py-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
         active ? "border-primary ring-2 ring-primary" : "border-border hover:bg-muted/50",
       )}
     >
