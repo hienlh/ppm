@@ -5,8 +5,8 @@
 use super::{
     pr_discussion::PR_API_COMMENT_PATH,
     shell_temp_paths::{
-        expand_word, has_win_drive, inside_temp, is_git_bash_drive, lexical_resolve,
-        shell_variables, ExpandedWord, ShellVar,
+        expand_word, inside_temp, is_abs_like, lexical_resolve, shell_variables, ExpandedWord,
+        ShellVar,
     },
     shell_words::{base_name, simple_commands},
     js_re::{DOT, NOT_WS, WS, WS_CHARS},
@@ -15,7 +15,6 @@ use super::{
 use regex::Regex;
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
     sync::LazyLock,
 };
 
@@ -266,19 +265,6 @@ fn isolated_ppm_home(vars: &HashMap<String, ShellVar>) -> bool {
         ShellVar::Path(val) => inside_temp(val),
         ShellVar::Unknown => false,
     }
-}
-
-fn is_abs_like(p: &str) -> bool {
-    is_abs_like_on(p, cfg!(windows))
-}
-
-/// Whether `p` names a place outside any relative folder, by Node's rule for the platform (`path.isAbsolute`, as TS
-/// judged it), plus a drive path and Git Bash's `/c/...` on either. Not Rust's `Path::is_absolute`: on Windows that
-/// says `/var/lib/x` and `\Users\bob` are relative, so `rm -rf /var/lib/x` counted as a delete inside the project and
-/// its destructive hard limit never fired.
-fn is_abs_like_on(p: &str, windows: bool) -> bool {
-    let rooted = if windows { super::node_path::win32_is_absolute(p) } else { super::node_path::posix_is_absolute(p) };
-    rooted || is_git_bash_drive(p) || has_win_drive(p)
 }
 
 fn join_and_resolve(base: &str, target: &str) -> String {
@@ -969,7 +955,7 @@ fn shell_hard_limits_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::is_abs_like_on;
+    use super::super::shell_temp_paths::is_abs_like_on;
 
     /// Windows: a path rooted on the current drive (`\x`, `/x`), a drive path and a UNC path are absolute, as Node's
     /// win32 `isAbsolute` says. Rust's `Path::is_absolute` called the first two relative.

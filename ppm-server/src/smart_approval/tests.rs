@@ -234,9 +234,11 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
         }
     }
 
-    // Sibling copies and /tmp scratch deletes.
+    // Sibling copies and /tmp scratch deletes. On Windows `/tmp/...` (Git Bash) is a scratch folder too: it must be
+    // judged absolute by the same rule as the destructive check, or it reads as a delete outside the project.
     let project = "/home/u/Projects/nesku";
     assert!(cats("rm -rf /tmp/smb-e-redtree /tmp/smb-e-greentree", project, project, &prod).is_empty());
+    assert!(cats("rm -rf /tmp/build-123", &root, &root, &prod).is_empty());
     assert!(cats("cd /home/u/Projects/nesku-smb-e && rm -rf .smb-pkg/x", project, project, &prod).is_empty());
     assert!(cats("unlink target/debug/nesku-netfs", project, "/home/u/Projects/nesku-smb-c", &prod).is_empty());
     assert!(cats("rm -rf /home/u/Projects/nesku-smb-c/target", project, project, &prod).is_empty());
