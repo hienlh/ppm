@@ -12,13 +12,14 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
 const port = Number(need("PORT")), vitePort = Number(need("VITE_PORT"));
 assert.ok(port % 2 === 1 && ![3210, 8080, 8081, 8291, 3291, 8451].includes(port), "an odd scratch port");
-const { chromium } = await import(need("PLAYWRIGHT_MODULE"));
+const { chromium } = await import(pathToFileURL(need("PLAYWRIGHT_MODULE")).href);
 const repo = resolve(import.meta.dirname, "..", "..");
 
 const home = join(out, "home"), rsHome = join(out, "rust"), bin = join(out, "bin");
@@ -135,9 +136,17 @@ try {
     return { ctx, pg };
   };
   const shoot = async (pg, name) => { const path = join(out, name + ".png"); await pg.screenshot({ path }); shots.push(path); console.log("shot", path); };
+  // A fresh scratch install offers its first-steps guide over the page: "Maybe later" puts it away.
+  const dismissGuide = async pg => {
+    const later = pg.getByRole("button", { name: "Maybe later" });
+    if (await later.isVisible({ timeout: 4000 }).catch(() => false)) await later.click();
+    await later.waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
+  };
   const openCard = async (pg, cardId) => {
-    await pg.goto(page_ + "/waiting?card=" + cardId);
-    await pg.locator(`[data-waiting-detail="${cardId}"]`).waitFor({ timeout: 60_000 });
+    // Vite compiles the app on the first load: slow on a busy disk.
+    await pg.goto(page_ + "/waiting?card=" + cardId, { waitUntil: "domcontentloaded", timeout: 240_000 });
+    await pg.locator(`[data-waiting-detail="${cardId}"]`).waitFor({ timeout: 240_000 });
+    await dismissGuide(pg);
   };
 
   // ── Desktop ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -200,9 +209,10 @@ try {
     await pg.locator("[data-snooze-pick-go]").click();
     await pg.locator("[data-snooze-sheet]").waitFor({ state: "detached" });
     // Back to the list: the snoozed card is under Snoozed.
-    await pg.goto(page_ + "/waiting");
+    await pg.goto(page_ + "/waiting", { waitUntil: "domcontentloaded", timeout: 240_000 });
     const toggle = pg.locator("[data-waiting-snoozed-toggle]");
-    await toggle.waitFor({ timeout: 60_000 });
+    await toggle.waitFor({ timeout: 120_000 });
+    await dismissGuide(pg);
     if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
     await pg.locator(`[data-snoozed-card="${deploy.id}"]`).waitFor();
     await shoot(pg, "phone-03-list-snoozed");
