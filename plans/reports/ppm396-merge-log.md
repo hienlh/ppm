@@ -274,6 +274,10 @@ Test Rust nên chạy trên Mac (lọc): `accounts::`, `daily_guard`, `usage_cap
 | 25/12 04:08 | Gộp đợt 3 (`merge/ppm396-w3`, tip 62c8cc2ce) | merge --no-ff `a6aa2c116`, không xung đột (w2∩w3 chỉ ở `docs/deviations.md`, merge log); schema 22 |
 
 Việc chuyển từ đợt 3:
-- **Chờ QL/anh xác nhận:** bỏ `paceWithSession` (pace tuần cạnh cửa sổ 5 giờ) của Codex daily guard vì luật giữ nhịp mọi tài khoản có cửa sổ tuần của Thăng bao trùm; tài khoản Codex Plus đang bật guard sẽ bắt đầu bị chặn theo ngày sau nâng cấp.
+- **QL chốt 25/12 04:08 (giữ luật Thăng):** bỏ `paceWithSession` (pace tuần cạnh cửa sổ 5 giờ) của Codex daily guard vì luật giữ nhịp mọi tài khoản có cửa sổ tuần của Thăng bao trùm; tài khoản Codex Plus đang bật guard sẽ bắt đầu bị giữ nhịp theo ngày sau nâng cấp. Không tự tắt guard ở tài khoản nào; người dùng tắt được trong cài đặt tài khoản (`daily-guard-row.tsx`, công tắc có sẵn), Assistant tắt = Card.
 - Đợt 5: `chat/model_change.rs` nhận model CLI báo (hiện chỉ bảng cứng).
 - Đợt 7: ref TS của `tests/contracts/run-p1.sh` (đang trỏ ref TS nhánh Thăng a6dbd9485, 2541da621); chặn cap Antigravity ở route đổi tài khoản tay (`basic/chat_misc::account`, cần `Known` mang provider); câu release notes mic "theo máy"; thẻ cài model giọng (`settings_install`, `tts:<model>`).
+
+## Nháp ghi chú phát hành beta 0.28.1 (gom dần, đợt 7 đưa vào CHANGELOG)
+- Daily guard now paces every Codex account with a weekly window, Plus included. (QL 25/12; turn it off per account in Settings → Accounts)
+- Voice input on the web picks its engine by machine: Whisper when installed, otherwise the browser's own recognition with a hint to install Whisper. (đợt 2, #11)
