@@ -1106,3 +1106,25 @@ Chọn bên đợt 5 (trưởng nhóm, QL đồng ý 25/12 06:38):
 - **Bỏ 18e0663c8, 3d152a816, 88d751dba (ppm/200, đọc tiếp CLI 2 s khi còn nợ trả lời nền):** bên mình đã sửa cùng lỗi bằng `background_wake` (ppm/371); bản rr đổi đường park của vòng frame, lấy thì hai cách chồng nhau.
 - **Bỏ dc3090d77 (ppm/303, Design Codex ở Smart bỏ qua luật đã nhớ "như Claude"):** bên mình Design Claude **tôn trọng** luật đã nhớ (567fe0c40); bỏ để hai provider như nhau.
 - Mac: QL chen một lượt `cargo check` @c8ea06baf ngay sau 468, trước 465 (chỉ check, không test; xong báo "Mac rảnh").
+
+## Đợt 5 — phần 1b (nhánh `merge/ppm396-w5b`, gốc `c8ea06baf` = nhánh gộp sau phần 1, chưa biên dịch Rust)
+
+### Quyết định trưởng nhóm (25/12 06:37)
+- **Bỏ 18e0663c8, 3d152a816, 88d751dba (ppm/200, đọc tiếp CLI 2 s khi còn nợ trả lời nền): ĐỒNG Ý.** Lý do: bên mình đã sửa cùng lỗi bằng `chat/background_wake.rs` (ppm/371: việc nền xong mà CLI không tự trả lời thì PPM nhắc chat); cách của rr đổi đường park của vòng frame (`held_done`, `owed_until`) chồng lên cap stop và ppm/371.
+- **Bỏ dc3090d77, 2c0e4971c (ppm/303): ĐỒNG Ý.** Design ở cả Claude lẫn Codex đều tôn trọng luật đã nhớ như 567fe0c40; hai provider giống nhau.
+
+### Mốc 1: turn_usage + ppm/285
+| Việc | Ở đây | Ghi chú |
+|---|---|---|
+| turn_usage theo provider (tip rr) | `dd1d702c7` | `record` đọc mọi hàng trước của chat (chỉ result Claude tới đây); `session_turn_parts(c, session, running)`, `turns_of(rows, running)` + `session_runs_totals`; `work_stats` dùng `runs_totals(chat.provider)`. Bỏ `holds_running_totals`, `own_parts_flagged` (lúc gộp phần 1 giữ cả hai). `turn_parts` hết `#[cfg(test)]` (`own_parts` gọi). Test theo tip rr: chat có hàng trong `chat_sessions` (helper `chat`) |
+| ppm/285 3f3af00a4 | `802106b81` (chuyển tay) | `Idle::OwnTurn` (init của CLI đang park → `Connection::unread`), `Parked { account, origin, own_turn }`, `execute_with_cli` chạy lượt riêng trên CLI đó (không ghi message, không chọn login/mode: mode = `Preview::cli_mode`), `turn_without_user`, `TurnOrigin::without_user`, `stop_capped_own_turn` (giữ báo `session_status::waiting` bên mình), `turn_begins` (xoá `task_ends` chỉ ở lượt có message), `parked_account_gone`, `Connection::wrote/note_sent`. **Không lấy**: `LiveMode` trên `Parked` (bên mình giữ mode trên `Preview`), cửa sổ `owed_until` 2 s (ppm/200 không lấy): `owed`/`owed_to_others` chỉ là cờ, đặt lại ở mỗi `result` — việc nền xong sau `result` mới giải thích lượt CLI tự mở; việc lượt đọc muộn coi là của không ai (chỉ hỏi nhiều hơn). Biến `own_print` của rr đổi tên `own_turn_print` (trùng tên `own_print` bên mình) |
+| ppm/285 931c3cb2c | `5010b2781` | sạch: câu hỏi `prompt-turn` của SDK host cũng mở lượt riêng |
+
+Rủi ro biên dịch / test (mốc 1):
+1. `socket.rs` `execute_with_cli`: `own`, `own_turn`, `own_origin`, `own_mode`, `own_turn_print`; `turn_origin` khởi đầu từ `own_origin`; `is_extension_turn = turn_origin == Extension`; `ended = own_turn`; `users_tasks`/`others_tasks`; park dùng `own_turn_print.take()`, `parked.account = account` (move trong vòng lặp, ngay trước `return`).
+2. `claude_warm.rs`: `Parked` 3 field mới; `Idle::OwnTurn`; `claude_spare.rs` match `Idle::OwnTurn`.
+3. `claude.rs`: `sent: Mutex<HashSet<String>>`, `note_sent` trong `send`/`send_owned`, `unread`.
+4. `socket_peer_turn_tests.rs` (rr, 16 test): vài ca rr dựa vào cửa sổ 2 s (`another_sessions_turn_beside_background_work…`, `tasks_of_the_user_and_of_another_session_that_end_together…`) có thể đỏ vì không có `owed_until` — nếu đỏ thì sửa theo luật "đặt lại ở result" ở trên.
+5. `basic/turn_usage.rs`: `session_totals` 2 phần tử; `work_stats` truyền `running`.
+
+| 25/12 06:46 | Gộp đợt 5b mốc 1 (`merge/ppm396-w5b` @dd809660c) | merge --no-ff; chỉ merge log xung đột (hợp). turn_usage thống nhất theo provider (bản tip rr), ppm/285 chuyển tay |

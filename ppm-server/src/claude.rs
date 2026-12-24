@@ -336,6 +336,8 @@ pub struct Connection {
     partial_frame: Vec<u8>,
     /// Frames the CLI wrote before it answered a handshake, handed to the next `receive` calls in order.
     early: VecDeque<Value>,
+    /// The ids of the messages PPM wrote to this CLI. It announces each of them, and any other session's, by id.
+    sent: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The size of the frame `receive_frame` last parsed, as the CLI wrote it.
     last_frame_len: usize,
     /// Control requests PPM itself sent outside the turn (`/btw`, `/context-usage`), answered by id as frames are read.
@@ -579,6 +581,7 @@ impl Connection {
             output: BufReader::new(output),
             partial_frame: Vec::new(),
             early: VecDeque::new(),
+            sent: Default::default(),
             last_frame_len: 0,
             router: RouterCloser::default(),
             shell: None,
@@ -618,7 +621,26 @@ impl Connection {
         matches!(self.proc, Proc::Host(_))
     }
 
+    /// Whether PPM wrote the message the CLI calls `uuid`. One it did not write came from another Claude Code session on
+    /// this machine (`SendMessage`), over the CLI's own socket. The CLI announces no id for a message sent without one
+    /// (measured on 2.1.354), so a retry (`retry_frame`) never looks like somebody else's.
+    pub(crate) fn wrote(&self, uuid: &str) -> bool {
+        self.sent.lock().unwrap().contains(uuid)
+    }
+
+    fn note_sent(&self, frame: &Value) {
+        if let Some(uuid) = frame["uuid"].as_str().filter(|_| frame["type"] == "user") {
+            self.sent.lock().unwrap().insert(uuid.to_owned());
+        }
+    }
+
+    /// Hands `frame` to the next `receive` again: read by a caller that is not the one to act on it.
+    pub(crate) fn unread(&mut self, frame: Value) {
+        self.early.push_front(frame);
+    }
+
     pub async fn send(&mut self, frame: &Value) -> io::Result<()> {
+        self.note_sent(frame);
         if let Some(snapshot) = self.shell.as_ref().and_then(|s| s.before_send(frame)) {
             snapshot.await;
         }
@@ -657,6 +679,7 @@ impl Connection {
 
     /// `send` as an owned future: a task that runs it finishes the write and the flush whoever started it.
     pub(crate) fn send_owned(&self, frame: &Value) -> impl std::future::Future<Output = io::Result<()>> + Send + 'static {
+        self.note_sent(frame);
         let snapshot = self.shell.as_ref().and_then(|s| s.before_send(frame));
         let write = self.input.send_owned(frame);
         async move {
