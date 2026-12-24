@@ -1139,3 +1139,15 @@ Rủi ro biên dịch / test (mốc 1):
 Rủi ro biên dịch (mốc 2): `Preview::mode_picks`; `adopt_mode`/`pick_mode` khoá `state` rồi `preview` (đúng thứ tự khoá thường dùng); `enqueue` đọc `self.preview`; `picked_since(&msg, turn.preview...)` trong `run`; nhánh agy: `judged: Option<&str>` mượn `live.permission_mode` và `chat_mode` rồi `live.client.rpc.respond` sau điều kiện. Test: `chat::socket::a_mode_picked_while_a_message_waits_wins_over_its_own`, `chat::permission_mode::tests::the_stricter_of_two_modes_is_the_lower_one`, contract `p2-chat-mode`.
 
 | 25/12 06:49 | Gộp đợt 5b mốc 2 (`merge/ppm396-w5b` @ed1c765b6) | merge --no-ff; chỉ merge log xung đột (hợp). ppm/297 chuyển tay (mode chọn khi tin đang chờ thắng mode riêng của tin; agy xét quyền theo mode chặt hơn); không lấy cắt lượt agy giữa hai tool call |
+
+### Mốc 3: (c)
+| Việc | Ở đây | Ghi chú |
+|---|---|---|
+| `model_change.rs` nhận model CLI báo (việc chuyển từ đợt 3) | `3210d395e` | `claude_offers(home, model)` dùng `claude_models::ids(home)` (bảng cứng + model CLI báo ở `init`), như Settings và footer; lỗi liệt kê cùng danh sách; test thêm ca `remember` |
+| Test cửa lô D (câu hỏi đợt 4) | `c14a4b3c6` | `socket_agy_door_tests.rs` (mới, fixture riêng, agy giả hỏi `session/request_permission`): lượt không người trông từ chối không thẻ; lượt người dùng vẫn có thẻ. Cửa `can_use_tool` đã có từ đợt 4 (`socket_smart_tests`) |
+
+Rủi ro biên dịch (mốc 3): `model_change::claude_offers` đổi chữ ký (chỉ 1 chỗ gọi + test); bỏ `use super::prepare::CLAUDE_MODELS`. `socket_agy_door_tests.rs`: `open_for_delivery_provider(.., "antigravity")`, `set_test_cli`, `test_fakes::write_fake`, `DeliveryChat::{submit,state,events}`. Test: `chat::model_change::tests`, `chat::socket::agy_door_tests`.
+
+**Đợt 5 còn lại:** chỉ phần 2 (heavy_gate, 5 commit ppm/157) chờ ppm467.
+
+| 25/12 06:51 | Gộp đợt 5b mốc 3 (`merge/ppm396-w5b` @e008514cc) | model_change nhận model CLI báo (claude_models::ids); test cửa Antigravity lô D. Đợt 5 chỉ còn heavy_gate (5 commit ppm/157), chờ ppm467 |

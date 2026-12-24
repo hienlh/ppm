@@ -11,7 +11,6 @@
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use super::prepare::CLAUDE_MODELS;
 use super::session_picks::{self, Pick};
 use crate::org::{OrgChange, OrgChangeKind, OrgFieldChange};
 use crate::{api, Server};
@@ -38,9 +37,11 @@ fn bare(model: &str) -> &str {
     super::claude_spawn::strip_1m(model)
 }
 
-/// Whether a Claude chat's provider offers `model` (the list the chat footer offers).
-pub(crate) fn claude_offers(model: &str) -> bool {
-    CLAUDE_MODELS.contains(&bare(model))
+/// Whether a Claude chat's provider offers `model`: the list the chat footer and Settings offer (`claude_models::ids`), the
+/// built-in table and every model a Claude CLI on this machine reported in its `init`.
+pub(crate) fn claude_offers(home: &std::path::Path, model: &str) -> bool {
+    let model = bare(model);
+    !model.is_empty() && super::claude_models::ids(home).iter().any(|m| m == model)
 }
 
 /// Whether Codex's model list holds `model`. The rows are the picker's (`codex_catalog::model_rows`): `value` is the id
@@ -54,12 +55,12 @@ pub(crate) fn codex_offers(rows: &[Value], model: &str) -> bool {
 pub(crate) async fn check_model(s: &Server, provider: &str, project: &str, model: &str) -> Result<(), String> {
     match provider {
         "claude" => {
-            if claude_offers(model) {
+            if claude_offers(&s.home, model) {
                 Ok(())
             } else {
                 Err(format!(
                     "\"{model}\" is not a Claude model this chat can use. A chat keeps its provider; start a new chat to use another one. Claude models: {}.",
-                    CLAUDE_MODELS.join(", ")
+                    super::claude_models::ids(&s.home).join(", ")
                 ))
             }
         }
@@ -247,10 +248,17 @@ mod tests {
 
     #[test]
     fn a_claude_chat_takes_only_models_its_provider_offers() {
-        assert!(claude_offers("claude-sonnet-5-5"));
-        assert!(claude_offers("claude-opus-5-5[1m]"), "the context-size suffix is not a different model");
-        assert!(!claude_offers("gpt-6.1-sol"), "another provider's model is refused");
-        assert!(!claude_offers(""));
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        assert!(claude_offers(home, "claude-sonnet-5-5"));
+        assert!(claude_offers(home, "claude-opus-5-5[1m]"), "the context-size suffix is not a different model");
+        assert!(!claude_offers(home, "gpt-6.1-sol"), "another provider's model is refused");
+        assert!(!claude_offers(home, ""));
+        // A model the Claude CLI on this machine reported is one the chat can take, as the footer and Settings offer it.
+        assert!(!claude_offers(home, "claude-opus-5-7"));
+        super::super::claude_models::remember(home, &json!([{"value": "claude-opus-5-7", "displayName": "Opus 5.7"}]));
+        assert!(claude_offers(home, "claude-opus-5-7"));
+        assert!(claude_offers(home, "claude-opus-5-7[1m]"));
     }
 
     #[test]
