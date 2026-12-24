@@ -15,13 +15,17 @@ use super::{
 use crate::{api, Server};
 use serde_json::{json, Value};
 
+#[path = "settings_install_voice_reply.rs"]
+mod voice_reply;
+
 pub(crate) const INSTALL_TOOL: &str = "settings_install";
 pub(crate) const INSTALL_STATUS_TOOL: &str = "settings_install_status";
-pub(crate) const INSTALL_COMPONENTS: [&str; 4] = [
+pub(crate) const INSTALL_COMPONENTS: [&str; 5] = [
     "whisper",
     "language_server",
     "database_driver",
     "webrtc_relay",
+    voice_reply::COMPONENT,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +34,8 @@ enum ComponentId {
     LanguageServer,
     DatabaseDriver,
     WebrtcRelay,
+    /// A voice-reply model (`tts`, or `tts:<model>`).
+    VoiceReply,
 }
 
 impl ComponentId {
@@ -39,6 +45,7 @@ impl ComponentId {
             "language_server" => Some(Self::LanguageServer),
             "database_driver" => Some(Self::DatabaseDriver),
             "webrtc_relay" => Some(Self::WebrtcRelay),
+            voice_reply::COMPONENT => Some(Self::VoiceReply),
             _ => None,
         }
     }
@@ -48,6 +55,7 @@ impl ComponentId {
             Self::LanguageServer => "language_server",
             Self::DatabaseDriver => "database_driver",
             Self::WebrtcRelay => "webrtc_relay",
+            Self::VoiceReply => voice_reply::COMPONENT,
         }
     }
     fn label(self) -> &'static str {
@@ -56,13 +64,14 @@ impl ComponentId {
             Self::LanguageServer => "Language server",
             Self::DatabaseDriver => "Database driver",
             Self::WebrtcRelay => "WebRTC relay (MediaMTX)",
+            Self::VoiceReply => "Voice replies model",
         }
     }
     fn needs_option(self) -> bool {
         !matches!(self, Self::WebrtcRelay)
     }
     fn background(self) -> bool {
-        matches!(self, Self::Whisper | Self::WebrtcRelay)
+        matches!(self, Self::Whisper | Self::WebrtcRelay | Self::VoiceReply)
     }
 }
 
@@ -184,6 +193,7 @@ async fn unavailable(s: &Server, component: ComponentId) -> Option<String> {
             let st = s.remote_desktop.relay_installer.status(&s.home);
             (st["available"] != true).then(|| "MediaMTX publishes no build for this host.".into())
         }
+        ComponentId::VoiceReply => voice_reply::unavailable(&voice_reply::status_view(s).await),
     }
 }
 
@@ -247,6 +257,7 @@ async fn options(s: &Server, component: ComponentId) -> Vec<InstallOption> {
                 .collect()
         }
         ComponentId::WebrtcRelay => vec![],
+        ComponentId::VoiceReply => voice_reply::options(&voice_reply::status_view(s).await),
     }
 }
 
@@ -289,6 +300,7 @@ async fn status(s: &Server, component: ComponentId, option: Option<&str>) -> Com
                 error,
             }
         }
+        ComponentId::VoiceReply => voice_reply::status(&voice_reply::status_view(s).await, option),
     }
 }
 
@@ -403,6 +415,7 @@ async fn facts(s: &Server, component: ComponentId, option: Option<&str>, action:
                 )]
             }
         }
+        ComponentId::VoiceReply => voice_reply::facts(&voice_reply::status_view(s).await, option, action),
     }
 }
 
@@ -424,6 +437,7 @@ fn route_call(
         }
         (ComponentId::WebrtcRelay, "install") => ("POST", "/api/remote-desktop/relay/install".into(), Some(json!({}))),
         (ComponentId::WebrtcRelay, _) => ("POST", "/api/remote-desktop/relay/uninstall".into(), Some(json!({}))),
+        (ComponentId::VoiceReply, _) => voice_reply::route_call(action, option),
     }
 }
 
@@ -464,6 +478,7 @@ pub(crate) async fn call_status(s: &Server, args: &Value) -> Result<Value, Strin
     if !on {
         return Err(tools::OFF.into());
     }
+    let args = &voice_reply::split(args);
     let Some(component) = ComponentId::parse(&args["component"]) else {
         return Err(format!(
             "`component` must be one of: {}.",
@@ -499,6 +514,7 @@ pub(crate) async fn call_install(s: &Server, session: &str, args: &Value) -> Ans
     if !on {
         return Err(Refusal::Text(tools::OFF.into()));
     }
+    let args = &voice_reply::split(args);
     let Some(component) = ComponentId::parse(&args["component"]) else {
         return Err(Refusal::Text(format!(
             "`component` must be one of: {}.",
@@ -789,7 +805,7 @@ mod tests {
 
         // Unknown component, null action, and bad action refuse cleanly.
         let err = call_status(&server, &json!({"component": "bogus"})).await.unwrap_err();
-        assert_eq!(err, "`component` must be one of: whisper, language_server, database_driver, webrtc_relay.");
+        assert_eq!(err, "`component` must be one of: whisper, language_server, database_driver, webrtc_relay, tts.");
         for bad in [json!("repair"), json!(null)] {
             let Err(Refusal::Text(bad_action)) =
                 call_install(&server, "s1", &json!({"component": "webrtc_relay", "action": bad})).await
@@ -799,7 +815,7 @@ mod tests {
             assert_eq!(bad_action, "`action` must be install or uninstall.");
         }
 
-        // Status works for all four components.
+        // Status works for every component.
         for comp in INSTALL_COMPONENTS {
             let st = call_status(&server, &json!({"component": comp})).await.unwrap();
             assert_eq!(st["component"], comp);

@@ -215,8 +215,11 @@ fn suggestion_buttons(s: &Server, queue: SendQueue, codes: Arc<Codes<super::inbo
         codes,
         current: Arc::new(move |sid| current.get().and_then(|svc| svc.current(sid))),
         settings: Arc::new(move || {
-            let settings = crate::suggestions::runtime::settings_of(&settings_server);
-            (settings.enabled, settings.telegram)
+            let read = || {
+                let settings = crate::suggestions::runtime::settings_of(&settings_server);
+                (settings.enabled, settings.telegram)
+            };
+            off_the_async_workers(read)
         }),
         turn_id_of: Arc::new(|sid| ports::get().and_then(|p| p.control.live_state(sid)).and_then(|l| l.turn_id)),
         subscribe: Arc::new(move |listener| subscribe.get().map(|svc| svc.on_news(listener))),
@@ -229,10 +232,18 @@ fn suggestion_buttons(s: &Server, queue: SendQueue, codes: Arc<Codes<super::inbo
         next_subscribe: Arc::new(|| crate::next_step::live::service().map(|svc| svc.subscribe())),
         next_on: {
             let s = s.clone();
-            // Read off the async workers' hot path is fine here: one small SQLite read per box shown.
-            Arc::new(move |source| crate::next_step::live::telegram_on(&s, source))
+            Arc::new(move |source| off_the_async_workers(|| crate::next_step::live::telegram_on(&s, source)))
         },
     })
+}
+
+/// A blocking SQLite read from inside the runtime: on a multi-thread runtime tokio first moves this worker's other tasks
+/// away (rust-rewrite f9eab27d6); elsewhere (a test, no runtime) it simply runs.
+fn off_the_async_workers<T>(read: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(read),
+        _ => read(),
+    }
 }
 
 /// What a pressed suggestion asks of the running server's suggestion service.

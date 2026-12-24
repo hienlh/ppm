@@ -27,7 +27,7 @@ await runPaired("Assistant settings_install tools", async kit => {
   const rootGet = await turn(tool("settings_get", {}), () => { throw Error("settings_get must not ask"); }, () => {}, { chatId });
   assertNoCard(rootGet, "settings_get root");
   const rootJson = JSON.parse(rootGet.results[0]);
-  assert.deepEqual(rootJson.installs, ["whisper", "language_server", "database_driver", "webrtc_relay"]);
+  assert.deepEqual(rootJson.installs, ["whisper", "language_server", "database_driver", "webrtc_relay", "tts"]);
   rec("settings_get lists installs", { installs: rootJson.installs });
 
   // 3. `settings_install_status` for whisper, webrtc_relay, language_server, database_driver, and unknown.

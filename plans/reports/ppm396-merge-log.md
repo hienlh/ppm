@@ -830,3 +830,61 @@ QL 25/12 05:45:
 | 25/12 05:52 | Mac `ppm396-0afb01a3f-test2` | **FAILED** sau 156 s: 3 lỗi biên dịch (code thường, từ đợt 4/7a): `usage_contributing.rs` cần `own_parts`/`session_runs_totals` (phần turn_usage của af04b3760, chuyển 4b) → thêm bản tip rr vào `turn_usage.rs`; `extensions/binding.rs` gọi `schedules::record_provider` → re-export; `collab/deferred_live.rs` gọi `notifications::dispatcher::provider_of` → `pub(crate)`. Sửa `f166ef94e`, đã báo 4b |
 | 25/12 05:54 | Mac `ppm396-f166ef94e-test3` (filter schema, gồm cả 7a nửa 2) | đang chạy, lane a; hạn trả Mac 23:15 UK |
 | 25/12 06:08 | Mac `ppm396-f166ef94e-test3` (cargo test, filter schema, @f166ef94e: đợt 0–4, 6, 1b, 7a cả hai nửa) | **XANH**: biên dịch toàn bộ code test (4985 test), 48 test chạy, 48 pass, 0 fail (430 s). Từng filter có test: `storage::` 48, `keep_running_choices` 4, `keep_language_and_business_only` 7, `once::` 3. Gồm test DB Thăng (bản 10/13), DB 0.28.0, bản 11/12 Antigravity, bảng overnight. Trả Mac cho QL lúc 23:08 UK |
+
+
+## Đợt 4b — commit 7a chuyển sang, luật 2 còn thiếu, Send all (nhánh `merge/ppm396-w4b`, gốc `022c12fb2`, chưa biên dịch Rust)
+
+`55d5c4246..46a02d760` (15 commit). Cách giải như đợt 4: bên mình thắng phần không thuộc tính năng; dòng `Merge (ppm/396): …` trong commit ghi chỗ chọn bên.
+
+### Phần 1 — commit 7a chuyển sang đợt 4
+
+| Commit rr | Ở đây | Chọn / bỏ / lý do |
+|---|---|---|
+| bf9cb406f (ca test) | 55d5c4246 | Phần server đã có (`card_task_closure.rs`). Bỏ `skip` ca "done report whose task was closed" trong `card-withdraw-ui.test.tsx`; nhãn nút theo thẻ done bên mình: `OK (read)` |
+| 61f653308 (nửa `assistant/`) | e993f1ac7 | `tasks_with_open_cards`; listener gặp `Lagged` thì bù mọi task có thẻ mở (trong closure `api::db`); `patch_payload` chạy trong transaction `Immediate`, báo chỉ khi commit được. Nửa `schedules/dispatch.rs` đã port ở 7a |
+| 0a8fab9f4 | e643cc7c6 | Chỉ lấy test `next-message-suggestion-use-chat.test.tsx`; code bỏ (bên mình đã có ghost/chip của composer) |
+| f9eab27d6 | 910f3cfde | `off_the_async_workers` (block_in_place trên runtime đa luồng) cho hai closure `settings`, `next_on` ở `telegram/bridge.rs` |
+| af04b3760 (turn_usage theo provider) | e05b43da8, 351bef8c4 | `runs_totals`/`session_runs_totals`/`own_parts` + test `running_totals_are_decided_by_the_chats_provider`. 351bef8c4 làm khớp **đúng chữ** bản sửa biên dịch f166ef94e của trưởng nhóm (`turn_usage.rs`, `notifications::dispatcher` `pub(crate)`, `schedules` re-export `record_provider`); khác f166ef94e chỉ ở test thêm. Phần Overnight/learn/e2e đã vào ở 7a (3e463d01f); `record()`/work_stats đi với ppm/168 đợt 5 |
+| 404bb4c31 (âm thanh trên thẻ) | a88c953e9 | Lấy server: `card_files` dùng `PREVIEW_MIME_TYPES` (giữ logic video mượt bên mình), `card_relay` giữ chữ ký `OnMediaSent` bên mình, `media.rs` Voice, `stage.rs` `sniff_audio`/`is_ogg_opus`, peer Telegram giả. Web giữ bên mình (`card-files.tsx`, `card-file-view.ts`); test web rr `card-file-view`, `card-files` bỏ |
+| 3b875cfc2 | 1c3e63210 | Chỉ test p205 trong `card_forward.rs` (JSON thẻ checker viết thẳng, `ForwardEnv` test thêm `unnote`) + `card-choice-title-bubble.test.tsx` |
+| f1a5f2790 | 93feb8c73 | Sạch (`CardContext.filed_by`; cả 4 literal trong `forward_blocks.rs` có `filed_by`) |
+| e033cf35e, 2872e2f33 | **bỏ** | Đã có trên nhánh (b003950ac; test storage bên mình là bộ cha, có `without_verbatim_prefix`). 2872e2f33: đoạn `ppm-server/CLAUDE.md` và `upgrade-from-0.27.md` đã có; auto-merge nhân đôi một đoạn nên không giữ commit |
+| 0a067106c | 4298e451c | `p8-assistant.mjs`: `noManagerOk`, `approvesOnlyOff`/`sameApprovesRefusal`, mỗi bên giữ lời từ chối riêng; `node --check` qua |
+| bd6685cb5 | 76adb986c | Thay dòng deviations ppm/269 bằng bản rr (dòng ppm/203 không thêm) |
+| 3d47def4b | — | Đã lấy ở đợt 4 (c63ef5c8b) |
+| 106096f27 | **bỏ** | Baseline provider-lint phải sinh lại trên Mac: `PPM_PROVIDER_LINT_PRINT=1 cargo test provider_lint` |
+
+### Phần 2 — luật 2: hàng setting Assistant (mức QL chốt)
+
+| Setting | Key Assistant | Ghi qua | Mức | Test |
+|---|---|---|---|---|
+| Update channel | `general.update_channel` | `PUT /api/upgrade/channel` (chỉ route này của upgrade được nối vào router settings; `set_channel` thành `pub(crate)`) | Beta = **Card**, stable = Direct | `beta_asks_and_stable_does_not` |
+| Learning | `learning.reflector`, `.auto_save`, `.auto_archive`, `.daily_usd`; `.scorecard`, `.effects`, `.daily_card`, `.archive_offers`, `.model` | `PUT /api/settings/learn` (merge `learn::routes()`) | Bật 3 công tắc đầu / tăng `daily_usd` = **Card**; tắt / giảm = Direct; còn lại Direct (model kiểm là id Claude) | `learning_asks_to_work_unattended_or_spend_more_and_never_to_stop` |
+| Overnight theo dự án | `overnight.projects.<p>.{enabled, autonomy, max_items, max_children, weekly_cap, five_hour_stop, morning_reserve, plan_at, card_at, answer_by, start_at, wake_at, providers, dangerous.extra_commands, dangerous.extra_paths, dangerous.off}` | `PUT /api/overnight/projects/<p>/settings` (cả settings, đổi một trường; merge `overnight::routes()`) | Đọc được hết. Nâng (theo `overnight::settings::loosenings`) = **Card**; route rồi vẫn tự ra thẻ `raise.rs` chỉ người bấm Allow mới áp → `settings_set` trả `pending`, **không ghi lịch sử** (`settings_tools::apply_set_tracked` đọc `data.pending.cardId`). Hạ = Direct. No limits và tắt một nhóm nguy hiểm cần gõ tên dự án → từ chối kèm link; body có `confirm` bị chặn ở `settings_route` | `settings_overnight_tests.rs` (4 test, 11 trường hai chiều) |
+| Rail, Tool calls in chat | `appearance.rail_classic`, `appearance.rail_placements`, `general.tool_calls_in_chat` | `PUT /api/settings/ui-prefs` (thêm `railClassic`, `railPlacements`, `shellCommandStyle` vào `UI_PREF_WRITES`) | Direct | `the_rail_and_tool_call_look_are_direct_and_write_their_own_key`; kiểu giá trị mới `Spec::PlaceMap` (id → rail/more/hidden) có test ở `settings_catalog` |
+| Model giọng đọc | `settings_install` component `tts` + `option: <model>`, hoặc `tts:<model>` | `POST /api/speech/tts/install` (`acceptLicense: true` chỉ gửi sau khi người dùng bấm thẻ) / `uninstall` | Cài = **Card** (như mọi install; gỡ cũng Card như các component khác). Thẻ cài có license: tên + link, hạn chế dùng, NOTICE, điều cần biết | `settings_install_voice_reply.rs` (2 test) + test chung `settings_install_tools` |
+| autostart | — | — | **Chưa làm**: Rust không có route/pane Settings nào cho autostart (chỉ CLI `ppm autostart`); bật từ server đăng ký service hệ thống (launchd/systemd/Task Scheduler) và có thể khởi một PPM thứ hai. Cần trưởng nhóm/QL chốt thiết kế route trước |
+
+Tool schema `settings-tools.json` thêm `tts` (2 enum); contract `p8-assistant-tools-settings-install.mjs` thêm `tts` vào danh sách installs. Web `settings-install-progress.tsx` đọc tiến độ `tts` từ `/api/speech/tts/status`.
+
+### Phần 3 — Send all
+`cardTakesAnswer`: thẻ Overnight khi có lựa chọn hiện ở đây; thẻ khác khi `cardHasManager`. Bộ thẻ toàn thẻ không có chat quản lý không còn nút Send all/gợi ý phím. Test: `decision-set-takes-answer.test.ts` (ca không manager), `decision-set-no-manager.test.tsx` (Send all ẩn, hiện lại khi có thẻ có manager). Fixture decision set: `card-clarity`, `card-reply-result-controls`, `multi-select-card`, `reply-to-answered-card` đều có `sessionId`; `confirm-keys`, `reply-field-pictures` không dùng `DecisionSet`.
+
+### Kiểm TS (HIEN-PC 25/12, commit trống 12 GB, không tsc khác)
+- 9 file (decision-set ×2, card-withdraw-ui, next-message-suggestion-use-chat, card-choice-title-bubble, card-clarity, card-reply-result-controls, multi-select-card, reply-to-answered-card): **68 pass, 0 fail**. `tsc` không chạy (đổi TS chỉ là thân một hàm và một nhánh `if`).
+
+### Rủi ro biên dịch Rust (ưu tiên chỗ dễ lỗi)
+1. `assistant/settings_overnight.rs` (mới) + `settings_overnight_tests.rs`: closure `.when(move |b, a| loosens(field, b, a))`, `.validates(|_, after, before| …format!("… {TYPED}"))`; `crate::overnight::{settings, store}` (`load_settings`, `ensure_schema` trong test); `pointer_mut`.
+2. `settings_entries.rs`: `validates` thành `pub(super)`; `all_settings` gọi `settings_learn_and_update_channel::rows`, `settings_overnight::overnight_rows`; `assistant/mod.rs` khai 2 mod.
+3. `settings_catalog.rs` `Spec::PlaceMap` (match ở `check_value`, `format_value`, `settings_tools::allowed`) — match nào khác trên `Spec` sẽ báo thiếu nhánh.
+4. `settings_route.rs`: `.merge(crate::learn::routes())`, `.merge(crate::overnight::routes())`, `.route(CHANNEL_ROUTE, put(crate::ops::upgrade::set_channel))` (trùng route → axum panic lúc chạy, không lúc biên dịch: chạy `settings_route::tests` + một test `in_process`).
+5. `settings_tools.rs` nhánh `pending` (biến `done` move sau `applied(&done)`).
+6. `settings_install_tools.rs` + `settings_install_voice_reply.rs` (`#[path]` mod con, dùng `InstallOption`/`ComponentStatus`/`RunningProgress`/`mb`/`exact_fact` riêng của cha; `const` trong pattern `voice_reply::COMPONENT`; `let args = &voice_reply::split(args)`).
+7. Phần 1: `card_task_closure` `?` trong closure `api::db` khi Lagged; `startup.rs` `patch_payload` transaction trên `storage::Db`; `telegram/bridge.rs` `off_the_async_workers`; `card_files`/`card_relay`/`media.rs`/`stage.rs` âm thanh (`send_voice` 6 tham số); `card_forward` test `ForwardEnv` thêm `unnote`.
+Test Rust nên chạy: `assistant::settings_` (catalog, misc, learn_and_update_channel, overnight, route, install_tools, tools), `assistant::card_task_closure`, `assistant::card_forward`, `assistant::telegram::bridge`, `basic::turn_usage`, `assistant::card_files`, `learn::settings`, `overnight::`.
+
+| 25/12 06:13 | Gộp đợt 4b (`merge/ppm396-w4b` @d85aa12fa) | merge --no-ff; chỉ merge log xung đột (hợp). turn_usage/dispatcher/schedules của 4b trùng chữ với sửa f166ef94e nên gộp sạch |
+
+Còn mở sau 4b (hỏi QL 25/12 06:13):
+- **autostart** cho Assistant chưa làm: Rust không có route/pane Settings cho autostart (chỉ CLI); bật từ server sẽ đăng ký service hệ thống và có thể khởi PPM thứ hai → cần chốt thiết kế route trước.
+- Nâng cài đặt Qua đêm từ Assistant hiện cần **2 lần bấm** (thẻ Assistant rồi thẻ `raise.rs`). Giữ, hay chỉ để thẻ `raise.rs`?

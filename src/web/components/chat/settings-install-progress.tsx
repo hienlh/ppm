@@ -1,7 +1,7 @@
 /**
  * A background install's progress inside the settings card: polls the installer's own status
- * route (the one its Settings pane reads) until the job ends. Whisper and the WebRTC relay only:
- * the other installs finish inside the tool call.
+ * route (the one its Settings pane reads) until the job ends. Whisper, the WebRTC relay and a
+ * voice-reply model only: the other installs finish inside the tool call.
  */
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api-client";
@@ -19,6 +19,10 @@ async function readProgress(component: string): Promise<Progress | null> {
   }
   if (component === "webrtc_relay") {
     const s = await api.get<{ job: Job | null; installed: boolean }>("/api/remote-desktop/relay");
+    return { job: s.job, installed: s.installed };
+  }
+  if (component === "tts") {
+    const s = await api.get<{ job: Job | null; installed: boolean }>("/api/speech/tts/status");
     return { job: s.job, installed: s.installed };
   }
   return null;

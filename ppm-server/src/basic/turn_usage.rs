@@ -334,6 +334,27 @@ async fn list(State(s): State<Server>, Path((name, id)): Path<(String, String)>,
 mod tests {
     use super::*;
 
+    /// The chat's provider decides whether its rows are running totals, never a row's model name: a Claude chat's rows
+    /// are read against the ones before, a Codex chat's (and an unknown chat's) are each turn's own.
+    #[test]
+    fn running_totals_are_decided_by_the_chats_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        for (id, provider) in [("cl", "claude"), ("cx", "codex")] {
+            db.execute("INSERT INTO chat_sessions(id, project, title, created) VALUES(?1, NULL, 't', '2026-12-01')", [id]).unwrap();
+            if provider == "codex" {
+                db.execute("INSERT INTO codex_sessions(id, thread_id) VALUES(?1, ?2)", [id, &format!("thread-{id}")]).unwrap();
+            }
+        }
+        assert!(session_runs_totals(&db, "cl"));
+        assert!(!session_runs_totals(&db, "cx"));
+        assert!(!session_runs_totals(&db, "thread-cx"), "by the provider's own id too");
+        assert!(!session_runs_totals(&db, "nobody"), "a chat the database cannot place is not Claude's");
+        let rows = [Totals { cost: 1.0, input: 100.0, ..Default::default() }, Totals { cost: 1.5, input: 130.0, ..Default::default() }];
+        assert_eq!(own_parts(true, &rows)[1], Totals { cost: 0.5, input: 30.0, ..Default::default() });
+        assert_eq!(own_parts(false, &rows), rows.to_vec());
+    }
+
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         // `schema::ensure` upgrades the server's `projects` table, which the storage layer creates.

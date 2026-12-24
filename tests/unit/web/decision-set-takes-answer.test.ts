@@ -1,7 +1,7 @@
 /**
  * "Send all" and the choosing key hints show only while some card in the set can take an answer
- * (rr ppm/213, applied to this branch's decision set, which has no card without a manager chat:
- * the one card that takes nothing is an Overnight card whose choices are not shown here).
+ * (rr ppm/213): not an Overnight card whose choices are not shown here, and not a card with no
+ * manager chat (the handed-off checker's, ppm/148), which offers only Dismiss.
  */
 import { describe, expect, it } from "bun:test";
 import { cardTakesAnswer } from "../../../src/web/lib/decision-set/decision-set-model";
@@ -24,5 +24,11 @@ describe("cardTakesAnswer", () => {
   it("an Overnight card whose choices are not shown here takes nothing", () => {
     const overnight = { sessionId: undefined, okOffered: false, payload: { overnight: { project: "p" }, options: [{ id: "a", label: "A" }] } } as never;
     expect(cardTakesAnswer(card(overnight))).toBe(false);
+  });
+
+  it("a card with no manager chat takes nothing, tiles or not: there is no chat to send to", () => {
+    expect(cardTakesAnswer(card({ sessionId: null } as never))).toBe(false);
+    const withChoices = { sessionId: null, payload: { options: [{ id: "a", label: "A" }] } } as never;
+    expect(cardTakesAnswer(card(withChoices))).toBe(false);
   });
 });

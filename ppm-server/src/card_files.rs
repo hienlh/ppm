@@ -142,6 +142,24 @@ fn disposition(name: &str, attachment: bool) -> String {
     )
 }
 
+/// The types a card shows inline (`<img>`, `<video>`, `<audio>`, the PDF viewer), as `sniff_card_file` names
+/// them; everything else is served as an `application/octet-stream` attachment.
+const PREVIEW_MIME_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "application/pdf",
+    "audio/wav",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/flac",
+];
+
 async fn bytes(
     State(s): State<Server>,
     Path(id): Path<String>,
@@ -170,17 +188,8 @@ async fn bytes(
     let Ok(Some((meta, file))) = data else {
         return missing();
     };
-    let allowed = matches!(
-        meta.mime.as_str(),
-        "image/png"
-            | "image/jpeg"
-            | "image/gif"
-            | "image/webp"
-            | "video/mp4"
-            | "video/webm"
-            | "video/quicktime"
-            | "application/pdf"
-    );
+    // Pictures, videos, PDFs and (ppm/187) audio play inline; anything else is a download.
+    let allowed = PREVIEW_MIME_TYPES.contains(&meta.mime.as_str());
     let mime = if smooth {
         "video/mp4"
     } else if allowed {
@@ -261,4 +270,46 @@ async fn bytes(
             .insert(key, HeaderValue::from_str(value).unwrap());
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    /// A card's audio file is served inline as its own type, so `<audio>` plays it; Download still
+    /// gets an attachment.
+    #[tokio::test]
+    async fn audio_is_served_inline_as_its_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let dir = s.home.join("card-files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, &[u8]); 5] = [
+            ("memo.wav", b"RIFF\x24\0\0\0WAVEfmt "),
+            ("memo.mp3", b"ID3\x04\0\0\0\0\0\0"),
+            ("memo.ogg", b"OggS\0\x02\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x13OpusHead\x01\x01"),
+            ("memo.m4a", b"\0\0\0\x20ftypM4A \0\0\0\0"),
+            ("memo.flac", b"fLaC\0\0\0\x22"),
+        ];
+        for (n, (name, head)) in cases.iter().enumerate() {
+            let (kind, mime) = super::stage::sniff_card_file(head);
+            assert_eq!(kind, "audio", "{name}");
+            let id = format!("{:02x}", n + 0xa0).repeat(16);
+            std::fs::write(dir.join(format!("{id}.bin")), head).unwrap();
+            let meta = serde_json::json!({"id": id, "name": name, "mime": mime, "kind": kind, "size": head.len(), "sha256": "0".repeat(64), "createdAt": "2026-12-16"});
+            std::fs::write(dir.join(format!("{id}.json")), meta.to_string()).unwrap();
+            let get = |q: &str| {
+                let req = Request::get(format!("/api/card-files/{id}{q}")).body(Body::empty()).unwrap();
+                super::routes().with_state(s.clone()).oneshot(req)
+            };
+            let resp = get("").await.unwrap();
+            assert_eq!(resp.status(), 200, "{name}");
+            assert_eq!(resp.headers()["content-type"], mime, "{name}");
+            assert!(resp.headers()["content-disposition"].to_str().unwrap().starts_with("inline;"), "{name}");
+            let resp = get("?download=1").await.unwrap();
+            assert_eq!(resp.headers()["content-type"], mime, "{name}");
+            assert!(resp.headers()["content-disposition"].to_str().unwrap().starts_with("attachment;"), "{name}");
+        }
+    }
 }

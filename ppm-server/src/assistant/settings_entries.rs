@@ -137,7 +137,7 @@ impl Entry {
         self.expand = Some(f);
         self
     }
-    fn validates(mut self, f: impl Fn(&Connection, &Value, &Value) -> Option<String> + Send + Sync + 'static) -> Self {
+    pub(super) fn validates(mut self, f: impl Fn(&Connection, &Value, &Value) -> Option<String> + Send + Sync + 'static) -> Self {
         self.validate = Some(Box::new(f));
         self
     }
@@ -841,6 +841,8 @@ pub fn all_settings(db: &Connection) -> Vec<Entry> {
     out.extend(super::settings_accounts::account_rows(db));
     out.extend(super::settings_assistant_more::assistant_more_rows(db));
     out.extend(super::settings_misc::misc_rows(db));
+    out.extend(super::settings_learn_and_update_channel::rows(db));
+    out.extend(super::settings_overnight::overnight_rows(db));
     out.extend(super::settings_approval_rules::approval_rule_rows(db));
     out
 }

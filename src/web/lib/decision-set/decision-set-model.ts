@@ -100,9 +100,12 @@ export const cardHasManager = (card: Pick<AssistantCard, "sessionId">): boolean 
  * The tiles a card offers. None when the server says the card is not shown whole here
  * (`okOffered` false): such a card is answered in words or in its chat.
  */
-/** Whether a press or a reply on this card can be sent: it has an answer to pick, or a reply box. */
+/**
+ * Whether a press or a reply on this card can be sent: an Overnight card while its choices are shown here, any other
+ * card while it has a manager chat to send to (one without, the handed-off checker's, offers only Dismiss).
+ */
 export function cardTakesAnswer(card: AssistantCard): boolean {
-  return !isOvernightCard(card) || decisionTiles(card).length > 0;
+  return isOvernightCard(card) ? decisionTiles(card).length > 0 : cardHasManager(card);
 }
 
 export function decisionTiles(card: AssistantCard): DecisionTile[] {

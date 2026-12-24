@@ -71,6 +71,18 @@ describe("a decision card with no manager chat", () => {
     expect(q("[data-decision-no-manager]")?.textContent).toContain("No manager chat");
   });
 
+  it("offers no Send all while every card in the set has no manager chat, and offers it again beside one that has", async () => {
+    openList = [handedOff()];
+    view = await mount(createElement(DecisionSet));
+    await settle();
+    expect(q("[data-decision-send-all]")).toBeNull();
+    await view.unmount();
+    openList = [handedOff(), handedOff({ id: "00000148-2222-2222-2222-222222222222", sessionId: "mgr-1" })];
+    view = await mount(createElement(DecisionSet));
+    await settle();
+    expect(q("[data-decision-send-all]")).not.toBeNull();
+  });
+
   it("offers Dismiss in the action row and in the head, and a press dismisses the card", async () => {
     openList = [handedOff()];
     view = await mount(createElement(DecisionSet));

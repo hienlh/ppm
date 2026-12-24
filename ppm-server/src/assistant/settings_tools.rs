@@ -70,6 +70,7 @@ fn allowed(entry: &Entry) -> Value {
         Spec::Text { max_length, multiline } => json!({"text":{"maxLength":max_length,"multiline":multiline}}),
         Spec::StringList { max_items, .. } => json!({"listOfStrings":{"maxItems":max_items}}),
         Spec::IdList { max_items } => json!({"listOfIds":{"maxItems":max_items}}),
+        Spec::PlaceMap { max_items, places } => json!({"mapOfPlaces":{"maxItems":max_items,"places":places}}),
         Spec::Boolean => json!("boolean"),
         Spec::Time => json!("time"),
     }
@@ -460,6 +461,12 @@ pub async fn apply_set_tracked(s: &Server, route: &CallRoute, ctx: &ToolContext,
         let result = apply::call(route, write).await;
         if !result.ok {
             return Err(fail(format!("{label} was not changed: {}.{}", result.error_text(), applied(&done)), &done));
+        }
+        // Overnight never lets a request make its nights do more: it keeps the settings and raises its own card
+        // (`overnight::raise`), so nothing changed yet and there is nothing to record or undo.
+        if let Some(card) = result.data.as_ref().and_then(|d| d["pending"]["cardId"].as_str()) {
+            let note = format!("{label} is not changed yet: Overnight raised its own card ({card}) and applies it only when the user presses Allow there. Do not ask again.{}", applied(&done));
+            return Ok(answer("pending", Some(approval), done, Some(&note)));
         }
         let (planned, row_ctx, row_note) = (p.clone(), ctx.clone(), note.clone());
         let events = s.clone();

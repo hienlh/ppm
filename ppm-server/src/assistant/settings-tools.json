@@ -120,7 +120,7 @@
   {
     "name": "settings_install",
     "title": "Install or remove software PPM offers",
-    "description": "Install (or remove) what Settings installs on request: Whisper with a speech model, a language server, a database driver, the WebRTC relay. Always shows the user a card, Full mode included, saying what is downloaded and from where. Whisper and the relay download in the background: the answer is `installing`, the user sees the progress, and settings_install_status reads it. Call settings_install_status first to see the options.",
+    "description": "Install (or remove) what Settings installs on request: Whisper with a speech model, a language server, a database driver, the WebRTC relay, a voice-reply model (`tts`; its license is on the card, and the user's Allow accepts it). Always shows the user a card, Full mode included, saying what is downloaded and from where. Whisper, the relay and a voice-reply model download in the background: the answer is `installing`, the user sees the progress, and settings_install_status reads it. Call settings_install_status first to see the options.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -130,7 +130,8 @@
             "whisper",
             "language_server",
             "database_driver",
-            "webrtc_relay"
+            "webrtc_relay",
+            "tts"
           ],
           "description": "What Settings installs on request."
         },
@@ -144,7 +145,7 @@
         },
         "option": {
           "type": "string",
-          "description": "Whisper: the model id. Language server and database driver: their id."
+          "description": "Whisper and tts: the model id (`tts:<model>` as the component also names it). Language server and database driver: their id."
         }
       },
       "required": [
@@ -171,7 +172,8 @@
             "whisper",
             "language_server",
             "database_driver",
-            "webrtc_relay"
+            "webrtc_relay",
+            "tts"
           ],
           "description": "What Settings installs on request."
         },
