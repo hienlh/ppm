@@ -5,6 +5,8 @@ import { ToolCard } from "@/components/chat/tool-cards";
 import { groupEvents, lateResults } from "@/lib/chat-run";
 import { LateResultsContext } from "@/components/chat/late-results-context";
 import { ThinkingLine } from "@/components/chat/thinking-line";
+import { useClaudeCodeLook } from "@/components/chat/classic/status";
+import { TranscriptThinkingBlock } from "@/components/chat/classic/thinking-block";
 import { cn } from "@/lib/utils";
 import type { ChatMessage, ChatEvent } from "../../../types/chat";
 import type { TranscriptConfig } from "@/lib/api-group-chat";
@@ -43,6 +45,7 @@ export function GroupTranscriptMessages({ messages, config, projectName }: Props
 function MessageBody({ message, projectName }: { message: ChatMessage; projectName?: string }) {
   const events = message.events ?? [];
   const late = useContext(LateResultsContext);
+  const classic = useClaudeCodeLook();
   if (events.length === 0) {
     return message.content.trim()
       ? <MarkdownRenderer content={message.content} />
@@ -55,7 +58,9 @@ function MessageBody({ message, projectName }: { message: ChatMessage; projectNa
           return item.content.trim() ? <MarkdownRenderer key={i} content={item.content} /> : null;
         }
         if (item.kind === "thinking") {
-          return <ThinkingLine key={i} content={item.content} projectName={projectName} />;
+          return classic
+            ? <TranscriptThinkingBlock key={i} content={item.content} />
+            : <ThinkingLine key={i} content={item.content} projectName={projectName} />;
         }
         if (item.kind === "tool" && item.tool.type === "tool_use") {
           return <ToolCard key={item.tool.toolUseId ?? i} tool={item.tool} result={item.result} completed impliedDone={item.impliedDone} projectName={projectName} />;

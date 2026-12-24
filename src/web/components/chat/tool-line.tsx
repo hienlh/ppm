@@ -15,6 +15,11 @@ const STATUS: Record<ToolStatus, { Icon: React.ElementType; word: string }> = {
   "no-result": { Icon: CircleHelp, word: "No result" },
 };
 
+/** What a state's icon or dot is called. */
+export function statusLabel(status: ToolStatus): string {
+  return STATUS[status].word;
+}
+
 /** The word a line writes beside its icon: only what a tick or a spinner does not already say. */
 export function statusWord(status: ToolStatus): string | null {
   return status === "stopped" || status === "no-result" ? STATUS[status].word : null;
