@@ -9828,7 +9828,11 @@ impl Turn {
                         pending.clear();
                         smart_waiting.clear();
                         stopped=true;
-                        rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
+                        // A stop already sent for a mode change ends the turn: a second one could only come back as an error.
+                        // One still waiting for its safe point is never sent now, the user's own interrupt standing for it.
+                        if mode_state.user_stop() {
+                            rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
+                        }
                     }
                     Some("message"|"queue_send_now")=>{
                         use crate::assistant::full_mode::MessagePriority;
@@ -9954,6 +9958,8 @@ impl Turn {
                         .filter(|(request,_)|pending.contains_key(*request)||smart_waiting.contains_key(*request))
                         .map(|(_,item)|item.clone()).collect();
                     let answer=match policy {
+                        // The user's Stop already ends this turn with no continue: the mode is the next message's.
+                        Ok(_) if stopped=>LiveSwitch::next_turn(),
                         Ok(policy)=>{
                             if super::live_mode::needs_respawn_for_mode(&turn_policy,&policy) {
                                 log_info!("codex", "thread={canonical} permission mode {} changes how the user's MCP servers are set up: the continue opens its app-server for it",request.mode);
