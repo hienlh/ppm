@@ -425,6 +425,13 @@ export function useChat(
   const historyActivityRef = useRef(0);
   const historyReconciledRef = useRef(0);
   const turnFinalizedRef = useRef(false);
+  /**
+   * A turn began after the last one ended and has no message on screen yet, so the last assistant message belongs to
+   * an older turn and must not take this turn's text. Set when the phase leaves idle, cleared once this turn's answer
+   * is drawn. A turn the CLI opens by itself (its answer to a background task's end) has no user message in front of
+   * it, so without this its text replaced the answer above it.
+   */
+  const turnNeedsOwnMessageRef = useRef(false);
   const historyRequestRef = useRef<AbortController | null>(null);
   const queuedReplayMessagesRef = useRef<MessageEvent[]>([]);
   /** Highest streamed event sequence received from the server for this session. */
@@ -609,12 +616,15 @@ export function useChat(
     const content = streamingContentRef.current;
     const events = [...streamingEventsRef.current];
     const account = streamingAccountRef.current;
+    // Read and cleared out here, not in the updater: React may run an updater twice.
+    const ownMessage = turnNeedsOwnMessageRef.current;
+    turnNeedsOwnMessageRef.current = false;
     // startTransition marks streaming updates as low-priority so React
     // yields to user interactions (text selection, copy, scroll) first.
     startTransition(() => {
       setMessages((prev) => {
         const last = prev[prev.length - 1];
-        if (last?.role === "assistant" && !last.id.startsWith("final-")) {
+        if (!ownMessage && last?.role === "assistant" && !last.id.startsWith("final-")) {
           return [...prev.slice(0, -1), { ...last, content, events, ...account }];
         }
         return [...prev, {
@@ -1104,9 +1114,12 @@ export function useChat(
         turnFinalizedRef.current = !!finalContent || finalEvents.length > 0;
         const doneUuid = ev.lastMessageUuid as string | undefined;
         const doneUsage = ev.usage;
+        // A turn that ends before its text was drawn writes a message of its own (see `turnNeedsOwnMessageRef`).
+        const ownMessage = turnNeedsOwnMessageRef.current;
+        turnNeedsOwnMessageRef.current = false;
         setMessages((prev) => {
           const last = prev[prev.length - 1];
-          if (last?.role === "assistant") {
+          if (!ownMessage && last?.role === "assistant") {
             return [...prev.slice(0, -1), {
               ...last,
               id: `final-${Date.now()}`,
@@ -1439,7 +1452,10 @@ export function useChat(
     if ((data as any).type === "phase_changed") {
       const p = (data as any).phase as SessionPhase;
       const wasActive = phaseRef.current !== "idle";
-      if (!wasActive && p !== "idle") turnFinalizedRef.current = false;
+      if (!wasActive && p !== "idle") {
+        turnFinalizedRef.current = false;
+        turnNeedsOwnMessageRef.current = true;
+      }
       if (p !== "idle") historyActivityRef.current++;
       // A new turn is running, so the last one's stop (and its suggestions) no longer describe the session.
       if (p !== "idle") { setTurnStop(null); setSuggestion(null); setPromptSuggestion(null); }
@@ -1602,10 +1618,11 @@ export function useChat(
       replayReplacedIdsRef.current = replayReplacedIds(messagesRef.current, userMessage, clientMessageId);
       replayErrorsRef.current = [];
 
-      // Reset streaming refs
+      // Reset streaming refs. The replayed turn's answer is the one the live frames after it carry on.
       streamingContentRef.current = "";
       streamingEventsRef.current = [];
       streamingAccountRef.current = null;
+      turnNeedsOwnMessageRef.current = false;
 
       // Process events in chunks via requestAnimationFrame to avoid blocking main thread
       isReplayingRef.current = true;
@@ -1704,6 +1721,7 @@ export function useChat(
     attemptRef.current?.select(sessionId);
     const historyReconciled = historyReconciledRef.current;
     turnFinalizedRef.current = false;
+    turnNeedsOwnMessageRef.current = false;
     historyActivityRef.current++;
     streamSeqRef.current = 0;
     resyncInFlightRef.current = false;
@@ -2085,8 +2103,15 @@ export function useChat(
     send(JSON.stringify({ type: "cancel" }));
     const finalContent = streamingContentRef.current;
     const finalEvents = [...streamingEventsRef.current];
+    // A turn stopped before its text was drawn keeps its text apart from the older answer above it.
+    const ownMessage = turnNeedsOwnMessageRef.current;
+    turnNeedsOwnMessageRef.current = false;
     setMessages((prev) => {
       const last = prev[prev.length - 1];
+      if (ownMessage) {
+        if (!finalContent && finalEvents.length === 0) return prev;
+        return [...prev, { id: `final-${Date.now()}`, role: "assistant" as const, content: finalContent, events: finalEvents, timestamp: serverNowIso() }];
+      }
       if (last?.role === "assistant") {
         return [
           ...prev.slice(0, -1),
