@@ -38,6 +38,8 @@ icu_normalizer = "2"
 jiff = "0.2"
 zip = { version = "9.6", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
+# The Console Host's viewer package is checked at an in-app upgrade as the service checks it (ops/release_upgrade).
+minisign-verify = "0.3"
 similar = "2.7"
 hmac = "0.12"
 percent-encoding = "2"

@@ -6,9 +6,10 @@
 //! Windows will not overwrite or delete an executable that runs, so nothing is replaced while PPM runs:
 //! 1. the server downloads the release's platform package, checks it against npm's `dist.integrity`, and unpacks it into
 //!    `<dir>/.upgrade-stage/<version>/` ([`stage`]); a failure there touches nothing that runs;
-//! 2. the supervisor, once it has stopped the server and every process under it, exchanges the four parts at once
+//! 2. the supervisor, once it has stopped the server and every process under it, exchanges the parts at once
 //!    ([`swap_in`], [`exchange`]): all of them go in, or the folder is put back as it was. A running executable can be
-//!    renamed, and every move stays on one volume;
+//!    renamed, and every move stays on one volume. On Windows the parts include the Console Host's viewer package
+//!    (`console-host/`), checked at staging as the service checks it ([`viewer_package`]);
 //! 3. the new supervisor serves on probation ([`PROBATION_FILE`]): a server that never answers its health check within
 //!    [`PROBATION`] stages the previous build ([`stage_previous`]) and hands over to it through the same swap.
 //!
@@ -82,13 +83,23 @@ impl Kind {
     }
 }
 
-/// The parts a release replaces, by their names in the folder (and in the platform package).
-pub(crate) fn parts() -> [&'static str; 4] {
+mod viewer_package;
+
+/// The parts a release replaces, by their names in the folder (and in the platform package). The last is the Console
+/// Host's signed viewer page (`console-host/`, [`viewer_package`]), which only the win32 package carries and which is
+/// [`optional`]: listed on every platform so the same swap code (and its tests) runs everywhere.
+pub(crate) fn parts() -> [&'static str; 5] {
     if cfg!(windows) {
-        ["ppm.exe", "ppm-walk.exe", "app", "web"]
+        ["ppm.exe", "ppm-walk.exe", "app", "web", viewer_package::PART]
     } else {
-        ["ppm", "ppm-walk", "app", "web"]
+        ["ppm", "ppm-walk", "app", "web", viewer_package::PART]
     }
+}
+
+/// A part a build may lack: a release from before it carried the viewer, a platform whose package has none, or a stage
+/// whose viewer failed its check. A build without it still swaps; the folder keeps the viewer it has.
+fn optional(part: &str) -> bool {
+    part == viewer_package::PART
 }
 
 /// The release folder `exe` runs from, when it is one: a release build in a folder no package manager or checkout owns,
@@ -144,7 +155,7 @@ pub(crate) fn previous_version(dir: &Path) -> Option<String> {
 }
 
 fn has_every_part(dir: &Path) -> bool {
-    parts().iter().all(|p| dir.join(p).exists()) && dir.join("web/index.html").is_file()
+    parts().iter().all(|p| optional(p) || dir.join(p).exists()) && dir.join("web/index.html").is_file()
 }
 
 /// Removes, as far as it can, every previous or failed build the pointer no longer names: one whose executable still
@@ -203,7 +214,8 @@ impl Drop for StageLock {
 /// replacing any stage left from before, and records what it upgrades from and to, and why.
 fn lay_out_stage(dir: &Path, from_root: &Path, from: &str, to: &str, kind: Kind, take: bool) -> Result<PathBuf, String> {
     if !has_every_part(from_root) {
-        return Err(format!("{} does not hold every part of a build ({})", from_root.display(), parts().join(", ")));
+        let needed: Vec<&str> = parts().into_iter().filter(|p| !optional(p)).collect();
+        return Err(format!("{} does not hold every part of a build ({})", from_root.display(), needed.join(", ")));
     }
     let stage_root = dir.join(STAGE_DIR);
     let _ = fs::remove_dir_all(&stage_root);
@@ -211,6 +223,9 @@ fn lay_out_stage(dir: &Path, from_root: &Path, from: &str, to: &str, kind: Kind,
     fs::create_dir_all(&stage).map_err(|e| format!("cannot create {}: {e}", stage.display()))?;
     for part in parts() {
         let src = from_root.join(part);
+        if optional(part) && !src.exists() {
+            continue;
+        }
         if take {
             crate::install_parts::rename_with_retry(&src, &stage.join(part))?;
         } else {
@@ -286,6 +301,10 @@ pub(crate) async fn stage(dir: &Path, home: &Path, platform_package: &str, versi
         let (d, v) = (dir.to_path_buf(), version.to_owned());
         tokio::task::spawn_blocking(move || {
             let stage = lay_out_stage(&d, &root, crate::ops::upgrade::VERSION, &v, Kind::Upgrade, true)?;
+            // Checked as the Console Host checks it at `update.ps1 -Ui`; one that fails stays out, the folder keeps its own.
+            if let Some(why) = viewer_package::keep_only_if_signed(&stage) {
+                log_warn!("upgrade", "v{v}'s Console Host viewer package is left out, the folder keeps its own: {why}");
+            }
             check_runs(&stage.join(parts()[0]), &v)
         })
         .await
@@ -331,7 +350,7 @@ pub(crate) struct ExchangeError {
 type Mover<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), String>;
 
 /// Puts `incoming/<part>` in place of `dir/<part>` for every part, moving what was there into `outgoing/<part>`: all
-/// four or none. `incoming` must hold every part. A part that cannot move puts back every part moved before it; a move
+/// or none (an [`optional`] part `incoming` lacks is not one of them). `incoming` must hold every part. A part that cannot move puts back every part moved before it; a move
 /// that putting back cannot make is returned as owed, never dropped.
 fn exchange(dir: &Path, incoming: &Path, outgoing: &Path) -> Result<(), ExchangeError> {
     exchange_with(dir, incoming, outgoing, &|a, b| crate::install_parts::rename_with_retry(a, b))
@@ -345,6 +364,10 @@ fn exchange_with(dir: &Path, incoming: &Path, outgoing: &Path, mv: Mover<'_>) ->
     let mut failure = None;
     let mut owed = Vec::new();
     for part in parts() {
+        // A build without an optional part leaves the folder's own in place (it neither goes out nor comes in).
+        if optional(part) && !incoming.join(part).exists() {
+            continue;
+        }
         let live = dir.join(part);
         let had_live = live.exists();
         if had_live {

@@ -16,7 +16,7 @@ fn build(dir: &Path, tag: &str) {
         let home = dir.parent().unwrap();
         put(&dir.join(crate::install_parts::MARKER), &serde_json::json!({ "home": home }).to_string());
     }
-    let [exe, walk, app, web] = parts();
+    let [exe, walk, app, web, _viewer] = parts();
     put(&dir.join(exe), tag);
     put(&dir.join(walk), tag);
     put(&dir.join(app).join("scripts/extension-host/main.js"), tag);
@@ -311,4 +311,104 @@ fn repair_ignores_a_move_that_leaves_the_folder() {
     repair(&live).unwrap();
     assert!(live.join("web/index.html").exists());
     assert!(!tmp.path().join("elsewhere").exists());
+}
+
+/// A viewer page the way a build carries it (`console-host/ui/`), saying which build it is.
+fn viewer(dir: &Path, tag: &str) {
+    put(&dir.join(viewer_package::PART).join("ui/index.html"), tag);
+}
+
+fn viewer_tag(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join(viewer_package::PART).join("ui/index.html")).ok()
+}
+
+#[test]
+fn the_viewer_page_is_a_part_and_optional() {
+    assert_eq!(parts()[4], "console-host");
+    assert!(optional("console-host") && parts()[..4].iter().all(|p| !optional(p)));
+}
+
+/// The viewer goes in with the other parts and the one it replaces is kept with the previous build.
+#[test]
+fn a_release_carrying_the_viewer_swaps_it_in_with_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    viewer(&live, "old");
+    build(&pkg, "new");
+    viewer(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(viewer_tag(&live).as_deref(), Some("new"));
+    let (prev, _) = previous(&live).unwrap();
+    assert_eq!(viewer_tag(&prev).as_deref(), Some("old"), "kept to go back to");
+    // Going back brings the old viewer back with the old build.
+    stage_previous(&live, tmp.path()).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(viewer_tag(&live).as_deref(), Some("old"));
+}
+
+/// A release without the viewer (another platform, or one from before it carried it), or a stage whose viewer failed
+/// its check, swaps the rest and leaves the folder's viewer where it is.
+#[test]
+fn a_release_without_the_viewer_leaves_the_folders_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    viewer(&live, "old");
+    build(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(tag_of(&live), ("new".into(), "new".into()));
+    assert_eq!(viewer_tag(&live).as_deref(), Some("old"));
+    // And a folder that never had one gets none from a release without one.
+    let (bare, pkg2) = (tmp.path().join("bare"), tmp.path().join("package2"));
+    let home = tmp.path().join("home2");
+    put(&bare.join(crate::install_parts::MARKER), &serde_json::json!({ "home": home }).to_string());
+    build(&bare, "x");
+    build(&pkg2, "new");
+    lay_out_stage(&bare, &pkg2, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    swap_in(&bare, &home).unwrap();
+    assert_eq!(viewer_tag(&bare), None);
+}
+
+/// The viewer moves with the others: when a later part cannot go in, the viewer already exchanged is put back too.
+#[test]
+fn a_failure_after_the_viewer_puts_the_old_viewer_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, incoming, outgoing) = (tmp.path().join("bin"), tmp.path().join("in"), tmp.path().join("out"));
+    build(&live, "old");
+    viewer(&live, "old");
+    build(&incoming, "new");
+    viewer(&incoming, "new");
+    fs::create_dir_all(&outgoing).unwrap();
+    // The viewer is the last part: fail it, so every part before it is put back as well.
+    let fail_viewer_in = |a: &Path, b: &Path| {
+        if a == incoming.join(viewer_package::PART) {
+            return Err("console-host is held".to_owned());
+        }
+        fs::rename(a, b).map_err(|e| e.to_string())
+    };
+    let err = exchange_with(&live, &incoming, &outgoing, &fail_viewer_in).unwrap_err();
+    assert!(err.owed.is_empty(), "{err:?}");
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+    assert_eq!(viewer_tag(&live).as_deref(), Some("old"));
+    assert_eq!(viewer_tag(&incoming).as_deref(), Some("new"));
+}
+/// A folder first laid out without the viewer (`install_parts` completes `app/` and `ppm-walk` only) gets it from the
+/// next release that carries it; going back to the build without one leaves it (the viewer does not depend on PPM's
+/// version, and the service only takes a newer one anyway).
+#[test]
+fn a_folder_without_the_viewer_gets_it_from_the_next_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    viewer(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(viewer_tag(&live).as_deref(), Some("new"));
+    assert_eq!(swap_back(&live).unwrap(), "0.28.0");
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+    assert_eq!(viewer_tag(&live).as_deref(), Some("new"), "a build without one leaves the folder's own");
 }

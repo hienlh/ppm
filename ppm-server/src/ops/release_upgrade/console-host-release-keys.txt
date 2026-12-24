@@ -1,0 +1,9 @@
+# The Console Host's release public keys, copied from native/ppm-console-host/protocol/release-keys.txt of the
+# Console Host's own source (the service builds the same file into its core and checks `update.ps1 -Ui` packages
+# against it). An in-app upgrade of a Windows release folder checks the viewer package it carries against these keys
+# before the package replaces the one in the folder, so the folder never holds a viewer the service would refuse.
+#
+# Rotating: add the new key here when the Console Host adds it, before any package is signed with it.
+
+# minisign public key 0EE97E853C42DBBA, added 2026-12-01.
+RWS620I8hX7pDpe/zZGEOzyJkGkjHwCYtv5MWUO7URdukJFIK5fQXIu8
