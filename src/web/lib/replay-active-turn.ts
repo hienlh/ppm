@@ -14,6 +14,7 @@
  */
 import type { ChatEvent, ChatMessage } from "../../types/chat";
 import { serverNow } from "./server-clock";
+import { isStreamingAnswer, STREAMING_ANSWER_PREFIX } from "./streaming-answer";
 
 export function replayActiveTurn(
   prev: readonly ChatMessage[],
@@ -28,7 +29,7 @@ export function replayActiveTurn(
     updated = updated.slice(0, k);
   } else {
     const last = updated[updated.length - 1];
-    if (last?.role === "assistant" && last.id.startsWith("streaming-")) updated = updated.slice(0, -1);
+    if (last && isStreamingAnswer(last)) updated = updated.slice(0, -1);
   }
   if (!userMessage) return updated;
   const lastAfter = updated[updated.length - 1];
@@ -85,7 +86,7 @@ export function commitReplayedTurn(
   const out = [...replayActiveTurn(prev, userMessage, clientMessageId, now), ...rebuilt.standaloneErrors];
   if (!rebuilt.content && rebuilt.events.length === 0) return out;
   out.push({
-    id: `streaming-${now()}`,
+    id: `${STREAMING_ANSWER_PREFIX}${now()}`,
     role: "assistant" as const,
     content: rebuilt.content,
     events: rebuilt.events,

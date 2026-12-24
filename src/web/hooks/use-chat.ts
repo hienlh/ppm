@@ -44,6 +44,7 @@ import { applyChildToParent, slimHistoryEvents } from "@/lib/agent-step-summary"
 import { getChatClientId } from "@/lib/chat-client-id";
 import { CHAT_CLIENT_ID_PARAM } from "../../shared/chat-client-id";
 import { commitReplayedTurn, replayReplacedIds, type ReplayedTurn } from "@/lib/replay-active-turn";
+import { isStreamingAnswer, STREAMING_ANSWER_PREFIX } from "@/lib/streaming-answer";
 import { idleGreetingNeedsHistory } from "@/lib/idle-greeting-refetch";
 import { noteScrollJumpEvent } from "@/lib/scroll-jump-log";
 import { noteServerTime, serverNowIso } from "@/lib/server-clock";
@@ -614,11 +615,14 @@ export function useChat(
     startTransition(() => {
       setMessages((prev) => {
         const last = prev[prev.length - 1];
-        if (last?.role === "assistant" && !last.id.startsWith("final-")) {
+        // Only the answer this stream is writing takes its text; an earlier turn's answer stays as it is.
+        if (last && isStreamingAnswer(last)) {
           return [...prev.slice(0, -1), { ...last, content, events, ...account }];
         }
+        // Nothing of this turn to draw yet (a background shell's output only): no empty answer.
+        if (!content && events.length === 0) return prev;
         return [...prev, {
-          id: `streaming-${Date.now()}`,
+          id: `${STREAMING_ANSWER_PREFIX}${Date.now()}`,
           role: "assistant" as const,
           content,
           events,
@@ -637,11 +641,16 @@ export function useChat(
     if (syncRafRef.current) { clearTimeout(syncRafRef.current); syncRafRef.current = 0; }
     const finalContent = streamingContentRef.current;
     const finalEvents = [...streamingEventsRef.current];
+    const account = streamingAccountRef.current;
     const finalizedId = `final-${Date.now()}-${randomId()}`;
     setMessages((prev) => {
       const last = prev[prev.length - 1];
-      if (last?.role !== "assistant") return prev;
-      return [...prev.slice(0, -1), { ...last, id: finalizedId, content: finalContent || last.content, events: finalEvents.length > 0 ? finalEvents : last.events }];
+      if (last && isStreamingAnswer(last)) {
+        return [...prev.slice(0, -1), { ...last, id: finalizedId, content: finalContent || last.content, events: finalEvents.length > 0 ? finalEvents : last.events }];
+      }
+      // What streamed was not drawn yet: an answer of its own, never folded into an earlier turn's.
+      if (!finalContent && finalEvents.length === 0) return prev;
+      return [...prev, { id: finalizedId, role: "assistant" as const, content: finalContent, events: finalEvents, timestamp: serverNowIso(), ...account }];
     });
     streamingContentRef.current = "";
     streamingEventsRef.current = [];
@@ -973,18 +982,21 @@ export function useChat(
           }
           break;
         }
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === "assistant") {
-            // Attach to the streaming assistant message. Dedupe identical consecutive
-            // errors (e.g. repeated 5xx) so a turn never accumulates duplicate blocks.
-            const evs = streamingEventsRef.current;
+        {
+          // The running turn has an answer (drawn or still to be drawn): the error joins it. Dedupe identical
+          // consecutive errors (e.g. repeated 5xx) so a turn never accumulates duplicate blocks. An earlier turn's
+          // answer never takes it: a usage cap that stops a turn the CLI opened by itself comes while the chat is idle.
+          const evs = streamingEventsRef.current;
+          if (streamingContentRef.current || evs.length > 0) {
             const lastErr = evs[evs.length - 1];
             const isDupErr = lastErr?.type === "error" && (lastErr as { message?: string }).message === ev.message;
-            const nextEvents = isDupErr ? evs : [...evs, ev as ChatEvent];
-            streamingEventsRef.current = nextEvents;
-            return [...prev.slice(0, -1), { ...last, events: nextEvents }];
+            if (!isDupErr) streamingEventsRef.current = [...evs, ev as ChatEvent];
+            syncMessages();
+            break;
           }
+        }
+        setMessages((prev) => {
+          const last = prev[prev.length - 1];
           // No assistant message in progress — render as a standalone system message.
           // Do NOT keep it in streamingEventsRef, or the `done` handler re-materializes
           // the same error as a duplicate assistant message.
@@ -1106,7 +1118,7 @@ export function useChat(
         const doneUsage = ev.usage;
         setMessages((prev) => {
           const last = prev[prev.length - 1];
-          if (last?.role === "assistant") {
+          if (last && isStreamingAnswer(last)) {
             return [...prev.slice(0, -1), {
               ...last,
               id: `final-${Date.now()}`,
@@ -2083,22 +2095,27 @@ export function useChat(
     attemptRef.current?.fail();
     if (phaseRef.current === "idle") return;
     send(JSON.stringify({ type: "cancel" }));
+    // The Stop draws the turn's answer now: a flush still scheduled would only add an empty one after it.
+    if (syncRafRef.current) { clearTimeout(syncRafRef.current); syncRafRef.current = 0; }
     const finalContent = streamingContentRef.current;
     const finalEvents = [...streamingEventsRef.current];
+    const account = streamingAccountRef.current;
     setMessages((prev) => {
       const last = prev[prev.length - 1];
-      if (last?.role === "assistant") {
-        return [
-          ...prev.slice(0, -1),
-          {
-            ...last,
-            id: `final-${Date.now()}`,
-            content: finalContent || last.content,
-            events: finalEvents.length > 0 ? finalEvents : last.events,
-          },
-        ];
+      // What streamed was not drawn yet: an answer of its own, with the account that served it.
+      if (!last || !isStreamingAnswer(last)) {
+        if (!finalContent && finalEvents.length === 0) return prev;
+        return [...prev, { id: `final-${Date.now()}`, role: "assistant" as const, content: finalContent, events: finalEvents, timestamp: serverNowIso(), ...account }];
       }
-      return prev;
+      return [
+        ...prev.slice(0, -1),
+        {
+          ...last,
+          id: `final-${Date.now()}`,
+          content: finalContent || last.content,
+          events: finalEvents.length > 0 ? finalEvents : last.events,
+        },
+      ];
     });
     streamingContentRef.current = "";
     streamingEventsRef.current = [];
