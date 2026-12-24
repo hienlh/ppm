@@ -2163,7 +2163,7 @@ send({"type": "result", "subtype": "success"})
         let cli_dir = tmp.path().join("cli");
         std::fs::create_dir_all(&cli_dir).unwrap();
         let cli = cli_dir.join("fake-cursor-agent.py");
-        crate::test_fake_script::write_fake_script(&cli, FAKE_CURSOR_ANSWERING);
+        crate::test_fakes::write_fake(&cli, FAKE_CURSOR_ANSWERING);
         crate::chat::socket::set_test_cli(&workspace, cli.as_os_str());
         let mut streamed = String::new();
         let (text, _, _) = agent_chat_turn(&s, "cursor", "hello cursor", Some("auto"), |t| streamed.push_str(t), std::future::pending())
@@ -2185,7 +2185,7 @@ send({"type": "result", "subtype": "success"})
         let cli_dir = tmp.path().join("cli");
         std::fs::create_dir_all(&cli_dir).unwrap();
         let cli = cli_dir.join("fake-agy.py");
-        crate::test_fake_script::write_fake_script(&cli, include_str!("../../../tests/e2e/fixtures/send-now-fake-agy.py"));
+        crate::test_fakes::write_fake(&cli, include_str!("../../../tests/e2e/fixtures/send-now-fake-agy.py"));
         crate::chat::socket::set_test_cli(&workspace, cli.as_os_str());
         let (text, _, _) = agent_chat_turn(&s, "antigravity", "hello agy", None, |_| {}, std::future::pending()).await.unwrap();
         assert_eq!(text, "answer");
