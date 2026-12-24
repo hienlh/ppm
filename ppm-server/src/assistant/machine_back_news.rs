@@ -187,6 +187,44 @@ mod tests {
         assert_eq!(items[0].at, AT + 3_600_000);
     }
 
+    /// Through the real wake queue: on its own the line opens no turn; when another source opens one for the Assistant's
+    /// main session, the line goes in that same turn and is cleared when the turn ends.
+    #[tokio::test]
+    async fn rides_along_with_a_turn_another_source_opens() {
+        use crate::assistant::wake::tests::{done, rig, FakeSource};
+        async fn settle() {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        }
+        let r = rig();
+        let news = Arc::new(MachineBackNewsSource::default());
+        news.bind(Some(Binding { main_session: Arc::new(|| Some("a1".into())), canon: Arc::new(|id| id.to_owned()) }));
+        r.queue.add_source(news.clone());
+        news.add(back("hienlh-mbp", AT, 30_300_000));
+
+        r.queue.tick();
+        settle().await;
+        assert!(r.control.sent.lock().unwrap().is_empty(), "alone it opens no turn");
+        assert_eq!(news.size(), 1, "and it waits");
+
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        r.queue.pump("a1").await;
+        let sent = r.control.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "one turn for both");
+        assert_eq!((sent[0].0.as_str(), sent[0].2, sent[0].3), ("a1", 1, 1), "the other source's event and the machine-back line");
+        let carried = r.queue.carried_items("a1", "machine-back");
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].news.as_ref().unwrap()["text"], "Hieren's MacBook Pro (hienlh-mbp) is reachable again after 8 h 25 min offline");
+
+        r.tx.send(done("Mac is back.")).unwrap();
+        settle().await;
+        assert_eq!(news.size(), 0, "told once");
+        r.queue.pump("a1").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1, "not told again");
+    }
+
     #[test]
     fn gives_up_after_three_failed_turns() {
         let source = MachineBackNewsSource::default();
