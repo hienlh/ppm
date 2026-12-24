@@ -1,15 +1,22 @@
-//! Whether the running turn has written its answer since its last real piece of work (ppm/191).
+//! Whether a turn that asked for a next-step box may show it, judged when the turn ends (ppm/191, ppm/315).
 //!
-//! The next-step box's question points at the answer above it ("Send this draft to Alden?"). A turn once ended with a
-//! thinking block, no text after its last tool call and a box asking about a draft nobody had written, so the person
-//! saw buttons for a message they could not read. `next_step` therefore refuses a box until the turn's own words, as
-//! normal text, come after its last real tool call; the AI is told to write them and call again.
+//! The box's question points at the answer above it ("Send this draft to Alden?"). A turn once ended with a thinking
+//! block, no text after its last tool call and a box asking about a draft nobody had written, so the person saw buttons
+//! for a message they could not read. A box is therefore shown only under the turn's own words.
+//!
+//! The call itself is never refused for want of an answer: what a Claude model writes right before a tool call mostly
+//! arrives as a thinking block (from the API; neither the CLI nor PPM changes it), so "answer first, then call" failed
+//! three times out of five. The box is held instead, the AI writes its answer after the call, and the end of the turn
+//! decides. The turn must have
+//! - called `next_step` itself: the HTTP call names only the chat, so a subagent's call would count otherwise;
+//! - done no real work after that call, which can make the question out of date ("Commit it?", then it committed);
+//! - written normal text since its last real work, before the call or after it.
 //!
 //! Read from the chat's lifecycle events, so it is the same for Claude, Codex and Antigravity: top-level `text` (thinking
-//! is another event type and never counts), top-level `tool_use`, `turn_started`. A subagent's events (`parentToolUseId`)
-//! are not the turn's own words. A turn nobody saw start (the service came up mid-turn, an internal turn that sends no
-//! lifecycle events) is not judged: a wrong refusal costs the person a repeated answer, a missed one only the old
-//! behaviour.
+//! is another event type and never counts) and top-level `tool_use`, in the order they happened. A subagent's events
+//! (`parentToolUseId`) are not the turn's own words or work. What was not seen counts as not there: a wrong drop costs a
+//! box, while the answer and the tool's card stay in the chat.
+use super::service::Skip;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -19,8 +26,7 @@ use std::collections::HashMap;
 /// not here: what they return can be the content the answer is about. Compared by bare name, so
 /// `mcp__ppm-tabs__journal_append`, `ppm_tabs:journal_append` and `journal_append` are the same tool.
 const BOOKKEEPING_TOOLS: &[&str] = &[
-    // This box, and loading its schema.
-    "next_step",
+    // Loading a tool's schema, this box's among them (its own call is `is_next_step`).
     "ToolSearch",
     // The notebook and the journal.
     "memory_write",
@@ -69,9 +75,13 @@ fn called_tool(event: &Value) -> Option<&str> {
     }
 }
 
+/// This box's own call, whatever name a provider gives it.
+fn is_next_step(tool: &str) -> bool {
+    tool.ends_with(super::TOOL)
+}
+
 fn is_bookkeeping(tool: &str) -> bool {
-    // This box's own call must never count as work whatever name a provider gives it: the refusal would be permanent.
-    tool.ends_with("next_step") || BOOKKEEPING_TOOLS.contains(&bare_tool_name(tool))
+    BOOKKEEPING_TOOLS.contains(&bare_tool_name(tool))
 }
 
 fn top_level(event: &Value) -> bool {
@@ -79,47 +89,87 @@ fn top_level(event: &Value) -> bool {
     parent.is_null() || *parent == false || *parent == ""
 }
 
+/// What the running turn has done since it started, or since the person's newest message.
+#[derive(Clone, Copy, Default)]
+struct Turn {
+    /// Top-level text has come since the last real tool call.
+    answered: bool,
+    /// The turn itself called `next_step`, and no subagent has since.
+    asked: bool,
+    /// A real tool ran after the last `next_step` call.
+    worked_after: bool,
+}
+
+/// Per chat; a chat that is not here has shown nothing yet.
 #[derive(Default)]
 pub(super) struct AnswerGate {
-    /// Per chat with a running turn it saw start: whether top-level text has come since the last real tool call.
-    answered: HashMap<String, bool>,
+    turns: HashMap<String, Turn>,
 }
 
 impl AnswerGate {
     pub(super) fn event(&mut self, session_id: &str, event: &Value) {
         match event["type"].as_str() {
-            Some("turn_started") => {
-                self.answered.insert(session_id.to_owned(), false);
-            }
+            Some("turn_started") => self.forget(session_id),
             Some("text") if top_level(event) && event["content"].as_str().is_some_and(|c| !c.trim().is_empty()) => {
-                if let Some(answered) = self.answered.get_mut(session_id) {
-                    *answered = true;
-                }
+                self.turn(session_id).answered = true;
             }
-            Some("tool_use") if top_level(event) => {
-                let bookkeeping = called_tool(event).is_some_and(is_bookkeeping);
-                if !bookkeeping {
-                    if let Some(answered) = self.answered.get_mut(session_id) {
-                        *answered = false;
+            Some("tool_use") => {
+                let tool = called_tool(event);
+                let own_call = tool.is_some_and(is_next_step);
+                if !top_level(event) {
+                    // Its box took the place of the turn's own.
+                    if own_call {
+                        self.turn(session_id).asked = false;
                     }
+                } else if own_call {
+                    let turn = self.turn(session_id);
+                    turn.asked = true;
+                    turn.worked_after = false;
+                } else if !tool.is_some_and(is_bookkeeping) {
+                    let turn = self.turn(session_id);
+                    turn.answered = false;
+                    turn.worked_after = true;
                 }
             }
             _ => {}
         }
     }
 
-    /// `false` only when the chat's running turn is known and has written nothing since its last real tool call.
-    pub(super) fn answered(&self, session_id: &str) -> bool {
-        self.answered.get(session_id).copied().unwrap_or(true)
+    fn turn(&mut self, session_id: &str) -> &mut Turn {
+        self.turns.entry(session_id.to_owned()).or_default()
     }
 
-    pub(super) fn turn_ended(&mut self, session_id: &str) {
-        self.answered.remove(session_id);
+    /// Whether the person can read words of the running turn written since its last real work.
+    pub(super) fn answered(&self, session_id: &str) -> bool {
+        self.turns.get(session_id).is_some_and(|t| t.answered)
+    }
+
+    /// The turn ended: whether a box it asked for may be shown. The next turn starts from nothing.
+    pub(super) fn close(&mut self, session_id: &str) -> Result<(), Skip> {
+        let turn = self.turns.remove(session_id).unwrap_or_default();
+        if !turn.asked {
+            Err(Skip::NotAsked)
+        } else if turn.worked_after {
+            Err(Skip::WorkedAfter)
+        } else if !turn.answered {
+            Err(Skip::NoAnswer)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A new turn, or a message of the person's: the words above it are no answer to it.
+    pub(super) fn forget(&mut self, session_id: &str) {
+        self.turns.remove(session_id);
+    }
+
+    pub(super) fn forget_all(&mut self) {
+        self.turns.clear();
     }
 
     pub(super) fn rename(&mut self, old_id: &str, new_id: &str) {
-        if let Some(v) = self.answered.remove(old_id) {
-            self.answered.insert(new_id.to_owned(), v);
+        if let Some(turn) = self.turns.remove(old_id) {
+            self.turns.insert(new_id.to_owned(), turn);
         }
     }
 }

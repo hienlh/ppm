@@ -44,7 +44,7 @@ describe("the tool's card", () => {
   }
 
   it("reads the question and its replies under Claude's name", async () => {
-    const h = await header("mcp__ppm-tabs__next_step", ARGS, { output: blocks("Shown under your answer when this turn ends.") });
+    const h = await header("mcp__ppm-tabs__next_step", ARGS, { output: blocks("Held: PPM shows it under your answer when this turn ends.") });
     expect(h.summary).toBe("Next step Commit the fix? · Commit · Not yet");
   });
 
@@ -70,7 +70,7 @@ describe("the tool's card", () => {
     expect(h.text).not.toContain("undefined");
   });
 
-  // ppm/280: the answer gate's refusal is the AI's to fix, so the person gets a gray line, not a red card.
+  // Chats saved before ppm/315 hold calls refused for want of an answer; the person gets a gray line, not a red card (ppm/280).
   const OLD_REFUSAL = "Not shown: your turn has no answer text after its last tool call, and the box's question points at that answer. Write your full answer now as normal text, including any draft, message or command the question refers to (thinking is not shown to the user), then call next_step again.";
   const NEW_REFUSAL = "Not shown: your turn has no answer text after its last tool call. This is not a PPM error: do not tell the user the box is broken.";
 

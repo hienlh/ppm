@@ -146,10 +146,10 @@ const boxOf = (pg) => pg.locator('[data-testid="next-step-box"]');
 const shot = (page, name) => page.screenshot({ path: join(out, name), style: "[data-sonner-toaster]{display:none !important}" });
 const replies = async (pg) => (await boxOf(pg).locator("[data-next-step-reply] span").allTextContents()).map((s) => s.trim());
 const lastPrompt = async () => (await side()).prompts.filter((p) => !p.includes("Fill the next-step box") && !p.includes("Decide for this one call.")).at(-1) ?? "";
-// A real answer is written before the closing next_step call (it is refused otherwise, ppm/191): LEAD is that text, said
-// in the same message as the call.
+// A real Claude calls next_step first and writes its answer after it (ppm/315): ECHO is that text. LEAD is an answer
+// written before the call, in the same message, as Codex does.
 const lines = (kind, text) => text.split("\n").map((l) => kind + ": " + l).join("\n");
-const script = (step, answer) => `TABTOOL: ${JSON.stringify([["next_step", step]])}\n${lines("LEAD", answer)}\n${lines("ECHO", answer)}`;
+const script = (step, answer) => `TABTOOL: ${JSON.stringify([["next_step", step]])}\n${lines("ECHO", answer)}`;
 const STEP = { recap: "Fixed the parser; the unit tests pass.", ask: "Commit the fix?", replies: ["Commit", "Not yet"] };
 
 // 1. The tool's box, then Ctrl+Enter.
@@ -170,7 +170,7 @@ await waitFor("the turn ended", async () => !(await pg.locator('[aria-label="Sto
 console.log("PASS tool box + Ctrl+Enter");
 
 // 2. A reload keeps the box; a click on the second reply sends it.
-await typeAndSend(pg, script({ ...STEP, ask: "Push it too?", replies: ["Push", "Not now", "Open a PR"] }, "Committed.\nPush it too?"));
+await typeAndSend(pg, script({ ...STEP, ask: "Push it too?", replies: ["Push", "Not now", "Open a PR"] }, "Committed.\nPush it too?") + "\nLEAD: Committed, as asked.");
 await waitFor("the second box shows", async () => (await replies(pg)).join("|") === "Push|Not now|Open a PR");
 await pg.reload();
 await pg.locator('textarea[aria-label="Message"]:visible').waitFor({ timeout: 30000 });
@@ -240,26 +240,34 @@ assert.ok(await phone2.evaluate(() => document.documentElement.scrollWidth <= wi
 await shot(phone2, "phone-box-with-run-outcome.png");
 console.log("PASS run-outcome line beside the box");
 
-// 7. A box asked for before the answer is written is refused, and the AI's second call, once its answer is in the chat,
-// shows it (ppm/191): the first call has no text after the turn's last tool call, the second has (LEAD).
+// 7. The call is never refused for want of an answer; the end of the turn decides (ppm/315). Work after the call drops
+// the box (reading the journal here): no buttons, no red card, and the call's own line stays in the chat. The next turn
+// calls after its work and gets its box.
 await waitFor("the turn ended", async () => !(await pg.locator('[aria-label="Stop response"]').isVisible().catch(() => false)));
-const refusedStep = { recap: "Drafted the message; nothing sent.", ask: "Send it to Alden?", replies: ["Send", "Not yet"] };
-await typeAndSend(pg, `TABTOOL: ${JSON.stringify([["next_step", refusedStep], ["next_step", refusedStep]])}\nLEAD: Here is the draft: hi Alden, can I take the draft part?\nECHO: Here is the draft: hi Alden, can I take the draft part?`);
-await waitFor("the box shows after the second call", async () => (await replies(pg)).join("|") === "Send|Not yet");
-assert.ok((await side()).results.some((r) => r.includes("Write your full answer now as normal text")), "the first call was refused with the reason");
-assert.ok((await side()).results.some((r) => r.includes("Shown under your answer when this turn ends")), "the second call was accepted");
-// ppm/280: the refused call is one gray line, not a red card, on a desktop and on a phone.
+const draftStep = { recap: "Drafted the message; nothing sent.", ask: "Send it to Alden?", replies: ["Send", "Not yet"] };
+const DRAFT = "Here is the draft: hi Alden, can I take the draft part?";
+const toolLines = (page) => page.locator("[data-ppm-tool-summary]", { hasText: "Send it to Alden?" });
+await typeAndSend(pg, `TABTOOL: ${JSON.stringify([["next_step", draftStep], ["journal_read", {}]])}\nECHO: ${DRAFT} (one)`);
+await waitFor("the answer shows", async () => (await pg.getByText(`${DRAFT} (one)`).count()) >= 2);
 await waitFor("the turn ended", async () => !(await pg.locator('[aria-label="Stop response"]').isVisible().catch(() => false)));
-const refusedLine = (page) => page.locator("[data-ppm-tool-quiet]:visible");
-await shot(pg, "desktop-box-refused.png");
+await pg.waitForTimeout(1500);
+assert.equal(await boxOf(pg).count(), 0, "work after the call drops the box");
+assert.ok((await side()).results.some((r) => r.includes("Held, not shown yet: the user has not seen your answer")), "the AI is told to write its answer");
+await shot(pg, "desktop-box-dropped.png");
 const phone3 = await open({ width: 390, height: 844 }, { isMobile: true, hasTouch: true, deviceScaleFactor: 3 });
-await waitFor("the phone shows the box", async () => (await replies(phone3)).join("|") === "Send|Not yet");
-await shot(phone3, "phone-box-refused.png");
+await waitFor("the phone shows the answer", async () => (await phone3.getByText(`${DRAFT} (one)`).count()) >= 2);
+await shot(phone3, "phone-box-dropped.png");
 for (const page of [pg, phone3]) {
-  await waitFor("the gray line", async () => (await refusedLine(page).count()) === 1);
-  assert.equal((await refusedLine(page).innerText()).trim(), "Next step · not shown, the answer comes first");
+  assert.equal(await boxOf(page).count(), 0, "no buttons");
+  await waitFor("the call's own line", async () => (await toolLines(page).count()) === 1);
+  assert.equal(await page.locator("[data-ppm-tool-error]").filter({ hasText: "answer text" }).count(), 0, "nothing was refused");
 }
-console.log("PASS refused until the answer is written");
+await typeAndSend(pg, `TABTOOL: ${JSON.stringify([["journal_read", {}], ["next_step", draftStep]])}\nECHO: ${DRAFT} (two)`);
+await waitFor("the box shows under the answer", async () => (await replies(pg)).join("|") === "Send|Not yet");
+assert.ok((await pg.getByText(`${DRAFT} (two)`).count()) >= 2, "the draft is in the chat");
+await waitFor("the phone too", async () => (await replies(phone3)).join("|") === "Send|Not yet");
+await shot(pg, "desktop-box-after-draft.png");
+console.log("PASS held until the answer is in the chat");
 
 await browser.close();
 stop();

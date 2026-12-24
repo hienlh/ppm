@@ -213,8 +213,8 @@ export function startBashScriptApi(): BashScriptApi {
         .flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b: any) => b.type === "tool_result") : [])).length;
       if (done < calls.length) {
         record.answeredWith = calls[done]!;
-        // `LEAD: text` lines say that text in the same message as the script's last call, as a real answer does before
-        // a closing `next_step` (the call is refused when no answer text comes after the last tool call).
+        // `LEAD: text` lines say that text in the same message as the script's last call, as an answer written before a
+        // closing `next_step` is.
         const lead = done === calls.length - 1 ? [...textOf(messages[scriptAt]?.content).matchAll(/^LEAD: (.*)$/gm)].map((m) => m[1]!) : [];
         return reply({ type: "tool_use", call: calls[done]!, ...(lead.length && { lead: lead.join("\n") }) });
       }

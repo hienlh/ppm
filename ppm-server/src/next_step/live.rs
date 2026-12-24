@@ -73,6 +73,7 @@ pub(crate) fn start(s: Server) -> Arc<Service> {
                     Ok(event) => svc.on_event(&event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         log_warn!("next-step", "missed {n} chat events");
+                        svc.lagged();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }

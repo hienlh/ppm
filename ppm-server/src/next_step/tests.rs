@@ -244,11 +244,25 @@ fn ended(outcome: Outcome, origin: &str) -> Lifecycle {
     }
 }
 
+fn tool(name: &str) -> Lifecycle {
+    Lifecycle::Stream { session_id: SID.into(), event: json!({"type": "tool_use", "tool": name, "toolUseId": "t"}) }
+}
+
 fn boxed() -> Step {
     Step { recap: "Fixed the parser.".into(), ask: Some("Commit it?".into()), replies: vec!["Commit".into(), "Not yet".into()] }
 }
 
 impl H {
+    /// The turn's AI calls `next_step`: its event in the stream, then the call itself.
+    async fn calls_next_step(&self, step: Step) -> bool {
+        self.svc.on_event(&tool("mcp__ppm-tabs__next_step")).await;
+        self.svc.hold(SID, step)
+    }
+    /// A turn that asks for the box and then writes its answer.
+    async fn asks_and_answers(&self) {
+        self.calls_next_step(boxed()).await;
+        self.svc.on_event(&text("Fixed the parser. Commit it?")).await;
+    }
     fn published(&self) -> Vec<Value> {
         self.fake.published.lock().unwrap().clone()
     }
@@ -267,7 +281,7 @@ impl H {
 async fn the_tools_box_is_shown_when_the_turn_ends_whoever_started_it() {
     let h = harness(fallback_on(), None);
     h.svc.on_event(&user("fix it")).await;
-    h.svc.record(SID, boxed());
+    h.asks_and_answers().await;
     assert!(h.published().is_empty(), "nothing is shown while the turn runs");
     h.svc.on_event(&ended(Outcome::Done, "schedule")).await;
     let shown = h.published();
@@ -283,19 +297,19 @@ async fn the_tools_box_is_shown_when_the_turn_ends_whoever_started_it() {
 #[tokio::test]
 async fn a_new_message_or_turn_withdraws_the_box() {
     let h = harness(fallback_on(), None);
-    h.svc.record(SID, boxed());
+    h.asks_and_answers().await;
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
     h.svc.on_event(&user("Commit")).await;
     assert_eq!(h.published()[1], json!({"type": "next_step_cleared", "sessionId": SID, "id": "ns-1"}));
     assert!(h.svc.current(SID).is_none());
 
     // A box asked for before words typed into the running turn is out of date.
-    h.svc.record(SID, boxed());
+    h.asks_and_answers().await;
     h.svc.on_event(&user("wait, one more thing")).await;
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
     assert_eq!(h.published().len(), 2);
 
-    h.svc.record(SID, boxed());
+    h.asks_and_answers().await;
     h.svc.on_event(&started()).await;
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
     assert_eq!(h.published().len(), 2, "a new turn drops what the last one asked for");
@@ -305,7 +319,7 @@ async fn a_new_message_or_turn_withdraws_the_box() {
 async fn a_stopped_or_failed_turn_shows_nothing() {
     for outcome in [Outcome::Stopped, Outcome::Failed] {
         let h = harness(fallback_on(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
-        h.svc.record(SID, boxed());
+        h.calls_next_step(boxed()).await;
         h.svc.on_event(&text("Shall I go on?")).await;
         h.svc.on_event(&ended(outcome, "ws")).await;
         assert!(h.published().is_empty());
@@ -318,7 +332,7 @@ async fn a_recap_alone_means_nothing_waits_so_no_fallback_either() {
     let h = harness(fallback_on(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
     h.svc.on_event(&user("rename it")).await;
     h.svc.on_event(&text("Renamed. Anything else?")).await;
-    h.svc.record(SID, Step { recap: "Renamed.".into(), ..Default::default() });
+    h.calls_next_step(Step { recap: "Renamed.".into(), ..Default::default() }).await;
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
     assert!(h.published().is_empty());
     assert_eq!(h.svc.last_skip(SID), Some(Skip::RecapOnly));
@@ -399,7 +413,7 @@ async fn a_fallback_answer_with_no_question_or_a_held_secret_shows_nothing() {
 #[tokio::test]
 async fn a_renamed_chat_keeps_its_box() {
     let h = harness(fallback_on(), None);
-    h.svc.record(SID, boxed());
+    h.asks_and_answers().await;
     h.svc.on_event(&Lifecycle::Migrated { old_session_id: SID.into(), new_session_id: "s-2".into() }).await;
     h.svc.on_event(&Lifecycle::TurnEnded {
         session_id: "s-2".into(),
@@ -415,11 +429,7 @@ async fn a_renamed_chat_keeps_its_box() {
     assert_eq!(h.svc.current("s-2").unwrap().step, boxed());
 }
 
-// ---- the answer must be in the chat before a box points at it (ppm/191)
-
-fn tool(name: &str) -> Lifecycle {
-    Lifecycle::Stream { session_id: SID.into(), event: json!({"type": "tool_use", "tool": name, "toolUseId": "t"}) }
-}
+// ---- a box is shown only under an answer the person can read (ppm/191), judged when the turn ends (ppm/315)
 
 fn thinking(t: &str) -> Lifecycle {
     Lifecycle::Stream { session_id: SID.into(), event: json!({"type": "thinking", "content": t}) }
@@ -437,128 +447,304 @@ async fn run(h: &H, events: &[Lifecycle]) {
     }
 }
 
-#[tokio::test]
-async fn a_box_is_refused_when_the_turn_wrote_nothing_after_its_last_tool_call() {
-    // The 17/12 case: a line of text, then Jira and Slack reads, then only thinking, then the box.
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), text("Em đọc lại 2 thread và ticket trước khi soạn tin."), tool("Bash"), tool("mcp__slack__conversations_replies"), thinking("soạn nháp…")]).await;
-    let err = h.svc.accept(SID, boxed()).unwrap_err();
-    assert!(err.contains("Write your full answer now as normal text"), "{err}");
-    // ppm/280: the AI must not call it a PPM failure or point the person at a draft they never saw.
-    for part in ["This is not a PPM error", "The user has not seen your answer", "before a compaction", "exact text", "never write \"above\"", "call next_step again"] {
-        assert!(err.contains(part), "{part}: {err}");
+/// A harness whose fallback would fill a box if it were asked, so a dropped box also shows that it was not.
+fn paid() -> H {
+    harness(fallback_on(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")))
+}
+
+/// Ends the turn and says why there is no box; `None` when the box shows.
+async fn end(h: &H) -> Option<Skip> {
+    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
+    let shown = h.svc.current(SID);
+    assert_eq!(shown.is_some(), h.published().iter().any(|e| e["type"] == "next_step"), "what is shown is what was published");
+    assert!(h.fake.calls.lock().unwrap().is_empty(), "the paid fallback never fills in for the tool's box");
+    match shown {
+        Some(s) => {
+            assert_eq!((s.step, s.source), (boxed(), "tool"));
+            None
+        }
+        None => h.svc.last_skip(SID),
     }
-    // The web draws this one refusal as a gray line, finding it by how it opens (`tab_tools/next_step.rs` adds "Not shown: ").
-    let marker = "Not shown: your turn has no answer text after its last tool call";
-    assert!(format!("Not shown: {err}.").starts_with(marker), "{err}");
-    assert!(include_str!("../../../src/shared/next-step.ts").contains(&format!("\"{marker}\"")), "the web looks for other words");
-    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
-    assert!(h.published().is_empty(), "a refused box is never shown");
-    assert!(h.svc.current(SID).is_none());
 }
 
 #[tokio::test]
-async fn the_refusal_is_the_tool_answer_and_the_second_call_after_writing_goes_through() {
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), tool("Bash")]).await;
-    assert!(h.svc.accept(SID, boxed()).is_err());
-    run(&h, &[text("Đây là bản nháp: …")]).await;
-    h.svc.accept(SID, boxed()).unwrap();
-    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
-    assert_eq!(h.published()[0]["ask"], "Commit it?");
+async fn a_call_before_the_answer_is_held_and_the_box_shows_under_the_answer_written_after_it() {
+    // What Claude does: work, thinking, next_step, and only then the answer as text.
+    let h = paid();
+    run(&h, &[user("draft it"), started(), text("I will read both threads first."), tool("Bash"), thinking("the draft")]).await;
+    assert!(!h.calls_next_step(boxed()).await, "nobody has read an answer yet");
+    assert!(h.published().is_empty() && h.svc.current(SID).is_none(), "held, not shown");
+    run(&h, &[thinking("now write it"), text("Here is the draft: hi Alden. Send it?")]).await;
+    assert_eq!(end(&h).await, None);
 }
 
 #[tokio::test]
-async fn a_normal_turn_keeps_its_box_when_bookkeeping_tools_come_after_the_answer() {
-    // tool → text → journal_append / memory_write / task update / report → next_step, in each provider's tool names.
-    let h = harness(fallback_on(), None);
-    run(
-        &h,
-        &[
-            started(),
-            tool("Edit"),
-            text("Fixed the parser."),
-            tool("mcp__ppm-tabs__journal_append"),
-            tool("ppm_tabs:memory_write"),
-            tool("mcp__ppm-sessions__ppm_task_update"),
-            tool("report_to_assistant"),
-            tool("ToolSearch"),
-            tool("mcp__ppm-tabs__next_step"),
-        ],
-    )
-    .await;
-    h.svc.accept(SID, boxed()).unwrap();
-    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
-    assert_eq!(h.published()[0]["type"], "next_step");
+async fn a_box_with_no_answer_in_the_chat_is_never_shown() {
+    // The 17/12 case: a line of text, then reads, then only thinking and the box.
+    let h = paid();
+    run(&h, &[user("draft it"), started(), text("Shall I read the threads?"), tool("Bash"), tool("mcp__slack__conversations_replies"), thinking("the draft")]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[thinking("the answer, in the wrong place")]).await;
+    assert_eq!(end(&h).await, Some(Skip::NoAnswer));
 }
 
 #[tokio::test]
-async fn a_turn_of_text_only_keeps_its_box() {
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), thinking("hm"), text("Done."), tool("next_step")]).await;
-    h.svc.accept(SID, boxed()).unwrap();
-    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
-    assert_eq!(h.published()[0]["type"], "next_step");
+async fn an_answer_written_before_the_call_counts_and_so_does_any_text_after_the_last_real_tool() {
+    let h = paid();
+    run(&h, &[started(), tool("Edit"), text("Fixed the parser. Commit it?")]).await;
+    assert!(h.calls_next_step(boxed()).await, "the answer is already in the chat");
+    assert_eq!(end(&h).await, None);
+
+    // Text exists, which is all PPM can tell: a line said on the way to the journal passes as the answer.
+    let h = paid();
+    run(&h, &[started(), tool("Edit"), text("Noting this in the journal."), tool("mcp__ppm-tabs__journal_append")]).await;
+    h.calls_next_step(boxed()).await;
+    assert_eq!(end(&h).await, None);
 }
 
 #[tokio::test]
-async fn a_turn_of_only_thinking_is_refused_and_a_real_tool_after_the_answer_makes_it_stale() {
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), thinking("the answer, in the wrong place")]).await;
-    assert!(h.svc.accept(SID, boxed()).is_err());
-    run(&h, &[text("Here is the draft."), tool("Bash")]).await;
-    assert!(h.svc.accept(SID, boxed()).is_err(), "a build run after the answer is something the answer does not report");
-}
-
-#[tokio::test]
-async fn whitespace_and_a_subagents_words_are_not_the_answer() {
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), tool("Agent"), text("\n  "), sub(json!({"type": "text", "content": "the subagent's report"}))]).await;
-    assert!(h.svc.accept(SID, boxed()).is_err());
-    // A subagent's own tool calls do not reset the turn's answer either.
-    run(&h, &[text("Summary of what the subagent found."), sub(json!({"type": "tool_use", "tool": "Bash"}))]).await;
-    h.svc.accept(SID, boxed()).unwrap();
-}
-
-#[tokio::test]
-async fn a_recap_alone_needs_no_answer_and_a_turn_nobody_saw_start_is_not_judged() {
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), tool("Bash")]).await;
-    h.svc.accept(SID, Step { recap: "Renamed the helper.".into(), ask: None, replies: vec![] }).unwrap();
-
-    // No turn_started seen (the service came up mid-turn, or the turn is internal): fail open.
-    let h = harness(fallback_on(), None);
-    run(&h, &[tool("Bash")]).await;
-    h.svc.accept(SID, boxed()).unwrap();
-}
-
-#[tokio::test]
-async fn a_new_turn_starts_unanswered_and_the_end_of_a_turn_forgets_it() {
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), text("First turn answer.")]).await;
-    h.svc.accept(SID, boxed()).unwrap();
-    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
-    assert!(h.svc.answered(SID), "after the turn ended nothing is judged");
+async fn real_work_after_the_call_drops_the_box_until_it_is_asked_for_again() {
+    let h = paid();
     run(&h, &[started()]).await;
-    assert!(!h.svc.answered(SID), "the last turn's words are not this turn's answer");
+    h.calls_next_step(boxed()).await;
+    run(&h, &[tool("Bash"), text("Committed it. Anything else?")]).await;
+    assert_eq!(end(&h).await, Some(Skip::WorkedAfter), "\"Commit it?\" after it was committed");
+
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[tool("Bash")]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[text("The tests pass. Commit it?")]).await;
+    assert_eq!(end(&h).await, None);
 }
 
 #[tokio::test]
-async fn a_rename_keeps_the_turns_state() {
+async fn the_order_is_the_streams_not_the_calls_arrival() {
+    // [Bash, next_step] in one message, the call reaching PPM before the stream's events were read.
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.svc.hold(SID, boxed());
+    run(&h, &[tool("Bash"), tool("mcp__ppm-tabs__next_step"), text("Built it. Commit it?")]).await;
+    assert_eq!(end(&h).await, None);
+}
+
+#[tokio::test]
+async fn bookkeeping_after_the_call_or_the_answer_changes_nothing() {
+    let books = ["mcp__ppm-tabs__journal_append", "ppm_tabs:memory_write", "mcp__ppm-sessions__ppm_task_update", "report_to_assistant", "mcp__ppm-sessions__send_to_session", "ToolSearch"];
+    for book in books {
+        let h = paid();
+        run(&h, &[started(), tool("Edit"), text("Fixed the parser."), tool(book)]).await;
+        h.calls_next_step(boxed()).await;
+        assert_eq!(end(&h).await, None, "{book} between the answer and the call");
+
+        let h = paid();
+        run(&h, &[started(), tool("Edit")]).await;
+        h.calls_next_step(boxed()).await;
+        run(&h, &[tool(book), text("Fixed the parser. Commit it?")]).await;
+        assert_eq!(end(&h).await, None, "{book} between the call and the answer");
+    }
+}
+
+#[tokio::test]
+async fn a_later_call_replaces_the_box_and_one_with_bad_arguments_drops_it() {
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.calls_next_step(Step { ask: Some("Old question?".into()), ..boxed() }).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[text("Commit it?")]).await;
+    assert_eq!(end(&h).await, None, "the last one is shown");
+
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.calls_next_step(boxed()).await;
+    h.calls_next_step(Step { recap: "Nothing left.".into(), ..Default::default() }).await;
+    run(&h, &[text("All done?")]).await;
+    assert_eq!(end(&h).await, Some(Skip::RecapOnly));
+
+    // next_step, Bash, next_step with arguments it refuses, text: the old box must not stand in for the refused one.
     let h = harness(fallback_on(), None);
-    run(&h, &[started(), tool("Bash")]).await;
-    h.svc.on_event(&Lifecycle::Migrated { old_session_id: SID.into(), new_session_id: "s-2".into() }).await;
-    assert!(!h.svc.answered("s-2"));
-    assert!(h.svc.answered(SID));
+    run(&h, &[started()]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[tool("Bash"), tool("mcp__ppm-tabs__next_step")]).await;
+    let refused = answer(&h.svc, json!({"recap": "r", "ask": "New question?"}));
+    assert!(refused.starts_with("Not shown: ask needs one to three replies"), "{refused}");
+    run(&h, &[text("Done.")]).await;
+    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
+    assert!(h.published().is_empty(), "{:?}", h.published());
+}
+
+#[tokio::test]
+async fn a_subagents_call_words_and_work_are_not_the_turns() {
+    let sub_call = || sub(json!({"type": "tool_use", "tool": "mcp__ppm-tabs__next_step"}));
+    // Only a subagent called: the HTTP call names the chat, so its box was held all the same.
+    let h = paid();
+    run(&h, &[started(), tool("Agent"), sub_call()]).await;
+    h.svc.hold(SID, boxed());
+    run(&h, &[text("Summary of what the subagent found.")]).await;
+    assert_eq!(end(&h).await, Some(Skip::NotAsked));
+
+    // It replaced the turn's own.
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[sub_call()]).await;
+    h.svc.hold(SID, Step { ask: Some("The subagent's?".into()), ..boxed() });
+    run(&h, &[text("Summary.")]).await;
+    assert_eq!(end(&h).await, Some(Skip::NotAsked));
+
+    // Its words are no answer, nor are blanks; its tools are not work after the call.
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[text("\n  "), sub(json!({"type": "text", "content": "the subagent's report"}))]).await;
+    assert_eq!(end(&h).await, Some(Skip::NoAnswer));
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[text("Commit it?"), sub(json!({"type": "tool_use", "tool": "Bash"}))]).await;
+    assert_eq!(end(&h).await, None);
+}
+
+#[tokio::test]
+async fn a_message_typed_into_the_turn_makes_the_box_and_the_words_above_it_old() {
+    let h = harness(fallback_on(), None);
+    run(&h, &[started(), text("Fixed the parser.")]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[user("wait, one more thing"), text("Sure.")]).await;
+    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
+    assert!(h.published().is_empty());
+
+    let h = paid();
+    run(&h, &[started(), text("Fixed the parser."), user("also the lexer")]).await;
+    assert!(!h.calls_next_step(boxed()).await, "the words above the new message do not answer it");
+    assert_eq!(end(&h).await, Some(Skip::NoAnswer));
+
+    let h = paid();
+    run(&h, &[started(), user("also the lexer")]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[text("Both fixed. Commit it?")]).await;
+    assert_eq!(end(&h).await, None);
+}
+
+#[tokio::test]
+async fn a_turn_nobody_saw_start_is_judged_on_what_was_seen() {
+    let h = paid();
+    run(&h, &[tool("Bash")]).await;
+    h.calls_next_step(boxed()).await;
+    run(&h, &[text("Built it. Commit it?")]).await;
+    assert_eq!(end(&h).await, None);
+
+    let h = paid();
+    h.svc.hold(SID, boxed());
+    assert_eq!(end(&h).await, Some(Skip::NotAsked), "nothing seen, nothing shown");
+}
+
+#[tokio::test]
+async fn one_turns_words_and_call_never_count_for_the_next() {
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.asks_and_answers().await;
+    assert_eq!(end(&h).await, None);
+    // The next turn's start was not seen; a call of a subagent's, or nothing written, must not lean on the last turn.
+    h.svc.hold(SID, boxed());
+    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
+    assert_eq!(h.svc.last_skip(SID), Some(Skip::NotAsked));
+    // Words that come late, after the end, are not the new turn's.
+    run(&h, &[text("late words"), started()]).await;
+    assert!(!h.calls_next_step(boxed()).await);
+    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
+    assert_eq!(h.svc.last_skip(SID), Some(Skip::NoAnswer));
+    run(&h, &[text("late words"), user("next")]).await;
+    assert!(!h.calls_next_step(boxed()).await);
+    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
+    assert_eq!(h.svc.last_skip(SID), Some(Skip::NoAnswer));
+}
+
+#[tokio::test]
+async fn lost_events_drop_the_box_held_and_a_later_call_is_judged_on_what_followed() {
+    let h = harness(fallback_on(), None);
+    run(&h, &[started()]).await;
+    h.calls_next_step(boxed()).await;
+    h.svc.lagged(); // a Bash call may have been among them
+    run(&h, &[text("Committed it.")]).await;
+    h.svc.on_event(&ended(Outcome::Done, "ws")).await;
+    assert!(h.published().is_empty());
+
+    // The call itself was lost: it was held after the loss was noticed.
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.svc.lagged();
+    h.svc.hold(SID, boxed());
+    run(&h, &[text("Commit it?")]).await;
+    assert_eq!(end(&h).await, Some(Skip::NotAsked));
+
+    let h = paid();
+    run(&h, &[started(), text("Early words.")]).await;
+    h.svc.lagged();
+    h.calls_next_step(boxed()).await;
+    assert_eq!(end(&h).await, Some(Skip::NoAnswer), "the early words may be from before some work");
+    assert!(include_str!("live.rs").contains("svc.lagged();"), "the reader reports a loss");
+}
+
+#[tokio::test]
+async fn a_chat_renamed_in_its_first_turn_keeps_the_box_and_what_the_turn_did() {
+    let rename = || Lifecycle::Migrated { old_session_id: SID.into(), new_session_id: "s-2".into() };
+    let end_new = || {
+        let Lifecycle::TurnEnded { outcome, final_text, error, cancelled_by, turn_still_running, origin, stop, .. } = ended(Outcome::Done, "ws") else { unreachable!() };
+        Lifecycle::TurnEnded { session_id: "s-2".into(), outcome, final_text, error, cancelled_by, turn_still_running, origin, stop }
+    };
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.asks_and_answers().await;
+    run(&h, &[rename(), end_new()]).await;
+    assert_eq!(h.svc.current("s-2").unwrap().step, boxed());
+
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.asks_and_answers().await;
+    run(&h, &[tool("Bash"), rename(), end_new()]).await;
+    assert!(h.published().is_empty());
+    assert_eq!(h.svc.last_skip("s-2"), Some(Skip::WorkedAfter));
+}
+
+// ---- what the AI is told
+
+/// The tool's answer to a call, as text.
+fn answer(svc: &Service, args: Value) -> String {
+    crate::tab_tools::next_step::answer(Some(svc), SID, &args)["content"][0]["text"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn the_ai_is_told_whether_the_person_can_read_its_answer_and_what_drops_the_box() {
+    let args = || json!({"recap": "Drafted it.", "ask": "Send it?", "replies": ["Send"]});
+    let h = harness(fallback_on(), None);
+    run(&h, &[started(), tool("Bash"), thinking("the draft")]).await;
+    let unread = answer(&h.svc, args());
+    for part in ["Held, not shown yet", "has not seen your answer", "thinking is not shown", "as normal text", "exact text"] {
+        assert!(unread.contains(part), "{part}: {unread}");
+    }
+    run(&h, &[text("Here is the draft.")]).await;
+    let read = answer(&h.svc, args());
+    assert!(read.starts_with("Held: PPM shows it under your answer") && read.contains("without repeating it"), "{read}");
+    let guide = crate::chat::shared_context::provider::NEXT_STEP_GUIDE;
+    let tools: Value = serde_json::from_str(include_str!("../tab_tools/tools.json")).unwrap();
+    let about = tools.as_array().unwrap().iter().find(|t| t["name"] == TOOL).unwrap()["description"].as_str().unwrap();
+    for told in [&unread, &read, guide, about] {
+        assert!(told.contains("after that work"), "work after the call drops the box: {told}");
+        assert!(!told.starts_with("Not shown"), "nothing was refused");
+        assert!(!told.contains("refused"), "{told}");
+    }
+    assert!(guide.contains("last tool call, then end the turn") && about.contains("last tool call of a turn"));
 }
 
 // ---- the tool names each provider really emits (ppm/191, the gate's review)
 
-/// What a Codex `item/started` of an MCP call emits: `tool: "MCP"`, the real name in `input.tool`.
+/// What a Codex `item/started` of an MCP call emits: `tool: "<server>:<tool>"`.
 fn codex_mcp(server: &str, tool: &str) -> Lifecycle {
     let item = json!({"id": format!("i-{tool}"), "type": "mcpToolCall", "server": server, "tool": tool, "arguments": {}});
     let event = crate::chat::codex_events::item_event("item/started", &item).expect("a tool_use event");
-    assert_eq!(event["tool"], "MCP");
+    assert_eq!(event["tool"], format!("{server}:{tool}"));
     Lifecycle::Stream { session_id: SID.into(), event }
 }
 
@@ -579,55 +765,46 @@ fn agy(call: Value) -> Lifecycle {
     Lifecycle::Stream { session_id: SID.into(), event: events.remove(0) }
 }
 
-#[tokio::test]
-async fn codex_keeps_the_answer_over_journal_append_and_the_boxs_own_call_and_a_slack_read_makes_it_stale() {
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), codex_command("cargo build"), text("Built it."), codex_mcp("ppm_tabs", "journal_append"), codex_mcp("ppm_tabs", "next_step")]).await;
-    h.svc.accept(SID, boxed()).unwrap();
-
-    // The 17/12 shape on Codex: reads after the text make it stale, and so does a reader of PPM's own.
-    for (server, tool) in [("slack", "conversations_history"), ("ppm_tabs", "memory_read"), ("ppm_tabs", "journal_read"), ("ppm_sessions", "session_status")] {
-        let h = harness(fallback_on(), None);
-        run(&h, &[started(), text("Early words."), codex_mcp(server, tool), codex_mcp("ppm_tabs", "next_step")]).await;
-        assert!(h.svc.accept(SID, boxed()).is_err(), "{server}:{tool} reads something the answer must report");
-        run(&h, &[text("Here is the draft: …")]).await;
-        // The retry: the call's own tool_use event comes again, and the new text still counts.
-        run(&h, &[codex_mcp("ppm_tabs", "next_step")]).await;
-        h.svc.accept(SID, boxed()).unwrap_or_else(|e| panic!("retry after {server}:{tool}: {e}"));
-    }
+/// Runs a turn's events with the box held, and ends it.
+async fn judged(events: Vec<Lifecycle>) -> Option<Skip> {
+    let h = paid();
+    run(&h, &[started()]).await;
+    h.svc.hold(SID, boxed());
+    run(&h, &events).await;
+    end(&h).await
 }
 
 #[tokio::test]
-async fn a_codex_mcp_call_with_no_name_is_a_real_tool() {
-    let h = harness(fallback_on(), None);
-    let mut nameless = codex_mcp("ppm_tabs", "journal_append");
-    if let Lifecycle::Stream { event, .. } = &mut nameless {
-        event["input"] = json!({"server": "ppm_tabs"});
+async fn codex_calls_are_read_by_their_own_names() {
+    let own = || codex_mcp("ppm_tabs", "next_step");
+    assert_eq!(judged(vec![codex_command("cargo build"), text("Built it."), codex_mcp("ppm_tabs", "journal_append"), own()]).await, None);
+    assert_eq!(judged(vec![codex_command("cargo build"), own(), text("Built it.")]).await, None);
+    for (server, tool) in [("slack", "conversations_history"), ("ppm_tabs", "memory_read"), ("ppm_tabs", "journal_read"), ("ppm_sessions", "session_status")] {
+        assert_eq!(judged(vec![text("Early words."), codex_mcp(server, tool), own()]).await, Some(Skip::NoAnswer), "{server}:{tool} reads something the answer must report");
+        assert_eq!(judged(vec![own(), codex_mcp(server, tool), text("Here it is.")]).await, Some(Skip::WorkedAfter), "{server}:{tool}");
+        assert_eq!(judged(vec![text("Early words."), codex_mcp(server, tool), own(), text("Here is the draft: …")]).await, None);
     }
-    run(&h, &[started(), text("Done."), nameless]).await;
-    assert!(h.svc.accept(SID, boxed()).is_err());
+    // An MCP call with no name is a real tool.
+    let item = json!({"id": "i-nameless", "type": "mcpToolCall", "server": "ppm_tabs", "arguments": {}});
+    let event = crate::chat::codex_events::item_event("item/started", &item).expect("a tool_use event");
+    assert_eq!(judged(vec![text("Done."), Lifecycle::Stream { session_id: SID.into(), event }, own()]).await, Some(Skip::NoAnswer));
 }
 
 #[tokio::test]
 async fn antigravity_names_are_read_in_both_shapes() {
     // `mcp_<server>_<tool>` directly.
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), agy(json!({"name": "run_command", "args": {"CommandLine": "ls"}})), text("Listed."), agy(json!({"name": "mcp_ppm-tabs_journal_append", "args": {}})), agy(json!({"name": "mcp_ppm-tabs_next_step", "args": {}}))]).await;
-    h.svc.accept(SID, boxed()).unwrap();
+    let direct = |tool: &str| agy(json!({"name": format!("mcp_ppm-tabs_{tool}"), "args": {}}));
+    let ls = || agy(json!({"name": "run_command", "args": {"CommandLine": "ls"}}));
+    assert_eq!(judged(vec![ls(), text("Listed."), direct("journal_append"), direct("next_step")]).await, None);
+    assert_eq!(judged(vec![direct("next_step"), ls(), text("Listed.")]).await, Some(Skip::WorkedAfter));
 
     // `call_mcp_tool` with the server and tool as JSON strings.
-    let h = harness(fallback_on(), None);
     let wrapped = |tool: &str| agy(json!({"name": "call_mcp_tool", "args": {"ServerName": "\"ppm-tabs\"", "ToolName": format!("\"{tool}\""), "Arguments": "{}"}}));
-    run(&h, &[started(), text("Early words."), wrapped("memory_read"), wrapped("next_step")]).await;
-    assert!(h.svc.accept(SID, boxed()).is_err(), "memory_read reads something the answer must report");
-    run(&h, &[text("Here is the answer.")]).await;
-    run(&h, &[wrapped("journal_append"), wrapped("next_step")]).await;
-    h.svc.accept(SID, boxed()).unwrap();
+    assert_eq!(judged(vec![text("Early words."), wrapped("memory_read"), wrapped("next_step")]).await, Some(Skip::NoAnswer));
+    assert_eq!(judged(vec![wrapped("next_step"), wrapped("journal_append"), text("Here is the answer.")]).await, None);
 
     // Unknown or unnamed tools count as real work, except this box's own call under any name.
-    let h = harness(fallback_on(), None);
-    run(&h, &[started(), text("Early words."), agy(json!({"title": "Edit the file"})), agy(json!({"name": "mcp_some-server_next_step", "args": {}}))]).await;
-    assert!(h.svc.accept(SID, boxed()).is_err());
-    run(&h, &[text("Now the answer."), agy(json!({"name": "mcp_some-server_next_step", "args": {}}))]).await;
-    h.svc.accept(SID, boxed()).unwrap();
+    let odd = || agy(json!({"name": "mcp_some-server_next_step", "args": {}}));
+    assert_eq!(judged(vec![text("Early words."), agy(json!({"title": "Edit the file"})), odd()]).await, Some(Skip::NoAnswer));
+    assert_eq!(judged(vec![odd(), text("Now the answer.")]).await, None);
 }
