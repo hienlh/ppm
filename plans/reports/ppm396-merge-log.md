@@ -368,3 +368,8 @@ File ngoài vùng đợt 6 mà đợt này chạm (để gộp hợp với các 
 | 25/12 04:24 | Mở đợt 4 (chat 453379c1, gốc 9e800ad93) | đang chạy |
 
 Việc chuyển từ đợt 6: dòng "Asked for the Remote Desktop link" trong `assistant/instructions/read-tools.md` → đợt 4 quyết; `console-host/ui` trong `release_upgrade::parts()` → hỏi QL; `WATCHDOG_RUN_LIMIT` 5 phút khi giữ khoá start → kiểm trong lượt container đợt 7; curl trần ở `speech/install.rs` và OAuth retry (phần `accounts/oauth.rs` của bf501e883) → đợt 7; luật 2: Assistant đổi `update_channel` (beta = Card) và autostart (bật = Card) → đợt 7.
+
+### Việc đợt 7 do QL giao (25/12 04:16)
+- `console-host/ui` vào `release_upgrade::parts()` (nâng cấp trong app không chạy `update.ps1`): giữ kiểm chữ ký gói viewer như lúc cài; thay nguyên khối, lỗi giữa chừng giữ bản cũ; test trong `parts()` và trong bộ thử Windows VM.
+- Luật 2: Assistant đổi `update_channel` (sang beta = Card, về stable = Direct) và autostart (bật = Card, tắt = Direct).
+- Không mở thêm chat (RAM HIEN-PC 89%) tới khi một trong 1b / 4 / ppm/468 xong.
