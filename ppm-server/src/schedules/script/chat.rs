@@ -340,7 +340,7 @@ pub async fn chat(s: &Server, schedule: &Value, key: &str, prompt: &str, opts: &
     .map_err(|e| e.1)??;
 
     let chat = if let Some(ref prov) = assistant_provider {
-        crate::chat::socket::open_assistant(s.clone(), session.clone(), prov == "codex")
+        crate::chat::socket::open_assistant(s.clone(), session.clone(), prov)
             .await
             .map_err(|e| e.1)?
     } else {
