@@ -2527,7 +2527,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = cloudflared_path(dir.path());
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        crate::test_fake_script::write_fake_script(&bin, "#!/bin/sh\ntrap '' TERM\necho up > \"$0.$$\"\nwhile :; do sleep 0.05; done\n");
+        crate::test_fakes::write_fake(&bin, "#!/bin/sh\ntrap '' TERM\necho up > \"$0.$$\"\nwhile :; do sleep 0.05; done\n");
         let start = |args: &[&str]| std::process::Command::new(&bin).args(args).spawn().unwrap();
         let mut named = start(&["tunnel", "run", "--token-file", "t"]);
         let mut quick = start(&["tunnel", "--url", "http://127.0.0.1:4001"]);

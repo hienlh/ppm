@@ -1487,7 +1487,7 @@ mod tests {
                     ),
                 ),
             ] {
-                crate::test_fake_script::write_fake_script(&home.path().join(file), &format!("#!/bin/sh\n{body}"));
+                crate::test_fakes::write_fake(&home.path().join(file), &format!("#!/bin/sh\n{body}"));
             }
             fs::write(home.path().join("port"), "4001").unwrap();
             let owner = Self {
