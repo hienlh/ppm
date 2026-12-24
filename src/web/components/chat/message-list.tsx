@@ -40,6 +40,7 @@ import { ChatHistoryWindow, type HistoryWindowHandle, type MergeAnchor } from ".
 import { attrSelector, restoreRow } from "./scroll-row-anchor";
 import { useHistoryWindow } from "@/hooks/use-history-window";
 import { useScrollAnchorPin, type AnchorPinHandle } from "@/hooks/use-scroll-anchor-pin";
+import { useKeepPlaceAcrossLooks } from "@/hooks/use-keep-place-across-looks";
 import { rowKind, watchScrollJumps, type ScrollJumpContext } from "@/lib/scroll-jump-log";
 import { useChatTurnJump } from "@/hooks/use-chat-turn-jump";
 import { canMergeToLive } from "@/lib/history-window-model";
@@ -509,6 +510,7 @@ export function MessageList({
   const readingWhileAway = useCallback(() => !stickState.isAtBottom, [stickState]);
   const livePin = useScrollAnchorPin(scrollEl, undefined, stopScroll, { readingAnchor: readingWhileAway, onLayoutTookOver: stopScroll });
   livePinRef.current = livePin;
+  useKeepPlaceAcrossLooks(scrollEl, () => stickState.isAtBottom, livePin.keepHere);
   /** The bottom button and its kin: following again is what the reader asked for. */
   const followBottom = useCallback((options?: Parameters<typeof scrollToBottom>[0]) => {
     livePin.follow();
