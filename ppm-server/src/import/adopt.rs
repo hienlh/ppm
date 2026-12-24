@@ -339,7 +339,39 @@ fn system_home() -> Option<PathBuf> {
     None
 }
 
+/// Which of the two databases holds the newer data when both 0.27's (`ppm.db`) and this build's (`ppm-rs.db`) are in
+/// the folder: the state after going back to 0.27 without moving this build's database aside, then upgrading again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Conflict {
+    /// 0.27's database changed after this build imported it (its size or time differs from the adoption record's
+    /// fingerprint): 0.27 ran again, and its database holds the newer data.
+    TsChangedSinceImport,
+    /// 0.27's database is exactly the one this build imported (renamed back, never written): this build's database
+    /// holds all of it and whatever was done since.
+    TsUnchangedSinceImport,
+    /// No finished adoption record for 0.27's database: nothing tells which one is newer.
+    Unknown,
+}
+
+/// The conflict between the two databases of `home` for `rust_db`, read without a lock and without touching a file;
+/// `None` when the two are not both there (or an adoption is still to finish).
+pub(crate) fn conflict_in(home: &Path, rust_db: &str) -> Result<Option<Conflict>> {
+    let _ = (home, rust_db);
+    todo!("classify the two databases")
+}
+
 fn both_present(home: &Path, rust_db: &str, ts_db: &str) -> String {
+    both_present_message(home, rust_db, ts_db, &Conflict::Unknown, None, cfg!(windows))
+}
+
+fn both_present_message(
+    home: &Path,
+    rust_db: &str,
+    ts_db: &str,
+    _conflict: &Conflict,
+    _rec: Option<&AdoptRecord>,
+    _windows: bool,
+) -> String {
     format!(
         "both {ts_db} (PPM 0.27's data) and {rust_db} (this version's) are in {}: this happens after going back to \
          0.27 and upgrading again. To import 0.27's data again, rename {rust_db} aside together with its {rust_db}-wal \
@@ -946,15 +978,222 @@ mod tests {
         // Going back to 0.27 (the backup renamed back) and upgrading again: both databases, so it stops and says so.
         fs::rename(h.join(&backup), h.join("ppm.db")).unwrap();
         let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
-        assert!(err.contains("both ppm.db") && err.contains("ppm-rs.db.old"), "{err}");
+        // 0.27 never ran in between: its database is the one imported, and this version's holds the newer data.
+        assert!(err.contains("both ppm.db") && err.contains("ppm-rs.db holds your newest data"), "{err}");
         assert!(h.join("ppm.db").exists() && h.join("ppm-rs.db").exists());
-        assert!(err.contains("ppm-rs.db-wal") && err.contains("ts-handover.json"), "the advice names every file: {err}");
         // Following its advice imports again, under a backup name that does not clash with the first.
         fs::rename(h.join("ppm-rs.db"), h.join("ppm-rs.db.old")).unwrap();
         fs::rename(h.join("vault-files"), h.join("vault-files.rs-old")).unwrap();
         fs::rename(h.join(rec.vault_backup.as_ref().unwrap()), h.join("vault-files")).unwrap();
         let Adopted::Imported { backup: second, .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
         assert_eq!(second, format!("{backup}-2"));
+    }
+
+    /// A folder after: upgrade (0.27's data imported), the way back to 0.27 done WITHOUT moving this build's database
+    /// aside (0.27's database and vault renamed back from their backups, `ppm-rs.db` left where it is). Returns the
+    /// backup name the first import used.
+    fn back_on_027_with_rs_db_kept(h: &Path) -> String {
+        let Adopted::Imported { backup, .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!("first import") };
+        let rec = read_record(&h.join("ppm-rs.db.ts-adopt.json")).unwrap().unwrap();
+        for s in ["", "-wal"] {
+            if exists(&h.join(format!("{backup}{s}"))) {
+                fs::rename(h.join(format!("{backup}{s}")), h.join(format!("ppm.db{s}"))).unwrap();
+            }
+        }
+        fs::rename(h.join("vault-files"), h.join("vault-files.after-0.28")).unwrap();
+        fs::rename(h.join(rec.vault_backup.as_ref().unwrap()), h.join("vault-files")).unwrap();
+        backup
+    }
+
+    /// What PPM 0.27 does to its database once it runs again: writes into it (here a new project, through the WAL).
+    fn run_027_once(h: &Path) {
+        // A different modification time even on a file system that keeps whole seconds.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let c = Connection::open(h.join("ppm.db")).unwrap();
+        c.execute("INSERT INTO projects(path,name,sort_order) VALUES('/work/made-in-027','made-in-027',9)", []).unwrap();
+    }
+
+    /// ppm/462: going back to 0.27 without moving `ppm-rs.db` aside, then pressing Upgrade again, leaves both databases.
+    /// Which one holds the newer data is read from the adoption record's fingerprint of 0.27's database, never guessed:
+    /// 0.27 having written since the import, its database is the newer; renamed back untouched, it is the one already
+    /// imported; with no finished record, nothing tells. Reading changes no file.
+    #[test]
+    fn both_databases_after_going_back_to_027_are_told_apart_by_the_adoption_fingerprint() {
+        // Not both there: no conflict.
+        let home = ts_home(90);
+        let h = home.path();
+        assert_eq!(conflict_in(h, "ppm-rs.db").unwrap(), None, "only 0.27's database");
+        let Adopted::Imported { .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
+        assert_eq!(conflict_in(h, "ppm-rs.db").unwrap(), None, "only this build's database");
+
+        // Back on 0.27 with ppm-rs.db kept, 0.27 not run yet: ppm.db is the very file imported.
+        let home = ts_home(90);
+        let h = home.path();
+        back_on_027_with_rs_db_kept(h);
+        let before = snapshot(h);
+        assert_eq!(conflict_in(h, "ppm-rs.db").unwrap(), Some(Conflict::TsUnchangedSinceImport));
+        assert_eq!(snapshot(h), before, "reading changes nothing");
+
+        // 0.27 ran and wrote: its database is the newer.
+        run_027_once(h);
+        let before = snapshot(h);
+        assert_eq!(conflict_in(h, "ppm-rs.db").unwrap(), Some(Conflict::TsChangedSinceImport));
+        assert_eq!(snapshot(h), before, "reading changes nothing");
+
+        // Both databases and no adoption record: nothing tells which is newer.
+        fs::remove_file(h.join("ppm-rs.db.ts-adopt.json")).unwrap();
+        assert_eq!(conflict_in(h, "ppm-rs.db").unwrap(), Some(Conflict::Unknown));
+        // A record of an adoption still to finish is not this conflict: `adopt` finishes it.
+        let home = ts_home(89);
+        let h = home.path();
+        let Adopted::Imported { backup, .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
+        for s in ["", "-wal"] {
+            fs::rename(h.join(format!("{backup}{s}")), h.join(format!("ppm.db{s}"))).unwrap();
+        }
+        let rec_path = h.join("ppm-rs.db.ts-adopt.json");
+        let mut rec = read_record(&rec_path).unwrap().unwrap();
+        rec.state = "publishing".into();
+        write_record(&rec_path, &rec).unwrap();
+        assert_eq!(conflict_in(h, "ppm-rs.db").unwrap(), None);
+    }
+
+    fn today() -> String {
+        chrono::Utc::now().format("%Y%m%d").to_string()
+    }
+
+    /// ppm/462, the e2e's case: back on 0.27 with `ppm-rs.db` kept, 0.27 used, Upgrade pressed again. `ppm start` and the
+    /// supervisor refuse with what happened, that 0.27's database holds the newest data, and this shell's exact commands
+    /// to move this version's database aside with its `-wal`/`-shm` under a name nothing uses. Refusing changes no file,
+    /// and doing what it says imports 0.27's data, the project made in 0.27 included.
+    #[test]
+    fn the_refusal_after_using_027_again_says_its_data_is_newest_and_how_to_import_it_again() {
+        let home = ts_home(90);
+        let h = home.path();
+        back_on_027_with_rs_db_kept(h);
+        run_027_once(h);
+        // A name taken earlier the same day is not reused, even when only its -wal is left.
+        let date = today();
+        fs::write(h.join(format!("ppm-rs.db.set-aside-{date}-wal")), b"an earlier one").unwrap();
+        let before = snapshot(h);
+        let before_names = names(h);
+
+        let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
+        assert_eq!(refuse_in(h, "ppm-rs.db").unwrap_err().to_string(), err, "every command says the same");
+        let imported_on = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        for want in [
+            "both ppm.db (PPM 0.27's data) and ppm-rs.db (this version's) are in",
+            "after going back to PPM 0.27 without moving ppm-rs.db aside",
+            "PPM stays stopped until one of the two is moved aside; nothing was changed",
+            &format!("ppm.db holds your newest data: PPM 0.27 has written to it since this version imported it on {imported_on}"),
+            "To keep this version's data instead, move ppm.db aside",
+            "docs/upgrade-from-0.27.md",
+        ] {
+            assert!(err.contains(want), "missing {want:?} in:\n{err}");
+        }
+        let aside = format!("ppm-rs.db.set-aside-{date}-2");
+        if cfg!(windows) {
+            assert!(err.contains(&format!("\"ppm-rs.db$s\" \"{aside}$s\"")), "{err}");
+        } else {
+            let lines: Vec<&str> = err.lines().map(str::trim).collect();
+            let cd = format!("cd '{}'", h.display());
+            let commands = [
+                cd.as_str(),
+                &format!("mv ppm-rs.db {aside}"),
+                &format!("[ -e ppm-rs.db-wal ] && mv ppm-rs.db-wal {aside}-wal"),
+                &format!("[ -e ppm-rs.db-shm ] && mv ppm-rs.db-shm {aside}-shm"),
+                "ppm start",
+            ];
+            let at = lines.iter().position(|l| *l == commands[0]).unwrap_or_else(|| panic!("no cd line in:\n{err}"));
+            assert_eq!(&lines[at..at + commands.len()], &commands[..], "the commands, in order, one per line:\n{err}");
+        }
+        assert_eq!(snapshot(h), before, "refusing changes no file");
+        assert_eq!(names(h).into_iter().filter(|n| !n.ends_with(".adopt.lock")).collect::<Vec<_>>(), before_names);
+
+        // Doing what it says: the next start imports 0.27's data, with what was made in 0.27.
+        for s in ["", "-wal", "-shm"] {
+            if exists(&h.join(format!("ppm-rs.db{s}"))) {
+                fs::rename(h.join(format!("ppm-rs.db{s}")), h.join(format!("{aside}{s}"))).unwrap();
+            }
+        }
+        let Adopted::Imported { .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!("imported again") };
+        let db = Connection::open_with_flags(h.join("ppm-rs.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let made: i64 = db.query_row("SELECT count(*) FROM projects WHERE name='made-in-027'", [], |r| r.get(0)).unwrap();
+        assert_eq!(made, 1);
+        assert!(h.join(&aside).exists(), "this version's earlier database is kept");
+    }
+
+    /// Back on 0.27 with `ppm-rs.db` kept, but 0.27 never wrote: this version's database holds the newest data, and the
+    /// refusal says to put `ppm.db` back under its own backup name and this version's vault folder back in place (the
+    /// guide's way back swapped them). Doing so leaves the folder as the first upgrade did: nothing left to adopt.
+    #[test]
+    fn the_refusal_when_027_never_wrote_says_this_versions_data_is_newest_and_how_to_keep_it() {
+        let home = ts_home(90);
+        let h = home.path();
+        let backup = back_on_027_with_rs_db_kept(h);
+        let rec = read_record(&h.join("ppm-rs.db.ts-adopt.json")).unwrap().unwrap();
+        let vb = rec.vault_backup.clone().unwrap();
+        let before = snapshot(h);
+        let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
+        assert!(err.contains("ppm-rs.db holds your newest data: ppm.db is the very file this version imported"), "{err}");
+        assert!(err.contains("To import 0.27's ppm.db again instead, move ppm-rs.db aside"), "{err}");
+        if !cfg!(windows) {
+            let lines: Vec<&str> = err.lines().map(str::trim).collect();
+            for want in [
+                format!("mv ppm.db {backup}"),
+                format!("[ -e ppm.db-wal ] && mv ppm.db-wal {backup}-wal"),
+                format!("mv vault-files {vb}"),
+                "mv vault-files.after-0.28 vault-files".to_owned(),
+                "ppm start".to_owned(),
+            ] {
+                assert!(lines.contains(&want.as_str()), "missing {want:?} in:\n{err}");
+            }
+        }
+        assert_eq!(snapshot(h), before, "refusing changes no file");
+
+        // Doing what it says.
+        for s in ["", "-wal", "-shm"] {
+            if exists(&h.join(format!("ppm.db{s}"))) {
+                fs::rename(h.join(format!("ppm.db{s}")), h.join(format!("{backup}{s}"))).unwrap();
+            }
+        }
+        fs::rename(h.join("vault-files"), h.join(&vb)).unwrap();
+        fs::rename(h.join("vault-files.after-0.28"), h.join("vault-files")).unwrap();
+        assert!(matches!(adopt(h, "ppm-rs.db", &not_running).unwrap(), Adopted::Nothing));
+        refuse_in(h, "ppm-rs.db").unwrap();
+    }
+
+    /// Both databases and no adoption record: the refusal says nothing tells which is newer, and still gives both ways.
+    #[test]
+    fn the_refusal_with_no_adoption_record_does_not_guess() {
+        let home = ts_home(90);
+        let h = home.path();
+        fs::write(h.join("ppm-rs.db"), b"this build's own database").unwrap();
+        let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
+        assert!(err.contains("Nothing tells which of the two is newer"), "{err}");
+        assert!(err.contains("If you used PPM 0.27 last") && err.contains("To keep this version's data instead"), "{err}");
+        assert!(!err.contains("holds your newest data"), "{err}");
+    }
+
+    /// The commands are this machine's shell's: PowerShell on Windows, sh elsewhere, each quoting the folder for itself.
+    #[test]
+    fn the_refusal_gives_powershell_commands_on_windows_and_sh_elsewhere() {
+        let home = Path::new("/home/o'neil/.ppm");
+        let msg = |windows| both_present_message(home, "ppm-rs.db", "ppm.db", &Conflict::TsChangedSinceImport, None, windows);
+        let date = today();
+        let ps = msg(true);
+        let ps_lines: Vec<&str> = ps.lines().map(str::trim).collect();
+        assert!(ps_lines.contains(&"cd -LiteralPath '/home/o''neil/.ppm'"), "{ps}");
+        let want = format!(
+            "foreach ($s in '', '-wal', '-shm') {{ if (Test-Path -LiteralPath \"ppm-rs.db$s\") {{ Rename-Item -LiteralPath \"ppm-rs.db$s\" \"ppm-rs.db.set-aside-{date}$s\" }} }}"
+        );
+        assert!(ps_lines.contains(&want.as_str()), "{ps}");
+        assert!(!ps.contains("mv ") && !ps.contains("[ -e"), "{ps}");
+        let sh = msg(false);
+        let sh_lines: Vec<&str> = sh.lines().map(str::trim).collect();
+        assert!(sh_lines.contains(&r"cd '/home/o'\''neil/.ppm'"), "{sh}");
+        assert!(sh_lines.contains(&format!("mv ppm-rs.db ppm-rs.db.set-aside-{date}").as_str()), "{sh}");
+        assert!(sh_lines.contains(&"ppm start") && ps_lines.contains(&"ppm start"));
+        assert!(!sh.contains("Rename-Item"), "{sh}");
     }
 
     /// Upgrade, the way back done without the database's `-wal`/`-shm`, upgrade again: the leftovers are set aside
