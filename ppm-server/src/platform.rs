@@ -2764,7 +2764,9 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
 
     let sid_str = windows_current_user_sid_string()?;
     let inherit = if for_dir { "OICI" } else { "" };
-    let sddl = format!("D:P(A;{inherit};FA;;;{sid_str})(A;{inherit};FA;;;SY)\0");
+    // The owner is named too: without it an elevated process makes the Administrators group the owner (its token's
+    // default), and the owner check that guards these paths then refuses them for good.
+    let sddl = format!("O:{sid_str}D:P(A;{inherit};FA;;;{sid_str})(A;{inherit};FA;;;SY)\0");
     let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
     let mut sd: *mut c_void = std::ptr::null_mut();
     if unsafe {
@@ -3878,6 +3880,20 @@ mod tests {
         assert!(!is_single_normal_component(".."));
         assert!(!is_single_normal_component("a/b"));
         assert!(!is_single_normal_component(r"a\b"));
+    }
+
+    /// A private folder or file PPM creates is owned by the user, also when PPM runs elevated: an elevated token's
+    /// default owner is the Administrators group, which the owner check (`is_path_owned_by_current_user`) then refused,
+    /// for good, so saved connections and an import of a 0.27 home that had them failed.
+    #[test]
+    fn a_private_folder_and_file_are_owned_by_the_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = open_dir_readonly(tmp.path()).unwrap();
+        mkdirat_mode(&root, "secrets", 0o700).unwrap();
+        assert!(is_path_owned_by_current_user(&tmp.path().join("secrets")).unwrap(), "private folder");
+        let secrets = openat_dir_nofollow(&root, "secrets").unwrap();
+        drop(create_new_file_at(&secrets, "key", 0o600).unwrap());
+        assert!(is_path_owned_by_current_user(&tmp.path().join("secrets").join("key")).unwrap(), "private file");
     }
 
     #[test]
