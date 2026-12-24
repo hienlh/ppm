@@ -495,8 +495,8 @@ mod tests {
         assert!(one_shot.is_ok(),"free still serves");
     }
 
-    /// Saves OAuth accounts in the order given: `(id, priority, session use, weekly use)`; usage is `None` for an account
-    /// with no reading yet. `strategy` is stored as the rotation strategy.
+    /// Saves OAuth accounts in the order given: `(id, priority, session use, weekly use)`, each with a usage reading.
+    /// `strategy` is stored as the rotation strategy.
     fn seed(s: &crate::Server, strategy: &str, rows: &[(&str, i64, f64, f64)]) {
         let db = s._db_anchor.lock().unwrap();
         super::settings_store::put(&db, "account_strategy", &json!(strategy)).unwrap();
