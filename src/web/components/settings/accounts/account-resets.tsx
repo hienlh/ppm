@@ -35,6 +35,8 @@ export interface ResetLine {
   key: string;
   title: ReactNode;
   expiresAt?: string;
+  /** It has an expiry the reading did not carry: "expiry unknown", not "No expiry". */
+  expiryUnknown?: boolean;
 }
 
 /**
@@ -75,7 +77,7 @@ export function ResetsSection({ count, lines, usable, onOpen }: {
             data-testid="reset-line-expiry"
             className={`text-right tabular-nums ${l.expiresAt && expiresSoon(l.expiresAt) ? "text-warning" : "text-text-subtle"}`}
           >
-            {formatResetExpiry(l.expiresAt, { compact: true })}
+            {formatResetExpiry(l.expiresAt, { compact: true, unknown: l.expiryUnknown })}
           </span>
         </div>
       ))}
@@ -84,10 +86,11 @@ export function ResetsSection({ count, lines, usable, onOpen }: {
 }
 
 /** One reset in the sheet: what it is, when it expires, its button or why it has none. */
-export function ResetRow({ title, detail, expiresAt, action, blockedReason, onUse, testId }: {
+export function ResetRow({ title, detail, expiresAt, expiryUnknown, action, blockedReason, onUse, testId }: {
   title: ReactNode;
   detail?: string;
   expiresAt?: string;
+  expiryUnknown?: boolean;
   /** The button's label ("Reset for free", "Use reset"). */
   action: string;
   /** Why it cannot be spent now; the button is then disabled. `true` disables it without a line
@@ -105,7 +108,7 @@ export function ResetRow({ title, detail, expiresAt, action, blockedReason, onUs
             data-testid="reset-row-expiry"
             className={`text-[11px] ${expiresAt && expiresSoon(expiresAt) ? "text-warning" : "text-text-subtle"}`}
           >
-            {expiresAt ? formatResetExpiry(expiresAt).replace(/^./, (c) => c.toUpperCase()) : "No expiry"}
+            {formatResetExpiry(expiresAt, { unknown: expiryUnknown }).replace(/^./, (c) => c.toUpperCase())}
           </p>
         </div>
         <Button

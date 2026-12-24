@@ -11,6 +11,7 @@ process.env.TZ = "UTC";
 installDom();
 const fmt = await import("../../src/web/components/settings/accounts/reset-expiry-format");
 const { ResetRow, ResetsSection } = await import("../../src/web/components/settings/accounts/account-resets");
+const { CodexResetCreditButton } = await import("../../src/web/components/settings/accounts/codex-reset-credit-button");
 
 afterAll(uninstallDom);
 
@@ -63,6 +64,13 @@ describe("formatResetExpiry", () => {
     expect(fmt.expiryLeft("not a date", NOW)).toBeNull();
   });
 
+  it("says 'expiry unknown' only when asked to, for a reset that has an expiry the reading lacks", () => {
+    expect(fmt.formatResetExpiry(undefined, { now: NOW, unknown: true })).toBe("expiry unknown");
+    expect(fmt.formatResetExpiry("not a date", { now: NOW, unknown: true })).toBe("expiry unknown");
+    expect(fmt.formatResetExpiry(undefined, { now: NOW })).toBe("No expiry");
+    expect(fmt.formatResetExpiry(at(13 * H), { now: NOW, unknown: true })).toContain("· 13h left");
+  });
+
   it("warns within 7 days, and for an expiry already past", () => {
     expect(fmt.expiresSoon(at(13 * H), NOW)).toBe(true);
     expect(fmt.expiresSoon(at(7 * 24 * H), NOW)).toBe(true);
@@ -95,6 +103,27 @@ describe("the reset lines", () => {
     const text = row.container.querySelector('[data-testid="reset-row-expiry"]')!.textContent!;
     expect(text).toBe(`E${fmt.formatResetExpiry(soon).slice(1)}`);
     expect(text).toMatch(/^Expires .+ · 12h left$/);
+    await row.unmount();
+  });
+
+  it("a Codex reading that lists only the soonest credit: the others read 'expiry unknown', not 'No expiry'", async () => {
+    const soon = new Date(Date.now() + 29 * H).toISOString();
+    const view = await mount(
+      <CodexResetCreditButton
+        account={{ id: "x", label: "Codex" }}
+        usage={{ resetCredits: { available: 3, nextExpiresAt: soon, title: "Full reset", nextCreditId: "c1" } }}
+        onDone={() => {}}
+      />,
+    );
+    const lines = Array.from(view.container.querySelectorAll('[data-testid="reset-line-expiry"]')).map((n) => n.textContent);
+    expect(lines).toEqual([fmt.formatResetExpiry(soon, { compact: true }), "expiry unknown", "expiry unknown"]);
+    expect(view.container.textContent).not.toContain("No expiry");
+
+    await view.unmount();
+
+    // The Use sheet's rows read the same (the dialog itself needs a real browser; the row does not).
+    const row = await mount(<ResetRow title="Full reset" expiryUnknown action="Use reset" onUse={() => {}} />);
+    expect(row.container.querySelector('[data-testid="reset-row-expiry"]')!.textContent).toBe("Expiry unknown");
     await row.unmount();
   });
 });

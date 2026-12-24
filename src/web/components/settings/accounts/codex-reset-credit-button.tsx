@@ -94,7 +94,7 @@ export function CodexResetCreditButton({ account, usage, onDone }: {
     <>
       <ResetsSection
         count={credits.available}
-        lines={list.map((c, i) => ({ key: c.id ?? String(i), title: c.title ?? "Full reset", expiresAt: c.expiresAt }))}
+        lines={list.map((c, i) => ({ key: c.id ?? String(i), title: c.title ?? "Full reset", expiresAt: c.expiresAt, expiryUnknown: !c.expiresAt }))}
         usable={atLimit}
         onOpen={() => setOpen(true)}
       />
@@ -109,6 +109,7 @@ export function CodexResetCreditButton({ account, usage, onDone }: {
                   title={c.title ?? "Full reset"}
                   detail="Resets the 5-hour and weekly usage to 0%. The weekly reset date then counts from your next use."
                   expiresAt={c.expiresAt}
+                  expiryUnknown={!c.expiresAt}
                   action="Use reset"
                   blockedReason={atLimit ? null : true}
                   onUse={() => setConfirm(c)}

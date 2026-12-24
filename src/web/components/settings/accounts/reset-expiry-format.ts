@@ -58,19 +58,21 @@ export function expiresSoon(iso: string, now = Date.now()): boolean {
 
 /**
  * The full line: "expires Dec 25, 07:59 · 12h left", "expires Mar 9, 2027 · 75 days left",
- * "expired Dec 24, 03:00". Without a moment, "No expiry".
+ * "expired Dec 24, 03:00". Without a moment, "No expiry" — or "expiry unknown" when `unknown` says the
+ * reset does have one that the reading did not carry (Codex lists only the soonest credit's).
  *
  * `compact` (the card's narrow lines and Switch account) drops the time of day once the expiry is
  * 48 hours or more away, where the day is enough; the Use sheet and the confirmations never do.
  */
 export function formatResetExpiry(
   iso: string | null | undefined,
-  opts: { now?: number; compact?: boolean } = {},
+  opts: { now?: number; compact?: boolean; unknown?: boolean } = {},
 ): string {
   const now = opts.now ?? Date.now();
-  if (!iso) return "No expiry";
+  const none = opts.unknown ? "expiry unknown" : "No expiry";
+  if (!iso) return none;
   const at = Date.parse(iso);
-  if (!Number.isFinite(at)) return "No expiry";
+  if (!Number.isFinite(at)) return none;
   if (at <= now) return `expired ${expiryMoment(iso, now)}`;
   const far = at - now >= EXPIRY_HOURS_BELOW * HOUR_MS;
   const when = opts.compact && far ? expiryDay(iso, now) : expiryMoment(iso, now);
