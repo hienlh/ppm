@@ -234,7 +234,15 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
     }
 
     // A rooted path is outside the project on every platform: `/`, and Git Bash's `/c/...` drive form.
-    for cmd in ["cd / && rm -rf x", "rm -rf /c/Users/bob/stuff", "rm -rf /var/lib/build"] {
+    // cmd's script is split without bash escapes, from PowerShell (`/c`) and from Git Bash (`//c`).
+    for cmd in [r"cmd /c rd /s /q C:\Users\bob", r"cmd.exe /k del /q C:\Users\bob\x.txt"] {
+        assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+    }
+    for cmd in [r#"cmd //c "rd /s /q C:\\Users\\bob""#, r#"cmd /c "rd /s /q C:\Users\bob""#] {
+        assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "bash cmd={cmd}");
+    }
+    // A drive path in double quotes keeps its `\` in bash, so it is still a drive path outside the project.
+    for cmd in ["cd / && rm -rf x", "rm -rf /c/Users/bob/stuff", "rm -rf /var/lib/build", r#"rm -rf "C:\Users\PC\Documents""#] {
         assert!(cats(cmd, &root, &root, &prod).contains(&"destructive"), "cmd={cmd}");
     }
     // On Windows a path rooted on the current drive (`\Users\...`, `/var/...`) is absolute too, as Node's win32 rule

@@ -130,8 +130,10 @@ static NESTED_SHELLS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(bash|sh|zsh|dash|ksh|fish|pwsh|powershell|cmd)$").unwrap()
 });
 
+/// The flag before a nested shell's script. `//c` and `//k` are how Git Bash spells cmd's `/c` and `/k` (a single
+/// `/c` would be rewritten into a path by MSYS).
 static NESTED_FLAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i-u)^(-c|-lc|-ic|-command|-c:|/c|/k)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)^(-c|-lc|-ic|-command|-c:|/c|/k|//c|//k)$").unwrap());
 
 static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
@@ -554,7 +556,10 @@ fn shell_hard_limits_inner(
             if let Some(flag_idx) = args.iter().position(|a| NESTED_FLAG.is_match(a)) {
                 let script = args[flag_idx + 1..].join(" ");
                 if !script.is_empty() {
-                    let nested_ps = matches!(prog, "pwsh" | "powershell");
+                    // PowerShell and cmd keep `\` as a path separator: split their script without bash's
+                    // backslash escapes, or `cmd /c rd /s /q C:\Users\bob` reads as `C:Usersbob`, a name inside
+                    // the project.
+                    let nested_ps = matches!(prog, "pwsh" | "powershell" | "cmd");
                     for h in shell_hard_limits_inner(
                         &script,
                         project_root,
