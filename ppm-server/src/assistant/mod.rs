@@ -131,6 +131,12 @@ pub(crate) mod forward_blocks;
 pub(crate) mod chat_control;
 mod card_images;
 pub(crate) mod card_store;
+pub(crate) mod card_snooze;
+pub(crate) mod card_snooze_choices;
+#[cfg(test)]
+mod card_snooze_tests;
+#[cfg(test)]
+mod card_snooze_choices_tests;
 pub(crate) mod card_notes;
 pub(crate) mod card_lookup;
 pub(crate) mod card_offer;

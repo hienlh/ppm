@@ -601,4 +601,75 @@ mod card_outbound_trace {
     scenario!(card_outbound_trace_gate, "gate");
     scenario!(card_outbound_trace_no_catch_up, "no-catch-up");
     scenario!(card_outbound_trace_held_desk, "held-desk");
+
+    // ── Snooze (written before the implementation) ──────────────────────────────────────────────────────────────
+    // `snoozed` rewrites the copies already on the phone (no buttons to answer, "Snoozed until …", Show now): the sink
+    // records it as `{"snoozed": id}` once `Sink` has that method. `resurfaced` rings a new message, under quiet hours
+    // like a new card. `unsnoozed` (the user's own Show now) sends nothing new.
+
+    fn sends(step: &Value) -> Vec<Value> {
+        step["calls"].as_array().unwrap().iter().filter_map(|c| c.get("send").cloned()).collect()
+    }
+
+    #[test]
+    fn a_snoozed_card_loses_its_buttons_on_the_phone_and_rings_anew_when_it_comes_back() {
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"A","kind":"needs_decision","outbound":"sent"},
+                {"op":"attach"},
+                {"op":"event","card":"A","change":"snoozed","fields":{"snoozedUntil":5000}},
+                {"op":"event","card":"A","change":"resurfaced","fields":{"snoozedUntil":null,"resurfacedAt":5000,"outbound":"pending"}}
+            ]}"#,
+        );
+        assert_eq!(got[2]["calls"], json!([{"snoozed":"A"}]), "the copies say it is snoozed; nothing new is sent");
+        assert_eq!(sends(&got[3]), vec![json!(["A"])], "back: a new message rings");
+        assert_eq!(got[3]["outbound"]["A"], "sent");
+    }
+
+    #[test]
+    fn a_card_back_in_quiet_hours_waits_for_them_to_end_unless_it_is_urgent() {
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"A","kind":"done","outbound":"sent"},
+                {"op":"card","label":"U","kind":"urgent","outbound":"sent"},
+                {"op":"attach"},
+                {"op":"quiet","end":90000},
+                {"op":"event","card":"A","change":"resurfaced","fields":{"resurfacedAt":5000,"outbound":"pending"}},
+                {"op":"event","card":"U","change":"resurfaced","fields":{"resurfacedAt":5000,"outbound":"pending"}},
+                {"op":"quiet","end":null},
+                {"op":"advance","ms":100000}
+            ]}"#,
+        );
+        assert!(sends(&got[4]).is_empty(), "held for the end of quiet hours");
+        assert_eq!(got[4]["outbound"]["A"], "held");
+        assert_eq!(sends(&got[5]), vec![json!(["U"])], "an urgent card rings at once");
+        assert!(sends(&got[7]).iter().any(|s| s.as_array().unwrap().contains(&json!("A"))), "sent once quiet hours end");
+    }
+
+    #[test]
+    fn show_now_sends_nothing_new() {
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"A","kind":"needs_decision","outbound":"sent"},
+                {"op":"attach"},
+                {"op":"event","card":"A","change":"unsnoozed","fields":{"snoozedUntil":null,"resurfacedAt":2000}}
+            ]}"#,
+        );
+        assert!(sends(&got[2]).is_empty());
+        assert_eq!(got[2]["outbound"]["A"], "sent");
+    }
+
+    #[test]
+    fn a_reminder_owed_while_nothing_could_reach_the_phone_goes_out_once_it_can() {
+        // The card came back while the bridge was down: `outbound='pending'` keeps the reminder owed, done reports included.
+        // `FakeDeps::unsent_waiting` mirrors the live query (`LiveDeps::unsent_waiting` in `telegram/card_relay.rs`): widen both.
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"R","kind":"done","outbound":"pending"},
+                {"op":"set","card":"R","fields":{"resurfacedAt":900}},
+                {"op":"attach"}
+            ]}"#,
+        );
+        assert!(sends(&got[2]).iter().any(|s| s.as_array().unwrap().contains(&json!("R"))));
+    }
 }

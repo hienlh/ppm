@@ -163,6 +163,16 @@ E2E (Playwright, HIEN-PC, desktop + 390px, server PPM nháp với `PPM_RS_HOME` 
 - Tắt server khi đang hẹn, bật lại sau giờ hẹn → thẻ hiện lại.
 - Telegram dùng bridge giả (không gọi bot thật).
 
+### Test viết trước (fail-first, đã có trên nhánh, CHƯA chạy)
+- Khung API, thân `unimplemented!`: `ppm-server/src/assistant/card_snooze.rs`, `card_snooze_choices.rs` (khai báo trong `assistant/mod.rs`).
+- `card_snooze_tests.rs` (13 test): rời list/bộ đếm nhưng vẫn open; không đụng reply chat đang chờ; loại nào hẹn được; từ chối (đóng, không có, <1 phút, `rev` cũ); hạn trước mốc cần xác nhận; rút/thay/restore xoá hẹn; trả lời trong chat thì không hiện lại; tới hạn lên đầu + `outbound='pending'`; nhắc bù sau khi PPM tắt; Show now không rung; hẹn lại thẻ vừa hiện; thứ tự mục Snoozed; tool `card_snooze` + `chats_attention` nói về snoozed.
+- `card_snooze_choices_tests.rs` (9 test): mốc London thứ Năm, ẩn tối nay khi <30 phút, Chủ nhật bỏ "Monday", múi giờ Saigon, đổi giờ mùa hè, mốc trước hạn / sau hạn, hạn quá gần, `resolve`, múi giờ hỏng.
+- `card_outbound.rs` (4 test mới trong `card_outbound_trace`): `snoozed` sửa bản sao, `resurfaced` rung tin mới, giờ yên lặng giữ (urgent rung), Show now không gửi, nhắc bù khi bridge lên. Cần thêm `Sink::snoozed` và sửa `FakeDeps::unsent_waiting` cùng `LiveDeps::unsent_waiting`.
+- `waiting_cards.rs`: thẻ đang hẹn không bị nhắc quá lâu (bản thật `startup.rs:155` phải trả `snoozedUntil`).
+- Web `tests/web/waiting-card-snooze.test.tsx`: store, store Snoozed mới, chữ "back at …", phím Z, API, nút trong thanh, menu mốc, hỏi lại khi qua hạn, mục Snoozed + Show now.
+- Chưa có: test bàn phím Telegram (`build_message`, `press_action`) và test route HTTP — viết lúc code, theo test có sẵn của hai file đó.
+- Worktree chưa có `node_modules` nên chưa chạy test web; Rust chưa chạy vì Mac đang dựng 0.28.0. Lần chạy đầu có thể lộ lỗi biên dịch nhỏ trong test.
+
 ## 11. Các bước làm (sau khi QL báo)
 
 1. Cột + migration + `render` + xoá hẹn trong `cas_in`; lọc ở mọi chỗ đọc "đang chờ" (grep `status='open'` trên `assistant_cards`, xếp loại từng chỗ: đếm/nhắc → bỏ thẻ hẹn; chat vẫn bị chặn như `restart_scan.rs:685` → giữ).

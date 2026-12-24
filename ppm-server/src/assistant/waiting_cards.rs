@@ -374,6 +374,17 @@ pub(crate) mod tests {
         assert!(c["payload"].get("chat").is_none() && c["payload"].get("deciding").is_none());
     }
 
+    /// Written before the implementation: a card the user snoozed is not rung as overdue while snoozed.
+    #[test]
+    fn a_snoozed_card_is_not_rung_as_overdue() {
+        let store = Store::default();
+        store.create(mirror_card_input(&owner(true), &bash("r1"), "s1", &store, Map::new()));
+        store.cards.lock().unwrap()[0]["snoozedUntil"] = json!(99_000);
+        mark_overdue("s1", "r1", 5_000, false, 0, &store);
+        assert_eq!(store.changes.lock().unwrap().iter().filter(|(_, c)| *c == "overdue").count(), 0);
+        assert!(store.cards.lock().unwrap()[0]["payload"].get("waitingSince").is_none());
+    }
+
     #[test]
     fn overdue_marks_once_and_resolution_says_how() {
         let store = Store::default();
