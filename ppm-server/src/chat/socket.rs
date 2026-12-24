@@ -6054,9 +6054,9 @@ impl Turn {
     /// TS `queuedMessageStarted`: a message the CLI starts reading once the turn before it is over opens the next turn,
     /// so the tabs show the AI working again at once (an idle phase becomes `thinking`), not when the model's first token
     /// arrives, which can be seconds later (ppm/84). A turn the CLI opens with no message of anyone's (its answer to a
-    /// background task's end, a prompt it submits itself) starts the same way: it often opens with thinking or a tool,
-    /// and only a text block would otherwise move the phase, so the tabs read it as idle (no Stop) and drew its blocks
-    /// into the answer before it.
+    /// background task's end, from that turn's first block; a prompt it submits itself) starts the same way: it often
+    /// opens with thinking or a tool, and only a text block would otherwise move the phase, so the tabs read it as idle
+    /// (no Stop) and drew its blocks into the answer before it.
     fn queued_turn_started(&self) {
         if self.state.lock().unwrap()["phase"] == "idle" {
             self.emit(json!({"type":"phase_changed","phase":"thinking"}));
@@ -7694,11 +7694,20 @@ impl Turn {
                         if let Some(spy) = nested_spy.as_mut() {
                             for child in spy.stop_all() { self.emit(child); }
                         }
+                        // The turn the CLI opened for a task's end had started showing, so the chat reads working: it
+                        // ends here, as a Stop ends it, or the chat would stay working with nothing running and every
+                        // wake, schedule and waiting message would wait on it.
+                        if !ended && self.state.lock().unwrap()["phase"]!="idle" {self.stopped_done(last_assistant_uuid.take());}
                         return Ok(());
                     }
                     Err(e)=>return Err(e),
                 };
                     if !matches!(f["type"].as_str(),Some("control_request"|"control_response")){self.trace.lock().unwrap().heard();}
+                    // The turn the CLI opened for a task's end shows the chat working from its first block, not from the
+                    // notification: a CLI that never opens it leaves the chat idle.
+                    if notification_turn && matches!(f["type"].as_str(),Some("stream_event"|"assistant")) && f["parent_tool_use_id"].as_str().is_none_or(str::is_empty) {
+                        self.queued_turn_started();
+                    }
                     // A turn with no PPM account (the CLI's own sign-in, a key) still waits out a rate limit or a server
                     // error 15/30/60 s, as TS does whatever the account; there is just no account to switch to or mark.
                     // A long-context refusal goes again without 1M whatever the login, so it is handled with none too.
@@ -7920,7 +7929,6 @@ impl Turn {
                                 }
                                 followup_ids=self.preview.lock().unwrap().task_ends.iter().map(|e|e.task_id.clone()).collect();
                                 self.note_turn_without_message(); turn=uuid::Uuid::new_v4().to_string(); ended=false; notification_turn=true;
-                                self.queued_turn_started();
                             }
                         }
                     }
