@@ -1151,3 +1151,5 @@ Rủi ro biên dịch (mốc 3): `model_change::claude_offers` đổi chữ ký 
 **Đợt 5 còn lại:** chỉ phần 2 (heavy_gate, 5 commit ppm/157) chờ ppm467.
 
 | 25/12 06:51 | Gộp đợt 5b mốc 3 (`merge/ppm396-w5b` @e008514cc) | model_change nhận model CLI báo (claude_models::ids); test cửa Antigravity lô D. Đợt 5 chỉ còn heavy_gate (5 commit ppm/157), chờ ppm467 |
+| 25/12 06:56 | tsc toàn nhánh @ecd20689b | 2 lỗi: thẻ file kiểu `audio` (shared type có, web chưa) → sửa `26ce4726b` (icon Music, viewer `none`: bản ghi phát trên thẻ); tsc 0 lỗi |
+| 25/12 06:55 | Mac `ppm396-ecd20689b-check3` (cargo check, chen sau 468; swap 7,2 GiB trước khi gửi) | **FAILED** sau 5 s: lỗi cú pháp `chat/socket.rs` — `impl Turn {` không đóng. Dò ngoặc bằng script (đã kiểm trên f166ef94e xanh): commit đầu tiên làm lệch là `83e8e36c0` (đợt 5, chuyển tay 0986ff897). Giao chat đợt 5 sửa. Trả Mac ngay |
