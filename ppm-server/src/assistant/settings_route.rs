@@ -45,6 +45,8 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/speech/install"),
     ("POST", "/api/speech/uninstall"),
     ("POST", "/api/speech/gpu"),
+    ("POST", "/api/speech/tts/install"),
+    ("POST", "/api/speech/tts/uninstall"),
     ("POST", "/api/lsp/install"),
     ("POST", "/api/lsp/uninstall"),
     ("POST", "/api/remote-desktop/relay/install"),
