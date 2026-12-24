@@ -14,17 +14,9 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { useMinuteClock } from "@/hooks/use-minute-clock";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { expiresSoon, formatResetExpiry } from "./reset-expiry-format";
-
-/** "Dec 11, 5:00 AM", with the year when it is not this one. */
-export function resetWhen(iso: string): string {
-  const d = new Date(iso);
-  const sameYear = d.getFullYear() === new Date().getFullYear();
-  return d.toLocaleString(undefined, {
-    month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }), hour: "numeric", minute: "2-digit",
-  });
-}
 
 /** The earliest of these ISO times, if any. */
 export function soonest(times: Array<string | undefined>): string | undefined {
@@ -52,6 +44,8 @@ export function ResetsSection({ count, lines, usable, onOpen }: {
   usable: boolean;
   onOpen: () => void;
 }) {
+  // The time left is counted in hours and minutes, so it has to keep moving while the card is open.
+  const now = useMinuteClock();
   return (
     <div className="w-full space-y-1 border-t border-dashed border-border/60 pt-2 text-[11px]" data-testid="resets-section">
       <div className="flex items-center justify-between gap-2">
@@ -75,9 +69,9 @@ export function ResetsSection({ count, lines, usable, onOpen }: {
           <span className="min-w-3 flex-1 border-b border-dotted border-border" aria-hidden />
           <span
             data-testid="reset-line-expiry"
-            className={`text-right tabular-nums ${l.expiresAt && expiresSoon(l.expiresAt) ? "text-warning" : "text-text-subtle"}`}
+            className={`text-right tabular-nums ${l.expiresAt && expiresSoon(l.expiresAt, now) ? "text-warning" : "text-text-subtle"}`}
           >
-            {formatResetExpiry(l.expiresAt, { compact: true, unknown: l.expiryUnknown })}
+            {formatResetExpiry(l.expiresAt, { now, compact: true, unknown: l.expiryUnknown })}
           </span>
         </div>
       ))}
@@ -99,6 +93,7 @@ export function ResetRow({ title, detail, expiresAt, expiryUnknown, action, bloc
   onUse: () => void;
   testId?: string;
 }) {
+  const now = useMinuteClock();
   return (
     <div className="rounded-md border border-border/60 p-3 space-y-1" data-testid={testId}>
       <div className="flex items-start justify-between gap-3">
@@ -106,9 +101,9 @@ export function ResetRow({ title, detail, expiresAt, expiryUnknown, action, bloc
           <p className="text-sm font-medium">{title}</p>
           <p
             data-testid="reset-row-expiry"
-            className={`text-[11px] ${expiresAt && expiresSoon(expiresAt) ? "text-warning" : "text-text-subtle"}`}
+            className={`text-[11px] ${expiresAt && expiresSoon(expiresAt, now) ? "text-warning" : "text-text-subtle"}`}
           >
-            {formatResetExpiry(expiresAt, { unknown: expiryUnknown }).replace(/^./, (c) => c.toUpperCase())}
+            {formatResetExpiry(expiresAt, { now, unknown: expiryUnknown }).replace(/^./, (c) => c.toUpperCase())}
           </p>
         </div>
         <Button

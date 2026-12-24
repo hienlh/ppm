@@ -16,8 +16,8 @@ import { Button } from "@/components/ui/button";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { usageLimitReached } from "../../../../shared/usage-extra.ts";
 import type { LimitBucket, ResetCredits } from "../../../../types/chat";
-import { ResetRow, ResetsSection, ResetsSheet, resetWhen } from "./account-resets";
-import { formatResetExpiry } from "./reset-expiry-format";
+import { ResetRow, ResetsSection, ResetsSheet } from "./account-resets";
+import { expiryMoment, formatResetExpiry } from "./reset-expiry-format";
 
 type Outcome = "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed";
 type Credit = { id?: string; title?: string; expiresAt?: string };
@@ -68,7 +68,7 @@ export function CodexResetCreditButton({ account, usage, onDone }: {
     }
   }
 
-  const weeklyNow = usage.weekly?.resetsAt ? resetWhen(usage.weekly.resetsAt) : null;
+  const weeklyNow = usage.weekly?.resetsAt ? expiryMoment(usage.weekly.resetsAt) : null;
   const confirmBody = confirm && (
     <div className="space-y-3" data-testid="codex-reset-credit-confirm">
       <p className="text-sm">Use 1 of <span className="font-medium">{account.label}</span>'s {credits.available} free reset{credits.available === 1 ? "" : "s"}?</p>

@@ -7,13 +7,17 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { installDom, mount, uninstallDom } from "./helpers/react-dom";
 
 // The moment is drawn in the viewer's zone; pin it so the expected text is the same everywhere.
+const ORIGINAL_TZ = process.env.TZ;
 process.env.TZ = "UTC";
 installDom();
 const fmt = await import("../../src/web/components/settings/accounts/reset-expiry-format");
 const { ResetRow, ResetsSection } = await import("../../src/web/components/settings/accounts/account-resets");
 const { CodexResetCreditButton } = await import("../../src/web/components/settings/accounts/codex-reset-credit-button");
 
-afterAll(uninstallDom);
+afterAll(() => {
+  uninstallDom();
+  if (ORIGINAL_TZ === undefined) delete process.env.TZ; else process.env.TZ = ORIGINAL_TZ;
+});
 
 const H = 3_600_000;
 const NOW = Date.parse("2026-12-24T19:08:00Z");
@@ -46,6 +50,23 @@ describe("formatResetExpiry", () => {
 
   it("compact keeps the time under 48 hours", () => {
     expect(fmt.formatResetExpiry("2026-12-25T07:59:00Z", { now: NOW, compact: true })).toBe("expires Dec 25, 07:59 · 12h left");
+  });
+
+  it("draws the moment in the viewer's zone, and the year by that zone's calendar", () => {
+    const iso = "2026-12-31T17:00:00Z"; // 17:00 UTC, already New Year's Day in Saigon
+    const now = Date.parse("2026-12-24T19:08:00Z");
+    try {
+      process.env.TZ = "Asia/Saigon";
+      expect(fmt.expiryMoment(iso, now)).toBe("Jan 1, 2027, 00:00");
+      process.env.TZ = "America/Los_Angeles";
+      expect(fmt.expiryMoment(iso, now)).toBe("Dec 31, 09:00");
+      process.env.TZ = "UTC";
+      expect(fmt.expiryMoment(iso, now)).toBe("Dec 31, 17:00");
+    } finally {
+      process.env.TZ = "UTC";
+    }
+    // Midnight reads 00:00, never 24:00.
+    expect(fmt.expiryMoment("2026-12-25T00:00:00Z", now)).toBe("Dec 25, 00:00");
   });
 
   it("under an hour counts minutes, and the last seconds still say 1m", () => {
