@@ -888,3 +888,7 @@ Test Rust nên chạy: `assistant::settings_` (catalog, misc, learn_and_update_c
 Còn mở sau 4b (hỏi QL 25/12 06:13):
 - **autostart** cho Assistant chưa làm: Rust không có route/pane Settings cho autostart (chỉ CLI); bật từ server sẽ đăng ký service hệ thống và có thể khởi PPM thứ hai → cần chốt thiết kế route trước.
 - Nâng cài đặt Qua đêm từ Assistant hiện cần **2 lần bấm** (thẻ Assistant rồi thẻ `raise.rs`). Giữ, hay chỉ để thẻ `raise.rs`?
+
+QL chốt 25/12 06:12 (giao đợt 4c, chat 453379c1, nhánh `merge/ppm396-w4c` gốc d7b9e60ff):
+1. Nâng Qua đêm từ Assistant: chỉ một thẻ (`raise.rs`); hàng Assistant Direct cho phần nâng, với điều kiện thẻ ghi dự án + giá trị cũ → mới, test chứng minh mọi đường nâng đều dừng ở thẻ, hạ vẫn Direct.
+2. Autostart: không làm ở 0.28.1; deviation "autostart chỉ qua CLI"; Assistant chỉ đọc trạng thái nếu rẻ, không đổi. Việc sau: route Settings riêng.
