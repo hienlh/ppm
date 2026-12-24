@@ -240,6 +240,49 @@ test("an error while the chat is idle (a usage limit stopping the CLI's own turn
   expect(shown.at(-1)).toMatchObject({ role: "system", content: "Usage limit reached for Work account" });
 });
 
+// A background shell's output streams while the chat is idle; it fills the shell's card and is no answer of its own.
+const SHELL_OUTPUT = { type: "bash_output", toolUseId: "toolu_bg_1", content: "still sleeping\n", lineCount: 1 };
+
+test("a background shell's output while the chat is idle adds no empty answer, live and after a reload", async () => {
+  for (const before of [heldTurnAnswered, heldTurnFromTranscript]) {
+    if (before === heldTurnAnswered) await openChat();
+    await before();
+    const was = shown.map((m) => ({ ...m }));
+    await serverSends(SHELL_OUTPUT, { ...SHELL_OUTPUT, content: "done\n", lineCount: 2 });
+    await wait(FLUSHED);
+    expect(shown).toEqual(was);
+    // The CLI's own turn after it is still an answer of its own.
+    await serverSends(...cliOwnTurn);
+    await wait(FLUSHED);
+    expect(answers()).toEqual(["noted", BACKGROUND_END]);
+    await mounted!.unmount();
+    mounted = null;
+    history = [];
+  }
+});
+
+test("a message read within the first 100 ms of a turn the CLI opened, after a reload, keeps the answer read back", async () => {
+  await heldTurnFromTranscript();
+  await serverSends(
+    { type: "phase_changed", phase: "thinking" },
+    { type: "account_info", accountId: "acc-2", accountLabel: "Work account" },
+    { type: "text", content: "The shell finished." },
+    { type: "user_message", content: "and the logs?", clientMessageId: "queued-2" },
+  );
+  await wait(FLUSHED);
+  await serverSends({ type: "text", content: "The logs are clean." }, DONE, IDLE);
+  await wait(FLUSHED);
+  expect(shown.map((m) => [m.role, m.content])).toEqual([
+    ["user", "BG 10\nHOLD 4"],
+    ["assistant", "noted"],
+    ["assistant", "The shell finished."],
+    ["user", "and the logs?"],
+    ["assistant", "The logs are clean."],
+  ]);
+  expect(shown.find((m) => m.content === "noted")?.id).toBe("a-1");
+  expect(shown.find((m) => m.content === "The shell finished.")?.accountLabel).toBe("Work account");
+});
+
 test("a message read within the first 100 ms of a turn the CLI opened splits that turn, not the answer above it", async () => {
   await openChat();
   await heldTurnAnswered();

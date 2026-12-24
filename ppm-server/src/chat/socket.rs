@@ -3620,6 +3620,22 @@ fn test_host_turns(folder: &std::path::Path) -> bool {
 fn test_host_turns(_: &std::path::Path) -> bool {
     false
 }
+/// Chats of one folder whose fake CLI, when it exits, reads as the SDK host PPM ended on purpose (`ended_on_purpose`),
+/// which only a real host can say.
+#[cfg(test)]
+static TEST_HOST_ENDS_ON_PURPOSE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn set_test_host_ends_on_purpose(folder: &std::path::Path) {
+    TEST_HOST_ENDS_ON_PURPOSE.lock().unwrap().push(folder.to_path_buf());
+}
+#[cfg(test)]
+fn test_host_ends_on_purpose(folder: &std::path::Path) -> bool {
+    TEST_HOST_ENDS_ON_PURPOSE.lock().unwrap().iter().any(|f| f == folder)
+}
+#[cfg(not(test))]
+fn test_host_ends_on_purpose(_: &std::path::Path) -> bool {
+    false
+}
 /// TS `LIVE_STREAM_WAIT_MS`: how long an extension's or REST message waits for the chat to take it in. TS waits that long
 /// for a consumer still starting or ending; the actor reads no message while it starts a CLI (up to the 60 s
 /// `initialize`, longer with startup hooks) or does other work between reads.
@@ -7667,7 +7683,7 @@ impl Turn {
                     Ok(f)=>f,
                     // PPM ended the SDK host itself while the answered turn only waited on its background work: nothing
                     // failed and nothing was being said, so the turn ends here without a red line.
-                    Err(_) if ends_without_error(conn.ended_on_purpose(),ended,self.preview.lock().unwrap().background_followup_active)=>{
+                    Err(_) if ends_without_error(conn.ended_on_purpose()||test_host_ends_on_purpose(&self.cwd),ended,self.preview.lock().unwrap().background_followup_active)=>{
                         {
                             let mut p=self.preview.lock().unwrap();
                             p.warm=false;

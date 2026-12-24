@@ -48,9 +48,18 @@ struct Rig {
 /// Runs one turn against the script `turn` (`OUT` in it is replaced by the task's output file), then waits for the
 /// chat's next command with the CLI parked, as the chat actor does between turns.
 async fn run_turn(turn: &str) -> Rig {
+    run_turn_with(turn, false).await
+}
+
+/// `run_turn`, where `host_ended` makes the fake CLI's exit read as the SDK host PPM ended on purpose; the turn then
+/// leaves no CLI parked, so nothing is waited for after it.
+async fn run_turn_with(turn: &str, host_ended: bool) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("demo");
     std::fs::create_dir_all(&proj).unwrap();
+    if host_ended {
+        set_test_host_ends_on_purpose(&proj);
+    }
     let home = tmp.path().join("ppm-home");
     std::fs::create_dir_all(&home).unwrap();
     let server = crate::test_server(home);
@@ -129,6 +138,9 @@ async fn run_turn(turn: &str) -> Rig {
     let task = tokio::spawn(async move {
         let msg = json!({"type":"message","content":"go","permissionMode":"bypassPermissions","clientMessageId":uuid::Uuid::new_v4().to_string(),"_fromUserSocket":true});
         turn.execute_with_cli(msg, false, &mut inbox, cli).await.expect("the turn runs");
+        if host_ended {
+            return None;
+        }
         assert!(turn.claude_warm.is_some(), "the CLI is parked after the turn");
         turn.next_idle_command(&mut inbox).await
     });
@@ -190,8 +202,13 @@ result()";
 
 /// The frames the tabs were sent until `until` holds for them, or twenty seconds passed.
 async fn frames_until(events: &mut broadcast::Receiver<Value>, until: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    frames_within(events, 20, until).await
+}
+
+/// The frames the tabs were sent until `until` holds for them, or `secs` seconds passed.
+async fn frames_within(events: &mut broadcast::Receiver<Value>, secs: u64, until: impl Fn(&[Value]) -> bool) -> Vec<Value> {
     let mut seen = Vec::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
     while !until(&seen) {
         match tokio::time::timeout_at(deadline, events.recv()).await {
             Ok(Ok(frame)) => seen.push(frame),
@@ -268,4 +285,53 @@ send({'type': 'stream_event', 'session_id': sid, 'parent_tool_use_id': None, 'ev
     let started = started.unwrap_or_else(|| panic!("the prompt opened a turn: {frames:?}"));
     let first = first_sign_after(&frames, started + 1).expect("the turn showed something");
     assert_eq!((first["type"].as_str(), first["phase"].as_str()), (Some("phase_changed"), Some("thinking")), "the chat works from the turn's start: {frames:?}");
+}
+
+/// The phases the tabs were told of, in order.
+fn phases(frames: &[Value]) -> Vec<&str> {
+    frames.iter().filter(|f| f["type"] == "phase_changed").filter_map(|f| f["phase"].as_str()).collect()
+}
+
+/// PPM ends the SDK host on purpose while the turn the CLI opened for a task's end is showing: that turn ends there, so
+/// the chat reads idle again rather than working with nothing running (a wake, a schedule or a waiting message would
+/// otherwise wait on it for good).
+#[tokio::test]
+async fn a_host_ended_on_purpose_during_the_clis_own_turn_leaves_the_chat_idle() {
+    let script = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
+assistant('a-1', 'started it')\n\
+result()\n\
+time.sleep(0.3)\n\
+send({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'status': 'completed', 'output_file': 'OUT', 'summary': 'done (exit code 0)', 'session_id': sid})\n\
+send({'type': 'stream_event', 'session_id': sid, 'parent_tool_use_id': None, 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Reading what it printed'}}})\n\
+time.sleep(0.5)\n\
+sys.exit(0)";
+    let mut rig = run_turn_with(script, true).await;
+    tokio::time::timeout(std::time::Duration::from_secs(20), &mut rig.task).await.expect("the turn ended").expect("no panic");
+    let mut frames = Vec::new();
+    while let Ok(frame) = rig.events.try_recv() {
+        frames.push(frame);
+    }
+    let thinking = frames.iter().position(|f| f["type"] == "thinking").unwrap_or_else(|| panic!("the CLI's own turn showed: {frames:?}"));
+    assert!(phases(&frames[..thinking]).last() == Some(&"thinking"), "the chat worked while it showed: {frames:?}");
+    let last = frames.iter().rev().find(|f| f["type"] == "phase_changed").expect("a phase");
+    assert_eq!(last["phase"], "idle", "the chat reads idle once the host is gone: {frames:?}");
+    assert!(frames[thinking..].iter().any(|f| f["type"] == "done"), "the cut turn ended for the tabs: {frames:?}");
+}
+
+/// A task's end the CLI never opens a turn for leaves the chat idle: the chat shows working only once the CLI's own
+/// turn shows its first block.
+#[tokio::test]
+async fn a_task_end_the_cli_never_answers_leaves_the_chat_idle() {
+    let script = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
+assistant('a-1', 'started it')\n\
+result()\n\
+time.sleep(0.3)\n\
+send({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'status': 'completed', 'output_file': 'OUT', 'summary': 'done (exit code 0)', 'session_id': sid})";
+    let mut rig = run_turn(script).await;
+    let mut frames = frames_until(&mut rig.events, |seen| seen.iter().any(|f| f["type"] == "subagent_status")).await;
+    // What comes in the three seconds after the task's end, with no turn opened for it.
+    frames.extend(frames_within(&mut rig.events, 3, |_| false).await);
+    let done = frames.iter().position(|f| f["type"] == "done").unwrap_or_else(|| panic!("the first turn ended: {frames:?}"));
+    assert!(frames.iter().any(|f| f["type"] == "subagent_status"), "the task's end was heard: {frames:?}");
+    assert_eq!(phases(&frames[done..]), vec!["idle"], "the chat stays idle: {frames:?}");
 }
