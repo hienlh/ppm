@@ -162,7 +162,7 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
     // suggestions do (`suggestions/live.rs`). Owned, so a later piece's task can take a copy.
     let scrub = {
         let (s, sid) = (s.clone(), job.session_id.clone());
-        move |t: &str| crate::logs::redact::redact_log_text_keeping_chats(&s.vault.scrubber.scrub(t, Some(&sid)))
+        move |t: &str| crate::logs::redact::redact_log_text_keep_chats(&s.vault.scrubber.scrub(t, Some(&sid)))
     };
     // One Haiku call; the tests' seam stands in for it.
     let Seams { audio: audio_opts, ask: ask_seam } = seams;
@@ -360,7 +360,7 @@ mod tests {
         api::db(s.clone(), |db| Ok(crate::speech::tts::settings::update(db, &crate::speech::tts::settings::patch_of(&serde_json::json!({"model": "korva-tts", "quality": "high"})))?)).await.unwrap();
         let log = dir.path().join("said.log");
         let script = dir.path().join("synth.sh");
-        crate::test_fake_script::write_fake_script(
+        crate::test_fakes::write_fake(
             &script,
             &format!(
                 "#!/bin/sh\nreq=$(cat)\nprintf '%s\\n' \"$req\" >> '{log}'\n\
@@ -406,7 +406,7 @@ mod tests {
         std::fs::write(&wav, crate::speech::tts::pauses::wav16(&[0.5; 10], 1000)).unwrap();
         // A speech process that notes each request, streams one piece of sound, and fails on "FAILSYNTH".
         let script = dir.path().join("synth.sh");
-        crate::test_fake_script::write_fake_script(
+        crate::test_fakes::write_fake(
             &script,
             &format!(
                 "#!/bin/sh\nreq=$(cat)\nprintf '%s\\n' \"$req\" >> '{log}'\n\

@@ -274,7 +274,7 @@ mod tests {
     /// A speech process that writes a WAV-looking file where it was asked to and answers, like the real one.
     fn fake_synth(dir: &Path, answer: &str) -> Vec<OsString> {
         let script = dir.join(format!("synth-{}.sh", answer.len()));
-        crate::test_fake_script::write_fake_script(
+        crate::test_fakes::write_fake(
             &script,
             &format!("#!/bin/sh\nreq=$(cat)\nout=$(printf '%s' \"$req\" | sed -n 's/.*\"outPath\":\"\\([^\"]*\\)\".*/\\1/p')\nprintf 'RIFF' > \"$out\"\necho '{answer}'\n"),
         );
@@ -307,7 +307,7 @@ mod tests {
         std::fs::write(&piece, crate::speech::tts::pauses::wav16(&[0.5; 100], 1000)).unwrap();
         // A speech process that copies a real WAV where it was asked to, and fails once when `fail-next` exists.
         let script = dir.path().join("synth-copy.sh");
-        crate::test_fake_script::write_fake_script(
+        crate::test_fakes::write_fake(
             &script,
             &format!(
                 "#!/bin/sh\nreq=$(cat)\nif [ -e '{f}' ]; then rm '{f}'; echo '{{\"ok\":false,\"error\":\"died\"}}'; exit 0; fi\n\
@@ -354,7 +354,7 @@ mod tests {
         let (piece, runs) = (dir.path().join("piece.wav"), dir.path().join("runs"));
         std::fs::write(&piece, crate::speech::tts::pauses::wav16(&[0.5; 100], 1000)).unwrap();
         let script = dir.path().join("synth-count.sh");
-        crate::test_fake_script::write_fake_script(
+        crate::test_fakes::write_fake(
             &script,
             &format!(
                 "#!/bin/sh\nreq=$(cat)\necho run >> '{r}'\n\
@@ -408,7 +408,7 @@ mod tests {
         let home = dir.path().join("home");
         // An ffmpeg stand-in that writes its last argument.
         let ffmpeg = dir.path().join("ffmpeg.sh");
-        crate::test_fake_script::write_fake_script(&ffmpeg, "#!/bin/sh\nfor a; do last=$a; done\nprintf 'OggS' > \"$last\"\n");
+        crate::test_fakes::write_fake(&ffmpeg, "#!/bin/sh\nfor a; do last=$a; done\nprintf 'OggS' > \"$last\"\n");
         let opts = AudioOptions {
             synth_command: Some(fake_synth(dir.path(), r#"{"ok":true,"durationSec":2,"sampleRate":44100,"loadMs":1,"synthMs":3}"#)),
             ffmpeg: Some(Some(ffmpeg.to_string_lossy().into_owned())),

@@ -267,7 +267,7 @@ mod tests {
 
     fn script(dir: &Path, body: &str) -> Vec<OsString> {
         let path = dir.join("fake-synth.sh");
-        crate::test_fake_script::write_fake_script(&path, &format!("#!/bin/sh\n{body}\n"));
+        crate::test_fakes::write_fake(&path, &format!("#!/bin/sh\n{body}\n"));
         vec![path.into_os_string()]
     }
 

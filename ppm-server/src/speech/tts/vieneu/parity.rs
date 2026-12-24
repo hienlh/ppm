@@ -78,7 +78,7 @@ fn scratch_home() -> PathBuf {
 
 async fn install_everything(home: &Path) {
     let fake = home.join("probe-ok.sh");
-    crate::test_fake_script::write_fake_script(&fake, "#!/bin/sh\ncat > /dev/null\necho '{\"ok\":true,\"durationSec\":0.4,\"sampleRate\":48000,\"loadMs\":1,\"synthMs\":1}'\n");
+    crate::test_fakes::write_fake(&fake, "#!/bin/sh\ncat > /dev/null\necho '{\"ok\":true,\"durationSec\":0.4,\"sampleRate\":48000,\"loadMs\":1,\"synthMs\":1}'\n");
     let slot: JobSlot = Default::default();
     let started = Instant::now();
     // The probe stands in for `__tts_synth__`, which has no `vieneu` engine until V5.

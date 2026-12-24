@@ -728,7 +728,7 @@ mod tests {
 
     fn synth(dir: &Path, answer: &str) -> Vec<OsString> {
         let path = dir.join(format!("synth-{}.sh", answer.len()));
-        crate::test_fake_script::write_fake_script(&path, &format!("#!/bin/sh\ncat > /dev/null\necho '{answer}'\n"));
+        crate::test_fakes::write_fake(&path, &format!("#!/bin/sh\ncat > /dev/null\necho '{answer}'\n"));
         vec![path.into_os_string()]
     }
 
@@ -839,7 +839,7 @@ mod tests {
         let slot = JobSlot::default();
         let ran = dir.path().join("probe-ran");
         let script = dir.path().join("probe.sh");
-        crate::test_fake_script::write_fake_script(
+        crate::test_fakes::write_fake(
             &script,
             &format!("#!/bin/sh\ncat > /dev/null\ntouch '{}'\necho '{{\"ok\":true,\"durationSec\":0.4,\"sampleRate\":44100,\"loadMs\":1,\"synthMs\":1}}'\n", ran.display()),
         );
