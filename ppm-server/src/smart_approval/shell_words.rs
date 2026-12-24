@@ -38,6 +38,9 @@ pub(crate) fn simple_commands(command: &str, powershell: bool) -> Vec<Vec<String
 pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<String>> {
     let escapes = dialect == Dialect::Bash;
     let cmd = dialect == Dialect::Cmd;
+    let ps = dialect == Dialect::PowerShell;
+    // PowerShell `{` opened inside the current word (`${env:X}`, `@{a=1}`) and not yet closed.
+    let mut word_braces = 0usize;
     let chars: Vec<char> = command.chars().collect();
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -111,6 +114,29 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
             i += 1;
             continue;
         }
+        if ps && ch == '{' {
+            // A script block's `{` starts the commands inside it (`if (…) { Remove-Item … }`,
+            // `ForEach-Object { … }`, `try { … }`); `${…}` and `@{…}` stay one word.
+            if word.ends_with('$') || word.ends_with('@') {
+                word.push(ch);
+                word_braces += 1;
+            } else {
+                end_command(&mut out, &mut words, &mut word, &mut in_word);
+                word_braces = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if ps && ch == '}' {
+            if word_braces > 0 {
+                word.push(ch);
+                word_braces -= 1;
+            } else {
+                end_command(&mut out, &mut words, &mut word, &mut in_word);
+            }
+            i += 1;
+            continue;
+        }
         if cmd && matches!(ch, ',' | ';' | '=') {
             // cmd reads `,` `;` `=` outside quotes as blanks: `rd,/s,/q,C:\x` is `rd /s /q C:\x`.
             end_word(&mut words, &mut word, &mut in_word);
@@ -119,11 +145,13 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
         }
         if matches!(ch, ';' | '|' | '&' | '\n' | '\r' | '(' | ')') {
             end_command(&mut out, &mut words, &mut word, &mut in_word);
+            word_braces = 0;
             i += 1;
             continue;
         }
         if ch.is_whitespace() {
             end_word(&mut words, &mut word, &mut in_word);
+            word_braces = 0;
             i += 1;
             continue;
         }
@@ -140,7 +168,8 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
 const BASH_KEYWORDS: [&str; 9] = ["then", "do", "else", "elif", "if", "while", "until", "!", "{"];
 
 /// Drops what leads up to a simple command's program (env assignments, wrappers such as `sudo`, bash's
-/// `then`/`do`/…, cmd's `@`, `call`, `do` and `else`) and reduces the program to its base name. For cmd,
+/// `then`/`do`/…, PowerShell's `try`/`catch`/`else`/…, cmd's `@`, `call`, `do` and `else`) and reduces the
+/// program to its base name. For cmd,
 /// `rd/s/q` is `rd /s /q`: cmd ends a command's name at `/`.
 pub(crate) fn unwrap_in(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
     let mut i = 0usize;
@@ -161,6 +190,15 @@ pub(crate) fn unwrap_in(mut words: Vec<String>, dialect: Dialect) -> Vec<String>
             }
         }
         if dialect == Dialect::Bash && BASH_KEYWORDS.contains(&words[i].as_str()) {
+            i += 1;
+            continue;
+        }
+        if dialect == Dialect::PowerShell
+            && matches!(
+                words[i].to_ascii_lowercase().as_str(),
+                "try" | "finally" | "else" | "elseif" | "do" | "catch"
+            )
+        {
             i += 1;
             continue;
         }

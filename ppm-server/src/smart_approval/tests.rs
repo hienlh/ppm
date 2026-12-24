@@ -128,6 +128,16 @@ m""#, false),
             vec!["rm", "a"],
         ]
     );
+    // PowerShell: a script block's `{` `}` cut commands and `try`/`catch`/… lead to the next word; `${…}` and
+    // `@{…}` stay one word.
+    assert_eq!(
+        simple_commands(r"try { Remove-Item -Recurse C:\x } catch {}; Remove-Item ${env:TEMP}\a; $h = @{a=1}", true),
+        vec![
+            vec!["remove-item", "-Recurse", r"C:\x"],
+            vec!["remove-item", r"${env:TEMP}\a"],
+            vec!["$h", "=", "@{a=1}"],
+        ]
+    );
     // Unquoted, bash still eats every `\`; single quotes keep it.
     assert_eq!(
         simple_commands(r"rm -rf C:\Users\bob 'C:\Users\bob'", false),
@@ -287,6 +297,25 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
     }
     // An ordinary cmd script inside the project stays clear.
     assert!(ps_cats(r#"cmd /c "echo it's fine & del /q build\x.tmp""#, &root, &root, &prod).is_empty());
+
+    // A delete inside a PowerShell script block (`if`, `try`, `ForEach-Object`, `foreach`, `& { }`) is judged.
+    for cmd in [
+        r"if (Test-Path C:\x) { Remove-Item -Recurse -Force C:\x }",
+        r"try { Remove-Item -Recurse C:\x } catch {}",
+        r"Get-ChildItem C:\x | ForEach-Object { Remove-Item $_ -Recurse }",
+        r"foreach ($f in $l) { Remove-Item -Recurse C:\x }",
+        r"& { Remove-Item -Recurse C:\x }",
+        r"try{Remove-Item -Recurse C:\x}finally{}",
+        r#"powershell -Command "if (Test-Path C:\x) { Remove-Item -Recurse C:\x }""#,
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).contains(&"destructive"), "powershell cmd={cmd}");
+    }
+    for cmd in [
+        r"if (Test-Path build) { Remove-Item -Recurse build }",
+        r"try { Remove-Item -Recurse build\x } catch { Write-Host $_ }",
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
 
     // A delete behind bash's `then`, `do`, `else`, `!` or `{` is still judged, on every platform.
     for cmd in [
