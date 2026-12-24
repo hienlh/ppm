@@ -4,10 +4,8 @@ use super::service::{FallbackSource, Service, Skip};
 use super::*;
 use crate::assistant::telegram::ports::{BoxFut, Lifecycle, Outcome};
 use crate::suggestions::budget::{Budget, MemoryStore};
-use crate::suggestions::pricing::ModelOption;
 use crate::suggestions::prompt::Exchange;
-use crate::suggestions::service::{Deps, LiveFacts};
-use crate::suggestions::target::{OneShotError, OneShotInput, OneShotResult, Provider};
+use crate::suggestions::{LiveFacts, OneShot, OneShotError, OneShotRequest, OneShotResult, Port};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,7 +53,7 @@ fn what_the_box_cannot_hold_is_refused_with_a_reason() {
 fn lengths_are_counted_as_the_browser_counts_them() {
     // 24 Vietnamese letters with diacritics are 24 UTF-16 units however many bytes they take.
     let label = "Đồng ý, làm tiếp đi nhé!";
-    assert_eq!(crate::suggestions::utf16_len(label), 24);
+    assert_eq!(crate::suggestions::prompt::js_len(label), 24);
     assert!(parse_args(&json!({"recap": "r", "ask": "Tiếp?", "replies": [label]})).is_ok());
 }
 
@@ -116,54 +114,46 @@ fn the_answer_is_read_leniently_on_form_and_strictly_on_content() {
 
 // ---- the service
 
-type Answer = Arc<dyn Fn(OneShotInput) -> BoxFut<Result<OneShotResult, OneShotError>> + Send + Sync>;
+type Answer = Arc<dyn Fn(OneShotRequest) -> BoxFut<Result<OneShotResult, OneShotError>> + Send + Sync>;
 
+/// A one-shot runner of this branch's suggestions (`suggestions::OneShot`), answering as the test says.
 struct FakeProvider {
     id: &'static str,
-    answer: Option<Answer>,
-    calls: Arc<Mutex<Vec<OneShotInput>>>,
+    answer: Answer,
+    calls: Arc<Mutex<Vec<OneShotRequest>>>,
 }
 
-impl Provider for FakeProvider {
+impl OneShot for FakeProvider {
     fn id(&self) -> &str {
         self.id
     }
-    fn has_one_shot(&self) -> bool {
-        self.answer.is_some()
+    fn complete(&self, request: OneShotRequest) -> BoxFut<Result<OneShotResult, OneShotError>> {
+        self.calls.lock().unwrap().push(request.clone());
+        (self.answer)(request)
     }
-    fn complete_once(&self, input: OneShotInput) -> BoxFut<Result<OneShotResult, OneShotError>> {
-        self.calls.lock().unwrap().push(input.clone());
-        (self.answer.as_ref().unwrap())(input)
-    }
-    fn list_models(&self) -> BoxFut<Result<Vec<ModelOption>, String>> {
-        Box::pin(async { Ok(vec![]) })
+    fn list_models(&self) -> BoxFut<Vec<Value>> {
+        Box::pin(async { Vec::new() })
     }
 }
 
+/// The suggestions' port (`suggestions::Port`), as the next-step service reads the server through it.
 struct Fake {
     live: Mutex<LiveFacts>,
     claude: Option<Answer>,
-    calls: Arc<Mutex<Vec<OneShotInput>>>,
+    calls: Arc<Mutex<Vec<OneShotRequest>>>,
     published: Mutex<Vec<Value>>,
     n: AtomicUsize,
 }
 
-impl Deps for Fake {
-    fn settings(&self) -> BoxFut<crate::suggestions::Settings> {
-        Box::pin(async { crate::suggestions::Settings::default() })
+impl Port for Fake {
+    fn settings(&self) -> crate::suggestions::settings::Settings {
+        crate::suggestions::settings::Settings::default()
     }
-    fn live_state(&self, _: &str) -> Option<LiveFacts> {
+    fn live(&self, _: &str) -> Option<LiveFacts> {
         Some(self.live.lock().unwrap().clone())
     }
-    fn has_background_work(&self, _: &str) -> bool {
-        false
-    }
-    fn session_facts(&self, _: &str) -> BoxFut<(bool, bool)> {
-        Box::pin(async { (false, false) })
-    }
-    fn provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
-        // Antigravity and the rest have no one-shot.
-        (id == "claude").then(|| Arc::new(FakeProvider { id: "claude", answer: self.claude.clone(), calls: self.calls.clone() }) as Arc<dyn Provider>)
+    fn session_facts(&self, _: &str) -> (bool, bool) {
+        (false, false)
     }
     fn publish(&self, _: &str, event: Value) {
         self.published.lock().unwrap().push(event);
@@ -177,12 +167,15 @@ impl Deps for Fake {
     fn memory_short(&self) -> BoxFut<bool> {
         Box::pin(async { false })
     }
-    fn now(&self) -> i64 {
-        jiff::civil::date(2026, 12, 15).at(10, 0, 0, 0).to_zoned(jiff::tz::TimeZone::system()).unwrap().timestamp().as_millisecond()
+    fn one_shot(&self, id: &str) -> Option<Arc<dyn OneShot>> {
+        // Only Claude answers here; Antigravity and the rest have no one-shot.
+        let answer = self.claude.clone().filter(|_| id == "claude")?;
+        Some(Arc::new(FakeProvider { id: "claude", answer, calls: self.calls.clone() }))
     }
-    fn new_id(&self) -> String {
-        format!("ns-{}", self.n.fetch_add(1, Ordering::SeqCst) + 1)
-    }
+}
+
+fn now() -> i64 {
+    jiff::civil::date(2026, 12, 15).at(10, 0, 0, 0).to_zoned(jiff::tz::TimeZone::system()).unwrap().timestamp().as_millisecond()
 }
 
 fn answering(text: &str) -> Answer {
@@ -205,7 +198,7 @@ fn fallback_on() -> FallbackSettings {
 
 fn harness(fallback: FallbackSettings, claude: Option<Answer>) -> H {
     let fake = Arc::new(Fake {
-        live: Mutex::new(LiveFacts { turn_id: Some("t1".into()), provider_id: Some("antigravity".into()), ..Default::default() }),
+        live: Mutex::new(LiveFacts { turn_id: Some("t1".into()), provider_id: "antigravity".into(), ..Default::default() }),
         claude,
         calls: Arc::default(),
         published: Mutex::default(),
@@ -215,8 +208,11 @@ fn harness(fallback: FallbackSettings, claude: Option<Answer>) -> H {
         let f = fallback.clone();
         Box::pin(async move { f })
     });
-    let budget = Budget::new(Box::new(MemoryStore::default()), fake.now());
-    H { svc: Service::new(fake.clone(), source, budget), fake }
+    let clock: super::service::Clock = Arc::new(now);
+    let budget = Budget::new(Arc::new(MemoryStore::default()), clock.clone());
+    let ids = fake.clone();
+    let new_id: super::service::NewId = Arc::new(move || format!("ns-{}", ids.n.fetch_add(1, Ordering::SeqCst) + 1));
+    H { svc: Service::new(fake.clone(), source, budget, clock, new_id), fake }
 }
 
 fn user(text: &str) -> Lifecycle {
@@ -354,7 +350,7 @@ async fn without_the_tool_an_answer_ending_on_a_question_gets_the_fallbacks_box(
     // On the suggestions' model, Antigravity having no one-shot of its own.
     let calls = h.fake.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].model, crate::suggestions::DEFAULT_SUGGESTION_MODEL);
+    assert_eq!(calls[0].model, crate::suggestions::settings::DEFAULT_SUGGESTION_MODEL);
     assert!(calls[0].prompt.contains("Should I commit?"));
 }
 
@@ -385,7 +381,7 @@ async fn the_fallback_runs_only_when_it_may() {
     let h = harness(fallback_on(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
     h.svc.on_event(&text("Go on?")).await;
     h.svc.on_event(&ended(Outcome::Done, "schedule")).await;
-    assert_eq!(h.svc.last_skip(SID), Some(Skip::Gate(crate::suggestions::Skip::NotAPerson)));
+    assert_eq!(h.svc.last_skip(SID), Some(Skip::Gate(crate::suggestions::gate::Skip::NotAPerson)));
 
     // No provider can answer.
     let h = harness(fallback_on(), None);
@@ -740,11 +736,12 @@ async fn the_ai_is_told_whether_the_person_can_read_its_answer_and_what_drops_th
 
 // ---- the tool names each provider really emits (ppm/191, the gate's review)
 
-/// What a Codex `item/started` of an MCP call emits: `tool: "<server>:<tool>"`.
+/// What a Codex `item/started` of an MCP call emits on this branch: `tool: "MCP"`, the real name in `input.tool`
+/// (`chat/codex_events.rs`; the `<server>:<tool>` name of ppm/255 comes with wave 5, and `answer_gate::called_tool` with it).
 fn codex_mcp(server: &str, tool: &str) -> Lifecycle {
     let item = json!({"id": format!("i-{tool}"), "type": "mcpToolCall", "server": server, "tool": tool, "arguments": {}});
     let event = crate::chat::codex_events::item_event("item/started", &item).expect("a tool_use event");
-    assert_eq!(event["tool"], format!("{server}:{tool}"));
+    assert_eq!(event["tool"], "MCP");
     Lifecycle::Stream { session_id: SID.into(), event }
 }
 

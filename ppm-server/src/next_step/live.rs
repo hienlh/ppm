@@ -3,7 +3,7 @@
 use super::service::{FallbackSource, Service};
 use super::FallbackSettings;
 use crate::assistant::telegram::ports;
-use crate::suggestions::budget::{Budget, FileStore};
+use crate::suggestions::budget::{local_day, Budget, BudgetStore, FileStore};
 use crate::{api, Server};
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -47,7 +47,8 @@ pub(crate) fn telegram_on(s: &Server, source: &str) -> bool {
 }
 
 pub(crate) fn spent_today(s: &Server) -> f64 {
-    crate::suggestions::budget::spent_today_in(budget_path(s), now_ms())
+    // Read from the store, so it is right in any process (as `suggestions::runtime::spent_today`).
+    FileStore(budget_path(s)).load().filter(|st| st.day == local_day(now_ms())).map_or(0.0, |st| st.spent_usd)
 }
 
 /// Starts the service once; later calls return the running one.
@@ -56,13 +57,15 @@ pub(crate) fn start(s: Server) -> Arc<Service> {
     if let Some(running) = slot.as_ref() {
         return running.clone();
     }
-    let budget = Budget::new(Box::new(FileStore(budget_path(&s))), now_ms());
+    let now: super::service::Clock = Arc::new(now_ms);
+    let budget = Budget::new(Arc::new(FileStore(budget_path(&s))), now.clone());
     let read = s.clone();
     let fallback: FallbackSource = Arc::new(move || {
         let s = read.clone();
         Box::pin(async move { fallback_settings(&s).await })
     });
-    let svc = Service::new(Arc::new(crate::suggestions::live::LiveDeps(s)), fallback, budget);
+    // The next-message suggestions' port on this server: the same live facts, scrubber and one-shot runners.
+    let svc = Service::new(crate::suggestions::runtime::live_port(&s), fallback, budget, now, Arc::new(|| uuid::Uuid::new_v4().to_string()));
     *slot = Some(svc.clone());
     drop(slot);
     if let Some(p) = ports::get() {

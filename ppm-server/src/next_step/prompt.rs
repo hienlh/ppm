@@ -3,8 +3,7 @@
 //! that answer it with the recommendation first, in the answer's language.
 use super::{Step, ASK_MAX, MAX_REPLIES, REPLY_MAX};
 use crate::basic::appearance::js_trim;
-use crate::suggestions::prompt::{build, Exchange};
-use crate::suggestions::utf16_len;
+use crate::suggestions::prompt::{build_prompt as build, js_len as utf16_len, Exchange};
 use serde_json::Value;
 
 /// Exchanges and characters of conversation the fallback reads: the question is in the newest answer.

@@ -47,6 +47,12 @@ pub fn settings_of(s: &Server) -> Settings {
 
 struct LivePort(Weak<Server>);
 
+/// The suggestions' port on the running server, for the next-step box's fallback (`next_step::live`), which reads the
+/// same live facts and runs the same one-shots.
+pub(crate) fn live_port(s: &Server) -> Arc<dyn Port> {
+    Arc::new(LivePort(s.weak.clone()))
+}
+
 impl LivePort {
     fn server(&self) -> Option<Arc<Server>> {
         self.0.upgrade()

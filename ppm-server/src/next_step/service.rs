@@ -12,11 +12,12 @@ use super::prompt::{build_prompt, parse_answer, SYSTEM_PROMPT};
 use super::{ends_with_question, FallbackSettings, Step};
 use crate::assistant::telegram::ports::{BoxFut, Lifecycle, Outcome};
 use crate::suggestions::budget::Budget;
-use crate::suggestions::buffer::{Buffer, ClosedTurn};
-use crate::suggestions::gate::{gate, GateInput};
+use crate::suggestions::context_buffer::{ClosedTurn, ContextBuffer};
+use crate::suggestions::gate::{gate, GateInput, Skip as GateSkip};
+use crate::suggestions::pricing::estimate_usd;
 use crate::suggestions::prompt::{sensitive_topic, Exchange};
-use crate::suggestions::service::Deps;
-use crate::suggestions::target::{pick, OneShotInput, Targets};
+use crate::suggestions::target::Targets;
+use crate::suggestions::{ErrorCode, OneShotRequest, Port};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -64,7 +65,7 @@ pub(crate) enum Skip {
     /// No text the person can read since the turn's last real work.
     NoAnswer,
     Off,
-    Gate(crate::suggestions::Skip),
+    Gate(GateSkip),
     NoQuestion,
     Budget,
     Memory,
@@ -77,9 +78,8 @@ pub(crate) enum Skip {
 pub(crate) type FallbackSource = Arc<dyn Fn() -> BoxFut<FallbackSettings> + Send + Sync>;
 
 struct Inner {
-    buffer: Buffer,
+    buffer: ContextBuffer,
     budget: Budget,
-    targets: Targets,
     /// The box the running turn's AI asked for, held until the turn ends.
     pending: HashMap<String, Step>,
     shown: HashMap<String, Shown>,
@@ -90,22 +90,32 @@ struct Inner {
     gate: AnswerGate,
 }
 
+/// A clock in ms, and a maker of box ids: the live server's, or a test's.
+pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+pub(crate) type NewId = Arc<dyn Fn() -> String + Send + Sync>;
+
 pub(crate) struct Service {
-    deps: Arc<dyn Deps>,
+    /// What the next-message suggestions read of the server (`suggestions::Port`): live facts, the scrubber, the one-shots.
+    port: Arc<dyn Port>,
     fallback: FallbackSource,
+    now: Clock,
+    new_id: NewId,
+    /// Providers that could not answer lately, left out for a while (the suggestions' own rule).
+    targets: Targets,
     inner: Mutex<Inner>,
     news: broadcast::Sender<News>,
 }
 
 impl Service {
-    pub(crate) fn new(deps: Arc<dyn Deps>, fallback: FallbackSource, budget: Budget) -> Arc<Self> {
+    pub(crate) fn new(port: Arc<dyn Port>, fallback: FallbackSource, budget: Budget, now: Clock, new_id: NewId) -> Arc<Self> {
         Arc::new(Service {
-            deps,
+            port,
             fallback,
+            targets: Targets::new(now.clone()),
+            new_id,
             inner: Mutex::new(Inner {
-                buffer: Buffer::new(),
+                buffer: ContextBuffer::new(now.clone()),
                 budget,
-                targets: Targets::default(),
                 pending: HashMap::new(),
                 shown: HashMap::new(),
                 inflight: HashMap::new(),
@@ -114,6 +124,7 @@ impl Service {
                 gate: AnswerGate::default(),
             }),
             news: broadcast::channel(64).0,
+            now,
         })
     }
 
@@ -158,7 +169,7 @@ impl Service {
 
     /// Whether the fallback is on, read at most once a second: `Stream` comes per streamed chunk.
     async fn fallback_on(&self) -> bool {
-        let now = self.deps.now();
+        let now = (self.now)();
         if let Some((at, on)) = self.inner.lock().unwrap().enabled_cache {
             if now - at <= 1000 {
                 return on;
@@ -173,8 +184,7 @@ impl Service {
         match event {
             Lifecycle::UserMessage { session_id, text, trace_origin, .. } => {
                 if self.fallback_on().await {
-                    let now = self.deps.now();
-                    self.inner.lock().unwrap().buffer.user_message(session_id, text, trace_origin.is_some(), now);
+                    self.inner.lock().unwrap().buffer.user_message(session_id, text, trace_origin.is_some());
                 }
                 // Words typed into a running turn make a box asked for, or an answer written, before them out of date.
                 {
@@ -187,8 +197,7 @@ impl Service {
             Lifecycle::Stream { session_id, event } => {
                 self.inner.lock().unwrap().gate.event(session_id, event);
                 if self.fallback_on().await {
-                    let now = self.deps.now();
-                    self.inner.lock().unwrap().buffer.stream_event(session_id, event, now);
+                    self.inner.lock().unwrap().buffer.stream_event(session_id, event);
                 }
                 if event["type"] == "turn_started" {
                     self.inner.lock().unwrap().pending.remove(session_id);
@@ -208,15 +217,15 @@ impl Service {
 
     async fn turn_ended(self: &Arc<Self>, sid: &str, outcome: Outcome, cancelled: bool, origin: Option<String>, verdict: Result<(), Skip>) {
         let fallback = (self.fallback)().await;
-        let now = self.deps.now();
+        let now = (self.now)();
         let (pending, closed) = {
             let mut inner = self.inner.lock().unwrap();
             inner.enabled_cache = Some((now, fallback.enabled));
-            inner.buffer.forget_idle(now, false);
-            let closed = inner.buffer.close_turn(sid, now);
+            inner.buffer.forget_idle(false);
+            let closed = inner.buffer.close_turn(sid);
             (inner.pending.remove(sid), closed)
         };
-        let live = self.deps.live_state(sid);
+        let live = self.port.live(sid);
         let running = live.as_ref().is_some_and(|l| l.running);
         if cancelled || outcome != Outcome::Done || running {
             return self.skip(sid, Skip::NotDone);
@@ -236,7 +245,7 @@ impl Service {
         if !fallback.enabled {
             return self.skip(sid, Skip::Off);
         }
-        let (plan_mode, design) = self.deps.session_facts(sid).await;
+        let (plan_mode, design) = self.port.session_facts(sid);
         let verdict = gate(&GateInput {
             enabled: true,
             outcome,
@@ -245,8 +254,8 @@ impl Service {
             running,
             card: live.as_ref().is_some_and(|l| l.card),
             queued_cards: live.as_ref().map_or(0, |l| l.queued_cards),
-            background_work: self.deps.has_background_work(sid),
-            turn_origin: origin,
+            background_work: live.as_ref().is_some_and(|l| l.background_work),
+            turn_origin: origin.as_deref(),
             machine_sent: closed.machine_sent,
             plan_mode,
             design,
@@ -260,10 +269,10 @@ impl Service {
         if !closed.exchanges.last().is_some_and(|e| ends_with_question(&e.assistant)) {
             return self.skip(sid, Skip::NoQuestion);
         }
-        if !self.inner.lock().unwrap().budget.can_spend(fallback.daily_budget_usd, now) {
+        if !self.inner.lock().unwrap().budget.can_spend(fallback.daily_budget_usd) {
             return self.skip(sid, Skip::Budget);
         }
-        let chat_provider = live.as_ref().and_then(|l| l.provider_id.clone()).unwrap_or_default();
+        let chat_provider = live.as_ref().map(|l| l.provider_id.clone()).unwrap_or_else(|| "claude".into());
         self.run_fallback(sid, turn_id, chat_provider, closed);
     }
 
@@ -294,38 +303,24 @@ impl Service {
         aborted: watch::Receiver<bool>,
     ) -> Result<(), String> {
         let is_aborted = || *aborted.borrow();
-        if self.deps.memory_short().await {
+        if self.port.memory_short().await {
             self.skip(sid, Skip::Memory);
             return Ok(());
         }
         let exchanges: Vec<Exchange> = closed
             .exchanges
             .iter()
-            .map(|e| Exchange { user: self.deps.scrub(&e.user, sid), assistant: self.deps.scrub(&e.assistant, sid) })
+            .map(|e| Exchange { user: self.port.scrub(&e.user, sid), assistant: self.port.scrub(&e.assistant, sid) })
             .collect();
         let Some(prompt) = build_prompt(&exchanges) else {
-            self.skip(sid, Skip::Gate(crate::suggestions::Skip::NoContext));
+            self.skip(sid, Skip::Gate(GateSkip::NoContext));
             return Ok(());
         };
         // The next-message suggestions' provider and model: one cheap model setting for both.
-        let settings = self.deps.settings().await;
-        let now = self.deps.now();
-        let usable: Vec<String> = {
-            let inner = self.inner.lock().unwrap();
-            [settings.provider.clone(), chat_provider.to_owned()]
-                .into_iter()
-                .filter(|id| inner.targets.usable(self.deps.provider(id).as_ref(), now))
-                .collect()
-        };
-        let deps = self.deps.clone();
-        let targets = pick(
-            &|id| deps.provider(id),
-            &|p| p.is_some_and(|p| usable.iter().any(|id| id == p.id())),
-            &settings.provider,
-            &settings.model,
-            chat_provider,
-        )
-        .await;
+        let settings = self.port.settings();
+        let port = self.port.clone();
+        let lookup = move |id: &str| port.one_shot(id);
+        let targets = self.targets.pick(&lookup, &settings.provider, &settings.model, chat_provider).await;
         if targets.is_empty() {
             self.skip(sid, Skip::NoProvider);
             return Ok(());
@@ -335,17 +330,15 @@ impl Service {
                 self.skip(sid, Skip::Superseded);
                 return Ok(());
             }
-            let input = OneShotInput {
+            let request = OneShotRequest {
                 prompt: prompt.clone(),
-                system_prompt: SYSTEM_PROMPT.to_owned(),
+                system: SYSTEM_PROMPT.to_owned(),
                 model: target.model.clone(),
-                effort: "low",
-                no_thinking: true,
                 timeout_ms: ONE_SHOT_TIMEOUT_MS,
             };
             let mut stop = aborted.clone();
             let answer = tokio::select! {
-                r = target.provider.complete_once(input) => Some(r),
+                r = target.provider.complete(request) => Some(r),
                 _ = stop.wait_for(|v| *v) => None,
             };
             let Some(answer) = answer else {
@@ -354,13 +347,10 @@ impl Service {
             };
             match answer {
                 Ok(r) => {
-                    let usd = r.cost_usd.unwrap_or_else(|| {
-                        crate::suggestions::pricing::estimate_usd(&target.model, r.input_tokens as f64, r.output_tokens as f64)
-                    });
-                    let now = self.deps.now();
-                    self.inner.lock().unwrap().budget.charge(usd, now);
+                    let usd = r.cost_usd.unwrap_or_else(|| estimate_usd(&target.model, r.input_tokens, r.output_tokens));
+                    self.inner.lock().unwrap().budget.charge(usd);
                     log_info!("next-step", "session={sid} fallback via {}/{}: usd={usd:.5}", target.provider.id(), target.model);
-                    let live = self.deps.live_state(sid);
+                    let live = self.port.live(sid);
                     let moved_on = is_aborted()
                         || live.as_ref().is_some_and(|l| l.running || matches!((&turn_id, &l.turn_id), (Some(a), Some(b)) if a != b));
                     if moved_on {
@@ -369,7 +359,7 @@ impl Service {
                     }
                     let step = parse_answer(&r.text).filter(|s| {
                         let all = format!("{}\n{}", s.ask.as_deref().unwrap_or(""), s.replies.join("\n"));
-                        !self.deps.held_secret_in(&all, sid)
+                        !self.port.held_secret_in(&all, sid)
                     });
                     match step {
                         Some(step) => self.show(sid, turn_id, step, "fallback"),
@@ -377,23 +367,18 @@ impl Service {
                     }
                     return Ok(());
                 }
-                Err(e) => {
-                    if let Some((input, output)) = e.usage {
-                        let now = self.deps.now();
-                        let usd = crate::suggestions::pricing::estimate_usd(&target.model, input as f64, output as f64);
-                        self.inner.lock().unwrap().budget.charge(usd, now);
-                    }
-                    if e.code == "ABORTED" {
+                Err(e) => match e.code {
+                    ErrorCode::Aborted => {
                         self.skip(sid, Skip::Superseded);
                         return Ok(());
                     }
-                    if matches!(e.code, "NO_ACCOUNT" | "RATE_LIMITED" | "PROVIDER_UNAVAILABLE") {
-                        let now = self.deps.now();
-                        self.inner.lock().unwrap().targets.bench(target.provider.id(), now);
+                    // This branch's one-shots report no usage on a failure, so nothing is charged for one.
+                    ErrorCode::NoAccount | ErrorCode::RateLimited | ErrorCode::ProviderUnavailable => {
+                        self.targets.bench(target.provider.id());
                         continue;
                     }
-                    return Err(e.message);
-                }
+                    ErrorCode::Other => return Err(e.message),
+                },
             }
         }
         self.skip(sid, Skip::NoProvider);
@@ -402,7 +387,7 @@ impl Service {
 
     fn show(&self, sid: &str, turn_id: Option<String>, step: Step, source: &'static str) {
         self.withdraw(sid);
-        let shown = Shown { id: self.deps.new_id(), session_id: sid.to_owned(), turn_id, step, source };
+        let shown = Shown { id: (self.new_id)(), session_id: sid.to_owned(), turn_id, step, source };
         {
             let mut inner = self.inner.lock().unwrap();
             inner.shown.insert(sid.to_owned(), shown.clone());
@@ -411,7 +396,7 @@ impl Service {
         let mut event = shown.to_json();
         event["type"] = json!("next_step");
         event["sessionId"] = json!(sid);
-        self.deps.publish(sid, event);
+        self.port.publish(sid, event);
         let _ = self.news.send(News::Shown(shown));
     }
 
@@ -425,7 +410,7 @@ impl Service {
             inner.shown.remove(sid)
         };
         let Some(s) = shown else { return };
-        self.deps.publish(sid, json!({"type":"next_step_cleared","sessionId":sid,"id":s.id}));
+        self.port.publish(sid, json!({"type":"next_step_cleared","sessionId":sid,"id":s.id}));
         let _ = self.news.send(News::Cleared { session_id: sid.to_owned(), id: s.id });
     }
 

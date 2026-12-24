@@ -12,7 +12,7 @@
 //! (`answer_gate.rs`), and withdrawn the moment anything newer happens
 //! in the chat. Nothing is written to the database: a server restart drops the box, the tool card in the history keeps
 //! what it said.
-use crate::suggestions::{utf16_len, DAILY_BUDGET_USD};
+use crate::suggestions::{prompt::js_len as utf16_len, settings::DAILY_BUDGET_USD};
 use serde_json::{json, Map, Value};
 
 mod answer_gate;
