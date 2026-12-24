@@ -6,6 +6,7 @@ import { MessageSquare } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import { TEXT_BUTTON } from "@/lib/control-size";
 import { useSettingsStore, type ShellCommandStyle } from "@/stores/settings-store";
 
 const LOOKS: { value: ShellCommandStyle; label: string }[] = [
@@ -51,7 +52,7 @@ export function ChatBehaviorSettings() {
               variant={look === opt.value ? "default" : "outline"}
               size="sm"
               onClick={() => setLook(opt.value)}
-              className={cn("flex-1 cursor-pointer", look === opt.value && "ring-2 ring-primary")}
+              className={cn(TEXT_BUTTON, "flex-1 cursor-pointer", look === opt.value && "ring-2 ring-primary")}
             >
               {opt.label}
             </Button>

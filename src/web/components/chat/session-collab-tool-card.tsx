@@ -9,6 +9,7 @@ import { CheckCircle2, MessageSquare, Search, UserPlus } from "@/lib/icons";
 import type { ToolStatus } from "@/lib/tool-status";
 import { ToolLine, statusWord } from "./tool-line";
 import { CardChevron, CardStatusIcon, useClaudeCodeLook } from "./classic/status";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { useSessionListStore } from "@/stores/session-list-store";
 import { openLinkedSession, providerLabel, stopWaiting } from "@/lib/session-collab-client";
@@ -144,7 +145,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
             type="button"
             onClick={() => setExpanded(!expanded)}
             aria-expanded={expanded}
-            className="flex items-center gap-2.5 px-2.5 py-2 flex-1 min-w-0 text-left can-hover:hover:bg-panel-2/40 transition-colors max-md:min-h-11"
+            className="flex items-center gap-2.5 px-2.5 py-2 flex-1 min-w-0 text-left can-hover:hover:bg-panel-2/40 transition-colors"
           >
             <span className="inline-flex items-center justify-center size-6 rounded-[7px] shrink-0 bg-info/15 text-info">
               <Icon className="size-3.5" />
@@ -182,7 +183,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
               type="button"
               onClick={() => open(targetId, providerId, title)}
               title={`Open ${title ?? "the session"}`}
-              className="shrink-0 mr-1 px-2.5 h-7 rounded-md text-primary font-medium can-hover:hover:bg-accent-wash transition-colors max-md:h-11 max-md:min-w-11"
+              className={cn("shrink-0 mr-1 px-2.5 rounded-md text-primary font-medium can-hover:hover:bg-accent-wash transition-colors", TEXT_CONTROL_HEIGHT)}
             >
               Open session
             </button>
@@ -261,7 +262,7 @@ function WaitingLine({ onStop }: { onStop?: () => Promise<number> }) {
           type="button"
           onClick={() => void stop()}
           disabled={busy}
-          className="shrink-0 px-2.5 h-7 rounded-md border border-border text-text font-medium can-hover:hover:bg-panel-2 disabled:opacity-60 transition-colors max-md:h-11 max-md:min-w-11 pointer-coarse:h-11 pointer-coarse:min-w-11"
+          className={cn("shrink-0 px-2.5 rounded-md border border-border text-text font-medium can-hover:hover:bg-panel-2 disabled:opacity-60 transition-colors", TEXT_CONTROL_HEIGHT)}
         >
           Stop waiting
         </button>
@@ -279,11 +280,11 @@ function ReplyBlock({ text, projectName, onOpen }: { text: string; projectName: 
         <MarkdownContent content={text} projectName={projectName} rawHtml={false} />
       </div>
       <div className="mt-1 flex gap-3">
-        <button type="button" onClick={() => setOpen(!open)} className="min-h-11 md:min-h-0 text-primary/80 can-hover:hover:text-primary">
+        <button type="button" onClick={() => setOpen(!open)} className={cn("text-primary/80 can-hover:hover:text-primary", TEXT_CONTROL_HEIGHT)}>
           {open ? "Show less" : "Show reply"}
         </button>
         {onOpen && (
-          <button type="button" onClick={onOpen} className="min-h-11 md:min-h-0 text-primary/80 can-hover:hover:text-primary">
+          <button type="button" onClick={onOpen} className={cn("text-primary/80 can-hover:hover:text-primary", TEXT_CONTROL_HEIGHT)}>
             Open the turn that replied
           </button>
         )}
@@ -316,7 +317,7 @@ function StatusLine({ status: reported, onOpen }: { status: SessionStatus; onOpe
     return <p className="flex min-w-0 items-center gap-1.5" title={providerLabel(status.providerId)}>{body}</p>;
   }
   return (
-    <button type="button" onClick={onOpen} className="flex w-full min-w-0 items-center gap-1.5 rounded-md text-left max-md:min-h-11 can-hover:hover:bg-panel-2/40">
+    <button type="button" onClick={onOpen} className="flex w-full min-w-0 items-center gap-1.5 rounded-md text-left can-hover:hover:bg-panel-2/40">
       {body}
     </button>
   );

@@ -44,7 +44,7 @@ export function ClassicTasksBar({ tasks, open, onToggle }: { tasks: Task[]; open
         type="button"
         onClick={onToggle}
         aria-expanded={open}
-        className="flex items-center gap-2 w-full px-3 min-h-11 text-left text-xs hover:bg-surface transition-colors"
+        className="flex items-center gap-2 w-full px-3 min-h-9 text-left text-xs hover:bg-surface transition-colors"
       >
         {open ? <ChevronDown className="size-3.5 shrink-0" /> : <ChevronRight className="size-3.5 shrink-0" />}
         <ListTodo className="size-3.5 shrink-0 text-text-secondary" />

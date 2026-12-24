@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { toast } from "sonner";
 import { Eye, FileCode } from "@/lib/icons";
 import type { ToolStatus } from "@/lib/tool-status";
@@ -65,7 +66,7 @@ export function TabToolCard({ call, toolUseId, output, status, below, projectNam
             type="button"
             onClick={() => setExpanded(!expanded)}
             aria-expanded={expanded}
-            className="flex items-center gap-2.5 px-2.5 py-2 flex-1 min-w-0 text-left hover:bg-panel-2/40 transition-colors max-md:min-h-11"
+            className="flex items-center gap-2.5 px-2.5 py-2 flex-1 min-w-0 text-left hover:bg-panel-2/40 transition-colors"
           >
             <span className="inline-flex items-center justify-center size-6 rounded-[7px] shrink-0 bg-info/15 text-info">
               <Icon className="size-3.5" />
@@ -89,7 +90,7 @@ export function TabToolCard({ call, toolUseId, output, status, below, projectNam
             type="button"
             onClick={() => void open()}
             title={`Open ${name} in a tab`}
-            className="shrink-0 mr-1 px-2.5 h-7 rounded-md text-primary font-medium hover:bg-accent-wash transition-colors max-md:h-11 max-md:min-w-11"
+            className={`shrink-0 mr-1 px-2.5 rounded-md text-primary font-medium can-hover:hover:bg-accent-wash transition-colors ${TEXT_CONTROL_HEIGHT}`}
           >
             Open
           </button>

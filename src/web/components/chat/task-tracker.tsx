@@ -99,7 +99,7 @@ export function TasksBar({ tasks }: { tasks: TaskItem[] }) {
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="flex h-9 w-full items-center gap-2 px-4 text-left text-xs text-text-2 hover:bg-surface max-md:h-11 max-md:text-[13px] pointer-coarse:h-11"
+        className="flex h-9 w-full items-center gap-2 px-4 text-left text-xs text-text-2 hover:bg-surface max-md:text-[13px]"
       >
         <ListTodo className="size-3.5 shrink-0" aria-hidden="true" />
         <span className="shrink-0 font-medium text-text">Tasks</span>

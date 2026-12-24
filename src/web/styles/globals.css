@@ -557,7 +557,7 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
 }
 .code-block-btn > svg { width: 15px; height: 15px; }
 .code-block-btn:hover, .code-block-btn[aria-pressed="true"] { color: var(--text); background: color-mix(in srgb, var(--text) 9%, transparent); }
-.code-block-run { padding: 0 8px 0 6px; color: var(--text); }
+.code-block-run { height: 28px; padding: 0 8px 0 6px; color: var(--text); }
 .code-block-run > svg { color: var(--accent); }
 .code-block-body { position: relative; min-width: 0; }
 .markdown-content .code-block pre {
@@ -611,7 +611,7 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
   justify-content: center;
   gap: 6px;
   width: 100%;
-  height: 30px;
+  height: 28px;
   color: var(--text-2);
   font: 500 12px/1 var(--font-sans);
   cursor: pointer;
@@ -630,14 +630,10 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
 /* What a Run printed stays inside the card it came from. */
 .code-block [data-code-block-run] { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: transparent; }
 
-/* Phones: 44px targets, and a block folds sooner. */
+/* Phones: the chip row's sizes (design-guidelines rule 3: icon 22px, text 26px), and a block folds sooner. */
 @media (max-width: 767px) {
-  .code-block-bar { height: 45px; padding-right: 0; }
-  .code-block-acts { gap: 0; }
-  .code-block-btn { min-width: 44px; height: 44px; }
-  .code-block-btn > svg { width: 17px; height: 17px; }
-  button.code-block-file { min-width: 44px; line-height: 44px; }
-  .code-block-more { height: 44px; font-size: 13px; }
+  .code-block-btn { min-width: 22px; height: 22px; }
+  .code-block-run { height: 26px; }
   .markdown-content .code-block[data-long]:not([data-expanded]) pre { max-height: 287px; }
   .code-block[data-long]:not([data-expanded]) .code-block-body::before {
     content: "";
@@ -648,7 +644,7 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
     pointer-events: none;
     background: linear-gradient(to bottom, transparent, var(--panel-2));
   }
-  .code-block [data-code-block-run] button { width: 44px; height: 44px; }
+  .code-block [data-code-block-run] button { width: 22px; height: 22px; }
 }
 @media (prefers-reduced-motion: reduce) { .code-block-live { animation: none; } }
 
@@ -1004,7 +1000,7 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 24px;
+  height: 28px;
   margin-left: auto;
   padding: 0 6px;
   border-radius: 6px;
@@ -1081,8 +1077,7 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
 .markdown-content.md-chat .md-table:not([data-more]) .md-table-note { visibility: hidden; }
 
 @media (max-width: 767px) {
-  .markdown-content.md-chat .md-frame-bar { height: 45px; padding-right: 0; }
-  .markdown-content.md-chat .md-frame-act { min-width: 44px; height: 44px; padding: 0 10px; font-size: 13px; }
+  .markdown-content.md-chat .md-frame-act { height: 26px; }
 
   /* Four columns or more become one block per row. Two or three stay a table. */
   .markdown-content.md-chat .md-table[data-stack] table { display: block; min-width: 0; }
@@ -1173,7 +1168,7 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 24px;
+  height: 28px;
   padding: 0 6px;
   border-radius: 6px;
   color: color-mix(in srgb, var(--accent) 75%, var(--text));
@@ -1218,20 +1213,17 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 28px;
+  height: 30px;
   padding: 0 6px;
   border-top: 1px solid var(--border-soft);
 }
 .tool-line .tl-foot .tl-act { color: var(--text-2); }
 .tool-line .tl-foot-note { padding: 0 6px; }
 
-/* A finger needs a taller target than a mouse does, whatever the width. */
-@media (max-width: 767px), (pointer: coarse) {
-  .tool-line .tl-row { height: 44px; font-size: 13px; }
-  .tool-line .tl-act { min-width: 44px; height: 44px; font-size: 13px; }
-  .tool-line .tl-acts { margin-right: 0; }
-  .tool-line .tl-err { margin-top: -9px; font-size: 13px; }
-  .tool-line .tl-foot { height: 45px; padding: 0 2px; }
+/* Phones: the chip row's sizes (design-guidelines rule 3), no 44px targets; the line keeps its height. */
+@media (max-width: 767px) {
+  .tool-line .tl-act { height: 26px; }
+  .tool-line .tl-foot { height: 28px; }
 }
 
 .tool-line[data-tool-status="error"] > .tl-body { background: var(--panel-2); }
@@ -1240,8 +1232,5 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
 .tool-line .tl-body .text-success { color: var(--color-success-ink); }
 .tool-line .tl-body .text-warning { color: var(--color-warning-ink); }
 .tool-line .tl-body .text-error { color: var(--color-error-ink); }
-@media (max-width: 767px), (pointer: coarse) {
-  .tool-line .tl-body button { min-height: 44px; }
-}
 .tool-line .tl-thought { max-height: 240px; overflow: auto; padding: 6px 12px 10px; font-size: 13px; line-height: 20px; }
 .tool-line .tl-thought .markdown-content { color: var(--text-2); font-size: inherit; line-height: inherit; }
