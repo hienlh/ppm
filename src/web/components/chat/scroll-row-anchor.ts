@@ -34,6 +34,13 @@ export function attrSelector(attr: string, value: string): string {
   return `[${attr}="${value.replace(/["\\]/g, "\\$&")}"]`;
 }
 
+/** Said by whatever moves the reader on purpose (a jump, the bottom button): a place kept elsewhere is stale. */
+export const PLACE_TAKEN_EVENT = "ppm:place-taken";
+
+export function takePlace(node: Element): void {
+  node.dispatchEvent(new Event(PLACE_TAKEN_EVENT, { bubbles: true }));
+}
+
 function topOf(el: Element): number {
   return el.getBoundingClientRect().top;
 }
