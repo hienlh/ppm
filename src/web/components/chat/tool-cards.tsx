@@ -137,8 +137,8 @@ import { settingsToolCall } from "@/lib/settings-tool-call";
 import { DeviceToolDetails, DeviceToolSummary } from "./device-tool-card";
 import { deviceToolCall, deviceToolOf, tabToolCall } from "@/lib/tab-tool-call";
 import { DbToolSummary, DbToolDetails, firstLine } from "./db-tool-card";
-import { dbToolCall, dbToolOf } from "@/lib/db-tool-call";
-import { dbRowsBadge, ppmToolErrorLine, ppmToolIcon, ppmToolSummary } from "@/lib/ppm-tool-call";
+import { DB_TOOL_LABELS, dbToolCall, dbToolOf } from "@/lib/db-tool-call";
+import { dbRowsBadge, humanizeToolName, ppmToolErrorLine, ppmToolIcon, ppmToolSummary } from "@/lib/ppm-tool-call";
 import { PpmToolLinks, PpmToolSummaryText, ppmToolChip } from "./ppm-tool-header";
 import { DB_EXECUTE_TOOL } from "../../../shared/db-ai-tools";
 import { OPEN_BRANCH_REVIEW_TOOL, OPEN_URL_TOOL } from "../../../shared/tab-open-protocol";
@@ -634,6 +634,11 @@ function ToolSummary({ name, input }: { name: string; input: Record<string, unkn
   if (dbCall) return <DbToolSummary call={dbCall} />;
   const deviceCall = deviceToolCall(name, input);
   if (deviceCall) return <DeviceToolSummary call={deviceCall} />;
+  // A database or device call whose input could not be read still says what it is, never its raw tool name.
+  const dbTool = dbToolOf(name);
+  if (dbTool) return <>{DB_TOOL_LABELS[dbTool]}</>;
+  const deviceTool = deviceToolOf(name);
+  if (deviceTool) return <>{humanizeToolName(deviceTool)}</>;
   switch (name) {
     case "Read":
     case "Write":
