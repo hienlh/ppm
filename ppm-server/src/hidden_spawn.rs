@@ -54,7 +54,12 @@ mod tests {
         let mut lines = src.split_inclusive('\n').peekable();
         while let Some(line) = lines.next() {
             if line.trim() == "#[cfg(test)]"
-                && lines.peek().is_some_and(|next| next.trim_start().starts_with("mod "))
+                && lines.peek().is_some_and(|next| {
+                    // `mod tests`, or one other files reach (`pub(crate) mod tests` in `process_lock.rs`).
+                    let next = next.trim_start();
+                    let next = next.strip_prefix("pub(crate) ").or_else(|| next.strip_prefix("pub ")).unwrap_or(next);
+                    next.starts_with("mod ")
+                })
             {
                 return &src[..offset];
             }

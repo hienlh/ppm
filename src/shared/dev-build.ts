@@ -1,7 +1,8 @@
 /**
  * A dev build: PPM installed from a local checkout by `ppm upgrade --from-local <path>` instead of
- * from the npm registry. The build writes `dev-build.json` into the package it packs, so the
- * installed copy can say which commit it runs; a release never carries the file.
+ * from the npm registry. The build writes `dev-build.json` into the installed platform package,
+ * beside the binary (ppm-rs `ops/dev_build.rs`), so it can say which commit it runs; a release
+ * never carries the file.
  *
  * Shared by the server (which reads the marker from its own package root and reports it on
  * `/api/upgrade`) and the status-bar version chip (which shows "dev <commit>").

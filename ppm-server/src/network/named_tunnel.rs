@@ -633,6 +633,8 @@ async fn run_setup_inner(s: &Server, hostname: &str) -> Result<Value, SetupError
     })
     .await
     .map_err(|e| SetupError::new(e.0, e.1))?;
+    // A `shared` review address runs on this tunnel's token.
+    s.network.share_host.reload_here();
 
     let make_pending = |msg: &str| {
         let _ = s.events.send(
@@ -745,5 +747,6 @@ async fn disable(State(s): State<Server>, headers: HeaderMap) -> api::Reply {
     })
     .await?;
     request_tunnel_reload(&s.home);
+    s.network.share_host.reload_here();
     Ok(api::ok(json!({ "mode": "quick" })))
 }

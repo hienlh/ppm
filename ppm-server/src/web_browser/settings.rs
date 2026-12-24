@@ -220,12 +220,9 @@ pub fn forwarded_public_hosts(home: &Path, share_host: &Value) -> Vec<String> {
             }
         }
     };
-    if let Ok(raw) = std::fs::read_to_string(home.join("status.json")) {
-        if let Ok(status) = serde_json::from_str::<Value>(&raw) {
-            push_url(&status["shareUrl"]);
-            push_url(&status["shareHostUrl"]);
-        }
-    }
+    let status = crate::network::supervisor_state::read_status(home);
+    push_url(&status["shareUrl"]);
+    push_url(&status["shareHostUrl"]);
     if let Some(h) = share_host["hostname"].as_str().filter(|s| !s.is_empty()) {
         let h = h.to_ascii_lowercase();
         if !out.contains(&h) {

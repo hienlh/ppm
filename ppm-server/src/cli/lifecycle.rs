@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     basic::{settings_store, system_procs::redact_secrets},
+    ops::dev_build,
     ops::upgrade::{self, VERSION},
     platform::{self, ProcessId},
     storage,
@@ -15,6 +16,8 @@ use crate::{
         self,
         autostart::{self, AutoStartConfig, AutoStartPlatform},
         edge::parse_bind_ip,
+        instance_locks,
+        process_lock::{self, HoldResult},
         sd_notify,
         start_reason::{
             clear_restart_request, now_ms, parse_reason_arg, write_ordered_stop,
@@ -184,11 +187,33 @@ fn recorded_alive_set(home: &Path, status: &Value) -> HashSet<u32> {
     set
 }
 
-struct LockGuard(PathBuf);
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        state::release_lock(&self.0);
+/// A supervisor status.json does not name still holding this database (the second tree of 09/12/2026, which `ppm
+/// stop` could not see): starting would make a second PPM (TS 5884e0be4 + 8e4d7e556). A supervisor just stopped
+/// (`ppm down && ppm start`) or just handing over in a self-replace is gone, or named in status.json, within moments,
+/// so this waits a little first.
+async fn refuse_unnamed_supervisor(home: &Path, db_file: &str) {
+    let lock = instance_locks::supervisor_lock_path(home, db_file);
+    let unnamed = || {
+        let (held, holder) = process_lock::lock_held(&lock);
+        let recorded = state::read_status(home)["supervisorPid"].as_u64();
+        (held && (holder.is_none() || holder.map(u64::from) != recorded)).then_some(holder)
+    };
+    let mut sup = unnamed();
+    let until = Instant::now() + instance_locks::SUPERVISOR_LOCK_WAIT;
+    while sup.is_some() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sup = unnamed();
     }
+    let Some(holder) = sup else { return };
+    if state::read_status(home)["state"] == "upgrading" {
+        let pid = holder.map(|p| format!(" PID {p}")).unwrap_or_default();
+        println!("\n  PPM is being upgraded (new supervisor{pid}). Check 'ppm status' in a moment.\n");
+        std::process::exit(0);
+    }
+    let pid = holder.map(|p| format!(" (PID {p})")).unwrap_or_default();
+    eprintln!("\n  ✗  A PPM supervisor{pid} is already running on {db_file}, but status.json does not name it.");
+    eprintln!("     Starting another would run PPM twice on one database. 'ppm stop --kill' stops it too.\n");
+    std::process::exit(1);
 }
 
 fn spawn_detached_supervisor(
@@ -371,6 +396,61 @@ async fn wait_for_server_ready(home: &Path, port: u16) -> Option<u32> {
     None
 }
 
+/// What `ppm start` and `ppm restart` say to a supervisor waiting on data too old to take over
+/// (`supervisor::too_old`): the reason it wrote, which holds the steps. Restarting changes nothing until they are done.
+fn print_waiting(status: &serde_json::Value) {
+    println!("\n  PPM did not start and is waiting:\n");
+    for line in status["pauseReason"].as_str().unwrap_or("its data is too old to take over").lines() {
+        println!("  {line}");
+    }
+    println!();
+}
+
+/// `ppm restart` while PPM 0.27's supervisor still runs (see `cmd_restart`): SIGUSR1 alone, 0.27's upgrade signal, with
+/// no `.supervisor-cmd` (0.27 does not read it on Unix, and this build's supervisor would act on it at its first
+/// SIGUSR2), then a wait for a supervisor that is not 0.27's to run a server. The first start imports 0.27's
+/// database, hence the longer wait.
+#[cfg(unix)]
+async fn restart_from_ts(ctx: &CliContext, ts_pid: u32, reason: &crate::assistant::restart_news::StartReason) -> ! {
+    println!("\n  PPM 0.27 is still running from before the update: restarting it into v{VERSION}...\n");
+    leave_reason(&ctx.home, reason);
+    let signalled = ProcessId::from_u32(ts_pid)
+        .ok_or_else(|| io::Error::other("invalid pid"))
+        .and_then(platform::signal_usr1);
+    if let Err(e) = signalled {
+        clear_restart_request(&ctx.home);
+        fail(&format!("Failed to signal PPM 0.27's supervisor (PID {ts_pid}): {e}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let data = state::read_status(&ctx.home);
+        let pid_of = |key: &str| data[key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|p| *p > 0);
+        // 0.27 handed over to a supervisor that found data too old to import: it waits, and says what to do.
+        if data["state"].as_str() == Some("waiting")
+            && pid_of("supervisorPid").is_some_and(|sup| sup != ts_pid && supervisor::is_pid_running(sup))
+        {
+            print_waiting(&data);
+            std::process::exit(1);
+        }
+        let (Some(sup), Some(srv)) = (pid_of("supervisorPid"), pid_of("pid")) else { continue };
+        if sup != ts_pid
+            && supervisor::is_pid_running(sup)
+            && supervisor::is_pid_running(srv)
+            && !crate::supervisor::ts_upgrade::is_ts_supervisor(sup)
+            && data["state"].as_str() == Some("running")
+        {
+            println!("  ✓  Restart complete: v{VERSION} (supervisor PID: {sup}, server PID: {srv})");
+            if let Some(url) = data["shareUrl"].as_str().filter(|s| !s.is_empty()) {
+                println!("  ➜  Share:   {url}");
+            }
+            std::process::exit(0);
+        }
+    }
+    eprintln!("  ⚠  PPM 0.27 did not hand over to v{VERSION} within 90 s. Check: ppm logs");
+    std::process::exit(1);
+}
+
 async fn wait_for_new_supervisor(home: &Path, old_supervisor_pid: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -491,11 +571,20 @@ async fn start_daemon(
         Err(e) => fail(&e),
     };
 
-    if !state::acquire_lock(home) {
-        println!("\n  Another 'ppm start' is already in progress. Exiting.\n");
-        std::process::exit(1);
-    }
-    let _lock = LockGuard(home.to_path_buf());
+    // One start at a time per database (TS 5884e0be4), held until this process exits.
+    let _start_lock = match instance_locks::hold_start_lock(home, db_file) {
+        HoldResult::Busy { holder_pid } => {
+            let by = holder_pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+            println!("\n  Another start of PPM is already in progress{by}. Exiting.\n");
+            std::process::exit(1);
+        }
+        HoldResult::Error(e) => {
+            eprintln!("  ⚠  Could not take the start lock ({e}); starting anyway.");
+            None
+        }
+        HoldResult::Held(lock) => Some(lock),
+    };
+    refuse_unnamed_supervisor(home, db_file).await;
 
     // ── Check for existing live supervisor ────────────────────────────────
     let status = state::read_status(home);
@@ -562,6 +651,10 @@ async fn start_daemon(
                 "upgrading" => {
                     println!("  Supervisor is currently upgrading. Please wait...");
                     return;
+                }
+                "waiting" => {
+                    print_waiting(&status);
+                    std::process::exit(1);
                 }
                 _ => {}
             }
@@ -665,6 +758,11 @@ async fn start_daemon(
         } else {
             st_sup == Some(supervisor_pid)
         };
+        // Data too old to take over: the supervisor stays up and waits (`supervisor::too_old`) with no server.
+        if fresh && data["state"] == "waiting" {
+            print_waiting(&data);
+            std::process::exit(1);
+        }
         if let (Some(sup), Some(srv)) = (st_sup, st_srv) {
             if fresh && srv > 0 {
                 if supervisor_pid == 0 {
@@ -946,12 +1044,20 @@ async fn hard_stop(home: &Path) {
     let edge_pid = status["edgePid"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok());
+    // A supervisor holding this database that status.json does not name (two started side by side before the
+    // one-supervisor lock, or one whose status was overwritten): nothing else stops it (TS 8e4d7e556).
+    let db_file = storage::db_file_name(status["profile"].as_str()).ok();
+    let stray_supervisor = db_file
+        .as_deref()
+        .and_then(|db| instance_locks::supervisor_lock_holder(home, db))
+        .filter(|&p| Some(p) != supervisor_pid);
 
     if supervisor_pid.is_none()
         && server_pid.is_none()
         && tunnel_pid.is_none()
         && edge_pid.is_none()
         && pid_from_file.is_none()
+        && stray_supervisor.is_none()
     {
         println!("No PPM daemon running.");
         cleanup_daemon_files(home);
@@ -971,6 +1077,12 @@ async fn hard_stop(home: &Path) {
     } else if let Some(fb) = pid_from_file {
         kill_tracked_pid(fb, "supervisor/server (pidfile)");
         wait_pid_exit(fb, Duration::from_secs(2)).await;
+    }
+
+    if let Some(stray) = stray_supervisor {
+        let db = db_file.as_deref().unwrap_or_default();
+        kill_tracked_pid(stray, &format!("supervisor status.json does not name, holding {db}"));
+        wait_pid_exit(stray, Duration::from_secs(1)).await;
     }
 
     if let Some(sp) = server_pid {
@@ -1316,7 +1428,22 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
         return;
     }
 
+    // PPM 0.27's supervisor, still running after `npm i -g` put this build in its package: restarting only its server
+    // runs 0.27's server entry, which is gone (13 crashes, then paused), so it is asked to replace itself, as its own
+    // updater does. It exits for systemd or launchd to start the unit again, or starts its entry and hands over; both
+    // land in this build, which takes over. Paused or not.
+    #[cfg(unix)]
+    {
+        if crate::supervisor::ts_upgrade::is_ts_supervisor(sup_pid) {
+            restart_from_ts(ctx, sup_pid, &req_reason).await;
+        }
+    }
+
     let cur_state = status["state"].as_str().unwrap_or("");
+    if cur_state == "waiting" {
+        print_waiting(&status);
+        std::process::exit(1);
+    }
     if cur_state == "paused" && !force {
         println!("\n  Server is paused (crashed too many times).");
         println!("  Use 'ppm restart --force' to resume.\n");
@@ -2341,26 +2468,64 @@ pub(crate) fn cmd_open(ctx: &CliContext, args: &[String]) {
 
 pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
     let mut check_only = false;
-    let mut rollback = false;
-    for a in args {
-        match a.as_str() {
+    let mut from_local: Option<String> = None;
+    // `Some(None)`: `--rollback` alone, back to the recorded release.
+    let mut rollback: Option<Option<String>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
             "-h" | "--help" => {
                 println!(
                     "Usage: ppm upgrade [options]\n\n\
                      Check for and install PPM updates\n\n\
                      Options:\n\
-                     \x20 --check     Only check for updates, don't install\n\
-                     \x20 --rollback  Go back to the build this one replaced (a release folder only)\n\
-                     \x20 -h, --help  display help for command"
+                     \x20 --check               Only check for updates, don't install\n\
+                     \x20 --from-local <path>   Build the PPM checkout at <path> and install it in place of the\n\
+                     \x20                       release (dev channel)\n\
+                     \x20 --rollback [version]  Go back: leave a dev build (to the release it replaced, or the\n\
+                     \x20                       version named), or a release folder's previous build\n\
+                     \x20 -h, --help            display help for command"
                 );
                 return;
             }
             "--check" => check_only = true,
-            "--rollback" => rollback = true,
+            "--from-local" => match args.get(i + 1) {
+                Some(path) => {
+                    from_local = Some(path.clone());
+                    i += 1;
+                }
+                None => fail("option '--from-local <path>' argument missing"),
+            },
+            "--rollback" => match args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                Some(version) => {
+                    rollback = Some(Some(version.clone()));
+                    i += 1;
+                }
+                None => rollback = Some(None),
+            },
+            _ if a.starts_with("--from-local=") => from_local = Some(a["--from-local=".len()..].to_owned()),
+            _ if a.starts_with("--rollback=") => rollback = Some(Some(a["--rollback=".len()..].to_owned())),
             other => fail(&format!("unknown option '{other}'")),
         }
+        i += 1;
     }
-    if rollback {
+    if from_local.is_some() && rollback.is_some() {
+        fail("--from-local and --rollback go one way each — pass one of them.");
+    }
+    if from_local.is_some() {
+        return dev_channel_cmd(ctx, from_local, None);
+    }
+    if let Some(version) = rollback {
+        // A dev build (recorded, or the running binary carries its marker), or a version named: the dev channel's
+        // way back. Otherwise the build a release-folder upgrade kept.
+        let exe = std::env::current_exe().ok();
+        let dev = version.is_some()
+            || dev_build::read_dev_channel_state(&ctx.home).is_some()
+            || exe.as_deref().and_then(dev_build::running_dev_build).is_some();
+        if dev {
+            return dev_channel_cmd(ctx, None, version);
+        }
         cmd_upgrade_rollback(ctx);
         return;
     }
@@ -2436,6 +2601,70 @@ fn cmd_upgrade_rollback(ctx: &CliContext) {
             }
         }
         Err(e) => fail(&format!("Cannot go back: {e}")),
+    }
+}
+
+/// Ask the supervisor to restart into whatever is installed now, the way every upgrade does.
+fn restart_into_installed(ctx: &CliContext, reason: Option<&str>) {
+    let _ = record_restart_caller(&ctx.home, "upgrade", reason);
+    if upgrade::signal_supervisor_upgrade(&ctx.home).is_ok() {
+        println!("  Restarting PPM...");
+    } else {
+        println!("  Restart PPM manually with `ppm restart`");
+    }
+}
+
+/// `--from-local <path>` / `--rollback [version]`: the dev channel (`ops/dev_build.rs`).
+fn dev_channel_cmd(ctx: &CliContext, from_local: Option<String>, rollback_version: Option<String>) {
+    let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("cannot find the running binary: {e}")));
+    let user_home = crate::platform::user_home_dir();
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let platform = upgrade::npm_platform().unwrap_or_else(|e| fail(&e));
+    let mut runner = dev_build::SpawnRunner;
+    let mut say = |line: &str| println!("{line}");
+    let mut env = dev_build::DevEnv {
+        home: ctx.home.clone(),
+        exe,
+        release_roots: dev_build::release_roots(user_home.as_deref(), xdg.as_deref()),
+        platform,
+        running_schema: storage::SCHEMA_VERSION,
+        cargo_target_dir: std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
+        run: &mut runner,
+        say: &mut say,
+    };
+    if let Some(path) = from_local {
+        match dev_build::install_from_local(Path::new(&path), &mut env) {
+            Ok(done) => {
+                let short = dev_build::short_commit(&done.build.commit);
+                println!(
+                    "  ✓  Installed dev build {short} ({}, on top of v{})",
+                    done.build.branch, done.build.base_version
+                );
+                for note in &done.notes {
+                    println!("     {note}");
+                }
+                println!("     Back to the release: ppm upgrade --rollback");
+                restart_into_installed(ctx, Some(&format!("dev build {short} from {}", done.build.branch)));
+            }
+            Err(e) => {
+                eprintln!("  ✗  Dev build not installed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    match dev_build::rollback_to_release(rollback_version.as_deref(), &mut env) {
+        Ok(done) => {
+            println!("  ✓  Back on v{}", done.version);
+            if let Some(note) = &done.schema_note {
+                println!("     {note}");
+            }
+            restart_into_installed(ctx, Some(&format!("rollback from a dev build to v{}", done.version)));
+        }
+        Err(e) => {
+            eprintln!("  ✗  Rollback failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 

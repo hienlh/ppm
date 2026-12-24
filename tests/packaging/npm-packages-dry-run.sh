@@ -57,6 +57,9 @@ grep -qx package/app/scripts/sdk-host/main.js "$scratch/win.list" || fail "the S
 tar -xzOf "$here_tgz" package/app/scripts/sdk-host/main.js | grep -q '"@anthropic-ai/claude-agent-sdk"' || fail "the host does not name the SDK it resolves"
 [ "$(tar -tzf "$here_tgz" | grep -c 'claude-agent-sdk')" -eq 0 ] || fail "the SDK was packed into the platform package"
 grep -q '^package/ppm-walk' "$scratch/win.list" && fail "win32 package has a ppm-walk it was not given"
+grep -qx package/console-host/ui/manifest.json "$scratch/win.list" || fail "the Console Host viewer package is not in the win32 package"
+grep -qx package/console-host/ui/manifest.json.minisig "$scratch/win.list" || fail "the viewer package's signature is not in the win32 package"
+grep -q '^package/console-host' "$scratch/here.list" && fail "a non-Windows package carries the Console Host viewer package"
 grep -qx package/bin/ppm.js "$scratch/main.list" || fail "shim not in the main package"
 grep -qx package/README.md "$scratch/main.list" || fail "README not in the main package"
 grep -q "npm install -g @hienlh/ppm" <(tar -xzOf "$main_tgz" package/README.md) || fail "README does not give the install command"
@@ -113,6 +116,22 @@ for entry in src/services/supervisor.ts src/index.ts; do
   [ "$got" = "fake-ppm args:__supervise__ 8080 0.0.0.0 --share" ] || fail "$entry output: $got"
   [ "$code" -eq 7 ] || fail "$entry exit code $code"
 done
+
+# The modules TS 0.27's supervisor imports while it exits to upgrade (TS_IMPORT_STANDINS) are in the main package, import
+# nothing (a missing file pulled in would hang 0.27 as the missing module did), and export what 0.27 calls.
+for stub in src/services/cloud-ws.service.ts src/services/ppm-instance-locks.ts; do
+  grep -qx "package/$stub" "$scratch/main.list" || fail "$stub not in the main package"
+  if grep -qE '^[[:space:]]*(import|export .* from)|require\(' "$scratch/inst/node_modules/$name/$stub"; then fail "$stub imports something"; fi
+done
+STUBS="$scratch/inst/node_modules/$name/src/services" bun -e '
+const d = process.env.STUBS;
+const ws = await import(`${d}/cloud-ws.service.ts`);
+const locks = await import(`${d}/ppm-instance-locks.ts`);
+ws.disconnect(); ws.connect({}); ws.send({}); ws.onCommand(() => {});
+if (ws.isConnected() !== false) throw new Error("isConnected");
+locks.handOffSupervisorInstance();
+if ((await locks.reclaimSupervisorInstance()) !== null) throw new Error("reclaimSupervisorInstance");
+' || fail "the exit stubs do not export what 0.27 calls"
 
 # The integrity npm records for a tarball is the `sha512-<base64>` of its bytes, which the updater checks
 # (`verify_integrity`): the dry run prints npm's, compared here with one computed independently.

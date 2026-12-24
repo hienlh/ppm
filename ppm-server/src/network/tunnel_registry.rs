@@ -1,4 +1,5 @@
 use crate::network::{
+    supervisor_state::read_status,
     tailscale_cli::run_command_timeout,
     tunnel_spawn::ActiveTunnelInfo,
 };
@@ -94,24 +95,20 @@ pub fn read_app_share(home: &Path, server_port: Option<u16>) -> AppShare {
         server_port,
         ..Default::default()
     };
-    let status_file = home.join("status.json");
-    if let Ok(raw) = fs::read_to_string(status_file) {
-        if let Ok(s) = serde_json::from_str::<Value>(&raw) {
-            app.share_url = s.get("shareUrl").and_then(|v| v.as_str()).map(str::to_owned);
-            app.tunnel_pid = s
-                .get("tunnelPid")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok());
-            app.share_host_tunnel_pid = s
-                .get("shareHostTunnelPid")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok());
-            app.share_host_url = s
-                .get("shareHostUrl")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-        }
-    }
+    let s = read_status(home);
+    app.share_url = s.get("shareUrl").and_then(|v| v.as_str()).map(str::to_owned);
+    app.tunnel_pid = s
+        .get("tunnelPid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    app.share_host_tunnel_pid = s
+        .get("shareHostTunnelPid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    app.share_host_url = s
+        .get("shareHostUrl")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     app
 }
 

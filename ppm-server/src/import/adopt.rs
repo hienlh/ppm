@@ -37,6 +37,38 @@ use std::{
 /// The oldest TS schema adopted: PPM 0.26.52, the last 0.26 stable.
 pub const MIN_TS_SCHEMA: i64 = 88;
 
+/// The refusal of a TS database older than `MIN_TS_SCHEMA`, nothing changed. Its own type so the supervisor can tell
+/// it from every other refusal and wait rather than exit (`supervisor::too_old`).
+#[derive(Debug)]
+pub struct TooOld {
+    pub ts_db: String,
+    pub ts_schema: i64,
+}
+
+impl std::fmt::Display for TooOld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is at schema v{}, older than PPM 0.26.52 (v{MIN_TS_SCHEMA}): install the latest PPM 0.27 and start it \
+             once, then install this version again; nothing was changed",
+            self.ts_db, self.ts_schema
+        )
+    }
+}
+
+impl std::error::Error for TooOld {}
+
+/// The TS release a database at `ts_schema` comes from, for the log.
+pub fn ts_release_of(ts_schema: i64) -> &'static str {
+    match ts_schema {
+        s if s > 90 => "PPM 0.27.x",
+        90 => "PPM 0.27.0",
+        89 => "PPM 0.27.0-beta.4",
+        88 => "PPM 0.26.52 (or a 0.27.0 beta)",
+        _ => "PPM 0.26",
+    }
+}
+
 /// What `adopt_if_needed` did.
 #[derive(Debug)]
 pub enum Adopted {
@@ -313,7 +345,7 @@ fn account_homes_from(system: Option<PathBuf>, env_homes: Vec<PathBuf>) -> Vec<P
 }
 
 #[cfg(unix)]
-fn system_home() -> Option<PathBuf> {
+pub(crate) fn system_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut buf = vec![0u8; 4096];
     loop {
@@ -335,7 +367,7 @@ fn system_home() -> Option<PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn system_home() -> Option<PathBuf> {
+pub(crate) fn system_home() -> Option<PathBuf> {
     None
 }
 
@@ -382,11 +414,7 @@ fn import(home: &Path, rust_db: &str, ts_db: &str, lock: &mut DestImportLock) ->
     source.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     let ts_schema: i64 = source.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if ts_schema < MIN_TS_SCHEMA {
-        return Err(format!(
-            "{ts_db} is at schema v{ts_schema}, older than PPM 0.26.52 (v{MIN_TS_SCHEMA}): update PPM 0.26 to 0.26.52 \
-             or later and start it once, then install this version again; nothing was changed"
-        )
-        .into());
+        return Err(TooOld { ts_db: ts_db.to_owned(), ts_schema }.into());
     }
     validate_source_schema(&source)?;
     let source_projects: i64 = source.query_row("SELECT count(*) FROM projects", [], |r| r.get(0))?;
@@ -911,8 +939,11 @@ mod tests {
         let h = home.path();
         Connection::open(h.join("ppm.db")).unwrap().execute_batch("PRAGMA user_version=87").unwrap();
         let before = snapshot(h);
-        let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
-        assert!(err.contains("v87") && err.contains("0.26.52"), "{err}");
+        let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err();
+        let too_old = err.downcast_ref::<TooOld>().expect("a TooOld, which the supervisor waits on");
+        assert_eq!((too_old.ts_db.as_str(), too_old.ts_schema), ("ppm.db", 87));
+        let err = err.to_string();
+        assert!(err.contains("v87") && err.contains("0.26.52") && err.contains("PPM 0.27"), "{err}");
         assert_eq!(snapshot(h).into_iter().filter(|(n, _)| !n.ends_with(".adopt.lock")).collect::<Vec<_>>(), before);
         assert!(!h.join("ppm-rs.db").exists());
 

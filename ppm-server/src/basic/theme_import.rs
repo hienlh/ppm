@@ -10,7 +10,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
     time::Instant,
 };
 use url::{Host, Url};
@@ -349,7 +348,7 @@ async fn fetch_one_attempt(
         ));
     }
 
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::hidden_spawn::tokio_command("curl");
     cmd.args([
         "-q",
         "--silent",

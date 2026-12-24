@@ -1,0 +1,7 @@
+FROM docker.io/library/archlinux:latest
+RUN useradd -m -u 1000 u \
+ && mkdir -p /etc/systemd/system/dbus-broker.service.d /etc/systemd/user/dbus-broker.service.d /var/lib/systemd/linger \
+ && printf '[Service]\nExecStart=\nExecStart=/usr/bin/dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only\n' > /etc/systemd/system/dbus-broker.service.d/daemon.conf \
+ && printf '[Service]\nExecStart=\nExecStart=/usr/bin/dbus-daemon --session --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only\n' > /etc/systemd/user/dbus-broker.service.d/daemon.conf \
+ && touch /var/lib/systemd/linger/u \
+ && systemctl mask systemd-userdbd.socket systemd-userdbd.service systemd-resolved.service systemd-firstboot.service systemd-resolved-monitor.socket systemd-resolved-varlink.socket

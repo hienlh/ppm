@@ -82,6 +82,11 @@ pub(crate) fn live_holders_with(
     LiveHolders { servers, supervisors }
 }
 
+/// Whether a supervisor runs in `home`, whichever database it serves.
+pub(crate) fn supervisor_runs(home: &Path, db_file: &str) -> bool {
+    !live_holders_with(home, db_file, std::process::id(), recorded_pid_is_live).supervisors.is_empty()
+}
+
 /// Whether a server may open a database with these holders: nobody else holds it, or our parent is the folder's own
 /// supervisor (its server, including the overlap while it replaces a server that has not exited yet).
 pub(crate) fn server_may_open(holders: &LiveHolders, parent: Option<u32>) -> bool {
@@ -111,7 +116,7 @@ pub(crate) fn refusal_message(home: &Path, db_file: &str, holders: &LiveHolders,
     )
 }
 
-fn same(a: &Path, b: &Path) -> bool {
+pub(crate) fn same(a: &Path, b: &Path) -> bool {
     let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     real(a) == real(b)
 }

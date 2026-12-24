@@ -335,8 +335,6 @@ pub fn resolve_bun_dir(user_home: &Path, path_env: Option<&str>) -> Option<PathB
 /// PATH for the launchd job: invoking shell's PATH followed by standard macOS directories,
 /// deduplicated with order preserved.
 pub fn build_launchd_path(shell_path: Option<&str>) -> String {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
     let defaults = [
         "/opt/homebrew/bin",
         "/usr/local/bin",
@@ -345,19 +343,47 @@ pub fn build_launchd_path(shell_path: Option<&str>) -> String {
         "/usr/sbin",
         "/sbin",
     ];
-    if let Some(sp) = shell_path {
-        for part in sp.split(':') {
-            if !part.is_empty() && seen.insert(part.to_string()) {
-                out.push(part.to_string());
-            }
-        }
-    }
-    for dir in defaults {
-        if seen.insert(dir.to_string()) {
-            out.push(dir.to_string());
-        }
-    }
-    out.join(":")
+    join_unique_path(shell_path.unwrap_or_default().split(':').chain(defaults))
+}
+
+/// `dirs` as one `PATH` value: empty entries dropped, the first of each kept.
+fn join_unique_path<'a>(dirs: impl Iterator<Item = &'a str>) -> String {
+    let mut seen = HashSet::new();
+    dirs.filter(|d| !d.is_empty() && seen.insert(*d)).collect::<Vec<_>>().join(":")
+}
+
+/// The `PATH` of a new `ppm.service`, so the CLIs this server looks up by name are found (ppm/274): bun's folder,
+/// `~/.local/bin` (where Claude Code installs itself), the system folders, then whatever else the `PATH` it is generated
+/// under has. That last part comes after the system folders, so it cannot shadow a system command.
+fn build_systemd_path(user_home: &Path, path_env: Option<&str>) -> String {
+    const SYSTEM: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
+    let bun_dir = resolve_bun_dir(user_home, path_env)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.to_string_lossy().into_owned())
+        // A system folder keeps its own place: moved to the front it would outrank `~/.local/bin`.
+        .filter(|d| !SYSTEM.contains(&d.as_str()));
+    let local_bin = user_home.join(".local").join("bin").to_string_lossy().into_owned();
+    let others = path_env.unwrap_or_default().split(':').filter(|d| outlives_the_shell(d));
+    join_unique_path(
+        bun_dir
+            .as_deref()
+            .into_iter()
+            .chain([local_bin.as_str()])
+            .chain(SYSTEM)
+            .chain(others)
+            // A `:` would split one folder in two, and a line break would end the unit's line.
+            .filter(|d| !(cfg!(unix) && d.contains(':')) && !d.chars().any(char::is_control)),
+    )
+}
+
+/// True for a `PATH` entry of the generating shell that a service may keep: absolute, not in a temporary folder (gone
+/// after a reboot, when anyone could create it again) and not the shim PPM puts on a chat's `PATH`.
+fn outlives_the_shell(dir: &str) -> bool {
+    let path = Path::new(dir);
+    let within = |roots: &[&str]| roots.iter().any(|root| path.starts_with(root));
+    // NixOS keeps the system's own commands under `/run`.
+    let temporary = within(&["/tmp", "/var/tmp", "/dev/shm", "/run"]) && !within(&["/run/current-system", "/run/wrappers"]);
+    dir.starts_with('/') && !temporary && !crate::chat_session_processes::is_ours(&format!("{dir}/"))
 }
 
 /// Generate macOS launchd plist XML content (`com.hienlh.ppm`).
@@ -435,10 +461,9 @@ pub fn generate_systemd_service(
         .map(|s| shell_escape(s))
         .collect::<Vec<_>>()
         .join(" ");
-    let bun_dir = resolve_bun_dir(user_home, path_env);
-    let env_path = bun_dir
-        .map(|d| format!("Environment=\"PATH={}:/usr/local/bin:/usr/bin:/bin\"", d.to_string_lossy()))
-        .unwrap_or_default();
+    // Inside `Environment="…"` systemd reads `\` and `"` as escapes and `%` as a specifier.
+    let path = build_systemd_path(user_home, path_env).replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
+    let env_path = format!("Environment=\"PATH={path}\"");
     let work_dir = default_data_dir(user_home);
     let work_str = work_dir.to_string_lossy();
 
@@ -1696,8 +1721,73 @@ mod tests {
         assert!(unit.contains("TimeoutStopSec=10"));
         assert!(unit.contains("KillMode=mixed"));
         assert!(unit.contains("ExecStart=/opt/ppm/ppm-server __supervise__ 3210 0.0.0.0"));
-        assert!(unit.contains(&format!("Environment=\"PATH={}:/usr/local/bin:/usr/bin:/bin\"", bun_bin.to_string_lossy())));
+        let local_bin = dir.path().join(".local").join("bin");
+        let line = format!("Environment=\"PATH={}:{}:/usr/local/bin:/usr/bin:/bin\"", bun_bin.to_string_lossy(), local_bin.to_string_lossy());
+        assert!(unit.contains(&line.replace('\\', "\\\\")), "{unit}");
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    /// The `PATH=` value of a unit's `Environment=` line, still escaped as systemd reads it.
+    #[cfg(unix)]
+    fn unit_path(unit: &str) -> &str {
+        unit.lines()
+            .find_map(|l| l.strip_prefix("Environment=\"PATH=")?.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("unit has no PATH line:\n{unit}"))
+    }
+
+    #[cfg(unix)]
+    fn unit_for(user_home: &str, path_env: Option<&str>) -> String {
+        generate_systemd_service(&sample_cfg(), Path::new(user_home), Path::new("/opt/ppm/ppm-server"), path_env)
+    }
+
+    /// Claude Code installs itself in `~/.local/bin`, so the service must find it there with or without bun (ppm/274).
+    #[cfg(unix)]
+    #[test]
+    fn systemd_path_has_the_local_bin_without_bun_and_without_a_caller_path() {
+        assert_eq!(unit_path(&unit_for("/home/u", None)), "/home/u/.local/bin:/usr/local/bin:/usr/bin:/bin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_path_keeps_the_callers_other_folders_after_the_system_ones() {
+        let caller = "/home/u/.nvm/bin:/home/u/.local/bin:relative/bin::/tmp/x/bin:/var/tmp/y:/dev/shm/z:/run/user/1000/fnm\
+                      :/home/u/.ppm/bin/chat-session-shell/path:/usr/bin:/usr/sbin:/home/u/.cargo/bin:/home/u/.nvm/bin\
+                      :/run/current-system/sw/bin:/tmpfiles/bin";
+        assert_eq!(
+            unit_path(&unit_for("/home/u", Some(caller))),
+            "/home/u/.local/bin:/usr/local/bin:/usr/bin:/bin:/home/u/.nvm/bin:/usr/sbin:/home/u/.cargo/bin\
+             :/run/current-system/sw/bin:/tmpfiles/bin"
+        );
+    }
+
+    /// The self-heal and the TS takeover generate the unit again from inside the service, with the old unit's `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn systemd_path_is_the_same_when_generated_again_from_its_own_path() {
+        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let bun_bin = home.path().join(".bun").join("bin");
+        fs::create_dir_all(&bun_bin).unwrap();
+        fs::write(bun_bin.join("bun"), "#!/bin/sh\n").unwrap();
+        let home = home.path().to_str().unwrap();
+        let caller = format!("/opt/tools/bin:{home}/.bun/bin:/usr/bin:/home/u/.cargo/bin");
+
+        let first = unit_path(&unit_for(home, Some(&caller))).to_owned();
+        assert_eq!(
+            first,
+            format!("{home}/.bun/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:/opt/tools/bin:/home/u/.cargo/bin")
+        );
+        assert_eq!(unit_path(&unit_for(home, Some(&first))), first);
+    }
+
+    /// Inside `Environment="…"` systemd reads `%` as a specifier and `\` and `"` as escapes.
+    #[cfg(unix)]
+    #[test]
+    fn systemd_path_escapes_what_systemd_would_read_as_syntax() {
+        let unit = unit_for(r#"/home/My "u" 100%"#, Some("/opt/a\\b:/opt/it's here:/opt/bad\x01dir"));
+        assert_eq!(
+            unit_path(&unit),
+            r#"/home/My \"u\" 100%%/.local/bin:/usr/local/bin:/usr/bin:/bin:/opt/a\\b:/opt/it's here"#
+        );
     }
 
     #[test]

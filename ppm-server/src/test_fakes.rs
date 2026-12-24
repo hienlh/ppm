@@ -33,20 +33,39 @@ pub(crate) fn write_fake_mode(path: &Path, source: &str, mode: u32) {
     let (shebang, body) = source.split_once('\n').unwrap_or((source, ""));
     assert!(shebang.starts_with("#!"), "a fake starts with its shebang line: {shebang}");
     let guard = warm_up_guard(shebang);
-    std::fs::write(path, format!("{shebang}\n{guard}\n{body}")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    // Written under a name of its own and renamed into place, so nothing ever runs a half-written fake.
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("fake");
+    let staged = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&staged, format!("{shebang}\n{guard}\n{body}")).unwrap();
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode)).unwrap();
+    std::fs::rename(&staged, path).unwrap();
     warm_up(path);
 }
 
 /// Runs a fake written by [`write_fake`] with the warm-up argument and checks it exited 0.
+///
+/// The warm-up also waits out "Text file busy" (ETXTBSY): another test thread that forked while this fake's write
+/// descriptor was open keeps a copy of it until its child reaches its own exec, and the kernel refuses to exec a file
+/// anyone holds open for writing. Such a copy can only have been inherited before the close, so once one run gets
+/// through every later one does; the warm-up retries for at most 10 s (rust-rewrite c1c569a0d, ppm/117).
 fn warm_up(path: &Path) {
-    let status = std::process::Command::new(path)
-        .arg(WARM_UP_ARG)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap_or_else(|err| panic!("the fake {} could not start for its warm-up: {err}", path.display()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        let run = std::process::Command::new(path)
+            .arg(WARM_UP_ARG)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match run {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => {
+                break other.unwrap_or_else(|err| panic!("the fake {} could not start for its warm-up: {err}", path.display()))
+            }
+        }
+    };
     assert!(status.success(), "the fake {}'s warm-up run failed: {status}", path.display());
 }
 

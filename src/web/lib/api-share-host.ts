@@ -3,15 +3,17 @@ import type { CertState } from "./api-named-tunnel";
 
 export type ShareHostMode = "quick" | "named" | "shared";
 
-/** `GET /api/share-host/status`: what the user asked for, and what the supervisor runs. */
+/** `GET /api/share-host/status`: what the user asked for, and what runs now. */
 export interface ShareHostStatus {
   enabled: boolean;
   mode: ShareHostMode;
   hostname: string | null;
   tunnelName: string | null;
-  /** A supervisor runs that can apply a change without a restart. */
+  /** A change is applied without a restart: a supervisor runs that can, or this server runs the address itself. */
   canApply: boolean;
   supervised: boolean;
+  /** Why this PPM does not run the review address although it would; absent otherwise. */
+  blocked?: string;
   running: boolean;
   /** Reviewers can open `url` now. */
   connected: boolean;

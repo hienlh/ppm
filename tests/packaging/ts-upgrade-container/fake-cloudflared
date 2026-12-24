@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stand-in for cloudflared (no network here): answers --version, prints a quick-tunnel URL as cloudflared does, then waits.
+case "$1" in --version|version) echo "cloudflared version 2026.1.0 (t11 stand-in)"; exit 0;; esac
+echo "$(date -u +%FT%TZ) INF |  https://t11-stand-in.trycloudflare.com  |" >&2
+echo "$(date -u +%FT%TZ) INF Registered tunnel connection connIndex=0" >&2
+trap 'exit 0' TERM INT
+while :; do sleep 1; done
