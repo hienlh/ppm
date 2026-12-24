@@ -480,3 +480,224 @@ Không tool MCP mới. Thêm dòng riêng cho `memory_search/read/write/forget` 
 6. `api.rs`: test `the_tool_call_look_is_stored_and_a_bad_one_refused` gọi `prefs(State(..), Bytes)` trực tiếp, `is_err()`.
 7. `speech/install.rs`: `hidden_spawn::tokio_command(program)` với `program: &str`, `(path)` với `&Path`.
 Test Rust nên chạy: `ops::release_upgrade`, `accounts::oauth::refresh_failure_tests`, `accounts::usage_recovery_tests`, `basic::chat_misc::tests`, `api::tests::tool_call_look`, `api::tests::the_tool_call_look`, `speech::install`.
+
+### Quyết định QL 25/12 05:16 (làm trong nửa 2)
+| # | Quyết định | Commit | Cách làm |
+|---|---|---|---|
+| 1 | Viewer hỏng chữ ký: bỏ viewer, nâng cấp phần còn lại, giữ viewer cũ + (a) WARN có tên file, (b) báo người dùng sau nâng cấp, (c) lần sau thử lại, (d) test | `3db1a5b71` | (a) lý do trả về nêu file hỏng (`manifest.json` khi chữ ký sai, tên file khi lệch SHA/kích thước), vào dòng `log_warn!`. (b) `stage.json` ghi `viewerSkipped`; `swap_in` thành công để lại `.upgrade-notice.json` (`to`, câu báo, lý do); supervisor khởi động bản mới lấy **một lần** (`take_notice`: đúng home của thư mục, đúng version vừa đổi) và nối câu đúng chữ `Console viewer not updated: signature check failed; it keeps the previous version` vào `detail` của lý do khởi động → restart news (cơ chế sẵn có, không sửa `assistant/**`). (c) không lưu gì ngoài thông báo; lần nâng cấp sau kiểm viewer lại từ đầu. (d) 4 test trong `ops/release_upgrade/tests.rs` (file hỏng có tên trong lý do + thông báo đúng chữ, một lần, home khác không thấy; manifest sửa → nêu `manifest.json`; thông báo của version khác bị bỏ; lần sau viewer ký đúng thì vào, không thông báo) |
+| 2 | 4 suite `run-p1.sh` là deviation Rust-only | `27daf7c94` | Dòng mới trong `docs/deviations.md`: `p5-accounts`, `p10-account-switch`, `basic-chat`, `basic-settings-access`; ref TS `a6dbd9485`/`2541da621` (và pin `b22b8718a`/`76b70b9d1`) không có ở repo nào (repo này, origin, fork, `~/Projects/ppm` trên Mac); TS main không có Daily guard Claude/Antigravity hay model từ CLI. Không nhắn Thăng |
+
+### Việc 1 — 163 commit rr gán đợt 7 (`2202561cf..f152ebc0b`)
+Cách làm: cherry-pick `-x` theo thứ tự rr; mỗi commit có giải xung đột thêm dòng `Merge (ppm/396): …` trong thông điệp. Luật cố định: commit chỉ sửa `docs/ts-sync.md` → bỏ (ts-sync của nhánh này là bản train, sổ đồng bộ TS của rr không áp); xung đột chỉ ở docs → `ts-sync` giữ bản mình, `deviations` lấy cả hai dòng (sau đó dọn 2 dòng bị trùng, `f152ebc0b`). Commit chạm vùng đợt 4/5 làm nòng cốt → chuyển, không sửa.
+
+Tổng: lấy sạch 53, lấy có chọn bên 28, bỏ (đã có / không áp / ts-sync) 35, đã xử lý ở đợt trước 27 (13 cherry-pick ở 1b + 14 ghi ở đợt 1/2/3/6), **chuyển đợt 4: 11** (+ 2 commit lấy một phần, phần còn lại sang đợt 4), **chuyển đợt 5: 5**, **chưa lấy, hỏi QL: 3**. Video ppm/141 không có trong 163 dòng.
+
+| sha rr | tiêu đề | kết quả |
+|---|---|---|
+| 237066fb4 | fix(cli): a closed port on Windows reads as free; gate unix-only tests (ppm/10) | lấy, chọn bên (05b2c1f23): Windows port probe: rr's PORT_PROBE_LIMIT (5 s Windows, 1 s elsewhere) and connect_means_answered replace this branch's 3 s everywhere; chat/headless.rs and collab/create.rs already gate the same tests (kept ours). |
+| 049ba2d80 | fix(git): answer "not a git repository" with 409 and count only real repositorie | bỏ: train already has this (TS 8c79795b3, ppm/160): 409 NOT_A_GIT_REPO middleware and is_git_repo; kept ours |
+| 981155de4 | feat(schedules): keep the turn each session-schedule run was, and the owner's pr | lấy, chọn bên (7877f54f2): train already has the run's turn_id and the owner's provider (b7820eeb7, 6178f567c): kept ours; only the TS import now carries schedule_runs.turn_id (copied when the TS table has it) |
+| 065ada251 | docs(ts-sync): main_synced bf4c50172; E ported in p89-1c; the 677f457df..bf4c501 | bỏ: ts-sync bookkeeping of rr (this branch keeps its own ts-sync) |
+| b6c5cdbd8 | fix(server): take the port before opening and migrating the database (ppm/10 rev | lấy, chọn bên (9f139cb18): kept this branch's stalled-0.27 hand-over and live_home_guard check first, then bind the port, then open the database; install_parts::start_if_needed stays; main.rs tests: ours plus serve_order_tests |
+| b5d47b143 | test: a fake repository has HEAD, objects and refs; the pre-v4 upgrade lands on  | bỏ: train already has the fake repository helper (fake_git_dir) and the schema test; nothing left |
+| a46165826 | fix(autostart): Windows task account from the token, run-ppm.vbs as UTF-16, quot | bỏ: train already has both (JScript launcher written as UTF-16 with BOM instead of VBScript, task account from GetUserNameExW, ppm/236); the only argument is __ensure_supervisor__, so rr's argument quoting adds nothing |
+| 61f653308 | fix: the 1e review's nits: a run named before its turn gets the turn, a lagged t | lấy, chọn bên (7eef1430d): assistant/ halves (task-closure listener catching up after Lagged, atomic card payload patch) moved to wave 4; schedules/dispatch.rs: this branch had the same gap (a turn named between begin() reading the flight and the run landing on it was never written), so attach_run is ported onto this branch's dispatch with its own test |
+| 41d92e3b5 | fix(schedules): ctx.ai.chat gives the schedule's mode only to a chat it opens (T | bỏ: train already has this (a4c7afbd7: ctx.ai.chat keeps an existing chat's mode, SCRIPT_MODE_NOTE); leftovers were duplicates |
+| 5db7698a7 | fix(cli): ppm backup and ppm restore go through CliContext, and a restore waits  | lấy (c793bd93c) |
+| 85e0265fa | test: end three flaky tests that turned the gate red with no fault (ppm/113, ppm | lấy (0a77f39dc) |
+| dd0207e85 | docs(ts-sync): 13 known paired-gate reds while local/test lacks batch S's TS com | bỏ: ts-sync bookkeeping of rr (this branch keeps its own ts-sync) |
+| 3d47def4b | fix(extensions,specs,misc): real provider for extension, spec, journal, task, me | **chuyển đợt 4**: needs basic::sessions::chat_provider from 6f63323f2 (wave 4) and edits memory_guard/waits.rs; ppm/70 series goes together |
+| 106096f27 | chore(provider-lint): baseline 113 -> 4 entries, all proxy/agent.rs (ppm/70) | **chuyển đợt 4**: provider-lint baseline of the ppm/70 series (needs the wave 4 provider door first) |
+| 0a8fab9f4 | feat(web): composer ghost and chip for the next-message suggestion, from TS main | **chuyển đợt 4**: next-message suggestion composer (batch P): suggestions architecture is wave 4's (QL #7) |
+| 0818fb213 | docs(ts-sync): batch P ported, with its deviations (p89 P) | bỏ: ts-sync bookkeeping of rr (this branch keeps its own ts-sync) |
+| f9eab27d6 | fix: P review nits — the mode-picker comment sits over its own arm, the Telegr | **chuyển đợt 4**: batch P review nits (Telegram suggestion switch, chat socket) |
+| 2310efc49 | docs(ts-sync): J review follow-ups (p89 J) | bỏ: ts-sync bookkeeping of rr (this branch keeps its own ts-sync) |
+| 7b1185d53 | test(web): Rewind code puts back every later turn's calls, previewed and undoabl | lấy, chọn bên (87bf83012): docs/ts-sync.md keeps this branch's version (rr's TS-sync bookkeeping does not apply) |
+| 5e6ca5121 | feat(web): long approval cards stay answerable — buttons stick, long blocks sc | lấy, chọn bên (27328f4d5): train already has the long approval card (TS 6c1af229f via the TS web sync c52f56f61; the component is identical): kept ours in every conflicted file (the Assistant mirror card stays wave 4's); only rr's test is added |
+| ca1586c8a | test(contracts): ppm/121's no-OK-without-a-manager-chat is a deliberate differen | bỏ: contract for ppm/121's no-OK-without-a-manager gate, which this branch does not have (wave 1 notes) |
+| 6b7aef716 | test(contracts): p8-assistant fails when ppm-rs offers OK on a card with no mana | bỏ: skip same ppm/121 gate contract (this branch has no such gate) |
+| e975741e3 | fix(web): a chat bound to a spec whose folder is gone shows no spec pane | lấy (9daa7826d) |
+| a93cce155 | fix(specs): a chat whose spec folder is gone can start a new spec (no 409) | lấy, chọn bên (e01017386): kept this branch's state_lock and binding flow; added rr's check that the bound spec's folder still exists |
+| 3e535adc7 | docs: p1 keeps its pin (GET /api/upgrade a known red until local/test has K); an | lấy, chọn bên (75033757a): docs/ts-sync.md keeps this branch's version (rr's TS-sync bookkeeping does not apply) |
+| 930b6289b | test(pin, recent): pin the pinned tabs, bulk closes and every device's Recent ti | lấy, chọn bên (ef580deda): api.rs: this branch already has recent_open_keeps_every_devices_newest_open_time (wave 1); command-palette-built-in-items.test.tsx stays deleted (wave 1); the other three web tests are taken |
+| c1c569a0d | test: write every stand-in script through one helper that waits out ETXTBSY (ppm | đã xử lý ở đợt 6 (chuyển ý vào test_fakes::write_fake, e4866f1c7) |
+| 339945692 | docs(ts-sync): row D ported on p89-d (ppm/89, batch D) | bỏ: ts-sync bookkeeping of rr (this branch keeps its own ts-sync) |
+| db7537c79 | fix(accounts): a refresh that fails is logged, and a rejected refresh token mark | lấy ở 7a việc 2 (d6274cc34, phải có trước retry OAuth) |
+| 46b130e5b | docs(ts-sync): ppm/125 refresh keeps no retry/backoff and matches invalid_reques | 7a việc 2: dòng ts-sync thay bằng bản cuối (a5739bf4b) |
+| 71aa4b47c | docs(ts-sync): batch X compared with ppm-rs: nothing to port (ppm/89 item 6) | bỏ: ts-sync bookkeeping of rr (this branch keeps its own ts-sync) |
+| ffa896c82 | fix(console-host): PUT /files refuses an empty body and answers EISDIR as TS doe | đã xử lý ở đợt 6 (chuyển ý, f9492a7c0) |
+| 10c3cd68d | docs(console-host): the relay's Windows VM run, G ported in ts-sync, L waits for | đã bỏ ở đợt 6 (docs của bản port rr) |
+| 415f21af5 | feat(web): the browser halves of batch R (ppm/89) | lấy, chọn bên (aa7c290a1): train already has the browser halves of batch R (TS web sync c52f56f61): kept ours in every conflicted file (the Assistant card withdrawal part is wave 4's anyway); rr's tests and the schedule run-link e2e are taken |
+| 11c7deffc | test(contracts): the three paired suites red on base — p8-memory expects ppm/8 | lấy, chọn bên (36d81d06f): run-p1.sh and deviations: both sides' lines kept (the executable bit kept); ts-sync ours |
+| a20072cd2 | test(contracts): run-h2-assistant-settings reads origin/main; p8-memory checks t | lấy, chọn bên (46ae2ebdf): p8-assistant-settings keeps this branch's intro filters and adds rr's spec_review filter; deviations: both sides |
+| af830ba5b | docs(ts-sync): when the two p8-assistant-settings exceptions come out (ppm/120) | bỏ: ts-sync bookkeeping of rr (this branch keeps its own ts-sync) |
+| beedf9a12 | docs(deviations): agy store scrub keeps rowids through VACUUM; a db left Busy is | lấy, chọn bên (82e330269): docs only: deviations keeps both sides' rows |
+| dec457467 | test(contracts): compare a turn's phases up to thinking, ignore the Rust-only su | **chuyển đợt 5**: contract of ppm/69 (G12 h/i: connecting phase, promptCache/turnBindings in chat/), which this branch lacks; goes with the chat core |
+| f03295384 | test(contracts): compare turnBindings by shape; the fixture CLI never runs TS's  | **chuyển đợt 5**: ppm/69 contract (turnBindings by shape); goes with the chat core |
+| b36421a57 | fix(import,speech): keep in-tree symlinks on import; re-create lost soname links | lấy (90ac433c3) |
+| c13af8909 | test(lsp): a server in an imported install starts without node_modules/.bin (ppm | lấy (92e9462d6) |
+| 5cf48da4b | fix(import): carry a symlink only if its text stays inside the tree wherever the | lấy (c956b7ecc) |
+| 57a91b100 | fix(bootstrap): echo x-ppm-settings-client clientId on smart_approvals settings: | lấy (30fb82738) |
+| f0758e8fc | test(contracts): build dedicated TS ref for paired gate (ppm/118) | bỏ: rr's gate infrastructure (scripts/build-ts-ref.sh builds the TS ref from the contributor's local/test); wave 6 did not take build-ts-ref either, and the refs exist nowhere here (QL: deviation) |
+| 05a82eaa3 | fix(security): isolate server working directory and resolve app files from exe ( | lấy, chọn bên (211fa2514): ppm/138 G19 taken (the server and its service run in a dedicated empty <DATA_DIR>/work, app files found from the exe): autostart.rs keeps this branch's JScript launcher, PT5M limit and PATH line and adds the work folder to the systemd unit, launchd plist and the Task Scheduler <Exec>; p15-autostart compares with TS after both documented differences (PATH ppm/274, work folder ppm/138); gaps: rr's G19 row, this branch's G20 row; deviations: both |
+| 58809f1ba | fix(supervisor): recreate deleted work dir and keep autostart units missing-dir  | lấy, chọn bên (3b1a146b5): Task XML drops <WorkingDirectory> again (Task Scheduler fails on a deleted folder), on this branch's JScript launcher; enable_windows uses ensure_work_dir; p15-autostart follows; deviations: one row each (ppm/274 PATH, rr's newest autostart row), gaps: rr's G19, this branch's G20 |
+| b6aaa035a | docs(ts-sync): main_synced 7b6a99815; name round 2's unlisted commits, T's event | lấy, chọn bên (8be606b9d): docs only: ts-sync keeps this branch's version, deviations keeps both sides' rows |
+| 5ffc5dbab | fix(web-browser): drag, Shift+click and copy select text like Chrome (ppm/146) | lấy (0944ad707) |
+| f051fc86d | docs(ts-sync): web browser pointer_params differs from TS on held button and mod | bỏ: ts-sync bookkeeping of rr (this branch keeps its own ts-sync) |
+| 8100f8db8 | fix(windows): curl no longer flashes a console window on every HTTP call | đã xử lý ở đợt 6 (curl qua hidden_spawn, f3dcc7afa) |
+| d7aa5007b | fix(windows): no console window for the supervisor's netstat and powershell prob | đã bỏ ở đợt 6 (supervisor đã spawn qua hidden_spawn) |
+| 29d5ecd69 | fix(platform): no dead_code warning for hide_console off Windows | đã bỏ ở đợt 6 (hide_console) |
+| 7a9959938 | test(dev-build): run the release-folder symlink test on Unix only (ppm/150) | lấy (14f01dec8) |
+| 765ca1f89 | fix(lint): waive dead_code for hide_console off Windows | bỏ: dead_code waiver for platform::hide_console, which this branch does not have (hidden_spawn instead; wave 6 skipped 29d5ecd69 likewise) |
+| 2a262e230 | test(contracts): system-tunnels reads the TS ref that has ppm_status.remoteDeskt | đã bỏ ở đợt 6 (build-ts-ref không có trên train) |
+| f5f39d1b9 | feat(metrics): macOS full metrics tier — processes, sensors, GPU, Wi-Fi, hardw | lấy (c5c77ed18) |
+| ce1be2595 | feat(remote-desktop): macOS avfoundation capture and CGEvent input (ppm/145 G4) | lấy, chọn bên (e811c5999): text injection: this branch's X11/Wayland arm now only off macOS, rr's darwin_input arm on macOS (the other input arms auto-merged the same way) |
+| 513675f01 | docs: close G2 and G4 (macOS metrics, Remote Desktop) with the input-test rule ( | lấy (4b337d690) |
+| 6f40ac553 | fix(metrics): bound macOS plist parsing and keep ioreg out of the sensors lock ( | lấy (ea9bc2ab2) |
+| 0799ae2f1 | fix(server): a lagged /ws/global stays open and tells the tab to resync (ppm/161 | lấy, chọn bên (dc4cc96f4): kept this branch's per-tab request arm (user_devices tab slot) and took rr's global_frame for the event arm, so a lagged socket stays open and is told to resync |
+| baa712d73 | fix(server): coalesce /ws/global lag resyncs to one per 2 s, never dropping the  | lấy, chọn bên (53d7c35e3): kept this branch's tab registration and per-tab request arm; took rr's LagResync (one resync per 2 s, never the last dropped) |
+| 6c41b39bb | test(contracts): the memguard scripted CLI asks every hook a shell call reaches, | lấy (817a339df) |
+| 23eb139fe | test(contracts): memguard fixture merges every hook's verdict deny > ask > allow | lấy (bf4671bc2) |
+| 72ec12bb6 | docs(overnight): Manager decides = dangerous actions wait for the morning; the d | lấy, chọn bên (6b6e8e35c): rr's own plan doc (Overnight came from rr in wave 1): rr's text |
+| 8d0367db9 | fix(system): Total row and header reserve the body's scrollbar gutter so columns | lấy (04e1682f2) |
+| 17fa67f89 | test(system): mount the row on its own, the virtualizer draws none under happy-d | lấy (c4e6d5626) |
+| 460638a23 | feat(accounts): per-model weekly limits from limits[] on the account card and us | **chuyển đợt 5**: per-model weekly limits touch chat/usage.rs; weeklyScoped also collides with this branch's claude_fable::scoped_buckets (the API reports only Fable in limits[] today): wave 5 picks one reader |
+| 123981a02 | fix(accounts): usage-history model buttons wrap, fall back when the model leaves | **chuyển đợt 5**: review nits of 460638a23 (usage-history model buttons) |
+| 1e42527fd | test: skip the ppm-rs-only learning intro in the settings contract; the stop bar | đã bỏ ở đợt 1 (rỗng, trùng 408a5044c) |
+| 62e2e083b | test: leave phase D's three ppm-rs-only learning intros out of the settings cont | đã bỏ ở đợt 1 (rỗng) |
+| 62a0f3119 | feat(voice): the web mic dictates with the browser by default, existing devices  | đã bỏ ở đợt 2 (QL #11, viết mới mic theo máy) |
+| 8b4345abe | fix(learn): the scorecard keeps done.usage tokens as the turn's own part, only t | lấy (46752ac20) |
+| a17802c56 | fix(learn): name the type of the tokens totals the scorecard no longer keeps (pp | lấy (21dde8f88) |
+| 3bd327f68 | fix(windows): no console flash on tailscale/taskkill/powershell spawns; gate Uni | lấy, chọn bên (629bd9b1f): carried onto this branch's hidden_spawn (wave 6's way): hidden_spawn::hide(&mut Command) added beside command/tokio_command, and rr's platform::hide_console calls are hidden_spawn::hide; ops/console_host.rs keeps this branch's tests (rr only gated one to Linux) |
+| 79a826a61 | test(windows): gate dev_build helpers that only the Unix tests use (ppm/158) | lấy (23b1d3bb0) |
+| 8741f6714 | fix(windows): hide the console of the remaining taskkill/powershell/cmd/schtasks | lấy, chọn bên (8b6e27eeb): same as 3bd327f68: hide_console calls are hidden_spawn::hide; supervisor/autostart.rs keeps this branch's version (every supervisor spawn already goes through hidden_spawn, test-enforced) |
+| af04b3760 | fix: the nits left after p1215g2 (ppm/170) | lấy, chọn bên (3e463d01f): taken: the Overnight fence for /tmp browser profiles, the learned item with no text, the e2e fixture; left: ppm/168's running totals by the chat's provider (turn_usage, work_stats) needs basic::sessions::chat_provider from wave 4 and rr's turn_usage layout, so it goes to wave 4; storage test, contracts intro lists and the tool-card comment already as this branch has them |
+| aeebce4f3 | docs(platform): hide_console is called on every OS and sets creation_flags (ppm/ | bỏ: docs of platform::hide_console (this branch uses hidden_spawn) |
+| 02a93b3ca | fix(web): a tool row's output folds to a default size with Expand, and MCP text  | bỏ: wave 1b took rr's tool frame with ppm/175's output fold (PREVIEW_CHARS, tool-row-output-size); nothing left |
+| 7046c1ade | fix(web): a tool output's Show less stays while the block is open, whatever the  | bỏ: ppm/178: wave 1b's tool frame already has it (kept ours) |
+| dafa0af67 | fix(web): Show less stays only where a narrower window would fold the output, so | bỏ: ppm/178: wave 1b's tool frame already has it (kept ours) |
+| 0988d55b5 | fix(git): a file named with a leading dash is a file, not an option (ppm/179) | lấy (8c1eb0498) |
+| 8dd488100 | test(git): the dash-named file fixture ignores global gpgsign and hooks (ppm/179 | lấy (56a8a1f00) |
+| c59aa63f8 | test(web): put back the view mode and compact-rows setting the toggle tests chan | bỏ: ppm/178 tests: wave 1b's versions of these tests are the ones for the one-line frame (the compact-rows setting is gone); kept ours |
+| da991f3b5 | test(web): restore the compact-rows setting the bash and row tests turn off, and | bỏ: ppm/178 tests: wave 1b's versions are the ones for the one-line frame (the compact-rows setting is gone); kept ours |
+| 667e33099 | test(git): the dash-named file tests read the answer through api::ok's data wrap | lấy (9eb6762c7) |
+| e2059fe52 | docs(ext-git-graph): the file-path guard allows a leading dash, the others still | lấy (5a1c3d834) |
+| d190532ee | fix(web): usage-limit banner wraps its buttons under the text in a narrow window | lấy (c4b4ff435) |
+| d16761a08 | fix(accounts): deleting an account takes its chat bindings and readings with it; | lấy, chọn bên (d93adbb8c): this branch's account modules plus orphans; the deletes and the start sweep auto-merged |
+| 050b58d94 | fix(accounts): orphan sweep runs after its snapshot under the write lock, no LIK | lấy (4da9c13d2) |
+| 3b5f4c497 | fix(accounts): orphan sweep's write transaction rolls back when COMMIT fails; sn | lấy (abb4a6c31) |
+| f6717a3d4 | chore(accounts): provider-lint allow on forget_account's account-store provider  | lấy (1c7f2bfa5) |
+| 404bb4c31 | ppm/187: audio files on a card play in place; Telegram sends them as audio or a  | **chuyển đợt 4**: ppm/187 audio on cards: Assistant Telegram media/card_relay and assistant cards UI |
+| 3b875cfc2 | test(p205): add RED tests for chat-filed card-context title and bubble display | **chuyển đợt 4**: p205 card-context title: assistant/card_forward.rs, forward_blocks.rs |
+| f1a5f2790 | feat(p205): show forwarded card title via chat-filed ppm-card-context-v1 | **chuyển đợt 4**: p205 card-context title: assistant/card_forward.rs, forward_blocks.rs |
+| c8c2708a8 | fix(learn): catch corrections typed mid-turn, read exit codes, run effects daily | lấy (7355df4f0) |
+| 9b601b891 | fix(restore): refuse ppm restore when a server holds the db without a supervisor | lấy (1c12bb723) |
+| e033cf35e | fix(database): audit a PPM folder reached through a linked folder, refusing only | **chuyển đợt 4**: brings storage::with_resolved_parent, which wave 0 assigned to wave 4 with live_home_guard (two waves adding it would clash) |
+| 2872e2f33 | docs: how to isolate a ppm-rs run, and the live-folder guard | **chuyển đợt 4**: docs of the live-folder guard (live_home_guard is wave 4's) |
+| 0131a50f6 | fix(web-browser): keep PPM's Chrome off the macOS keychain without a login keych | bỏ: kept this branch's chrome env override and test_fakes::write_fake; rr's mock keychain on macOS and kill-on-drop monitor auto-merged |
+| b50e950af | fix(web): a relative chat link in Markdown opens that chat, not a file (ppm/226) | lấy (f951cd97c) |
+| e757bc326 | Merge rust-beta2/assistant-tools into release/0.28.0-beta.2 (manager task tools  | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| 7f36aa45c | Merge rust-beta2/assistant-tools up to a3169ee41 into release/0.28.0-beta.2 (ses | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| e7c152f58 | Merge rust-beta2/codex-model into release/0.28.0-beta.2 (Settings lists the Code | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| 4ea39d93f | Merge rust-beta2/codex-model up to 5ced74402 into release/0.28.0-beta.2 (a saved | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| 056ba5ca6 | Merge rust-beta2/assistant-tools up to 24fbf4fdc into release/0.28.0-beta.2 (Acc | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| 7efb39587 | merge: per-account usage caps with projected-usage rotation (ppm/273) | đã bỏ ở đợt 3 (rỗng, train có ppm/273) |
+| 1d68e880c | merge: stop the CLI's own follow-up turn on a capped account, Fable caps for one | đã bỏ ở đợt 3 (rỗng) |
+| faf21d274 | merge: read a 1-year token's usage from rate-limit headers, keep a Fable cap edi | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| ac6524e44 | merge: usage refreshes after import, per-account refresh, cooldown keyed by acco | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| 58442675f | fix(pick-2): schema 11 for approval_rules_removed, one history_extra, a test mig | bỏ: schema 11 của rr cho approval_rules_removed; đợt 0 đã gộp schema theo tên (once) |
+| c5b4190de | Merge rust-port/beta2-voice-opus into release/0.28.0-beta.2 (voice step timings  | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| 610688c6a | fix(pick-2): wire Hiển's Settings tools to ppm-rs's own voice-reply and sugges | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| ac26f0250 | test(pick-2): the whisper block tests follow a whisper-cli on the host's PATH in | bỏ: code train (0.28.0-beta.2) Thăng gộp vào rr; bên mình đã có |
+| 695aabbd9 | test(pick-2): p5-accounts ignores the three account fields hienlh added (capStat | lấy, chọn bên (3e2a046f0): p5-accounts ignores both sets of ppm-rs-only fields (Daily guard, and capState/sameAccountAs/usageCooldownSeconds); deviations: both |
+| 7584c2200 | test(e2e): the Fable usage e2e waits for the server's database lock when it seed | lấy (ad4603edf) |
+| c0d822fc4 | fix(accounts): a day's count starts from Claude's last reading before 00:00 only | lấy, chọn bên (8dc039779): docs only: ts-sync keeps this branch's version, deviations keeps both sides' rows |
+| e33bf3e9c | test(e2e): seed the machine's own Antigravity row before asserting it takes no c | bỏ: wave 3 decided the machine's own Antigravity row takes caps (ppm/229): kept ours |
+| d8c2a02f0 | test(e2e): open the settings page on the server's own address in the Antigravity | lấy (4625bfe7b) |
+| 53cc8adf8 | test(e2e): a stand-in agy so the Antigravity tab shows | lấy (e50401953) |
+| 9edd773a6 | feat(accounts): Codex accounts are drawn by the shared AccountCard, with the sam | **chưa lấy, hỏi QL**: ppm/233 shared AccountCard for Codex: this branch's Codex card carries the credit-hold line and the account-type chip, which rr's AccountCard has no place for; not taken, asked |
+| 3c32acc33 | feat(accounts): Antigravity accounts are drawn by the shared AccountCard, with t | **chưa lấy, hỏi QL**: ppm/233 shared AccountCard for Antigravity (with 9edd773a6) |
+| 9c9afb623 | test(web): the three providers' cards share one shape (ppm/233) | **chưa lấy, hỏi QL**: ppm/233 shape test (with 9edd773a6) |
+| 1ad4695c8 | feat(models): add Claude Opus 5.6 and Sonnet 5.6 to the hard-coded model list, v | đã bỏ ở đợt 3 (rỗng, giữ Opus 5.6 mặc định) |
+| 202c7b4e7 | fix(web): a dragged tab lands where the drop line is, and the line follows the p | lấy (b0535f218) |
+| cb487e179 | fix(web): a second finger replaces the touch tab drag instead of leaving its tim | lấy (0f5a226bd) |
+| 00435e109 | test(p2-chat-mode): compare with the reference that switches a running CLI's mod | **chuyển đợt 5**: p2-chat-mode contract for group T (a running CLI takes the new mode), which is wave 5's chat core |
+| 759586148 | docs: the reopened Codex MCP card differs from the reference (ppm/255) | lấy (c1527e4fd) |
+| cb875fe32 | fix(cli): chat list shows every provider's chats under their project, and -p fin | lấy (39f7d2c5e) |
+| 2e85159a2 | docs: the shared context budget holds for any provider (ppm/253) | lấy, chọn bên (3f791a463): docs only: ts-sync keeps this branch's version, deviations keeps both sides' rows |
+| e0749fcdb | docs(deviations): the mode of an Antigravity turn that names none (ppm/190) | lấy (a5ef0ad81) |
+| 15c7662c1 | fix(scripts): locked-cargo tags a checkout's build by its path, so two worktrees | lấy (621fca70c) |
+| 523459a8d | test(web-browser): a name DNS answers with 0.0.0.0 alone is refused without the  | lấy (4426ad312) |
+| 19edd5696 | fix(web-browser): a name DNS answers with 0.0.0.0 alone is refused without the r | lấy (f2c68ac49) |
+| fe3043f75 | test(web-browser): PPM's port on this machine's own address and on IPv4 carried  | lấy (fd06d352c) |
+| 796b47340 | fix(web-browser): PPM's port is refused on every address of this machine, and IP | lấy (2ae5b4b66) |
+| 333280d37 | docs(web-browser): why the own-address check asks the kernel (ppm/263) | lấy (b309e54ed) |
+| f12da862e | test(accounts): the Daily guard contract expects the day and cap of the hour it  | lấy (1268d404f) |
+| 96ab3c95f | test(contracts): run-p1.sh keeps the arguments set so far, so PPM_CONTRACT_TZ wo | lấy (c64c5acc5) |
+| 4a860220a | test(contracts): run-p1.sh keeps PPM_CONTRACT_TZ for the suites that mount a cod | lấy (e7bc797b9) |
+| 0a067106c | test(contracts): p8-assistant holds each side to its own refusal when a PATCH tr | **chuyển đợt 4**: p8-assistant contract for ppm/269 (the Assistant's refusal when a PATCH turns approves on): assistant settings are wave 4's |
+| bd6685cb5 | docs(deviations): the refused PATCH that turns approves on names the Settings sw | **chuyển đợt 4**: deviations row of ppm/269 (with 0a067106c) |
+| 4befd27bd | feat(web): give a chat code block a header bar with its name and actions (ppm/28 | đã lấy ở đợt trước (1b/7a) |
+| 33703749b | fix(web): code block fold button on desktop, header-less diff file name, choices | đã lấy ở đợt trước (1b/7a) |
+| a58de6182 | fix(web): the project's Permissions dialog says what Bypass really asks about, f | lấy (9017f83c3) |
+| f5d8d9010 | fix(web): the other session's collapsed reply stays two lines high with a table  | đã lấy ở đợt trước (1b/7a) |
+| 99a402963 | fix(web): an older page's prompt no longer grows a frame after it lands on a pho | đã lấy ở đợt trước (1b/7a) |
+| a09fd0be9 | fix(web): Wrap in the middle of a long code block keeps the line being read in p | đã lấy ở đợt trước (1b/7a) |
+| 2fc8c44ba | fix(web): Wrap pressed while the chat is a paragraph behind no longer stops it f | đã lấy ở đợt trước (1b/7a) |
+| 4661f9ec6 | fix(web): a tab left open across a redeploy of the same version is told to reloa | lấy (6c0aaeac5) |
+| 025add0de | fix(web): Wrap keeps the place in a plain code block too when the line read span | đã lấy ở đợt trước (1b/7a) |
+| f2d9bb0d6 | fix(web): the approval card no longer says a hard limit asks whatever the chat's | lấy (6f0822de7) |
+| d0f470032 | test(web): the Permissions dialog test lets the closing dialog's focus timer fir | lấy (dcbd6e262) |
+| 452fd2315 | fix(browser): a browser card may wait as long as it does, and the call after it  | lấy, chọn bên (7c4599a37): docs only: ts-sync keeps this branch's version, deviations keeps both sides' rows |
+| 018bedf70 | fix(browser): a page that hangs no longer costs the AI its browser (ppm/271) | lấy (b68a965ec) |
+| 40e758358 | fix(browser): a slow click keeps its tab, and a hung tab is closed while someone | lấy (cf69d2f51) |
+| 544dc549d | fix(web): tool calls and thinking are blocks of their own again (ppm/313) | đã lấy ở đợt trước (1b/7a) |
+| 7a90ddd47 | feat(web): "Tool calls in chat" brings the Claude Code look back beside Blocks ( | đã lấy ở đợt trước (1b/7a) |
+| 470d4b21b | fix(web): the Claude Code look keeps the small icon inside a card's line (ppm/31 | đã lấy ở đợt trước (1b/7a) |
+| 4d41805b6 | fix(web): changing how tool calls look keeps the line being read where it was (p | đã lấy ở đợt trước (1b/7a) |
+| e5b14b32c | fix(web): the kept reading spot ignores clipped text and gives way to a jump (pp | đã lấy ở đợt trước (1b/7a) |
+| 3b5f555dc | test(contracts): p5-chat leaves the empty thinking mark out of its comparison (p | đã lấy ở đợt trước (1b/7a) |
+
+Chuyển đợt (tóm tắt):
+- **Đợt 4**: `3d47def4b`, `106096f27` (chuỗi ppm/70 cần `basic::sessions::chat_provider` của `6f63323f2`, đụng `memory_guard/waits.rs`); `0a8fab9f4`, `f9eab27d6` (gợi ý tin nhắn nhóm P, QL #7); `404bb4c31` (âm thanh trên thẻ, Telegram); `3b875cfc2`, `f1a5f2790` (p205 tiêu đề thẻ chuyển tiếp); `e033cf35e`, `2872e2f33` (`storage::with_resolved_parent` + docs live-folder guard: đợt 0 đã giao cho đợt 4); `0a067106c`, `bd6685cb5` (ppm/269, settings Assistant). Lấy một phần: `61f653308` (phần `assistant/` — listener task-closure bắt kịp sau Lagged, patch payload thẻ nguyên tử — sang đợt 4; phần `schedules/dispatch.rs` đã port), `af04b3760` (tổng chạy `turn_usage` theo provider của chat, ppm/168, cần `chat_provider` — sang đợt 4). Test `card-withdraw-ui.test.tsx`: ca "done report whose task was closed" `skip` chờ `bf9cb406f` của đợt 4.
+- **Đợt 5**: `dec457467`, `f03295384` (contract ppm/69 G12 h/i trong `chat/`); `460638a23`, `123981a02` (giới hạn tuần theo model đụng `chat/usage.rs`; `weeklyScoped` trùng `claude_fable::scoped_buckets` của train → đợt 5 chọn một bộ đọc); `00435e109` (contract nhóm T).
+- **Hỏi QL**: `9edd773a6`, `3c32acc33`, `9c9afb623` (ppm/233 gom thẻ Codex/Antigravity về `AccountCard` chung): thẻ Codex bên mình có dòng credit hold và chip loại tài khoản mà `AccountCard` của rr không có chỗ; lấy thì phải mở rộng `AccountCard` trước.
+
+Dòng móc nối chạm vùng cấm (chỉ 1 dòng, cố ý): `chat/socket.rs` (`4da9c13d2`, gọi `accounts::orphans::bind_if_account_exists` thay `INSERT OR REPLACE` khi chat Antigravity đổi id), `collab/approvals.rs` (`7c4599a37`, `APPROVAL_WAIT` thành `pub(crate)` cho thẻ trình duyệt ppm/271).
+
+Chỗ chọn bên đáng nhớ:
+- `http_loopback.rs`: thời gian chờ cổng của rr (5 s Windows, 1 s nơi khác) thay 3 s mọi nơi của mình (`05b2c1f23`).
+- `main.rs`: giữ `stalled_027` + `live_home_guard` trước, rồi **bind cổng trước khi mở DB** (ppm/10), giữ `install_parts::start_if_needed` (`9f139cb18`).
+- `schedules/dispatch.rs`: bên mình có cùng kẽ hở ghi `turn_id` → port `attach_run` + test riêng (`7eef1430d`).
+- ppm/138 G19 (`211fa2514`, `…` follow-up): server chạy trong `<DATA_DIR>/work` rỗng, file app tìm từ exe; `autostart.rs` giữ JScript launcher/PT5M/PATH của mình; Task Scheduler **không** có `<WorkingDirectory>` (follow-up rr), thư mục tạo lại khi khởi động; contract `p15-autostart` so với TS sau 2 khác biệt ghi trong deviations.
+- Console Windows: `platform::hide_console` của rr → `hidden_spawn::hide` (helper mới cạnh `command`/`tokio_command`, như đợt 6 chuyển ý).
+- `api.rs` `/ws/global`: giữ slot tab của mình + `global_frame`/`LagResync` của rr (ppm/161).
+- `remote_desktop/backend.rs`: nhánh X11/Wayland của mình chỉ khi không phải macOS, nhánh `darwin_input` của rr cho macOS (ppm/145 G4).
+
+### Nháp ghi chú phát hành beta 0.28.1 (thêm của đợt 7a)
+- An in-app upgrade of a Windows install also updates the Console Host viewer package, after checking its signature; if the check fails, the old viewer stays and you are told after the upgrade.
+- Spec mode's steps show a readable line in the chat.
+- "Tool calls in chat" is now the same on every device.
+- macOS: full system metrics (processes, sensors, GPU, Wi-Fi, hardware, apps) and Remote Desktop capture and input.
+- The AI's browser survives a page that hangs; a tab left open across a redeploy is told to reload.
+- The project's Permissions dialog says what Bypass really asks about.
+- PPM's server and service run in an empty work folder, so an extension's working-folder root no longer exposes PPM's data.
+- The web browser refuses PPM's own port on every address of this machine, and names DNS answers with 0.0.0.0 alone.
+- A dragged tab lands where the drop line is.
+- An OAuth token refresh is retried on 429/5xx; a rejected refresh token asks you to sign in again.
+
+### Kiểm TS nửa 2 (HIEN-PC, commit trống 21–22 GB, không tsc khác)
+- 19 file test web chạm trong nửa 2 (một tiến trình): **190 pass, 3 fail** lần đầu → sửa `command-registry.test.ts` theo lệnh "Waiting on you" của nhánh này, `skip` 1 ca của `card-withdraw-ui` chờ đợt 4 (`9370de2d3`) → các file đó xanh (9/9; 11 pass 1 skip).
+- `tsc --noEmit -p tsconfig.json`: **0 lỗi**.
+
+### Rủi ro biên dịch (nửa 2; ưu tiên chỗ dễ lỗi)
+1. `supervisor/autostart.rs` ghép tay qua 2 commit ppm/138: `generate_task_xml(launcher, user)` (2 tham số, mọi chỗ gọi kể cả test ở ~1890 và ~2025), `ensure_work_dir(&default_data_dir(..))`, `default_work_dir`, systemd `WorkingDirectory=-{work_str}`; `supervisor/mod.rs` + `watchdog.rs` tạo lại `work` (auto-merge từ `58809f1ba`); `app_files.rs` (`resolve_exe_dir`, `dev_checkout`, `web_dir_for` 3 tham số), `extensions/vscode_api.rs`.
+2. `supervisor/mod.rs`: `let mut initial_reason`, `take_notice` (StartReason.detail là `pub`); `ops/release_upgrade.rs` `note_viewer_skipped`, `NOTICE_FILE`, `VIEWER_NOT_UPDATED`.
+3. `main.rs`: `bound: Option<TcpListener>` (bind trước `open_db_file`, `bind_addr` bị move), `serve_order_tests` (đọc `include_str!("main.rs")`), quét orphans (`accounts::orphans`, `storage::db_path`).
+4. `api.rs` `/ws/global`: `select!` thêm nhánh `sleep_until(resync.due_at()…)` + `GlobalFrame`, cạnh nhánh `tab` của mình.
+5. `hidden_spawn::hide(&mut std::process::Command)`: gọi với `cmd.as_std_mut()` (tokio) ở `remote_desktop/host.rs`, `terminal/run.rs`, `network/tailscale_cli.rs`; `files/system/mutate.rs` `hide(command)` với `&mut Command` std; `tailscale_cli.rs` còn khối `creation_flags` của rr.
+6. `accounts/orphans.rs` (mới, 3 commit), `claude_accounts.rs`/`codex_accounts.rs`/`antigravity.rs` delete trong transaction, `chat/socket.rs` `bind_if_account_exists`.
+7. `specs/mod.rs` `directory(&parent, v)` trong closure + `stale_binding_tests.rs` (mới); `schedules/dispatch.rs` `attach_run` + test dựng `Flight` đủ 11 trường; `import_ext/schedules.rs` thêm `turn_id`.
+8. Chỉ macOS (Mac biên dịch được, Linux/Windows không thấy): `metrics_full_darwin*.rs`, `darwin_plist.rs`, `remote_desktop/darwin_input.rs`, nhánh `cfg(target_os = "macos")` trong `backend.rs`.
+9. `web_browser/cdp.rs` (mock keychain, kill-on-drop), `tab_tools/browser.rs` + `tab_tools/mod.rs` + `web_browser/ai_control.rs` (ppm/271), `web_browser` own-address (ppm/231, 263), `git` dash-file (ppm/179), `cli/http_loopback.rs`.
+Test Rust nên chạy thêm: `supervisor::autostart`, `app_files`, `ops::release_upgrade`, `accounts::orphans`, `schedules::dispatch`, `specs::stale_binding_tests`, `api::`, `serve_order_tests`, `web_browser::`, `tab_tools::browser`, `cli::http_loopback`, `metrics_full_darwin` (Mac), `remote_desktop::darwin_input` (Mac).
