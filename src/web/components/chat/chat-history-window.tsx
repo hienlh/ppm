@@ -31,7 +31,7 @@ import { resolveReplyMessage } from "./message-reply-reference";
 import { BackToLatestPill } from "./back-to-latest-pill";
 import { HistoryWindowSpinner, LoadErrorBanner, LoadingOlderNotice } from "./history-window-status";
 import { flashRow } from "./flash-row";
-import { attrSelector, firstVisibleRow, restoreRow, rowContentTop, turnStartAt, type RowAnchor } from "./scroll-row-anchor";
+import { attrSelector, firstVisibleRow, restoreRow, turnStartAt, type RowAnchor } from "./scroll-row-anchor";
 
 export interface HistoryWindowHandle {
   /** Land on a turn the window holds; false when it does not hold it. */
@@ -164,7 +164,7 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
       const pinned = pin.pinned();
       const turnId = pinned?.dataset.turnStart;
       const anchor: MergeAnchor | null = pinned && turnId
-        ? { key: turnId, offset: rowContentTop(pinned) - el.getBoundingClientRect().top, pinned: true }
+        ? { key: turnId, offset: pinned.getBoundingClientRect().top - el.getBoundingClientRect().top, pinned: true }
         : (() => { const at = turnStartAt(el); return at ? { ...at, pinned: false } : null; })();
       if (onMerge(anchor)) return;
     }

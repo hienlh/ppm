@@ -49,7 +49,7 @@ function MessageBody({ message, projectName }: { message: ChatMessage; projectNa
       : null;
   }
   return (
-    <div className="msg-events flex flex-col gap-2">
+    <div className="flex flex-col gap-2">
       {groupEvents(events, late).map((item, i) => {
         if (item.kind === "text") {
           return item.content.trim() ? <MarkdownRenderer key={i} content={item.content} /> : null;
