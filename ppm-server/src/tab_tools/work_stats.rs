@@ -165,8 +165,10 @@ fn chat_stats(db: &Connection, trace_db: &Connection, scrub: &dyn Fn(&str) -> St
             // the range are added up. A chat's ids (its session, trace and aliases) are separate series of totals.
             let (from, to) = (sql_time(start), sql_time(end));
             let (mut c, mut i, mut o, mut n) = (0.0, 0.0, 0.0, 0i64);
+            // Whether the rows are totals follows the chat's provider, not the rows' model names.
+            let running = crate::basic::turn_usage::runs_totals(chat.provider.as_deref());
             for id in &ids {
-                for (at, part) in crate::basic::turn_usage::session_turn_parts(db, id)? {
+                for (at, part) in crate::basic::turn_usage::session_turn_parts(db, id, running)? {
                     if at.as_deref().is_some_and(|at| at >= from.as_str() && at < to.as_str()) {
                         c += part.cost;
                         i += part.input + part.cache_read + part.cache_write;
