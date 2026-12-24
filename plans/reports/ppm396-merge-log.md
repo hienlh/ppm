@@ -68,3 +68,27 @@ Rủi ro biên dịch (đợt 1, phần learn/overnight/chat UI; chưa chạy `c
 - Test `overnight/e2e_tests.rs`, `overnight/mod.rs`: `TABS.register` trả `(TabSlot, Receiver)`, giữ bằng `mem::forget`.
 - TS: `outcome-card.tsx` (`CardLook`, tone `need`/`info`); `decision-set*.tsx` (`isOvernightCard`); `chat-tab.tsx` truyền `UsageLimitBanner` từ biến của mình (`servingAccount`, `preparation.pending`, `handleSelectAccount`); `chat-footer-tools.tsx` (`openUsageSignal` dùng setter của mình); `use-chat.ts` (`run_outcome`, `background_tool_result` trong bộ xử lý của mình); `message-input.tsx` (`escapeStops`, `topBanner`).
 - Test web có thể lệch: `tests/web/overnight-report-card.test.tsx` render `OutcomeCard` của mình (có `useCardWindow`, `ReportActions`); các test learn/overnight rr viết trên `card-shell`/decision-set của rr.
+
+## Kiểm theo luật QL (24/12 23:10) — áp cho mọi đợt
+
+Luật 1: mỗi tool MCP mới của PPM có thẻ trong cùng thay đổi (CLAUDE.md "Every PPM tool gets a card"; `src/web/lib/ppm-tool-summaries-*.ts`; chặn bởi `tests/unit/web/ppm-tool-card-coverage.test.ts`).
+Luật 2: mọi tính năng hay setting mới từ nhánh Thăng có setting Assistant đọc và đổi được (`assistant/settings_*.rs`), kèm mức bảo vệ (Direct / Card).
+
+### Đợt 1 — luật 1 (thẻ)
+| Tool | Thẻ | Trạng thái |
+|---|---|---|
+| `find_references` (ppm-tabs) | `ppm-tool-summaries-references.ts`, nối ở `ppm-tool-call.ts` | Có, chưa chạy test phủ thẻ |
+| `overnight_propose` (ppm-sessions) | `ppm-tool-summaries-sessions.ts` (`case "overnight_propose"`) | Có, chưa chạy test phủ thẻ |
+
+### Đợt 1 — luật 2 (Assistant) — **còn thiếu, đợt 7 làm**
+| Tính năng / setting | Assistant hiện có? | Việc đợt 7 | Mức bảo vệ đề xuất |
+|---|---|---|---|
+| Công tắc tool `find_references` | Có: `ai.ppm_tools.*` sinh từ `chat/tool-names.json` | — | Bật = Card, tắt = Direct (sẵn có) |
+| Công tắc tool `overnight_propose` | **Không**: tên không có trong `chat/tool-names.json` | Xem nó có phải tool bật/tắt được không; nếu có, thêm vào `tool-names.json` (và test liên quan) | như trên |
+| Học từ lần chạy: hàng `learn` (`reflector`, `scorecard`, `daily_usd`, `model`, `effects`, `daily_card`, `auto_save`, `archive_offers`, `auto_archive`; `learn/settings.rs`) | **Không** | Thêm entry `learn.*` | Tốn tiền hoặc ghi không người trông (`reflector`, `auto_save`, `auto_archive`, tăng `daily_usd`) = Card; tắt/giảm = Direct |
+| Qua đêm: cài đặt theo dự án (`enabled`, `autonomy`, giờ, `max_items`, `max_children`, `providers`, danh sách nguy hiểm; `overnight/settings.rs`) | **Không** | Thêm entry đọc được; mọi thay đổi cho đêm làm **nhiều hơn** đi qua thẻ như thiết kế của Thăng (`overnight/raise.rs`) | Nâng = Card (bắt buộc), hạ = Direct |
+| Rail: `railPlacements`, `railClassic` (ui-prefs, server có kiểm) | **Không** trong `UI_PREF_WRITES` | Thêm vào `assistant/settings_misc.rs` | Direct |
+| Chat ppm/152: `escapeStopsTurn`, `compactToolRows` | Chưa rõ: có vẻ chỉ lưu ở trình duyệt | Xác nhận; nếu chỉ thuộc thiết bị thì ghi "không áp dụng" | — |
+| xlsx/csv, duyệt nhánh | Không có setting | — | — |
+
+Brief các đợt 2–6 phải có hai luật này và tự lập bảng như trên cho đợt mình.
