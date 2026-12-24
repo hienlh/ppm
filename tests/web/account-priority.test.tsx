@@ -132,21 +132,30 @@ describe("priority dialog", () => {
 
   /** The two shells differ in what wraps the form: the sheet is a `rounded-t-2xl` panel on the root, a Radix dialog has a role. */
   it("is a bottom sheet on a phone and a centred dialog on a desktop", async () => {
-    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
-    const phone = await mount(<AccountPriorityDialog accountName="Alden" current={0} onSave={async () => {}} onCancel={() => {}} />);
-    const sheet = document.querySelector('[data-testid="account-priority-dialog"]')!.closest(".rounded-t-2xl");
-    expect(sheet).not.toBeNull();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    await phone.unmount();
-
-    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
-    // Radix's focus scope watches the DOM; the test DOM has no observer, and nothing here needs one to fire.
+    // Radix's focus scope watches the DOM and the test DOM has no observer; a stand-in lives only inside this test, so
+    // a test file that runs later in the same process never sees it.
     const g = globalThis as unknown as { MutationObserver?: unknown };
-    g.MutationObserver ??= class { observe() {} disconnect() {} takeRecords() { return []; } };
-    const desktop = await mount(<AccountPriorityDialog accountName="Alden" current={0} onSave={async () => {}} onCancel={() => {}} />);
-    const form = document.querySelector('[data-testid="account-priority-dialog"]')!;
-    expect(form.closest('[role="dialog"]')).not.toBeNull();
-    expect(form.closest(".rounded-t-2xl")).toBeNull();
-    await desktop.unmount();
+    const hadObserver = "MutationObserver" in g;
+    const realObserver = g.MutationObserver;
+    try {
+      Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+      const phone = await mount(<AccountPriorityDialog accountName="Alden" current={0} onSave={async () => {}} onCancel={() => {}} />);
+      const sheet = document.querySelector('[data-testid="account-priority-dialog"]')!.closest(".rounded-t-2xl");
+      expect(sheet).not.toBeNull();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      await phone.unmount();
+
+      Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+      g.MutationObserver ??= class { observe() {} disconnect() {} takeRecords() { return []; } };
+      const desktop = await mount(<AccountPriorityDialog accountName="Alden" current={0} onSave={async () => {}} onCancel={() => {}} />);
+      const form = document.querySelector('[data-testid="account-priority-dialog"]')!;
+      expect(form.closest('[role="dialog"]')).not.toBeNull();
+      expect(form.closest(".rounded-t-2xl")).toBeNull();
+      await desktop.unmount();
+    } finally {
+      if (hadObserver) g.MutationObserver = realObserver;
+      else delete g.MutationObserver;
+      Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+    }
   });
 });
