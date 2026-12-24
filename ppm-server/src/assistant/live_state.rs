@@ -466,27 +466,37 @@ fn watched_and_ai(db: &rusqlite::Connection) -> (Vec<String>, Value) {
     (watched, read("ai"))
 }
 
-/// The fixed drives, listed again at most every ten minutes: listing drives starts PowerShell on Windows, which a
-/// once-a-minute refresh must not do (reading a listed drive's free space is a cheap system call).
-type DriveList = Option<(std::time::Instant, Vec<(String, String)>)>;
+/// The last drive listing (the fixed drives, or why they could not be listed) and when it was taken. Listing drives
+/// starts PowerShell on Windows, which a once-a-minute refresh must not do (reading a listed drive's free space is a
+/// cheap system call): a good listing is kept ten minutes, a failed one three.
+type DriveList = Option<(std::time::Instant, Result<Vec<(String, String)>, String>)>;
 static DRIVES: LazyLock<Mutex<DriveList>> = LazyLock::new(Default::default);
 const RELIST_DRIVES_EVERY: Duration = Duration::from_secs(600);
+/// A failed listing is said as unknown until then, and tried again after it, not on every refresh.
+const RETRY_DRIVE_LISTING_AFTER: Duration = Duration::from_secs(180);
 
-/// The fixed drives, or why they could not be listed. A listing with no fixed drive is a failed one (on Windows a failed
-/// or timed-out drive query gives every drive the kind "unknown"): it is said as unknown and not kept, so the next
-/// refresh tries again.
+/// The fixed drives of a listing, or an error when it has none: on Windows a failed or timed-out drive query gives every
+/// drive the kind "unknown", and an empty answer is no answer, so both are said as unknown rather than as no disks.
+fn drive_listing(list: &[Value]) -> Result<Vec<(String, String)>, String> {
+    let fixed = fixed_drives(list);
+    if fixed.is_empty() { Err("could not list the drives".to_owned()) } else { Ok(fixed) }
+}
+
+/// The kept listing while it is still fresh at `now`: a good one for ten minutes, a failed one for three.
+fn fresh_listing(kept: &DriveList, now: std::time::Instant) -> Option<Result<Vec<(String, String)>, String>> {
+    let (at, listing) = kept.as_ref()?;
+    let keep = if listing.is_ok() { RELIST_DRIVES_EVERY } else { RETRY_DRIVE_LISTING_AFTER };
+    (now.saturating_duration_since(*at) < keep).then(|| listing.clone())
+}
+
 async fn fixed_drive_list() -> Result<Vec<(String, String)>, String> {
-    if let Some((at, list)) = DRIVES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        if at.elapsed() < RELIST_DRIVES_EVERY {
-            return Ok(list.clone());
-        }
+    let kept = fresh_listing(&DRIVES.lock().unwrap_or_else(|e| e.into_inner()), std::time::Instant::now());
+    if let Some(listing) = kept {
+        return listing;
     }
-    let list = fixed_drives(&crate::basic::system_info::host_drives().await);
-    if list.is_empty() {
-        return Err("could not list the drives".to_owned());
-    }
-    *DRIVES.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), list.clone()));
-    Ok(list)
+    let listing = drive_listing(&crate::basic::system_info::host_drives().await);
+    *DRIVES.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), listing.clone()));
+    listing
 }
 
 async fn read_disks() -> Result<Vec<Disk>, String> {
@@ -722,6 +732,34 @@ mod tests {
             json!({"name": "", "path": "/", "kind": "fixed"}),
         ]);
         assert_eq!(d, vec![("C:".to_owned(), "C:\\".to_owned()), ("/".to_owned(), "/".to_owned())]);
+    }
+
+    #[test]
+    fn a_listing_with_no_fixed_drive_is_a_failed_one() {
+        let failed = Err("could not list the drives".to_owned());
+        assert_eq!(drive_listing(&[]), failed, "an empty answer is no answer, not a machine with no disks");
+        // What a failed or timed-out query on Windows gives: every drive with the kind "unknown".
+        let all_unknown = [json!({"name": "C:", "path": "C:\\", "kind": "unknown"}), json!({"name": "D:", "path": "D:\\", "kind": "unknown"})];
+        assert_eq!(drive_listing(&all_unknown), failed);
+        let one_fixed = [json!({"name": "C:", "path": "C:\\", "kind": "fixed"}), json!({"name": "Z:", "path": "Z:\\", "kind": "network"})];
+        assert_eq!(drive_listing(&one_fixed), Ok(vec![("C:".to_owned(), "C:\\".to_owned())]));
+    }
+
+    #[test]
+    fn a_failed_listing_is_kept_three_minutes_and_a_good_one_ten() {
+        let t0 = std::time::Instant::now();
+        let min = |m: u64| Duration::from_secs(m * 60);
+        let good: DriveList = Some((t0, Ok(vec![("C:".to_owned(), "C:\\".to_owned())])));
+        let failed: DriveList = Some((t0, Err("could not list the drives".to_owned())));
+        assert_eq!(fresh_listing(&None, t0), None, "nothing kept, so list now");
+        assert!(matches!(fresh_listing(&good, t0 + min(9)), Some(Ok(_))));
+        assert_eq!(fresh_listing(&good, t0 + min(10)), None, "listed again after ten minutes");
+        assert_eq!(
+            fresh_listing(&failed, t0 + min(2)),
+            Some(Err("could not list the drives".to_owned())),
+            "still unknown, without starting PowerShell again"
+        );
+        assert_eq!(fresh_listing(&failed, t0 + min(3)), None, "tried again after three minutes, not every refresh");
     }
 
     fn peer(online: bool, last_seen: Option<i64>) -> Peer {
