@@ -1101,3 +1101,8 @@ Không tool MCP mới. Tên tool Codex MCP đổi từ `MCP` sang `<server>:<too
 2. **dc3090d77 (ppm/303)**: Design Codex ở Smart bỏ qua luật đã nhớ "như Claude"; bên mình Claude Design **tôn trọng** luật đã nhớ (567fe0c40, test `design_policy_honors_remembered_approvals_across_pre_tool_use_and_can_use_tool`). Đang bỏ để hai provider như nhau. Đồng ý?
 
 | 25/12 06:45 | Gộp đợt 5 phần 1 (`merge/ppm396-w5` @2794b72ed) | merge --no-ff; xung đột: deviations + merge log (hợp); `basic/turn_usage.rs`: hai thế hệ rr cùng tên `own_parts` — nhánh gộp có bản tip rr (theo provider của chat: `runs_totals`, `session_runs_totals`, `own_parts(running, rows)`, dùng ở `usage_contributing.rs`), đợt 5 mang bản cũ hơn (theo model từng dòng). Giữ cả hai để biên dịch được: bản cũ đổi tên `own_parts_flagged` (dùng ở `record`, `turns_of`, `session_turn_parts`). **Việc cho đợt 5 phần 2:** thống nhất về luật theo provider (bản tip rr), bỏ `holds_running_totals`/`own_parts_flagged`, sửa test |
+
+Chọn bên đợt 5 (trưởng nhóm, QL đồng ý 25/12 06:38):
+- **Bỏ 18e0663c8, 3d152a816, 88d751dba (ppm/200, đọc tiếp CLI 2 s khi còn nợ trả lời nền):** bên mình đã sửa cùng lỗi bằng `background_wake` (ppm/371); bản rr đổi đường park của vòng frame, lấy thì hai cách chồng nhau.
+- **Bỏ dc3090d77 (ppm/303, Design Codex ở Smart bỏ qua luật đã nhớ "như Claude"):** bên mình Design Claude **tôn trọng** luật đã nhớ (567fe0c40); bỏ để hai provider như nhau.
+- Mac: QL chen một lượt `cargo check` @c8ea06baf ngay sau 468, trước 465 (chỉ check, không test; xong báo "Mac rảnh").
