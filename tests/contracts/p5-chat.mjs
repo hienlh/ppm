@@ -87,7 +87,8 @@ for (const [port, home, file, sql] of [
         if(f.type==="done"){clearTimeout(timer);ws.close();resolve();}
       };
     });
-    const thoughts=frames.filter(f=>f.type==="thinking");
+    // ppm/319: ppm-rs closes a thinking block with an empty mark the reference does not send.
+    const thoughts=frames.filter(f=>f.type==="thinking"&&!(f.end===true&&f.content===""));
     assert(thoughts.length>=2,"thinking deltas on "+port+": "+frames.map(f=>f.type).join(","));
     assert(frames.findLastIndex(f=>f.type==="thinking")<frames.findIndex(f=>f.type==="text"),"thinking streams before the answer on "+port);
     assert.equal(thoughts.map(f=>f.content).join(""),"Weighing the question, then the answer.");

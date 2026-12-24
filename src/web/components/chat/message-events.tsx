@@ -12,7 +12,7 @@ import type { SessionPhase } from "../../../types/api";
 import type { BashPartialEntry } from "../../hooks/use-chat";
 import { ToolCard } from "./tool-cards";
 import { useClaudeCodeLook } from "./classic/status";
-import { ThinkingBlock } from "./classic/thinking-block";
+import { NarrationText, ThinkingBlock } from "./classic/thinking-block";
 import { MarkdownContent } from "./message-markdown";
 import { splitAnswerOpening, VoiceUnderstoodLine } from "./voice-understood-line";
 import { CHAT_MESSAGE_TEXT } from "@/lib/chat-message-text";
@@ -43,8 +43,8 @@ export function InterleavedEvents({ events, isStreaming, turnRunning = isStreami
   bashPartialOutput?: React.RefObject<Map<string, BashPartialEntry>>;
 }) {
   const aiApprovedMarks = useContext(AiApprovedMarksContext);
-  const Thinking = useClaudeCodeLook() ? ThinkingBlock : ThinkingLine;
-  const groups = groupEvents(events, useContext(LateResultsContext));
+  const claudeCode = useClaudeCodeLook();
+  const groups = groupEvents(events, useContext(LateResultsContext), { narration: claudeCode });
 
   // An answer to a voice message may open with "Hiểu là: …" (how it read it): drawn as a line of its own.
   const firstText = voiceAnswer ? groups.findIndex((g) => g.kind === "text") : -1;
@@ -53,7 +53,13 @@ export function InterleavedEvents({ events, isStreaming, turnRunning = isStreami
     <>
       {groups.map((group, i) => {
         if (group.kind === "thinking") {
-          return <Thinking key={`think-${i}`} content={group.content} projectName={projectName} isStreaming={isStreaming && i === groups.length - 1} />;
+          const running = isStreaming && i === groups.length - 1 && !group.ended;
+          return claudeCode
+            ? <ThinkingBlock key={`think-${i}`} content={group.content} ms={group.ms} projectName={projectName} isStreaming={running} />
+            : <ThinkingLine key={`think-${i}`} content={group.content} projectName={projectName} isStreaming={running} />;
+        }
+        if (group.kind === "narration") {
+          return <NarrationText key={`say-${i}`} content={group.content} projectName={projectName} />;
         }
         if (group.kind === "text") {
           const isLast = isStreaming && i === groups.length - 1;

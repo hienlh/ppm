@@ -294,6 +294,11 @@ fn parse_message(entry: &Value, ordered_message: Option<&Ordered>) -> Msg {
                 let mut ev = Map::new();
                 ev.insert("type".into(), json!("thinking"));
                 ev.insert("content".into(), block["thinking"].clone());
+                // No flags on an empty block: with them it would read as a marker and close the block before it.
+                if block["thinking"] != "" {
+                    let ms = super::thinking_block::only_ms(&message["content"], &entry["thinkingDurationMs"]);
+                    super::thinking_block::mark_ended(&mut ev, block["signature"].as_str(), ms);
+                }
                 events.push(with_parent(ev));
             } else if kind == "tool_use" {
                 let mut ev = Map::new();
@@ -783,6 +788,10 @@ mod window_tests {
         assert_eq!(streamed.last().unwrap()["id"], "u39");
     }
 }
+
+#[cfg(test)]
+#[path = "jsonl_narration_tests.rs"]
+mod narration_tests;
 
 #[cfg(test)]
 mod live_tool_result_tests {

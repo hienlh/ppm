@@ -57,8 +57,15 @@ export const maskPaths = (ts, rs) => { masks.ts.push(ts); masks.rs.push(rs); };
 const viewOf = (normalize, keep, side) => (r) => {
   let view = { status: r.status, type: r.type, body: r.body, ...Object.fromEntries(keep.map((k) => [k, r.headers[k]])) };
   if (masks[side].length) { let text = JSON.stringify(view); for (const m of masks[side]) text = text.split(m).join("@P"); view = JSON.parse(text); }
-  return normalize(view);
+  return normalize(withoutBlockMarks(view));
 };
+
+/** ppm/319: ppm-rs marks a Claude thinking block (`end`, `narration`, `ms`) for its "Claude Code" look; the reference sends none. */
+const withoutBlockMarks = (view) => JSON.parse(JSON.stringify(view), (_, v) => {
+  if (v?.type !== "thinking" || v.end !== true) return v;
+  const { end, narration, ms, ...rest } = v;
+  return rest;
+});
 
 /** A model list in any order: ppm-rs orders Claude's by family. */
 export const byModel = (r) => (Array.isArray(r.body?.data) ? { ...r, body: { ...r.body, data: [...r.body.data].sort((a, b) => String(a.value).localeCompare(String(b.value))) } } : r);

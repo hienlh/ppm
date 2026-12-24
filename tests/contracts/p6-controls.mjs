@@ -176,7 +176,10 @@ for(const [port,home,file,sql] of [
       const frames=seen.flat();assert(!frames.some(f=>f.content==="foreign-thread"&&!f.parentToolUseId));
       // ppm/30: a spawned thread's text and thinking reach the chat as its Agent card's, and leave the phase alone
       // (TS ws/chat.ts sends a parentToolUseId event on before its phase transitions).
-      const phaseSeq=frames.filter(f=>["phase_changed","text","thinking"].includes(f.type)).map(f=>f.type==="phase_changed"?"phase:"+f.phase:f.type+":"+f.content+(f.parentToolUseId?"@sub":""));
+      const phaseSeq=frames.filter(f=>["phase_changed","text","thinking"].includes(f.type))
+        // ppm/319: ppm-rs closes a thinking block with an empty mark the reference does not send.
+        .filter(f=>!(f.type==="thinking"&&f.end===true&&f.content===""))
+        .map(f=>f.type==="phase_changed"?"phase:"+f.phase:f.type+":"+f.content+(f.parentToolUseId?"@sub":""));
       const childAt=phaseSeq.indexOf("text:foreign-thread@sub");
       assert.deepEqual(phaseSeq.slice(childAt,childAt+2),["text:foreign-thread@sub","thinking:foreign-think@sub"],JSON.stringify(seen.map(s=>s.map(f=>f.type))));
       assert(frames.some(f=>f.type==="status_update" && f.phase==="retrying"));

@@ -1072,10 +1072,44 @@ pub(crate) fn read_session_messages(file: &File, size: u64, session_id: &str) ->
     Ok((session_messages(&entries, &delivered), tail))
 }
 
-/// `readCompactions(path, { fromByte })`: the figures of every compaction from `from` to the end.
-/// A read that fails keeps the pairs already complete, as the reference does.
+/// What the transcript says about its records that the SDK's messages do not.
+#[derive(Default)]
+pub(crate) struct TailFacts {
+    /// `readCompactions`: each compaction's figures, by the record that follows its boundary.
+    pub compactions: HashMap<String, Value>,
+    /// How long each thinking block took (`thinkingDurationMs`), by its record.
+    pub thinking_ms: HashMap<String, Value>,
+}
+
+#[cfg(test)]
 pub(crate) fn compactions_from(file: &File, from: u64) -> HashMap<String, Value> {
+    tail_facts(file, from).compactions
+}
+
+fn thinking_ms(line: &str, into: &mut HashMap<String, Value>) {
+    #[derive(serde::Deserialize)]
+    struct Timed {
+        uuid: String,
+        #[serde(rename = "thinkingDurationMs")]
+        ms: u64,
+    }
+    if line.contains("\"thinkingDurationMs\"") {
+        if let Ok(timed) = serde_json::from_str::<Timed>(line) {
+            into.insert(timed.uuid, timed.ms.into());
+        }
+    }
+}
+
+/// `readCompactions(path, { fromByte })` and the thinking durations: every record from `from` to the end.
+/// A read that fails keeps what is already complete, as the reference does.
+pub(crate) fn tail_facts(file: &File, from: u64) -> TailFacts {
     let mut found = crate::basic::jsonl_parse::Compactions::default();
+    let mut timed = HashMap::new();
+    let mut feed = |bytes: &[u8]| {
+        let line = String::from_utf8_lossy(bytes);
+        found.feed(&line);
+        thinking_ms(&line, &mut timed);
+    };
     let mut offset = from;
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; CHUNK];
@@ -1088,16 +1122,16 @@ pub(crate) fn compactions_from(file: &File, from: u64) -> HashMap<String, Value>
         let mut s = 0;
         while let Some(l) = chunk[s..got].iter().position(|&b| b == b'\n').map(|x| x + s) {
             pending.extend_from_slice(&chunk[s..l]);
-            found.feed(&String::from_utf8_lossy(&pending));
+            feed(&pending);
             pending.clear();
             s = l + 1;
         }
         pending.extend_from_slice(&chunk[s..got]);
     }
     if !pending.is_empty() {
-        found.feed(&String::from_utf8_lossy(&pending));
+        feed(&pending);
     }
-    found.found
+    TailFacts { compactions: found.found, thinking_ms: timed }
 }
 
 #[cfg(test)]

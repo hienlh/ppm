@@ -1,17 +1,28 @@
 /**
- * The reasoning summary as a small box: in the chat ("Thinking", its size once done) and in a group
- * chat's transcript (with the brain icon). Like the line of the "Blocks" look it never opens or folds
- * by itself; the Thinking and Verbose view modes keep every block open.
+ * The "Claude Code" look's reasoning (ppm/319): a dot and "Thinking…", then "Thought for Ns" over muted
+ * text with no frame; and the sentence Claude writes for the user inside a thinking block, as prose. A group
+ * chat's transcript keeps its small box (with the brain icon). Like the line of the "Blocks" look it never
+ * opens or folds by itself; the Thinking and Verbose view modes keep every block open.
  */
 import { useEffect, useRef } from "react";
-import { Brain, ChevronRight, Loader2 } from "@/lib/icons";
+import { Brain, ChevronRight } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
 import { useToolChoice } from "@/lib/tool-choices";
 import { MarkdownRenderer } from "@/components/shared/markdown-renderer";
 import { MarkdownContent } from "../message-markdown";
+import { CHAT_MESSAGE_TEXT } from "@/lib/chat-message-text";
 
-export function ThinkingBlock({ content, projectName, isStreaming = false }: { content: string; projectName?: string; isStreaming?: boolean }) {
+/** The dot that starts a row of the timeline. */
+const DOT = "size-1.5 shrink-0 rounded-full bg-text-subtle/70";
+
+function thoughtLabel(running: boolean, ms: number | undefined): string {
+  if (running) return "Thinking…";
+  // No duration on record: no number is made up.
+  return ms === undefined ? "Thought" : `Thought for ${Math.max(1, Math.round(ms / 1000))}s`;
+}
+
+export function ThinkingBlock({ content, ms, projectName, isStreaming = false }: { content: string; ms?: number; projectName?: string; isStreaming?: boolean }) {
   const keepOpen = useChatViewMode((s) => s.mode !== "normal");
   // A block has no id of its own: it is known by how it starts, which a redraw under another message id keeps.
   const [expanded, choose] = useToolChoice(`classic:thinking:${content.slice(0, 80)}`, keepOpen);
@@ -29,22 +40,37 @@ export function ThinkingBlock({ content, projectName, isStreaming = false }: { c
   }, [content, isStreaming, expanded]);
 
   return (
-    <div className="rounded border border-border/50 bg-surface/30 text-xs" data-thinking-block="" data-expanded={expanded ? "" : undefined}>
+    <div className="text-xs" data-thinking-block="" data-expanded={expanded ? "" : undefined}>
       <button
+        type="button"
         onClick={() => choose(!expanded)}
-        className="flex items-center gap-2 px-2 py-1.5 w-full text-left hover:bg-surface transition-colors text-text-subtle"
+        aria-expanded={expanded}
+        className="flex min-h-6 items-center gap-2 rounded text-left text-text-subtle hover:text-text-secondary"
       >
-        {isStreaming ? <Loader2 className="size-3 animate-spin" /> : <ChevronRight className={`size-3 transition-transform ${expanded ? "rotate-90" : ""}`} />}
-        <span>Thinking{isStreaming ? "..." : ""}</span>
-        {!isStreaming && <span className="text-text-subtle/50 ml-auto">{content.length > 100 ? `${Math.round(content.length / 4)} tokens` : ""}</span>}
+        <span aria-hidden className={cn(DOT, isStreaming && "animate-pulse")} />
+        <span>{thoughtLabel(isStreaming, ms)}</span>
+        <ChevronRight className={cn("size-3 transition-transform", expanded && "rotate-90")} />
       </button>
       {expanded && (
-        <div ref={scrollRef} className="max-h-60 overflow-y-auto">
-          <div className="px-2 pb-2 text-text-subtle/80 text-[11px] leading-relaxed">
+        <div ref={scrollRef} className="max-h-60 overflow-y-auto pl-3.5">
+          <div className="py-0.5 text-[11px] leading-relaxed text-text-subtle select-text">
             <MarkdownContent content={content} projectName={projectName} isStreaming={isStreaming} />
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** A sentence for the user that came as a thinking block: an answer's text, marked "summary". */
+export function NarrationText({ content, projectName }: { content: string; projectName?: string }) {
+  return (
+    <div className={cn(CHAT_MESSAGE_TEXT, "flex gap-2 text-text-primary select-text")} data-narration="">
+      <span aria-hidden className={cn(DOT, "mt-[0.55em]")} />
+      {/* "· summary" closes the sentence from globals.css, so it is not selected or copied with it. */}
+      <div className="min-w-0 flex-1">
+        <MarkdownContent content={content} projectName={projectName} />
+      </div>
     </div>
   );
 }

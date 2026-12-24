@@ -18,7 +18,10 @@ export type ToolItem = {
 
 export type ChatItem =
   | { kind: "text"; content: string }
-  | { kind: "thinking"; content: string }
+  /** `ms`: how long it took, when known. `ended`: the server said it is over. Both only with `narration` on. */
+  | { kind: "thinking"; content: string; ms?: number; ended?: boolean }
+  /** A sentence Claude wrote for the user, which reaches PPM as a thinking block. Only with `narration` on. */
+  | { kind: "narration"; content: string }
   | ToolItem
   | { kind: "notice"; event: ChatEvent };
 
@@ -66,13 +69,22 @@ export function liveMessageIds(messages: readonly ChatMessage[], busy: boolean):
   return live;
 }
 
-export function groupEvents(events: readonly ChatEvent[], late?: ReadonlyMap<string, ChatEvent>): ChatItem[] {
+/**
+ * `narration`: take each thinking block that has ended for itself, and a sentence for the user out of the thinking
+ * (the "Claude Code" look). Without it a run of thinking is one item whatever its blocks were.
+ */
+export function groupEvents(events: readonly ChatEvent[], late?: ReadonlyMap<string, ChatEvent>, { narration = false } = {}): ChatItem[] {
   const items: ChatItem[] = [];
   const calls = new Map<string, ToolItem>();
   let text = "";
   let thinking = "";
   const flushText = () => { if (text) { items.push({ kind: "text", content: text }); text = ""; } };
   const flushThinking = () => { if (thinking) { items.push({ kind: "thinking", content: thinking }); thinking = ""; } };
+  const endThinking = (end: { narration?: boolean; ms?: number }) => {
+    if (!thinking) return;
+    items.push(end.narration ? { kind: "narration", content: thinking } : { kind: "thinking", content: thinking, ms: end.ms, ended: true });
+    thinking = "";
+  };
   const addTool = (tool: ChatEvent) => {
     const item: ToolItem = { kind: "tool", tool, impliedDone: false };
     items.push(item);
@@ -81,8 +93,18 @@ export function groupEvents(events: readonly ChatEvent[], late?: ReadonlyMap<str
 
   for (const event of events) {
     if (event.type === "thinking") {
+      // An empty one marked `end` draws nothing: it only closes what was streamed just before it.
+      if (!event.content && event.end) {
+        if (narration) endThinking(event);
+        continue;
+      }
       flushText();
-      thinking += event.content;
+      // A whole block of its own, as history has them: whatever was open before it was not part of it.
+      if (narration && event.end) {
+        flushThinking();
+        thinking = event.content;
+        endThinking(event);
+      } else thinking += event.content;
       continue;
     }
     flushThinking();
