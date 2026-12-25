@@ -676,7 +676,8 @@ fn shell_hard_limits_inner(
             );
         }
         // Bash expands a program written as a pattern (`{rm,-rf,/x}`, `r?`): what runs cannot be read.
-        if dialect == Dialect::Bash && prog.contains(['{', '}', '*', '?', '[']) && !matches!(prog, "[" | "[[") {
+        // `{` and `}` alone open and close a group of commands; `[`/`[[` are tests.
+        if dialect == Dialect::Bash && prog.contains(['{', '}', '*', '?', '[']) && !matches!(prog, "[" | "[[" | "{" | "}") {
             add(
                 HardLimitCategory::Destructive,
                 "its program is a pattern the shell expands".into(),
