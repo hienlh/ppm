@@ -37,6 +37,29 @@ export const ACT_ON_OWN_HINT = "Edits files and runs commands without asking, in
 export const ACT_ON_OWN_IN_FULL_HINT = "Included in Full mode.";
 export const ACT_ON_OWN_CONFIRM = "The Assistant will edit files in your projects and run any command without asking, in conversations you start (not in watch or scheduled turns). It reads other chats, logs and web results, and text in them can try to steer it. PPM's own approvals (database changes, git, messages to chats), pushing or posting, and your private folders still ask. An Assistant chat already open takes this on at once for everything but file edits, and restarts for those the moment it is idle.";
 
+/** The switches that let Full mode ask less (ppm/343): each off until turned on, and turning one on asks first. */
+export type LooserKey = "full_mode_uncapped" | "full_mode_escalation" | "telegram_script_approval";
+export const LOOSER_SWITCHES: Record<LooserKey, { label: string; hint: string; confirm: string; fullOnly: boolean }> = {
+  full_mode_uncapped: {
+    label: "No limit on actions without a card",
+    hint: "Full mode normally shows a card after 10 actions in a turn or 30 in an hour, to stop a runaway loop. On, it never does. Hard limits still ask.",
+    confirm: "In turns you start, the Assistant will keep acting without a card however many actions it takes. A loop or a misread instruction can do many changes before you notice. Pushing, publishing, sending to people, database writes, the vault and your private folders still ask.",
+    fullOnly: true,
+  },
+  full_mode_escalation: {
+    label: "Message chats with more permissions without a card",
+    hint: "In turns you start, the Assistant hands work to a chat that may do more than it may (a Bypass chat, for one) without asking you first.",
+    confirm: "The Assistant will message chats that run with more permissions than it has without a card, in turns you start. What it asks them to do runs with their permissions. Messages to more than one chat in a row and schedules still ask.",
+    fullOnly: true,
+  },
+  telegram_script_approval: {
+    label: "Allow script schedules from Telegram",
+    hint: "A script schedule runs code unattended, so it is normally allowed only in PPM, where the whole script is shown. On, Telegram offers Allow with its summary.",
+    confirm: "You will be able to allow a script schedule from Telegram, where you see its summary rather than the whole script in PPM. Once allowed, it runs code on this machine unattended on its schedule.",
+    fullOnly: false,
+  },
+};
+
 /**
  * Buttons follow the chip-row standard (docs/design-guidelines.md rule 3): 28px with text on a
  * desktop, 26px on a phone. The switches keep their own size.
@@ -44,19 +67,27 @@ export const ACT_ON_OWN_CONFIRM = "The Assistant will edit files in your project
 const CONFIRM_BUTTON = `${TEXT_CONTROL_HEIGHT} px-2.5 text-xs`;
 const MODE_BUTTON = `${TEXT_CONTROL_HEIGHT} inline-flex items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium max-md:px-[5px]`;
 
-interface Switches { readonly: boolean; actOnOwn: boolean; dbWrite: number[] }
+interface Switches { readonly: boolean; actOnOwn: boolean; dbWrite: number[]; looser: Record<LooserKey, boolean> }
 
 function switchesFrom(res: AssistantSettingsResponse): Switches {
   const s = res.settings;
   // A server older than these switches sends neither: read-only commands default on, acting on its own off.
-  return { readonly: s.auto_readonly_commands !== false, actOnOwn: s.act_on_own === true, dbWrite: s.db_write_connections ?? [] };
+  return {
+    readonly: s.auto_readonly_commands !== false, actOnOwn: s.act_on_own === true, dbWrite: s.db_write_connections ?? [],
+    // Only a stored true is on: a server that does not know them sends nothing.
+    looser: {
+      full_mode_uncapped: s.full_mode_uncapped === true,
+      full_mode_escalation: s.full_mode_escalation === true,
+      telegram_script_approval: s.telegram_script_approval === true,
+    },
+  };
 }
 
 export function AssistantPermissionsSettings() {
   const [saved, setSaved] = useState<Switches | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [confirming, setConfirming] = useState<"act_on_own" | "full" | null>(null);
+  const [confirming, setConfirming] = useState<"act_on_own" | "full" | LooserKey | null>(null);
   const { mode, setMode, saving: savingMode } = useAssistantPermissionMode();
 
   // Read again when the Assistant's settings change elsewhere (its settings tools, another device).
@@ -75,7 +106,7 @@ export function AssistantPermissionsSettings() {
   if (!saved || mode === null) return <div className="flex justify-center py-6 text-muted-foreground"><Loader2 className="size-4 animate-spin" /></div>;
 
   const full = mode === "full";
-  const save = async (patch: { auto_readonly_commands?: boolean; act_on_own?: boolean }) => {
+  const save = async (patch: { auto_readonly_commands?: boolean; act_on_own?: boolean } & Partial<Record<LooserKey, boolean>>) => {
     setSaving(true);
     try {
       setSaved(switchesFrom(await patchAssistantSettings(patch)));
@@ -85,6 +116,8 @@ export function AssistantPermissionsSettings() {
       setSaving(false);
     }
   };
+  // One switch at a time: the computed key is one of the three, which the cast says.
+  const saveLooser = (key: LooserKey, on: boolean) => { void save({ [key]: on } as Partial<Record<LooserKey, boolean>>); };
   const choose = (next: AssistantPermissionMode) => {
     if (next === mode) return;
     if (next === "full") { setConfirming("full"); return; }
@@ -123,7 +156,20 @@ export function AssistantPermissionsSettings() {
           <Switch aria-label={ACT_ON_OWN_LABEL} checked={full || saved.actOnOwn} disabled={saving || full}
             onCheckedChange={(on) => { if (on) setConfirming("act_on_own"); else void save({ act_on_own: false }); }} />
         </SettingLine>
+        {(Object.keys(LOOSER_SWITCHES) as LooserKey[]).filter((key) => full || !LOOSER_SWITCHES[key].fullOnly).map((key) => (
+          <SettingLine key={key} label={LOOSER_SWITCHES[key].label} note={LOOSER_SWITCHES[key].hint}>
+            <Switch aria-label={LOOSER_SWITCHES[key].label} checked={saved.looser[key]} disabled={saving} data-looser-switch={key}
+              onCheckedChange={(on) => { if (on) setConfirming(key); else saveLooser(key, false); }} />
+          </SettingLine>
+        ))}
       </SettingsCard>
+      {(Object.keys(LOOSER_SWITCHES) as LooserKey[]).map((key) => (
+        <ConfirmDialog key={key} open={confirming === key} title={`${LOOSER_SWITCHES[key].label}?`} confirmLabel="Turn on" buttonClassName={CONFIRM_BUTTON}
+          onClose={() => setConfirming(null)}
+          onConfirm={() => { setConfirming(null); saveLooser(key, true); }}>
+          {LOOSER_SWITCHES[key].confirm}
+        </ConfirmDialog>
+      ))}
       <ConfirmDialog open={confirming === "act_on_own"} title={`${ACT_ON_OWN_LABEL}?`} confirmLabel="Turn on" buttonClassName={CONFIRM_BUTTON}
         onClose={() => setConfirming(null)}
         onConfirm={() => { setConfirming(null); void save({ act_on_own: true }); }}>

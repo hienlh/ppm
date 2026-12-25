@@ -153,6 +153,7 @@ pub(crate) mod report_tools;
 pub(crate) mod report_update;
 pub(crate) mod report_supersede_in_place;
 pub(crate) mod card_question_reply;
+pub(crate) mod full_mode_options;
 pub(crate) mod report_cleanup;
 pub(crate) mod card_button_check;
 pub(crate) mod card_glossary;

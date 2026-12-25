@@ -124,6 +124,15 @@ export interface AssistantSettings {
   /** AI messages each manager may send in an hour (1–30, default 8). */
   ai_messaging_per_hour?: number;
   /**
+   * Full mode asking less (Rust server, ppm/343), each off until the user turns it on and each change
+   * shown on a card when the Assistant makes it: no limit on actions without a card (normally 10 a turn,
+   * 30 an hour); a message to a chat with more permissions without a card; a script schedule allowed from
+   * Telegram, not only in PPM.
+   */
+  full_mode_uncapped?: boolean;
+  full_mode_escalation?: boolean;
+  telegram_script_approval?: boolean;
+  /**
    * Every change an AI makes to rules waits for the user on a card before it is in force: a
    * manager's own `.ppm/manager.md`, `org_rules_propose` on any layer, a new agent's first rules.
    * Off, PPM judges each change itself (agent org chart on: in force at once, a note after, only a

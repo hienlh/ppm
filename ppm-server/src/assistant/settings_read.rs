@@ -598,6 +598,10 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let duplicate_card_guard = read_switch(raw, "duplicate_card_guard", true, &mut errors);
     let duplicate_title_percent = read_title_percent(raw.get("duplicate_title_percent"), &mut errors);
     let unattended_budget = read_switch(raw, "unattended_budget", crate::collab::assistant_guards::UNATTENDED_BUDGET_DEFAULT_ON, &mut errors);
+    // Full mode asking less, each the user's own choice (`full_mode_options`): off unless switched on.
+    let full_mode_uncapped = read_switch(raw, super::full_mode_options::UNCAPPED, false, &mut errors);
+    let full_mode_escalation = read_switch(raw, super::full_mode_options::ESCALATION, false, &mut errors);
+    let telegram_script_approval = read_switch(raw, super::full_mode_options::TELEGRAM_SCRIPTS, false, &mut errors);
     let ai_messaging_level = read_ai_messaging_level(raw.get(crate::ai_messages::guard::LEVEL_KEY), &mut errors);
     let ai_messaging_per_hour = read_ai_messaging_per_hour(raw.get(crate::ai_messages::guard::PER_HOUR_KEY), &mut errors);
 
@@ -637,6 +641,8 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
         "duplicate_card_guard": duplicate_card_guard, "duplicate_title_percent": duplicate_title_percent,
         "unattended_budget": unattended_budget,
         "ai_messaging_level": ai_messaging_level, "ai_messaging_per_hour": ai_messaging_per_hour,
+        "full_mode_uncapped": full_mode_uncapped, "full_mode_escalation": full_mode_escalation,
+        "telegram_script_approval": telegram_script_approval,
     });
     if let Some(v) = raw.get("main_session") {
         value["main_session"] = read_main_session(v);
