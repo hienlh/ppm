@@ -4,7 +4,7 @@ use super::*;
 use serde_json::json;
 
 fn card<'a>(kind: &'a str, title: &'a str, body: &'a str, options: &[&'a str], has_draft: bool) -> CardText<'a> {
-    CardText { kind, title, body, option_labels: options.to_vec(), has_draft }
+    CardText { kind, title, body, option_labels: options.to_vec(), has_draft, ok_does: false }
 }
 
 fn refused(c: &CardText<'_>) -> Vec<String> {
@@ -167,11 +167,38 @@ fn a_series_card_must_open_with_what_the_series_is_about() {
 fn series_numbers_are_told_apart_from_dates() {
     assert_eq!(series_position("#508 mục 6/8: tailnet"), Some((6, 8)));
     assert_eq!(series_position("HAL (1/3): người duyệt plan?"), Some((1, 3)));
-    assert_eq!(series_position("1/22 · #123 NX-6497: sửa 32 lượt AE?"), Some((1, 22)));
+    assert_eq!(series_position("1/22 · #123 NX-6497: sửa 32 lượt AE?"), None, "no series form, and more than 20");
+    assert_eq!(series_position("1/3: tách máy đọc ticket?"), Some((1, 3)));
+    assert_eq!(series_position("[2/4] Terraform cho DR?"), Some((2, 4)));
+    assert_eq!(series_position("Câu 5/25: quá dài để là một chuỗi"), None);
     assert_eq!(series_position("Q11/11 NX-5101 (Portal Login)"), Some((11, 11)));
     assert_eq!(series_position("EPS tháng 8: hạn HMRC 19/12, nháp nhắc"), None);
     assert_eq!(series_position("Đi London ngày 3/12 bằng tàu?"), None);
     assert_eq!(series_position("Việc chờ anh (1/7): pilot AI HAL"), Some((1, 7)));
+    // A day and month at the start of a title, with or without a time, is never a series.
+    assert_eq!(series_position("10/12 Deploy beta lên HIEN-PC, anh OK?"), None);
+    assert_eq!(series_position("11/12 Gửi báo cáo tuần cho Thăng, anh duyệt?"), None);
+    assert_eq!(series_position("10/12 14:30 họp với Jim, anh vào được không?"), None);
+}
+
+#[test]
+fn a_title_starting_with_a_date_is_not_sent_back_as_a_series_card() {
+    let c = card("needs_decision", "10/12 Deploy beta lên HIEN-PC, anh OK?", "- Bản beta.3 đã build xong.", &[], false);
+    assert!(refused(&c).is_empty(), "{:?}", refused(&c));
+}
+
+#[test]
+fn an_ok_that_says_what_it_does_is_enough() {
+    let c = CardText { ok_does: true, ..card("needs_decision", "Merge PR #512 vào main", "CI xanh, đã review.", &[], false) };
+    assert!(refused(&c).is_empty(), "{:?}", refused(&c));
+    let args = json!({"kind": "needs_decision", "title": "Bật Full mode cho Assistant", "body": "Theo ý anh hôm qua.", "does": "Bật Full mode ngay."});
+    assert_eq!(gate(args.as_object().unwrap(), "lint-ok-does", &json!({}), 1_000), Gate::File(None));
+}
+
+#[test]
+fn a_step_that_opens_a_sentence_explains_itself() {
+    let c = card("needs_decision", "Anh login giúp em được không?", "Bước 1 đã xong. Bước 2 cần anh login lại AWS SSO.", &[], false);
+    assert!(refused(&c).is_empty(), "{:?}", refused(&c));
 }
 
 #[test]

@@ -59,11 +59,15 @@ static ITEM_REF: LazyLock<Regex> = LazyLock::new(|| {
 static QUANTITY_AFTER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(?:ký tự|chữ|giây|phút|ngày|giờ|lần|người|%|gb|mb|characters?|seconds?|minutes?|days?)").unwrap());
 
-/// "mục 3/8", "(2/5)", "Q11/11", "1/22 · …": one card of a numbered series. Dates ("19/12") are told apart by needing
-/// a series word, a bracket or the start of the title in front, and N ≤ M.
-static SERIES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[\s(\[])((?:mục|câu|phần|bước|việc|thẻ|item|part|q)\s*)?(\d{1,2})\s*/\s*(\d{1,2})(?:[\s):\],.·]|$)").unwrap()
-});
+/// One card of a numbered series, only in a form that cannot be a date: a series word in front ("mục 3/8", "câu 2/5",
+/// "Q11/11"), brackets ("(1/3)", "[2/4]"), or a colon right after the counter ("1/3: …"). A bare "10/12 …" or "10/12
+/// 14:30" is a day and month, never a series.
+static SERIES_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:mục|câu|phần|bước|việc|thẻ|item|part|q)\s*(\d{1,2})\s*/\s*(\d{1,2})\b").unwrap());
+static SERIES_BRACKET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(\[]\s*(\d{1,2})\s*/\s*(\d{1,2})\s*[)\]]").unwrap());
+static SERIES_COLON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\s)(\d{1,2})\s*/\s*(\d{1,2})\s*:").unwrap());
+/// The longest run counted as a series: more is a total of something else, or a date.
+const SERIES_MAX: u32 = 20;
 
 /// A first line that opens with the manager's recommendation or why it asks.
 static RECOMMENDS: LazyLock<Regex> = LazyLock::new(|| {
@@ -84,6 +88,8 @@ pub struct CardText<'a> {
     pub body: &'a str,
     pub option_labels: Vec<&'a str>,
     pub has_draft: bool,
+    /// The OK says what it does (`does`): pressing it is the thing to do.
+    pub ok_does: bool,
 }
 
 impl<'a> CardText<'a> {
@@ -99,14 +105,15 @@ impl<'a> CardText<'a> {
             body: args.get("body").and_then(Value::as_str).unwrap_or(""),
             option_labels,
             has_draft: args.get("draft").is_some_and(|d| !d.is_null()),
+            ok_does: args.get("does").and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty()),
         }
     }
 }
 
-/// Whether the title says what the user is to do. Buttons and a draft to send say it themselves, so a card with two or
-/// more options or a draft passes whatever its title.
+/// Whether the title says what the user is to do. Buttons, a draft to send and an OK that says what it does say it
+/// themselves, so such a card passes whatever its title ("Merge PR #512 vào main" with its OK's `does`).
 fn says_what_to_do(card: &CardText<'_>) -> bool {
-    card.option_labels.len() >= 2 || card.has_draft || ASKS.is_match(card.title.trim())
+    card.option_labels.len() >= 2 || card.has_draft || card.ok_does || ASKS.is_match(card.title.trim())
 }
 
 /// True when the byte offset sits inside an open bracket: "(mục 09 của luật dự án)" cites a document, it does not
@@ -148,7 +155,9 @@ fn dangling_reference(card: &CardText<'_>) -> Option<String> {
         if after.starts_with('/') || inside_brackets(&text, whole.start()) || QUANTITY_AFTER.is_match(after) {
             continue;
         }
-        if !explained(word, id, &text, &card.option_labels) {
+        // "Bước 2 cần anh login." opens a sentence that says what the step is.
+        let opens_sentence = text[..whole.start()].trim_end().chars().last().is_none_or(|c| matches!(c, '.' | '\n' | ':' | '-' | '•' | '*' | ';'));
+        if !opens_sentence && !explained(word, id, &text, &card.option_labels) {
             return Some(whole.as_str().to_owned());
         }
     }
@@ -162,20 +171,14 @@ pub fn series_position(title: &str) -> Option<(u32, u32)> {
 
 /// Where a numbered series' counter starts in the title (a byte offset), with N and M.
 pub fn series_match(title: &str) -> Option<(usize, u32, u32)> {
-    for m in SERIES.captures_iter(title) {
-        let (Ok(n), Ok(total)) = (m[2].parse::<u32>(), m[3].parse::<u32>()) else { continue };
-        if !(1..=total).contains(&n) || !(2..=50).contains(&total) {
-            continue;
-        }
-        let whole = m.get(0).unwrap();
-        let word = m.get(1).is_some();
-        let bracket = whole.as_str().starts_with(['(', '[']);
-        let at_start = title[..whole.start()].trim().is_empty();
-        if word || bracket || at_start {
-            return Some((m.get(2).unwrap().start(), n, total));
-        }
-    }
-    None
+    [&*SERIES_WORD, &*SERIES_BRACKET, &*SERIES_COLON]
+        .into_iter()
+        .flat_map(|re| re.captures_iter(title).collect::<Vec<_>>())
+        .filter_map(|m| {
+            let (n, total) = (m[1].parse::<u32>().ok()?, m[2].parse::<u32>().ok()?);
+            ((1..=total).contains(&n) && (2..=SERIES_MAX).contains(&total)).then(|| (m.get(1).unwrap().start(), n, total))
+        })
+        .min_by_key(|(at, _, _)| *at)
 }
 
 fn first_line(body: &str) -> &str {
