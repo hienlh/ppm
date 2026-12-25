@@ -52,6 +52,7 @@
     "journal_read": "The journal guide in the shared context covers it.",
     "journal_write_section": "The journal guide in the shared context covers it.",
     "work_stats": "Rare; its description is enough.",
+    "next_step": "Not something the user asks for: its description says when to call it (the last call of a turn that did work), and the entry has no room left.",
     "memory_search": "The memory guide in the shared context covers it.",
     "memory_read": "The memory guide in the shared context covers it.",
     "memory_write": "The memory guide in the shared context covers it.",

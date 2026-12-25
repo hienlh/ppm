@@ -289,7 +289,9 @@ async fn off_waits_for_the_evening_card_then_runs_one_item_to_done() {
     assert_eq!(f.night().state, "running");
     f.item_turns(&cli, 1).await;
     let prompt = &lines(&cli, "prompts.jsonl")[0];
-    assert_eq!(Path::new(prompt["cwd"].as_str().unwrap()), dir, "the item chat runs in its worktree");
+    // The same folder, however each side spells it (macOS: `/var/folders/…` is `/private/var/folders/…`).
+    let same = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    assert_eq!(same(Path::new(prompt["cwd"].as_str().unwrap())), same(&dir), "the item chat runs in its worktree");
     assert!(prompt["text"].as_str().unwrap().contains("[Off]"));
     // An ordinary command is not the fence's business.
     assert_eq!(lines(&cli, "answers.jsonl")[0]["response"]["response"], let_through());
