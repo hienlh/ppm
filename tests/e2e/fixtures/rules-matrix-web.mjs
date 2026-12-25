@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { need, until } from './rules-matrix-runtime.mjs';
+import { openOrgChartFromRail } from './open-org-chart-from-rail.mjs';
 
 export async function launchBrowser(rig) {
   const { chromium } = await import(pathToFileURL(need('PPM_PLAYWRIGHT_MODULE')).href);
@@ -47,7 +48,7 @@ export async function webDecide(rig, browser, item, surface, action) {
         await page.getByTestId('manager-rules-view-layers').click();
       } else {
       await page.goto(rig.base + '/');
-      await page.locator('[data-rail-util="org-chart"]').click();
+      await openOrgChartFromRail(page);
       const subject = page.locator(`[data-org-node="${item.subject}"]:visible`).first();
       // Expand the actual tree controls until the selected receiver is visible.
       for (let i = 0; i < 5 && !await subject.isVisible(); i++) {

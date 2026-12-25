@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { openOrgChartFromRail } from "./fixtures/open-org-chart-from-rail.mjs";
 
 mkdirSync(resolve(process.argv[2] ?? assert.fail("out dir")), { recursive: true });
 // The real path: the server refuses a data folder reached through a symlink (macOS's /tmp is one).
@@ -124,7 +125,7 @@ try {
       await page.locator('button[aria-label^="Open menu"]').click();
       await page.locator('[data-drawer-tile="org-chart"]').click();
     } else {
-      await page.locator('[data-rail-util="org-chart"]').click();
+      await openOrgChartFromRail(page);
     }
     const chartRoot = page.locator("[data-org-chart]");
     await chartRoot.waitFor();
