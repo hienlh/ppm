@@ -182,6 +182,8 @@ async fn proposing_asks_even_in_full_mode_and_only_the_users_press_signs() {
         .unwrap()
         .execute("INSERT INTO settings(key,value) VALUES('assistant',?1)", [json!({"permission_mode": "full"}).to_string()])
         .unwrap();
+    let direct = Ask { tool: "settings_run", input: json!({"action": "memory_sync"}), summary: json!({}), connection_id: None, touches_private: false, always_ask: None };
+    assert_eq!(request_with_paper(&s, ASSISTANT_PROJECT, MIU, direct).await, (Verdict::Approved { auto: true }, None), "Full mode is on: a direct action runs without a card");
 
     let pressed = answer(&s, true);
     let signed = said(tools::call(&s, MIU, tools::PROPOSE, &proposal(2)).await).unwrap();

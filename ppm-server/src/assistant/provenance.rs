@@ -102,11 +102,10 @@ const OWN_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &[
     "settings_install",
     "settings_install_status",
     "settings_run",
-    // The paper book holds only what PPM wrote and the user signed.
+    // Their answers are PPM's own words and what this turn itself wrote. Not `paper_list` or `paper_revoke`: a paper's
+    // book keeps reasons other turns' AIs wrote.
     "paper_propose",
     "paper_use",
-    "paper_list",
-    "paper_revoke",
 ];
 
 const PROVIDER_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &["TodoWrite", "ToolSearch", "AskUserQuestion"];

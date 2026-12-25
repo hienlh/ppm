@@ -194,8 +194,9 @@ pub(crate) async fn call_run(s: &Server, session: &str, args: &Value) -> Answer 
         return Err(Refusal::Text(format!("{} did not run: {}", planned.label, res.error_text())));
     }
     let (session_owned, label, key) = (session.to_owned(), planned.label.clone(), format!("action:{}", text(args, "action").unwrap_or("")));
-    // A paper is the user's own signature, given in advance: recorded as the user's approval, with the paper named.
-    let approval = if paper.is_some() { "user" } else if auto { "full" } else { "card" };
+    // A paper is the user's press on a card, given in advance: recorded as allowed on a card, with the paper named
+    // (the table's approval column takes only full, card and user, and "user" reads as the user's own undo).
+    let approval = if auto && paper.is_none() { "full" } else { "card" };
     let paper_note = paper.as_ref().map(|p| format!("Signed paper {} (the user signed it in advance)", p.paper));
     let events = s.clone();
     let row = api::db(s.clone(), move |db| {

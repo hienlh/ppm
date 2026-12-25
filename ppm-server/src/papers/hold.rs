@@ -23,18 +23,18 @@ impl Holds {
     pub(crate) fn hold(&self, chat: &str, paper: &str, now: i64) {
         self.0.lock().unwrap().insert(chat.to_owned(), Held { paper: paper.to_owned(), at: now });
     }
-    /// The paper held for any of the ids a chat goes by, and the id it is held under.
-    pub(crate) fn held(&self, chats: &[String], now: i64) -> Option<(String, String)> {
+    /// Takes the paper held for any of the ids a chat goes by: the id it was held under, the paper and when it was
+    /// presented. Taken, not read: of two calls made at once on one presentation, only one gets it.
+    pub(crate) fn take(&self, chats: &[String], now: i64) -> Option<(String, String, i64)> {
         let mut map = self.0.lock().unwrap();
         map.retain(|_, h| now - h.at < HOLD_MS && h.at - now < 60_000);
-        chats.iter().find_map(|c| map.get(c).map(|h| (c.clone(), h.paper.clone())))
+        let chat = chats.iter().find(|c| map.contains_key(*c))?.clone();
+        map.remove(&chat).map(|h| (chat, h.paper, h.at))
     }
-    /// Lets go of `paper` held under `chat` (spent: it stood for its one call).
-    pub(crate) fn release(&self, chat: &str, paper: &str) {
-        let mut map = self.0.lock().unwrap();
-        if map.get(chat).is_some_and(|h| h.paper == paper) {
-            map.remove(chat);
-        }
+    /// Puts back a paper taken for a call it did not stand for (keeping when it was presented), unless the chat
+    /// presented another one meanwhile.
+    pub(crate) fn put_back(&self, chat: &str, paper: &str, at: i64) {
+        self.0.lock().unwrap().entry(chat.to_owned()).or_insert(Held { paper: paper.to_owned(), at });
     }
     /// The chat's turn ended: whatever it held is let go, so a paper never carries into a later turn.
     pub(crate) fn turn_ended(&self, chat: &str) {
@@ -51,23 +51,28 @@ mod tests {
     }
 
     #[test]
-    fn a_held_paper_belongs_to_its_chat_and_ends_with_the_turn() {
+    fn a_held_paper_belongs_to_its_chat_is_taken_once_and_ends_with_the_turn() {
         let h = Holds::default();
         h.hold("chat-a", "P-1", 0);
-        assert_eq!(h.held(&ids(&["chat-b"]), 1), None, "another chat holds nothing");
-        assert_eq!(h.held(&ids(&["thread-x", "chat-a"]), 1), Some(("chat-a".into(), "P-1".into())), "found under either id");
+        assert_eq!(h.take(&ids(&["chat-b"]), 1), None, "another chat holds nothing");
+        assert_eq!(h.take(&ids(&["thread-x", "chat-a"]), 1), Some(("chat-a".into(), "P-1".into(), 0)), "found under either id");
+        assert_eq!(h.take(&ids(&["chat-a"]), 1), None, "a second call at once finds it taken");
+        h.put_back("chat-a", "P-1", 0);
+        assert!(h.take(&ids(&["chat-a"]), 2).is_some(), "put back after a call it did not stand for");
+        h.hold("chat-a", "P-1", 3);
         h.turn_ended("chat-a");
-        assert_eq!(h.held(&ids(&["chat-a"]), 2), None, "never carried into a later turn");
+        assert_eq!(h.take(&ids(&["chat-a"]), 4), None, "never carried into a later turn");
     }
 
     #[test]
-    fn a_hold_lapses_and_releasing_another_paper_keeps_it() {
+    fn a_hold_lapses_and_a_newer_presentation_wins_over_a_put_back() {
         let h = Holds::default();
         h.hold("c", "P-1", 0);
-        h.release("c", "P-2");
-        assert!(h.held(&ids(&["c"]), 10).is_some(), "only the named paper is released");
-        h.hold("c", "P-2", 20);
-        assert_eq!(h.held(&ids(&["c"]), 21).map(|x| x.1), Some("P-2".into()), "presenting another replaces it");
-        assert_eq!(h.held(&ids(&["c"]), 20 + HOLD_MS), None, "lapses after HOLD_MS");
+        let (chat, paper, at) = h.take(&ids(&["c"]), 1).unwrap();
+        h.hold("c", "P-2", 2);
+        h.put_back(&chat, &paper, at);
+        assert_eq!(h.take(&ids(&["c"]), 3).map(|x| x.1), Some("P-2".into()), "the newer presentation stays");
+        h.hold("c", "P-3", 20);
+        assert_eq!(h.take(&ids(&["c"]), 20 + HOLD_MS), None, "lapses after HOLD_MS");
     }
 }

@@ -124,6 +124,7 @@ fn signing_terms_are_bounded_and_only_the_users_channels_sign() {
     assert!(try_sign(1, NOW + HOUR, NOW + HOUR, "ws").is_err(), "empty window");
     assert!(try_sign(1, NOW, NOW + MAX_SPAN_MS + 1, "ws").is_err(), "longer than seven days");
     assert!(try_sign(1, NOW, NOW + HOUR, "assistant").is_err(), "an AI's answer never signs");
+    assert!(try_sign(1, NOW, NOW + HOUR, "assistant_card").is_err(), "nor the card-answer route any token holder can call");
     assert!(try_sign(1, NOW, NOW + HOUR, "extension").is_err());
     let count: i64 = db.query_row("SELECT COUNT(*) FROM approval_papers", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 0, "nothing written");

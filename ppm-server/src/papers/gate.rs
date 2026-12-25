@@ -2,8 +2,8 @@
 //! stands for exactly this call? Then one use is spent and the call runs without a card, and without the refusal a
 //! turn PPM opened on its own gets. Otherwise nothing changes: the place asks, or refuses, as it always did.
 //!
-//! This wave wires it into the PPM Assistant's broker (`approval_broker::request_with_paper`), where `settings_run`
-//! asks before spending a limit reset. A chat's own tool cards and the session tools are later waves.
+//! It is wired into the PPM Assistant's broker (`approval_broker::request_with_paper`), where `settings_run` asks before
+//! spending a limit reset. A chat's own tool cards and the session tools do not consult it yet.
 use super::{store, target};
 use crate::{api, Server};
 use serde_json::Value;
@@ -38,23 +38,26 @@ pub(crate) async fn spend_for(s: &Server, chat: &str, tool: &str, input: &Value)
     let call = target::of_call(tool, input)?;
     let chats = chat_ids(s, chat);
     let now = crate::notifications::now_ms();
-    let (held_under, paper) = s.paper_holds.held(&chats, now)?;
+    // Taken, so a second call made at once on the same presentation finds nothing; put back below when this call was
+    // not the one the paper stands for.
+    let (held_under, paper, presented_at) = s.paper_holds.take(&chats, now)?;
     let spent = {
         let (paper, chats, call) = (paper.clone(), chats.clone(), call.clone());
         api::db(s.clone(), move |db| Ok(store::spend(db, &paper, &chats, &call, now)?)).await
     };
     match spent {
         Ok(Ok((uses_left, allows))) => {
-            s.paper_holds.release(&held_under, &paper);
             log_info!("papers", "paper={paper} spent by chat={held_under} for {} ({uses_left} left)", call.label);
             Some(Spent { paper, allows, uses_left, chat: held_under })
         }
         Ok(Err(why)) => {
             log_info!("papers", "paper={paper} not spent by chat={held_under}: {why}");
+            s.paper_holds.put_back(&held_under, &paper, presented_at);
             None
         }
         Err(e) => {
             log_warn!("papers", "paper={paper} could not be checked: {}", e.1);
+            s.paper_holds.put_back(&held_under, &paper, presented_at);
             None
         }
     }

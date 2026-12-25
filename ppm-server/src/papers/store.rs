@@ -3,17 +3,21 @@
 //!
 //! A paper is written only by [`sign`], which `tools::propose` calls after the user's own press on an always-ask card.
 //! Nothing edits a paper afterwards except spending one use ([`spend`]) and revoking it ([`revoke`]); there is no tool
-//! that changes, moves or copies one. Each check re-reads the row and trusts nothing else: before a use PPM recomputes
-//! the hash of the locked target and asks [`super::target`] again whether such a call may be signed at all, so a row
-//! edited by hand into an on-the-spot action, another chat or more uses than its hash allows is refused.
+//! that changes, moves or copies one. Each check re-reads the row: before a use PPM recomputes the hash of the locked
+//! target, checks the signer, channel, span and uses against PPM's limits, and asks [`super::target`] again whether such
+//! a call may be signed at all. So no row, however it got there, opens an on-the-spot action or more than PPM's limits.
+//! The hash has no secret key: it catches a target edited on its own, not someone who can write the database (who
+//! could insert a paper outright); the database itself is the boundary.
 use super::target::{self, Target, MAX_SPAN_MS, MAX_USES};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde_json::{json, Value};
 
 const ID_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const ID_LEN: usize = 10;
-/// The channels a signing press may come from: the user's own devices. An answer by an AI (`assistant`) never signs.
-pub(crate) const SIGNING_CHANNELS: [&str; 3] = ["ws", "telegram", "assistant_card"];
+/// The channels a signing press may come from: the card in the chat itself (`ws`) or on Telegram. An answer by an AI
+/// (`assistant`) never signs, and neither does the card-answer route (`assistant_card`): any holder of the PPM token,
+/// an AI chat's shell included, can call it.
+pub(crate) const SIGNING_CHANNELS: [&str; 2] = ["ws", "telegram"];
 
 /// One row of the paper book.
 #[derive(Clone, Debug, PartialEq)]

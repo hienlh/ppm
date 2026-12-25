@@ -1,7 +1,7 @@
 //! What one call does, as a paper names it, and the calls no paper may ever stand for.
 //!
 //! Two lists PPM keeps and no project, AI or paper can change:
-//! - [`of_call`]: the calls a paper may stand for. This wave: the two Settings actions that spend a scarce account
+//! - [`of_call`]: the calls a paper may stand for. For now: the two Settings actions that spend a scarce account
 //!   grant (`claude_limit_reset`, `codex_reset_credit`), each locked to one account (and, when the paper names it, one
 //!   grant). Any other call has no target, so no paper ever matches it and PPM asks (or refuses) as it always did.
 //! - [`on_the_spot`]: what the user signs only at the moment it happens, never in advance (the user's own list):
@@ -15,7 +15,7 @@ pub(crate) const MAX_USES: i64 = 5;
 /// A paper lasts at most this long after it is signed.
 pub(crate) const MAX_SPAN_MS: i64 = 7 * 24 * 60 * 60_000;
 
-/// The Settings actions a paper may stand for in this wave: each spends one grant of one account and changes nothing
+/// The Settings actions a paper may stand for: each spends one grant of one account and changes nothing
 /// else. Clearing the query log and removing a design app delete data, so they are not here (see [`on_the_spot`]).
 pub(crate) const SIGNABLE_SETTINGS_ACTIONS: [&str; 2] = ["claude_limit_reset", "codex_reset_credit"];
 
