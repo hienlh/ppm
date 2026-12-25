@@ -513,6 +513,13 @@ pub(crate) fn write_key_direct(
     }
     let typed = coerce(existing, raw, declared).map_err(|e| bad(format!("\"{key}\" {e}")))?;
     let value = checked(key, typed, whole.as_ref().unwrap_or(&Value::Null)).map_err(bad)?;
+    // An AI chat never lowers the memory guard's floor: the Settings pane or the Assistant's card do.
+    if ai_chat && key == "ai.memory_block_free_gb" {
+        let floor = crate::memory_guard::config::lowered_floor_refusal(current.as_ref().unwrap_or(&Value::Null), value.as_f64().unwrap_or(0.0));
+        if let Some(why) = floor {
+            return Err(Failure(StatusCode::FORBIDDEN, why));
+        }
+    }
     // Stored beside what was stored before, not beside the defaults: only the key written is added.
     let mut stored = store::get(c, &top)?.unwrap_or_else(|| json!({}));
     if key == top {
@@ -563,6 +570,33 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+
+    /// `ppm config set ai.memory_block_free_gb …` from an AI chat may raise the memory guard's floor, never lower it;
+    /// the user's own terminal (no AI-chat header) may do either.
+    #[tokio::test]
+    async fn an_ai_chat_may_raise_the_memory_floor_but_not_lower_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let app = routes().with_state(server.clone());
+        let put = |value: &str, ai_chat: bool| {
+            let mut req = Request::put("/api/settings/config-key");
+            if ai_chat {
+                req = req.header("x-ppm-ai-chat", "1");
+            }
+            req.body(Body::from(format!(r#"{{"key":"ai.memory_block_free_gb","value":{value}}}"#))).unwrap()
+        };
+        let resp = app.clone().oneshot(put("12", true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "raising from a chat");
+        let resp = app.clone().oneshot(put("6", true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "lowering from a chat");
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("12 GB now, 6 GB asked") && text.contains("Settings → AI Provider"), "{text}");
+        let resp = app.clone().oneshot(put("0", true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "switching it off from a chat");
+        let resp = app.clone().oneshot(put("6", false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "the user's own terminal");
+    }
 
     #[tokio::test]
     async fn update_channel_config_key_validates_and_refuses_ai_chat() {

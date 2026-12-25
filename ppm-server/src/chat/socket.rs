@@ -8589,6 +8589,9 @@ impl Turn {
                         if !notification_turn && f["origin"]["kind"]=="task-notification" && f["num_turns"].as_u64().unwrap_or(0)==0 && answer.is_empty() {
                             continue 'frames;
                         }
+                        // The turn is over, finished or interrupted: its foreground calls are too, whether or not the
+                        // CLI sent their results. Background commands that run on keep theirs until their task ends.
+                        self.server.memory_heavy_gate.turn_ended(&self.id);
                         // The CLI answered the task ends itself: nothing is left for PPM's own note (ppm/371).
                         // A task that ended during this turn may still get a follow-up of its own: it is kept.
                         if notification_turn {self.preview.lock().unwrap().task_ends.retain(|e|!followup_ids.contains(&e.task_id));}
@@ -10220,6 +10223,9 @@ impl Turn {
                                 refusal=Some((p["turn"].clone(),false));
                                 continue;
                             }
+                            // The turn is over, finished or interrupted: its commands are too, whether or not an
+                            // `item/completed` said so.
+                            self.server.memory_heavy_gate.turn_ended(&self.id);
                             // A failed turn's own error is shown, picked and redacted as a notification's is, unless it repeats the
                             // error still standing as the turn's last word (deviation: the reference never reads `turn.error`).
                             if p["turn"]["error"]["message"].is_string() {

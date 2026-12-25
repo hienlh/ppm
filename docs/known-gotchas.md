@@ -48,7 +48,12 @@ has one line per gotcha; the details follow under "Gotchas".
   - Codex commands are gated only in Bypass, where the machine guard brings them to PPM (`codex_guard_only`); in other
     modes they are not held (Claude's are, after the card).
   - Claude's `tool_result` of a `run_in_background` command comes at once: its lease waits for the task's end
-    (`task_notification`). A lease nobody lets go goes with the chat loop (`SessionLeases`) or after 2 hours.
+    (`task_notification`). Every other lease of a chat goes when its turn ends (Claude's `result`, Codex's
+    `turn/completed`, interrupted turns included, with or without a result for the call), else with the chat loop
+    (`SessionLeases`) or after 2 hours.
+  - An AI chat cannot lower `ai.memory_block_free_gb` through `ppm ai set` or `ppm config set` (raising is fine), and
+    no command line sets `ai.heavy_max_parallel`: the Settings pane or the Assistant's card do
+    (`memory_guard::config::lowered_floor_refusal`).
   - Each release writes `heavy-gate released … estimate=… lowest …` to ppm.log: tune the estimates from those lines.
   - A lease claims every heavy process of its family (JS tools, Python, cargo, JVM/.NET, docker) first seen since it
     was given, so a job's shell wrapper, `.cmd` shim or the jest a package script starts is not counted again. The

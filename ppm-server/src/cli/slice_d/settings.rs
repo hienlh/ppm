@@ -557,6 +557,12 @@ pub(crate) fn plan_ai_setting_write(
     if parts.len() == 1 {
         if let Some(&(_, ty)) = AI_TOP_FIELDS.iter().find(|(k, _)| *k == key) {
             let v = typed(Some(ty))?;
+            // An AI chat never lowers the memory guard's floor (the Settings pane or the Assistant's card do).
+            if ai_chat && key == "memory_block_free_gb" {
+                if let Some(refusal) = crate::memory_guard::config::lowered_floor_refusal(current, v.as_f64().unwrap_or(0.0)) {
+                    return Err(refusal);
+                }
+            }
             return Ok((json!({ key: v.clone() }), v));
         }
     }
@@ -1071,6 +1077,16 @@ mod tests {
         assert!(plan_ai_setting_write("session_collab.pairLimits.lonely", "5", &current, false).is_err());
         assert!(plan_ai_setting_write("session_collab.pairLimits.a|b", "lots", &current, false).is_err());
         assert!(plan_ai_setting_write("session_collab.pairLimits.a|b", "5", &current, true).is_err(), "never from an AI chat");
+
+        // The memory guard's floor: an AI chat may raise it, never lower it; the user's own terminal may do either.
+        let guarded = json!({ "memory_block_free_gb": 10 });
+        let refused = plan_ai_setting_write("memory_block_free_gb", "6", &guarded, true).unwrap_err();
+        assert!(refused.contains("10 GB now, 6 GB asked") && refused.contains("Settings → AI Provider"), "{refused}");
+        assert!(plan_ai_setting_write("ai.memory_block_free_gb", "0", &guarded, true).is_err(), "0 switches the guard off");
+        assert_eq!(plan_ai_setting_write("memory_block_free_gb", "12", &guarded, true).unwrap().1, json!(12));
+        assert_eq!(plan_ai_setting_write("memory_block_free_gb", "6", &guarded, false).unwrap().1, json!(6));
+        assert!(plan_ai_setting_write("heavy_max_parallel", "4", &guarded, true).is_err(), "no command line raises the limit");
+        assert!(plan_ai_setting_write("heavy_max_parallel", "4", &guarded, false).is_err());
 
         let (body, val) =
             plan_ai_setting_write("session_collab.maxDepth", "4", &current, false).unwrap();

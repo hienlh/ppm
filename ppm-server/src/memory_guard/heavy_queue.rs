@@ -217,12 +217,14 @@ fn low_memory_message(free_mb: i64, block_gb: f64, job: &HeavyJob) -> String {
     format!(
         "PPM held this command: the machine has only {} GB of memory free (under {} GB), and heavy jobs \
          (tests, type checks, builds, e2e, model runs) are not started until memory comes back. {DO_NOT_POLL} Call memory_wait \
-         with the free GB this job needs (about {} GB for this {}) and end your turn, and PPM wakes you once it is free \
-         (without that tool, end your turn and say what is waiting). Or run less at once (for jest: --maxWorkers=1, and no \
-         --max-old-space-size above 4096).",
+         with free_gb: {} (the {} GB floor plus about {} GB for this {}) and end your turn, and PPM wakes you once that \
+         much is free (without that tool, end your turn and say what is waiting). Or run less at once (for jest: \
+         --maxWorkers=1, and no --max-old-space-size above 4096).",
         gb1(free_mb),
         fmt_gb_number(block_gb),
         fmt_gb_number(needs_gb(block_gb, job.estimate_gb)),
+        fmt_gb_number(block_gb),
+        fmt_gb_number(job.estimate_gb),
         job.label,
     )
 }
@@ -231,8 +233,9 @@ fn no_room_message(free_mb: i64, block_gb: f64, job: &HeavyJob) -> String {
     format!(
         "PPM held this command: the machine has {} GB of memory free, and this {} is expected to take about {} GB, which \
          would leave less than the {} GB PPM keeps free. Nothing else heavy is running to wait for. {DO_NOT_POLL} Call \
-         memory_wait with {} GB and end your turn, and PPM wakes you once it is free (without that tool, end your turn and \
-         say what is waiting). Or run less at once (for jest: --maxWorkers=1, and no --max-old-space-size above 4096).",
+         memory_wait with free_gb: {} and end your turn, and PPM wakes you once that much is free (without that tool, end \
+         your turn and say what is waiting). Or run less at once (for jest: --maxWorkers=1, and no --max-old-space-size \
+         above 4096).",
         gb1(free_mb),
         job.label,
         fmt_gb_number(job.estimate_gb),
@@ -397,8 +400,8 @@ impl Ledger {
         let needs = fmt_gb_number(needs_gb(r.block_gb, job.estimate_gb));
         Verdict::Refuse(format!(
             "PPM held this command: {at_a_time}, and after {} min it is still behind {behind}. {DO_NOT_POLL} Try again once \
-             that has finished, or call memory_wait with {needs} GB and end your turn, and PPM wakes you once that much is \
-             free (without that tool, end your turn and say what is waiting).",
+             that has finished, or call memory_wait with free_gb: {needs} and end your turn, and PPM wakes you once that \
+             much is free (without that tool, end your turn and say what is waiting).",
             mins(waited_ms)
         ))
     }
@@ -446,6 +449,17 @@ impl Ledger {
     pub fn task_ended(&mut self, session: &str, call_id: &str) -> Option<Lease> {
         let i = self.leases.iter().position(|l| l.session_id == session && l.call_id.as_deref() == Some(call_id))?;
         Some(self.leases.remove(i))
+    }
+
+    /// A chat's turn ended (finished or interrupted): every lease of its calls goes, except a background command's
+    /// whose result came back (it runs on until its task ends). A call the CLI gave up on without a result is let go
+    /// here at the latest. A check still waiting is left alone: it may be a background subagent's, which outlives the
+    /// turn; if it was given up on, the next turn's end or the chat loop's lets its lease go.
+    pub fn turn_ended(&mut self, session: &str) -> Vec<Lease> {
+        let (gone, kept): (Vec<Lease>, Vec<Lease>) =
+            std::mem::take(&mut self.leases).into_iter().partition(|l| l.session_id == session && !l.detached);
+        self.leases = kept;
+        gone
     }
 
     pub fn release_session(&mut self, session: &str) -> Vec<Lease> {
@@ -686,6 +700,12 @@ impl HeavyCommandGate {
         self.released(gone.into_iter().collect(), "background task ended");
     }
 
+    /// A chat's turn ended: its calls' leases go, but a background command's that runs on.
+    pub fn turn_ended(&self, session: &str) {
+        let gone = self.lock().turn_ended(session);
+        self.released(gone, "turn ended");
+    }
+
     /// Every lease of a chat whose loop ended goes.
     pub fn release_session(&self, session: &str, why: &str) {
         let gone = self.lock().release_session(session);
@@ -831,7 +851,7 @@ mod tests {
         let Verdict::Refuse(r) = l.decide(a, &jest, &[], &reading(5, 0), 0) else { panic!() };
         assert!(r.contains("5.0 GB of memory free (under 10 GB)"), "{r}");
         assert!(r.contains("Call memory_wait"), "{r}");
-        assert!(r.contains("about 14 GB for this test runner"), "{r}");
+        assert!(r.contains("Call memory_wait with free_gb: 14 (the 10 GB floor plus about 4 GB for this test runner)"), "{r}");
         assert!(r.contains("--maxWorkers=1"), "{r}");
         // A floor of 0 holds nothing for memory.
         let off = Reading { block_gb: 0.0, ..reading(1, 0) };
@@ -848,7 +868,7 @@ mod tests {
         let a = l.enqueue(&req("video", "a"), &ml, String::new(), 0);
         let Verdict::Refuse(r) = l.decide(a, &ml, &[], &reading(15, 0), 0) else { panic!() };
         assert!(r.contains("this python model is expected to take about 8 GB"), "{r}");
-        assert!(r.contains("memory_wait with 18 GB"), "{r}");
+        assert!(r.contains("Call memory_wait with free_gb: 18 and end your turn"), "{r}");
         assert_eq!(l.decide(a, &ml, &[], &reading(18, 0), 0), Verdict::Admit);
     }
 
@@ -901,6 +921,29 @@ mod tests {
         assert!(l.outside(&procs[1..2]).is_empty());
     }
 
+    /// A turn that ends (finished or interrupted) lets its calls' leases go even when the CLI sent no result for them;
+    /// a background command that runs on keeps its lease, and another chat's leases are untouched.
+    #[test]
+    fn a_turn_that_ends_lets_its_calls_leases_go_without_their_results() {
+        let mut l = Ledger::default();
+        let tsc = job(HeavyKind::TypeCheck);
+        let lease = |l: &mut Ledger, r: HeavyRequest| {
+            let w = l.enqueue(&r, &tsc, String::new(), 0);
+            l.admit(w, &r, &tsc, Some(30 * GB), 0);
+        };
+        lease(&mut l, req("s1", "no-result"));
+        let mut bg = req("s1", "bg");
+        bg.background = true;
+        lease(&mut l, bg);
+        assert!(l.call_finished("s1", "bg").is_none(), "the background command runs on");
+        lease(&mut l, req("s2", "other"));
+        let gone = l.turn_ended("s1");
+        assert_eq!(gone.iter().map(|g| g.call_id.clone().unwrap()).collect::<Vec<_>>(), vec!["no-result".to_owned()]);
+        let left: Vec<_> = l.leases.iter().map(|x| x.call_id.clone().unwrap()).collect();
+        assert_eq!(left, vec!["bg".to_owned(), "other".to_owned()]);
+        assert!(l.task_ended("s1", "bg").is_some());
+    }
+
     #[test]
     fn a_result_for_a_call_with_no_lease_is_remembered_for_its_waiting_check() {
         let mut l = Ledger::default();
@@ -929,7 +972,7 @@ mod tests {
         assert!(r.contains("only one heavy job"), "{r}");
         assert!(r.contains("after 5 min"), "{r}");
         assert!(r.contains("a type check in chat a (pex, 5 min)"), "{r}");
-        assert!(r.contains("memory_wait with 13 GB"), "{r}");
+        assert!(r.contains("call memory_wait with free_gb: 13 and end your turn"), "{r}");
         l.leave_queue(second);
         assert!(l.waiting.is_empty());
     }
@@ -1070,6 +1113,9 @@ mod tests {
         // Asked again later, a finished call is not held.
         assert_eq!(gate.check(&server, ask("s2", "c2", "npx jest"), rx).await, None);
         assert_eq!(gate.lock().leases.len(), 1);
+        // The turn of s1 ends with no result for c1 (an interrupt): its lease goes, and the machine is free again.
+        gate.turn_ended("s1");
+        assert!(gate.lock().leases.is_empty());
     }
 
     #[tokio::test]
@@ -1080,7 +1126,7 @@ mod tests {
         let (_keep, rx) = watch::channel(false);
         let reason = gate.check(&server, ask("s1", "c1", "npx vitest run"), rx).await.expect("refused");
         assert!(reason.contains("only 4.0 GB of memory free (under 10 GB)"), "{reason}");
-        assert!(reason.contains("memory_wait"), "{reason}");
+        assert!(reason.contains("Call memory_wait with free_gb: 14 (the 10 GB floor plus about 4 GB"), "the exact GB to ask for: {reason}");
         assert!(gate.lock().leases.is_empty());
         assert!(gate.lock().waiting.is_empty());
     }
