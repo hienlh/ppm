@@ -378,6 +378,39 @@ fn read_time_zone(raw: Option<&Value>, name: &str, errors: &mut Vec<String>) -> 
     }
 }
 
+pub(crate) const WATCHED_MACHINES_MAX: usize = 8;
+
+/// The machines whose Tailscale state the Assistant's live state shows (ppm/404 P2): host names or MagicDNS names,
+/// at most 8 of 1-64 characters, no repeats. `null`, a missing key or an empty list means none.
+fn read_watched_machines(raw: Option<&Value>, errors: &mut Vec<String>) -> Option<Vec<String>> {
+    let raw = raw.filter(|v| !v.is_null())?;
+    let problem = "watched_machines must be a list of up to 8 Tailscale machine names (1-64 characters each)";
+    let Some(items) = raw.as_array() else {
+        errors.push(problem.into());
+        return None;
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        match item.as_str().map(str::trim) {
+            Some(s) if !s.is_empty() && len16(s) <= 64 && !s.chars().any(char::is_control) => {
+                // Case-insensitive for every letter, as the Settings field does (`toLowerCase`).
+                if !out.iter().any(|o| o.to_lowercase() == s.to_lowercase()) {
+                    out.push(s.to_owned());
+                }
+            }
+            _ => {
+                errors.push(problem.into());
+                return None;
+            }
+        }
+    }
+    if out.len() > WATCHED_MACHINES_MAX {
+        errors.push(problem.into());
+        return None;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn read_report_dirs(raw: Option<&Value>, errors: &mut Vec<String>) -> Vec<String> {
     let Some(raw) = raw.filter(|v| !v.is_null()) else { return vec![] };
     let Some(items) = raw.as_array() else {
@@ -611,6 +644,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let timezone = read_time_zone(raw.get("timezone"), "timezone", &mut errors);
     // A second clock the Assistant's `Now:` line also shows (ppm/404); unset for everyone who did not ask for one.
     let timezone_secondary = read_time_zone(raw.get("timezone_secondary"), "timezone_secondary", &mut errors);
+    let watched_machines = read_watched_machines(raw.get("watched_machines"), &mut errors);
     let permission_mode = match raw.get("permission_mode") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s == "full" || s == "ask" => Some(s.clone()),
@@ -655,6 +689,9 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     }
     if let Some(z) = timezone_secondary {
         value["timezone_secondary"] = json!(z);
+    }
+    if let Some(m) = watched_machines {
+        value["watched_machines"] = json!(m);
     }
     if let Some(m) = permission_mode {
         value["permission_mode"] = json!(m);

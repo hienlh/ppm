@@ -42,8 +42,8 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out, which `write_assistant` therefore
 /// leaves out when unchanged. The instructions, providers and MCP servers are kept too when left out (ppm/398), but
 /// `write_assistant` still sends them as stored.
-const KEPT_WHEN_UNNAMED: [&str; 30] = [
-    "digest", "quiet_hours", "timezone", "timezone_secondary", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
+const KEPT_WHEN_UNNAMED: [&str; 31] = [
+    "digest", "quiet_hours", "timezone", "timezone_secondary", "watched_machines", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai", "card_lint", "card_weekly_stats", "card_queue",
     "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget", "ai_messaging_level", "ai_messaging_per_hour",
     "full_mode_uncapped", "full_mode_escalation", "telegram_script_approval",
@@ -370,6 +370,13 @@ fn assistant_rows() -> Vec<Entry> {
         assistant_row(
             "timezone_secondary", "Second time zone shown beside it (IANA name; empty = none)", direct, Spec::Text { max_length: 64, multiline: false },
             |s| s.get("timezone_secondary").cloned().unwrap_or(Value::Null), |s, v| s["timezone_secondary"] = v.clone(),
+        ),
+        // The machines whose Tailscale state the Assistant's live state shows each turn (ppm/404 P2). Only listed machines
+        // are read or named; an empty list means none. Direct, like the zones: it only chooses what is shown.
+        assistant_row(
+            "watched_machines", "Machines shown in the Assistant's live state (Tailscale host or MagicDNS names)", direct,
+            Spec::StringList { max_items: crate::assistant::settings_read::WATCHED_MACHINES_MAX, max_length: 64 },
+            |s| s.get("watched_machines").cloned().unwrap_or_else(|| json!([])), |s, v| s["watched_machines"] = v.clone(),
         ),
         assistant_row("restart_news", "Tell me what happened while PPM restarted", direct, BOOL(), |s| s["restart_news"].clone(), |s, v| s["restart_news"] = v.clone()),
         assistant_row(

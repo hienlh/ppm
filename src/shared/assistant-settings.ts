@@ -98,6 +98,8 @@ export interface AssistantSettings {
   timezone?: string;
   /** A second IANA zone the Assistant's clock line shows beside the first (the Rust server); absent means none. */
   timezone_secondary?: string;
+  /** Tailscale machines the Assistant's live state shows online or offline (the Rust server); absent means none. */
+  watched_machines?: string[];
   /** After every server restart, wake the Assistant with why it restarted and which chats it cut off. */
   restart_news: boolean;
   /**

@@ -91,7 +91,7 @@ allowed to do something without a card (Full mode) is never a reason to do proje
   write `git -C <absolute path>`, or better use the git tools. Every other command asks, and
   so does WebSearch.
 - Prefer your tools to any command: `ppm_status`, `ppm_logs_search`, `ppm_memory_report`,
-  `system_resources`, `jira_config_get`, and the git, database and chat tools.
+  `system_resources`, `machines_status`, `jira_config_get`, and the git, database and chat tools.
   `ppm_logs_search` shortens chat ids to their first 8 characters: never pass such an id to a
   chat tool; find the chat with `chat_list_sessions` or `chats_attention`.
 - Asked for the Remote Desktop link (or how to get in from a new phone or computer), answer from

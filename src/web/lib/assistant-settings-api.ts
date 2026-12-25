@@ -19,7 +19,7 @@ export interface AssistantSettingsResponse {
  * value of any key a save does not name.
  */
 export const KEYS_SAVED_ELSEWHERE = [
-  "digest", "quiet_hours", "timezone", "timezone_secondary", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders",
+  "digest", "quiet_hours", "timezone", "timezone_secondary", "watched_machines", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders",
   "auto_readonly_commands", "act_on_own", "permission_mode", "db_write_connections", "settings_tools",
   "report_file_dirs", "rule_changes_need_approval", "card_button_ai", "card_lint", "card_weekly_stats", "card_queue", "report_expiry_days",
   "ai_messaging_level", "ai_messaging_per_hour",

@@ -141,6 +141,21 @@
     }
   },
   {
+    "name": "machines_status",
+    "title": "Machine status",
+    "description": "What PPM last read (at most a minute ago) about this machine and the machines the user watches: free commit and RAM with PPM's reading of them against the memory guard's floors (whether the machine is short of memory), each fixed drive's free space (LOW under 5 GB), each watched machine online or offline and since when, and the chats waiting on their own memory gate. Every part has its measuredAt. The same as the Live state lines of your turn, in full. Asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "jira_config_get",
     "title": "Show Jira configuration",
     "description": "Per registered project: whether Jira is configured, its site URL, account e-mail, whether a token is saved (never the token), how many watchers use it, and why its login cannot be used if it cannot. `test: true` also signs in to the configured site and answers ok or the HTTP status (at most 6 tests per 10 minutes). Asks nothing.",

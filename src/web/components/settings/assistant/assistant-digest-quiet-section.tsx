@@ -13,6 +13,7 @@ import { Switch } from "@/components/ui/switch";
 import { browserTimeZone, getAssistantSettings, patchAssistantSettings, type AssistantSettingsResponse } from "@/lib/assistant-settings-api";
 import { zoneOptionLabel, zoneOptions } from "@/lib/ppm-tasks/time-zones";
 import { zoneForTimeSave, zoneLine } from "@/lib/assistant-zone-text";
+import { AssistantWatchedMachinesField } from "./assistant-watched-machines-field";
 import { isClockTime, type QuietHours } from "../../../../shared/assistant-quiet-hours";
 import type { DigestSettings } from "../../../../shared/assistant-digest";
 import { SettingLine, SettingsCard } from "./assistant-settings-card";
@@ -42,7 +43,7 @@ export const SECOND_ZONE_HINT = "The Assistant also sees the time in this zone, 
 
 interface Saved {
   digest: DigestSettings; quiet: QuietHours; timezone: string | undefined; timezoneSecondary: string | undefined;
-  restartNews: boolean; cardButtonAi: boolean; cardLint: boolean; cardWeeklyStats: boolean; cardQueue: boolean; reportExpiryDays: number;
+  restartNews: boolean; cardButtonAi: boolean; cardLint: boolean; cardWeeklyStats: boolean; cardQueue: boolean; reportExpiryDays: number; watchedMachines: string[] | undefined;
 }
 
 function savedFrom(res: AssistantSettingsResponse): Saved {
@@ -51,6 +52,7 @@ function savedFrom(res: AssistantSettingsResponse): Saved {
   return {
     digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, timezoneSecondary: s.timezone_secondary,
     restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false, cardLint: s.card_lint !== false, cardWeeklyStats: s.card_weekly_stats === true, cardQueue: s.card_queue === true, reportExpiryDays: s.report_expiry_days ?? DEFAULT_REPORT_EXPIRY_DAYS,
+    watchedMachines: s.watched_machines,
   };
 }
 
@@ -188,6 +190,9 @@ export function AssistantDigestQuietSection() {
               onCheckedChange={(restart_news) => void save({ restart_news })} />
           </SettingLine>
         </SettingsCard>
+      </div>
+      <div className="pt-3" data-testid="assistant-watched-machines">
+        <AssistantWatchedMachinesField saved={saved.watchedMachines} onSaved={(watchedMachines) => setSaved({ ...saved, watchedMachines })} />
       </div>
       <div className="pt-3" data-testid="assistant-card-button-ai">
         <SettingsCard icon={TriangleAlert} title="Cards">

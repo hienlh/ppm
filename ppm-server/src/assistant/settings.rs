@@ -125,6 +125,7 @@ pub(crate) fn save(db: &mut Connection, input: &Value) -> Result<(), Vec<String>
     fields.remove("main_session");
     fields.remove("timezone");
     fields.remove("timezone_secondary");
+    fields.remove("watched_machines");
     fields.remove("permission_mode");
     fields.remove("settings_tools");
     fields.insert("mcp_servers".into(), json!(servers));
@@ -136,9 +137,10 @@ pub(crate) fn save(db: &mut Connection, input: &Value) -> Result<(), Vec<String>
             fields.insert(key.into(), saved[key].clone());
         }
     }
-    for key in ["timezone", "timezone_secondary", "permission_mode", "settings_tools"] {
+    for key in ["timezone", "timezone_secondary", "watched_machines", "permission_mode", "settings_tools"] {
         let chosen = if sent(key) { value.get_mut(key).map(Value::take) } else { saved.get(key).cloned() };
-        if let Some(v) = chosen.filter(|v| !v.is_null() && v.as_str() != Some("")) {
+        // "" or [] clears the key; anything else is kept (it was validated above).
+        if let Some(v) = chosen.filter(|v| !v.is_null() && v.as_str() != Some("") && v.as_array().is_none_or(|a| !a.is_empty())) {
             next[key] = v;
         }
     }
@@ -261,6 +263,24 @@ mod tests {
         let now = current(&db).unwrap();
         assert!(now.get("timezone_secondary").is_none());
         assert_eq!(now["timezone"], "Europe/London");
+    }
+
+    /// ppm/404 P2: the machines the live state watches are none unless chosen, trimmed and de-duplicated, kept when a
+    /// save leaves them out, cleared with [], and refused when they are not a short list of names.
+    #[test]
+    fn watched_machines_are_kept_cleared_and_validated() {
+        let mut db = scratch();
+        save(&mut db, &json!({"instructions":"x"})).unwrap();
+        assert!(current(&db).unwrap().get("watched_machines").is_none(), "none by default");
+        save(&mut db, &json!({"watched_machines":[" hienlh-mbp ", "HIENLH-MBP", "contabo", "Ñas", "ñAS"]})).unwrap();
+        save(&mut db, &json!({"instructions":"y"})).unwrap();
+        assert_eq!(current(&db).unwrap()["watched_machines"], json!(["hienlh-mbp", "contabo", "Ñas"]), "repeats dropped ignoring case, for every letter");
+        save(&mut db, &json!({"watched_machines":[]})).unwrap();
+        assert!(current(&db).unwrap().get("watched_machines").is_none());
+        for bad in [json!("hienlh-mbp"), json!([""]), json!([5]), json!(["x".repeat(65)]), json!((0..9).map(|i| format!("m{i}")).collect::<Vec<_>>())] {
+            let errors = save(&mut db, &json!({ "watched_machines": bad })).unwrap_err();
+            assert!(errors.iter().any(|e| e.starts_with("watched_machines must be")), "{bad}: {errors:?}");
+        }
     }
 
     /// ppm/398: a save that names one field leaves the instructions, providers and MCP servers (with their secret

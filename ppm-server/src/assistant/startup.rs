@@ -892,6 +892,24 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         }
     }));
     queue.add_source(news_source);
+    // A watched machine back online after being offline (ppm/404 P2): told by the live-state refresher below, and
+    // carried by the next turn PPM opens for other news (it never opens one itself).
+    let back_source = super::machine_back_news::source();
+    back_source.bind(Some({
+        let (ms, cs) = (s.clone(), s.clone());
+        super::machine_back_news::Binding {
+            main_session: Arc::new(move || main_session(&ms)),
+            canon: Arc::new(move |id| cs.chats.assistant_canonical(id)),
+        }
+    }));
+    queue.add_source(back_source.clone());
+    // The live state every Assistant turn shows (memory, disks, watched machines), read once a minute.
+    let live_refresher = super::live_state::start(
+        s.clone(),
+        Arc::new(move |name: &str, host: Option<&str>, offline_ms: i64| {
+            back_source.add(super::machine_back_news::MachineBack { name: name.to_owned(), host: host.map(str::to_owned), at: now_ms(), offline_ms });
+        }),
+    );
     queue.add_source(CardWakeSource::new(s.clone()));
     // Messages managers wrote to the Assistant (`message_assistant`, a blocked card's `needs`).
     queue.add_source(crate::ai_messages::wake_source::AiMessageSource::new(s.clone()));
@@ -1010,7 +1028,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         }
     });
 
-    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure, snooze_wake, card_stats, card_queue]) });
+    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure, snooze_wake, card_stats, card_queue, live_refresher]) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
 }
@@ -1024,6 +1042,7 @@ pub fn stop() {
     }
     manager_signals::install(None);
     super::memory_wait_news::source().bind(None);
+    super::machine_back_news::source().bind(None);
     for task in started.mirror.lock().unwrap().drain(..) {
         task.abort();
     }
