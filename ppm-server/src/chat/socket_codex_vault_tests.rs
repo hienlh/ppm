@@ -2,7 +2,6 @@
 //! the rollout is in, and never while Codex writes to it. Codex keeps its rollout open: replaced under a live app-server, the
 //! file loses every later turn of that app-server (measured on codex 0.177.3).
 
-use super::live_mode_tests::{fixture_with, Fixture};
 use super::*;
 use std::path::Path;
 use std::time::Duration;
@@ -60,6 +59,54 @@ if lingers:
     time.sleep(5)
     record("agent_message", message="last words")
 "#;
+
+/// A chat of `provider` on the stand-in CLI `script` (rr's `live_mode_tests` fixture, which this branch does not have).
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    server: Server,
+    sid: String,
+    chat: DeliveryChat,
+    events: broadcast::Receiver<Value>,
+    cli_dir: PathBuf,
+}
+
+async fn fixture_with(provider: &str, script: &str) -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("demo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let server = crate::test_server(tmp.path().join("ppm-home"));
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy()]).unwrap();
+    let sid = crate::chat::sessions::insert_session(&db, "demo", "t", provider == "codex").unwrap().0;
+    let cli_dir = tmp.path().join("cli");
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    let cli = cli_dir.join("fake-cli.py");
+    crate::test_fakes::write_fake(&cli, script);
+    set_test_cli(&proj, cli.as_os_str());
+    let chat = open_for_delivery_provider(server.clone(), "demo".into(), sid.clone(), provider).await.unwrap();
+    let events = chat.events();
+    Fixture { _tmp: tmp, server, sid, chat, events, cli_dir }
+}
+
+impl Fixture {
+    async fn until(&mut self, what: &str, mut done: impl FnMut(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, self.events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+                .expect("events");
+            if done(&ev) {
+                return ev;
+            }
+        }
+    }
+    fn send(&self, content: &str, mode: &str, client: &str) {
+        self.chat
+            .submit(json!({"type":"message","content":content,"permissionMode":mode,"clientMessageId":client,"_fromUserSocket":true}))
+            .unwrap();
+    }
+}
 
 /// A Codex chat whose rollout is in the home of the managed account `acct1`; its AI was handed [`SECRET`].
 async fn chat() -> (Fixture, PathBuf) {
