@@ -98,6 +98,21 @@ const HOME_PREFIXES: &[&str] = &[
 /// Places a build may use but whose whole contents are other programs' (a browser profile in `/tmp`): a path may go
 /// below them, never name them whole (`grep -r token /tmp`).
 const SHARED_ROOTS: &[&str] = &["/tmp", "/var/tmp"];
+/// A list of places as written and, where the system resolves one elsewhere (macOS links `/tmp`, `/var` and `/etc` into
+/// `/private`), as resolved: the paths they are compared with are canonical.
+fn written_and_resolved(places: &[&str]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in places {
+        for path in [PathBuf::from(p), canon(Path::new(p))] {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+static SYSTEM_PREFIXES_REAL: std::sync::LazyLock<Vec<PathBuf>> = std::sync::LazyLock::new(|| written_and_resolved(SYSTEM_PREFIXES));
+static SHARED_ROOTS_REAL: std::sync::LazyLock<Vec<PathBuf>> = std::sync::LazyLock::new(|| written_and_resolved(SHARED_ROOTS));
 const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "fish"];
 const WRAPPERS: &[&str] = &["env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice", "sudo", "timeout", "stdbuf"];
 /// Variables a night's chat runs with set by PPM ([`super::hook::NIGHT_ENV`]) or that hand git or `gh` a way out.
@@ -204,10 +219,11 @@ impl Scope {
         Some(format!("{path} is {}, which a night does not read", real.display()))
     }
 
-    /// System folders and build caches, below a shared root rather than the root itself.
+    /// System folders and build caches, below a shared root rather than the root itself. `real` is canonical, so each
+    /// place is matched as written and as the system resolves it (macOS: `/tmp` is `/private/tmp`, `/etc` `/private/etc`).
     fn allowed(&self, real: &Path) -> bool {
-        !SHARED_ROOTS.iter().any(|r| real == Path::new(r))
-            && (SYSTEM_PREFIXES.iter().any(|p| real.starts_with(p))
+        !SHARED_ROOTS_REAL.iter().any(|r| real == r.as_path())
+            && (SYSTEM_PREFIXES_REAL.iter().any(|p| real.starts_with(p))
                 || self.home.as_ref().is_some_and(|h| HOME_PREFIXES.iter().any(|p| real.starts_with(h.join(p)))))
     }
 
