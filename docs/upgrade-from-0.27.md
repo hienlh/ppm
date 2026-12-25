@@ -267,47 +267,60 @@ restarting).
 ## Both databases after going back
 
 If the way back left `ppm-rs.db` in place and Upgrade is pressed again, the folder holds both `ppm.db` (0.27's) and
-`ppm-rs.db` (0.28's). 0.28 does not pick one for you (ppm/462, the user's decision of 24/12/2026). It takes over from
-0.27 as usual, which stops 0.27 (its files are already replaced on disk, so it could not go on running anyway), and
-then refuses to start. **PPM, and its tunnel, stay down until you move one of the two aside.** The 0.27 app shows
-nothing about it: its Upgrade request has already answered "success" by then, and its server is gone. The reason is
-in `~/.ppm/ppm.log` (lines starting `Not starting: both ppm.db …`) and in what `ppm start` prints.
+`ppm-rs.db` (0.28's). 0.28 does not pick one for you (ppm/462, the user's decision of 24/12/2026): **PPM, and its
+tunnel, stay down until you move one of the two aside.** No data is changed. The 0.27 app shows nothing about it: its
+Upgrade request has already answered "success" by then, and its server is gone.
 
-The message says which database holds the newest data. 0.28 reads that from the fingerprint (size and time) of
-`ppm.db` that it recorded in `ppm-rs.db.ts-adopt.json` when it imported it:
+What happens depends on how 0.27 was installed:
+- **npm or bun install, or any install under systemd or launchd**: 0.28's supervisor takes over from 0.27 as usual,
+  which stops 0.27, its edge and its tunnel (0.27's files are already replaced on disk, so it could not go on running
+  anyway), then refuses. Under systemd or launchd the service manager starts it again every few seconds and it refuses
+  each time; ppm.log then shows the full refusal once and one short line per retry.
+- **Binary install (install.sh, install.ps1) with no service manager**: 0.27's own handover fails, 0.27 keeps its
+  supervisor, edge and tunnel, and its attempts to start a server (now 0.28's binary) each print the refusal, then it
+  pauses after 10. After the commands below, if `ppm start` says PPM 0.27 is still running, run `ppm stop` (or
+  `ppm stop --kill` if it keeps restarting) and `ppm start` again. This path is read from the code, not yet seen in an
+  e2e.
 
-- **`ppm.db` changed since the import** (0.27 was used after going back, the usual case): `ppm.db` is the newest. Move
-  `ppm-rs.db` aside with its `-wal` and `-shm`, then `ppm start`. It imports `ppm.db` again, as in "Upgrading again
-  after going back".
-- **`ppm.db` unchanged since the import** (renamed back but 0.27 never wrote to it): `ppm-rs.db` is the newest. Put
-  `ppm.db` back under its backup name, and 0.28's vault folder back in place if the way back swapped it, then
-  `ppm start`.
-- **No import record**: nothing tells which is newer. If you used 0.27 last, its `ppm.db` is the newer.
+Where to read it: every line of the refusal starts with `Not starting:` in `~/.ppm/ppm.log` (`grep "Not starting:"
+~/.ppm/ppm.log`), and `ppm start` prints it in full. An agent outside PPM can read either; the PPM Assistant cannot,
+since it runs inside the PPM that is down.
 
-The message gives the commands for the machine's own shell, with a name for the moved files that nothing uses yet
-(`ppm-rs.db.set-aside-<yyyymmdd>`, then `-2`, `-3`…). Nothing is deleted; `ts-handover.json` can stay. For example, to
-import 0.27's data again on 24/12/2026:
+The refusal says what is known of which database has the most recent changes. 0.28 compares `ppm.db` with the size
+and time it recorded in `ppm-rs.db.ts-adopt.json` when it imported it:
+
+- **`ppm.db` changed since the import** (0.27 was used after going back, the usual case): `ppm.db` has the most recent
+  changes, but what was done in 0.28 before going back is only in `ppm-rs.db`. PPM cannot merge the two. To go on with
+  0.27's data, move `ppm-rs.db` aside with its `-wal` and `-shm`, then `ppm start`: it imports `ppm.db` again, as in
+  "Upgrading again after going back", and the set-aside file keeps 0.28's earlier work.
+- **`ppm.db` unchanged since the import** (renamed back but 0.27 never wrote to it): `ppm-rs.db` has everything. The
+  commands put `ppm.db` back under its backup name, and 0.28's vault folder back in place when the guide's way back
+  swapped it, then `ppm start`.
+- **`ppm.db` renamed back without its `-wal`** (`ppm.db.bak-…-wal` still there): it lacks 0.27's last changes before
+  the upgrade, which are in `ppm-rs.db`. Nothing tells which is newer.
+- **No import record**: nothing tells which is newer. If you used 0.27 last, its `ppm.db` has the most recent changes.
+
+The refusal gives the commands for the machine's own shell. They stop at the first step that fails, check first that
+the names they move files to are free (`ppm-rs.db.set-aside-<yyyymmdd>`, then `-2`, `-3`… in local time), and move a
+database's `-wal` and `-shm` only after the database itself, so running an older copy of them again moves nothing.
+Nothing is deleted; `ts-handover.json` can stay. For example, to go on with 0.27's data on 24/12/2026:
 
 ```sh
-cd ~/.ppm
-mv ppm-rs.db ppm-rs.db.set-aside-20261224
-[ -e ppm-rs.db-wal ] && mv ppm-rs.db-wal ppm-rs.db.set-aside-20261224-wal
-[ -e ppm-rs.db-shm ] && mv ppm-rs.db-shm ppm-rs.db.set-aside-20261224-shm
+cd '/home/me/.ppm' && \
+[ ! -e ppm-rs.db.set-aside-20261224 ] && [ ! -e ppm-rs.db.set-aside-20261224-wal ] && [ ! -e ppm-rs.db.set-aside-20261224-shm ] && \
+mv ppm-rs.db ppm-rs.db.set-aside-20261224 && { [ ! -e ppm-rs.db-wal ] || mv ppm-rs.db-wal ppm-rs.db.set-aside-20261224-wal; } && { [ ! -e ppm-rs.db-shm ] || mv ppm-rs.db-shm ppm-rs.db.set-aside-20261224-shm; } && \
 ppm start
 ```
 
-On Windows (PowerShell):
+On Windows (PowerShell, one line):
 
 ```powershell
-cd -LiteralPath "$env:USERPROFILE\.ppm"
-foreach ($s in '', '-wal', '-shm') { if (Test-Path -LiteralPath "ppm-rs.db$s") { Rename-Item -LiteralPath "ppm-rs.db$s" "ppm-rs.db.set-aside-20261224$s" } }
-ppm start
+& { $ErrorActionPreference = 'Stop'; Set-Location -LiteralPath 'C:\Users\me\.ppm'; foreach ($n in 'ppm-rs.db.set-aside-20261224', 'ppm-rs.db.set-aside-20261224-wal', 'ppm-rs.db.set-aside-20261224-shm') { if (Test-Path -LiteralPath $n) { throw "$n already exists: nothing was moved" } }; Rename-Item -LiteralPath 'ppm-rs.db' 'ppm-rs.db.set-aside-20261224'; foreach ($s in '-wal', '-shm') { if (Test-Path -LiteralPath "ppm-rs.db$s") { Rename-Item -LiteralPath "ppm-rs.db$s" "ppm-rs.db.set-aside-20261224$s" } }; ppm start }
 ```
 
 To keep 0.28's data instead, move `ppm.db` (with its `-wal` and `-shm`) aside the same way. If the way back renamed
 0.28's vault folder to `vault-files.after-0.28`, also move the `vault-files` now there back to its
 `vault-files.bak-v<schema>-<date>` name and rename `vault-files.after-0.28` to `vault-files`.
-
 ## No 0.28 build for this machine: PPM goes back to 0.27.4 by itself
 
 0.27.0–0.27.3 offer 0.28 to any machine, including one 0.28 has no build for (Linux arm64 at 0.28.0). npm then
