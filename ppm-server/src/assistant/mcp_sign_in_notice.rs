@@ -98,7 +98,7 @@ pub(crate) fn looks_like_auth_failure(text: &str) -> bool {
 
 /// PPM's own MCP servers: no OAuth, so never a sign-in to ask for.
 pub(crate) fn is_ppm_own_server(name: &str) -> bool {
-    name.len() > 3 && name[..3].eq_ignore_ascii_case("ppm") && matches!(name.as_bytes()[3], b'-' | b'_')
+    crate::ascii_prefix::starts_with_ignore_ascii_case(name, "ppm") && name.len() > 3 && matches!(name.as_bytes()[3], b'-' | b'_')
 }
 
 /// The most in-flight MCP calls remembered; past it the oldest are forgotten.
@@ -467,6 +467,17 @@ pub(crate) fn start(s: Server) {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_server_name_with_a_multibyte_character_across_byte_three_is_no_ppm_server() {
+        assert!(is_ppm_own_server("ppm-tabs"));
+        assert!(is_ppm_own_server("PPM_sessions"));
+        assert!(!is_ppm_own_server("ppm"));
+        assert!(!is_ppm_own_server("ppmx"));
+        for name in ["ppế-x", "pp😀x", "p中文", "đường", "ế", "ppmế"] {
+            assert!(!is_ppm_own_server(name), "{name}");
+        }
+    }
 
     #[test]
     fn tells_a_notice_and_a_legacy_card_from_any_other_card() {

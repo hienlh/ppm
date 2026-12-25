@@ -241,7 +241,7 @@ pub(crate) fn decode_message_blocks(text: &str) -> (String, SenderBlocks) {
 
 fn plain_codex_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    let decoded = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let decoded = if crate::ascii_prefix::starts_with_ignore_ascii_case(trimmed, "file://") {
         url::Url::parse(trimmed)
             .ok()
             .and_then(|u| u.to_file_path().ok())
@@ -599,6 +599,14 @@ pub(crate) fn read_rollout_title(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_codex_cwd_with_a_multibyte_character_across_byte_seven_is_left_alone() {
+        for path in ["abcdeế", "/dự/án/tiếng", "ab😀cdef", "/中文/x"] {
+            assert_eq!(plain_codex_path(path), path);
+        }
+        assert_eq!(plain_codex_path("  /w/ế  "), "/w/ế");
+    }
 
     #[test]
     fn read_rollout_title_strips_context_and_blocks_and_truncates() {

@@ -76,7 +76,7 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 fn looks_like_file_path(s: &str) -> bool {
     static START: OnceLock<Regex> = OnceLock::new();
     static END: OnceLock<Regex> = OnceLock::new();
-    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("file:") {
+    if crate::ascii_prefix::starts_with_ignore_ascii_case(s, "file:") {
         return true;
     }
     if s.contains("://") {
@@ -141,7 +141,7 @@ pub(crate) fn parse(raw: &str) -> Parse {
         return Parse::Empty;
     }
     if looks_like_file_path(s) {
-        let path = if s.len() >= 5 && s[..5].eq_ignore_ascii_case("file:") {
+        let path = if crate::ascii_prefix::starts_with_ignore_ascii_case(s, "file:") {
             let rest = &s[5..];
             rest.strip_prefix("//").unwrap_or(rest)
         } else {
@@ -310,6 +310,16 @@ pub(crate) fn target(parts: &Parts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_with_a_multibyte_character_across_byte_five_is_no_file_prefix() {
+        assert!(looks_like_file_path("FILE:///tmp/x.db"));
+        for text in ["abcdế", "tiếng.db", "ab😀cd", "abc中文", "đường/dẫn.sqlite"] {
+            // Only that it does not panic: whether such a name looks like a path is the regexes' business.
+            let _ = looks_like_file_path(text);
+            let _ = parse(text);
+        }
+    }
     fn url(s: &str) -> Parts {
         match parse(s) {
             Parse::Url(p) => p,

@@ -280,7 +280,7 @@ fn is_user_info_context(text: &str) -> bool {
     if trimmed.len() <= "<user_info>".len() {
         return false;
     }
-    trimmed[..11].eq_ignore_ascii_case("<user_info>")
+    crate::ascii_prefix::starts_with_ignore_ascii_case(trimmed, "<user_info>")
         && trimmed.as_bytes()[11].is_ascii_whitespace()
 }
 
@@ -636,6 +636,16 @@ fn load_history_from_db(db_path: &Path) -> Result<Vec<Value>, api::Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_user_info_context_check_never_cuts_inside_a_character() {
+        assert!(is_user_info_context("<user_info>\nOS: win"));
+        assert!(is_user_info_context("  <USER_INFO> x"));
+        assert!(!is_user_info_context("<user_info>"));
+        assert!(!is_user_info_context("<user_inf😀 hello world"));
+        assert!(!is_user_info_context("tiếng Việt có dấu, nhiều chữ"));
+        assert!(!is_user_info_context("<user_infếế hello"));
+    }
 
     #[test]
     fn builds_cursor_args() {

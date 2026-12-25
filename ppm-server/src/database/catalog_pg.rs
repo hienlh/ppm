@@ -283,7 +283,7 @@ pub(crate) async fn get_structure(c: &Client, version: i64, schema: &str, table:
             let ident = str_of(c, "identity");
             let default_raw = opt_str(c, "default_value");
             let default_value = if gen.is_empty() { default_raw.clone() } else { Value::Null };
-            let auto = ident == "a" || ident == "d" || default_value.as_str().is_some_and(|d| d.len() >= 8 && d[..8].eq_ignore_ascii_case("nextval("));
+            let auto = ident == "a" || ident == "d" || default_value.as_str().is_some_and(|d| crate::ascii_prefix::starts_with_ignore_ascii_case(d, "nextval("));
             let mut col = json!({
                 "name": str_of(c, "name"), "type": str_of(c, "type"), "nullable": c.get("nullable") == Some(&json!(true)),
                 "defaultValue": default_value, "comment": opt_str(c, "comment"), "autoIncrement": auto,
@@ -468,7 +468,7 @@ fn column_line(c: &Obj) -> String {
     let ty = str_of(c, "type");
     let expr = c.get("expr").and_then(Value::as_str);
     let serial = match (c.get("owns_sequence") == Some(&json!(true)), expr) {
-        (true, Some(e)) if e.len() >= 8 && e[..8].eq_ignore_ascii_case("nextval(") => match ty.as_str() {
+        (true, Some(e)) if crate::ascii_prefix::starts_with_ignore_ascii_case(e, "nextval(") => match ty.as_str() {
             "integer" => Some("serial"),
             "bigint" => Some("bigserial"),
             "smallint" => Some("smallserial"),

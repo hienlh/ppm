@@ -162,11 +162,13 @@ pub(crate) fn parse_iso_date_ms(s: &str) -> Option<i64> {
     }
     // Missing seconds with timezone (`YYYY-MM-DDTHH:MMZ` or `YYYY-MM-DDTHH:MM+07:00`).
     if normalized.len() >= 17 && normalized.as_bytes()[10] == b'T' && normalized.as_bytes()[13] == b':' {
-        let rest = &normalized[16..];
-        if rest.starts_with('Z') || rest.starts_with('z') || rest.starts_with('+') || rest.starts_with('-') {
-            let with_sec = format!("{}:00{}", &normalized[..16], rest);
-            if let Ok(dt) = DateTime::parse_from_rfc3339(&with_sec) {
-                return Some(dt.timestamp_millis());
+        // `get` and not `[..16]`: bytes 11-12 and 14-15 are not checked, so byte 16 may fall inside a multi-byte character.
+        if let (Some(head), Some(rest)) = (normalized.get(..16), normalized.get(16..)) {
+            if rest.starts_with('Z') || rest.starts_with('z') || rest.starts_with('+') || rest.starts_with('-') {
+                let with_sec = format!("{head}:00{rest}");
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&with_sec) {
+                    return Some(dt.timestamp_millis());
+                }
             }
         }
     }
@@ -2228,6 +2230,14 @@ async fn jira_config_get(s: &Server, session: &str, args: &Value) -> Result<Stri
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_date_with_a_multibyte_character_across_byte_sixteen_is_no_date() {
+        assert!(parse_iso_date_ms("2026-01-01T10:30Z").is_some());
+        for text in ["2026-01-01T10:1€Z", "2026-01-01T10:ế0Z", "2026-01-01T10:😀Z", "2026-01-01T1ế:30Z", "2026-01-01 1😀:30"] {
+            assert_eq!(parse_iso_date_ms(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn bounded_json_32k_bisects_from_start_and_end_under_budget() {
