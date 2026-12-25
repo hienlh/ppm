@@ -68,7 +68,8 @@ fn is_path_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
 }
 
-/// Exact port of `SECRET_PATH` in `hard-limit-types.ts` without regex lookarounds.
+/// Port of `SECRET_PATH` in `hard-limit-types.ts` without regex lookarounds, plus config files that hold tokens
+/// (`.mcp.json`, `~/.claude.json`, gh's `hosts.yml`…), so reading one always asks instead of resting on the judge.
 ///
 /// File names and folders that hold credentials. A sample (`.env.example`) is not one, and the bare
 /// word "credentials" counts only as a path's last part, so a commit message naming it does not.
@@ -97,7 +98,15 @@ pub(crate) fn is_secret_path(text: &str) -> bool {
             r"\.ppm[/\\]|",
             r"ppm(?:\.dev)?\.db|",
             r"\.codex[/\\]auth\.json|",
-            r"\.cloudflared[/\\]",
+            r"\.cloudflared[/\\]|",
+            // Config files that commonly carry an API key or OAuth token: an MCP server's `env` block, Claude's and
+            // Codex's own config, the GitHub CLI's login, Python's package index login, the Windows spelling of .netrc.
+            r"\.mcp\.json|",
+            r"\.claude\.json|",
+            r"\.codex[/\\]config\.toml|",
+            r"\.config[/\\]gh[/\\]hosts\.ya?ml|",
+            r"\.pypirc|",
+            r"_netrc",
             r")"
         ))
         .unwrap()
