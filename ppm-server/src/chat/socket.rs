@@ -9525,8 +9525,11 @@ async fn run(
             if own_turn.is_none() {turn.server.collab_waits.turn_ended(&turn.id,&delivery);}
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
             turn.server.full_mode.turn_ended(&turn.id);
+            // A paper presented in this turn (`paper_use`) never carries into the next one.
+            turn.server.paper_holds.turn_ended(&turn.id);
             if let Some(canonical) = turn.preview.lock().unwrap().canonical.clone() {
                 turn.server.full_mode.turn_ended(&canonical);
+                turn.server.paper_holds.turn_ended(&canonical);
             }
             let failed = result.is_err();
             // What the model was sent stays sent after a Stop (TS `chatService.sendMessage` forgets it only on an error,

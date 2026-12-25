@@ -102,6 +102,10 @@ const OWN_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &[
     "settings_install",
     "settings_install_status",
     "settings_run",
+    // Their answers are PPM's own words and what this turn itself wrote. Not `paper_list` or `paper_revoke`: a paper's
+    // book keeps reasons other turns' AIs wrote.
+    "paper_propose",
+    "paper_use",
 ];
 
 const PROVIDER_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &["TodoWrite", "ToolSearch", "AskUserQuestion"];

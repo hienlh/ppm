@@ -27,6 +27,7 @@ import { memoryToolSummary } from "./ppm-tool-summaries-memory";
 import { specToolSummary } from "./ppm-tool-summaries-specs";
 import { nextStepToolSummary } from "./ppm-tool-summaries-next-step";
 import { machinesToolSummary } from "./ppm-tool-summaries-machines";
+import { paperToolSummary } from "./ppm-tool-summaries-papers";
 import { tabToolResultText } from "./tab-tool-call";
 import { isObj, jsonAnswer, oneLine, str, type Args, type PpmToolContext, type PpmToolSummary } from "./ppm-tool-summary-types";
 
@@ -101,7 +102,7 @@ export const PPM_TOOLS_NAMED_ONLY: Readonly<Record<string, string>> = {
 /** Whether a PPM tool has a line of its own read from its input and output. */
 export function ppmToolHasOwnLine(tool: string): boolean {
   const ctx: PpmToolContext = { tool, args: {}, text: "", isError: false, ok: false };
-  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx) ?? nextStepToolSummary(ctx) ?? memoryToolSummary(ctx) ?? specToolSummary(ctx) ?? machinesToolSummary(ctx)) !== null;
+  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx) ?? nextStepToolSummary(ctx) ?? memoryToolSummary(ctx) ?? paperToolSummary(ctx) ?? specToolSummary(ctx) ?? machinesToolSummary(ctx)) !== null;
 }
 
 /** Where the call stands. */
@@ -125,7 +126,7 @@ export function ppmToolSummary(toolName: string, input: unknown, state: PpmToolS
       tool: name.tool, args: ppmToolArgs(input), text, isError: state.isError, ok: state.output !== undefined && !state.isError,
     };
     if (name.server === "specs") return specToolSummary(ctx) ?? genericSummary(ctx);
-    return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx) ?? nextStepToolSummary(ctx) ?? memoryToolSummary(ctx) ?? machinesToolSummary(ctx) ?? genericSummary(ctx);
+    return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx) ?? nextStepToolSummary(ctx) ?? memoryToolSummary(ctx) ?? paperToolSummary(ctx) ?? machinesToolSummary(ctx) ?? genericSummary(ctx);
   } catch {
     return { label: humanizeToolName(name.tool) };
   }

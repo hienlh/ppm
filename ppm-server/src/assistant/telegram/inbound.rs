@@ -1442,7 +1442,10 @@ impl Inbound {
     async fn press_action(self: &Arc<Self>, chat: &str, cq: &Value) {
         let client = &self.deps.client;
         let id = cq["id"].as_str().unwrap_or_default();
-        if self.deps.backend.check_access(&cq["message"]["chat"], &cq["from"]).is_err() {
+        // Every button, an approval card's (and so a paper's signature) included: only the person who connected this
+        // private chat presses it. Anyone else's press, or one in a group, answers nothing and is only logged.
+        if let Err(refusal) = self.deps.backend.check_access(&cq["message"]["chat"], &cq["from"]) {
+            log_info!("telegram", "button press in chat {chat} refused: {}", refusal.key());
             let _ = client.answer_callback_query(id, Some("Not allowed.")).await;
             return;
         }
@@ -2190,6 +2193,34 @@ pub mod tests {
         assert_eq!(r.backend.bound.lock().unwrap().as_ref().unwrap().session_id, "s2");
         assert_eq!(r.fake.texts().last().unwrap(), "Now talking to <b>title of s2</b>.");
         assert_eq!(r.fake.sent("editMessageReplyMarkup").len(), 1, "the pressed message loses its buttons");
+    }
+    /// Only the person who connected the chat presses its buttons: an approval card's Allow (which signs a paper) goes
+    /// through this same check first, so another person, or a press in a group, answers nothing.
+    #[tokio::test]
+    async fn a_press_by_anyone_but_the_connected_person_answers_nothing() {
+        let _g = PORTS_LOCK.lock().await;
+        let r = rig();
+        *r.backend.bound.lock().unwrap() = Some(Bound { session_id: "s9".into(), provider_id: "claude".into() });
+        *r.backend.sessions.lock().unwrap() = vec![
+            SessionRow { id: "s9".into(), title: "Current one".into(), provider_id: "claude".into() },
+            SessionRow { id: "s2".into(), title: "Other".into(), provider_id: "codex".into() },
+        ];
+        r.inbound.dispatch(r.text(1, "/sessions"));
+        r.settle().await;
+        let rows = r.fake.sent("sendMessage").pop().unwrap()["reply_markup"]["inline_keyboard"].as_array().unwrap().clone();
+        let code = rows[1][0]["callback_data"].as_str().unwrap().to_owned();
+        let press = |id: i64, from: i64, kind: &str| {
+            json!({"update_id":id,"callback_query":{"id":"q","data":code,"from":{"id":from},"message":{"message_id":9,"chat":{"id":5,"type":kind}}}})
+        };
+        r.inbound.dispatch(press(2, 9, "private"));
+        r.inbound.dispatch(press(3, 5, "group"));
+        r.settle().await;
+        assert_eq!(r.backend.bound.lock().unwrap().as_ref().unwrap().session_id, "s9", "neither press did anything");
+        let toasts: Vec<String> = r.fake.sent("answerCallbackQuery").iter().map(|b| b["text"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(toasts, ["Not allowed.", "Not allowed."]);
+        r.inbound.dispatch(press(4, 5, "private"));
+        r.settle().await;
+        assert_eq!(r.backend.bound.lock().unwrap().as_ref().unwrap().session_id, "s2", "the connected person's press works");
     }
     #[tokio::test]
     async fn new_validates_the_provider_and_unknown_commands_and_photos_are_answered() {

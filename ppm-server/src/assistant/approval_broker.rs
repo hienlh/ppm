@@ -89,7 +89,8 @@ pub(crate) struct Ask {
 }
 
 enum End {
-    Answer(bool),
+    /// The answer, and the channel it came by (`ws` for a device in PPM, else what `settle_from_server` was told).
+    Answer(bool, String),
     Withdrawn(String),
 }
 struct Pending {
@@ -137,7 +138,7 @@ impl Broker {
         if inner.pending.get(request_id).is_none_or(|p| p.session != session) {
             return false;
         }
-        inner.pending.remove(request_id).is_some_and(|p| p.end.send(End::Answer(approved)).is_ok())
+        inner.pending.remove(request_id).is_some_and(|p| p.end.send(End::Answer(approved, "ws".into())).is_ok())
     }
     /// Settles an Assistant endpoint card answered outside browser WS (Telegram, Assistant card, etc.).
     /// A card carrying `reviewInPpm` (e.g. a script schedule) can only be allowed in PPM (`by == "ws"`),
@@ -153,7 +154,7 @@ impl Broker {
         if approved && p.review_in_ppm && by != "ws" {
             return false;
         }
-        inner.pending.remove(request_id).is_some_and(|p| p.end.send(End::Answer(approved)).is_ok())
+        inner.pending.remove(request_id).is_some_and(|p| p.end.send(End::Answer(approved, by.to_owned())).is_ok())
     }
     /// Ends every request waiting in a session unanswered (the turn ended, or the user typed instead); how many ended.
     pub(crate) fn withdraw_session(&self, session: &str, message: &str) -> usize {
@@ -240,10 +241,34 @@ pub(crate) async fn try_full_mode(
 /// Asks the session's user; resolves once they answer or the request ends without an answer. In a turn PPM started on
 /// its own it asks nobody and refuses (checked when the tool asks, so a message the user types into that turn makes it
 /// theirs again); in Full mode a card PPM may answer itself is approved without being shown, after that check.
-pub(crate) async fn request(s: &Server, project: &str, session: &str, mut ask: Ask) -> Verdict {
+///
+/// First of all, a paper the session presented this turn (`paper_use`) that stands for exactly this call is spent and
+/// the call runs: see [`request_with_paper`].
+pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) -> Verdict {
+    request_with_paper(s, project, session, ask).await.0
+}
+
+/// [`request`], saying which signed paper answered it when one did (`Approved { auto: true }` then). A paper is
+/// checked before the refusal a turn PPM opened on its own gets and before Full mode, since standing in for the user's
+/// card in such a turn is what it is for; `papers::gate::spend_for` answers None for every call no paper may allow,
+/// so every other tool asks exactly as before.
+pub(crate) async fn request_with_paper(s: &Server, project: &str, session: &str, ask: Ask) -> (Verdict, Option<crate::papers::gate::Spent>) {
+    if let Some(spent) = crate::papers::gate::spend_for(s, session, ask.tool, &ask.input).await {
+        return (Verdict::Approved { auto: true }, Some(spent));
+    }
+    (ask_user(s, project, session, ask).await.0, None)
+}
+
+/// Asks the user and never takes a paper: the verdict, and the channel the answer came by when a device answered
+/// (`ws`, `telegram`, `assistant_card`…). Signing a paper uses it, so only the user's own press signs one.
+pub(crate) async fn request_answered_by(s: &Server, project: &str, session: &str, ask: Ask) -> (Verdict, Option<String>) {
+    ask_user(s, project, session, ask).await
+}
+
+async fn ask_user(s: &Server, project: &str, session: &str, mut ask: Ask) -> (Verdict, Option<String>) {
     let origin = s.chats.turn_origin(project, session);
     if origin.is_some_and(TurnOrigin::is_unattended) {
-        return Verdict::Unavailable(UNATTENDED_REFUSAL.into());
+        return (Verdict::Unavailable(UNATTENDED_REFUSAL.into()), None);
     }
     let action = FullModeAction {
         tool: ask.tool,
@@ -253,7 +278,7 @@ pub(crate) async fn request(s: &Server, project: &str, session: &str, mut ask: A
         always_ask: ask.always_ask.as_deref(),
     };
     if try_full_mode(s, session, origin, &action).await {
-        return Verdict::Approved { auto: true };
+        return (Verdict::Approved { auto: true }, None);
     }
     // A script schedule is allowed only in PPM, unless the user chose to allow them from Telegram too
     // (`full_mode_options::TELEGRAM_SCRIPTS`, off by default): then its card is an ordinary one, whole summary included.
@@ -265,7 +290,7 @@ pub(crate) async fn request(s: &Server, project: &str, session: &str, mut ask: A
     let review_in_ppm = ask.summary["reviewInPpm"].as_str().is_some_and(|r| !r.is_empty());
     let (id, mut rx) = match s.assistant_approvals.admit(session, review_in_ppm, crate::notifications::now_ms()) {
         Ok(admitted) => admitted,
-        Err(refusal) => return refusal,
+        Err(refusal) => return (refusal, None),
     };
     let mut card = Card { server: s, project, session, id: id.clone(), answer: None };
     let event = json!({"type":"approval_request","requestId":id,"tool":ask.tool,"input":ask.input,"summary":ask.summary,"origin":"endpoint"});
@@ -273,7 +298,7 @@ pub(crate) async fn request(s: &Server, project: &str, session: &str, mut ask: A
     loop {
         match s.chats.try_offer_card(project, session, event.clone()) {
             Offer::Shown => break,
-            Offer::NoChat => return Verdict::Unavailable(NO_DEVICE.into()),
+            Offer::NoChat => return (Verdict::Unavailable(NO_DEVICE.into()), None),
             Offer::Busy => {
                 tokio::select! {
                     ended = &mut rx => return finish(&mut card, ended),
@@ -290,23 +315,24 @@ pub(crate) async fn request(s: &Server, project: &str, session: &str, mut ask: A
         }
         Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), &mut rx).await {
             Ok(ended) => finish(&mut card, ended),
-            Err(_) => Verdict::Timeout(format!("The user did not answer within {}. Nothing was done; do not ask again unless the user asks.", minutes_or_seconds(ms))),
+            Err(_) => (Verdict::Timeout(format!("The user did not answer within {}. Nothing was done; do not ask again unless the user asks.", minutes_or_seconds(ms))), None),
         },
     }
 }
 
-fn finish(card: &mut Card, ended: Result<End, oneshot::error::RecvError>) -> Verdict {
+/// The verdict, and the channel a device's answer came by.
+fn finish(card: &mut Card, ended: Result<End, oneshot::error::RecvError>) -> (Verdict, Option<String>) {
     match ended {
-        Ok(End::Answer(true)) => {
+        Ok(End::Answer(true, by)) => {
             card.answer = Some("allow_once");
-            Verdict::Approved { auto: false }
+            (Verdict::Approved { auto: false }, Some(by))
         }
-        Ok(End::Answer(false)) => {
+        Ok(End::Answer(false, by)) => {
             card.answer = Some("deny");
-            Verdict::Denied(DENIED.into())
+            (Verdict::Denied(DENIED.into()), Some(by))
         }
-        Ok(End::Withdrawn(message)) => Verdict::Withdrawn(message),
-        Err(_) => Verdict::Withdrawn(WITHDRAWN_CALL.into()),
+        Ok(End::Withdrawn(message)) => (Verdict::Withdrawn(message), None),
+        Err(_) => (Verdict::Withdrawn(WITHDRAWN_CALL.into()), None),
     }
 }
 
@@ -339,7 +365,7 @@ mod tests {
         assert!(!b.settle("s1", "nope", true));
         assert_eq!(b.pending_for("s1"), 1);
         assert!(b.settle("s1", &id, false));
-        assert!(matches!(rx.try_recv(), Ok(End::Answer(false))));
+        assert!(matches!(rx.try_recv(), Ok(End::Answer(false, by)) if by == "ws"), "a device in PPM answered");
         assert!(!b.settle("s1", &id, true), "the second answer finds nothing waiting");
         assert_eq!(b.pending_for("s1"), 0);
     }
@@ -353,11 +379,11 @@ mod tests {
         assert!(!b.settle_from_server("s1", &id, true, "assistant_card"), "assistant_card cannot allow a reviewInPpm card");
         assert!(b.has(&id), "refused remote allow keeps the card waiting in PPM");
         assert!(b.settle_from_server("s1", &id, false, "telegram"), "Telegram can still deny a reviewInPpm card");
-        assert!(matches!(rx.try_recv(), Ok(End::Answer(false))));
+        assert!(matches!(rx.try_recv(), Ok(End::Answer(false, by)) if by == "telegram"), "the channel travels with the answer");
 
         let (id2, mut rx2) = b.admit("s1", true, 1).unwrap();
         assert!(b.settle("s1", &id2, true), "PPM WS settles allow");
-        assert!(matches!(rx2.try_recv(), Ok(End::Answer(true))));
+        assert!(matches!(rx2.try_recv(), Ok(End::Answer(true, _))));
     }
 
     #[test]
