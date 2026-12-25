@@ -49,6 +49,7 @@ struct Segment {
 
 /// Splits a shell command line into simple commands at `&&`, `||`, `;`, `|` and newlines outside
 /// quotes, unquoting each word (`commandSegments`).
+#[cfg(test)]
 pub fn command_segments(command: &str) -> Vec<Vec<String>> {
     split_command(command).into_iter().map(|s| s.words).collect()
 }

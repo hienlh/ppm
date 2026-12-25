@@ -15,6 +15,7 @@ pub(crate) const UNCAPPED: &str = "full_mode_uncapped";
 pub(crate) const ESCALATION: &str = "full_mode_escalation";
 pub(crate) const TELEGRAM_SCRIPTS: &str = "telegram_script_approval";
 /// Every switch here, all off unless the stored settings say `true`.
+#[cfg(test)]
 pub(crate) const KEYS: [&str; 3] = [UNCAPPED, ESCALATION, TELEGRAM_SCRIPTS];
 
 /// Whether the switch `key` is on in the Assistant's settings (only a stored `true` is on).
