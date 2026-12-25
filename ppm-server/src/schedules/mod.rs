@@ -8,6 +8,7 @@ mod dispatch;
 pub(crate) mod edit;
 mod notify;
 pub(crate) mod owner;
+mod pause_notice;
 mod problem;
 pub(crate) mod proposals;
 pub(crate) mod providers;
