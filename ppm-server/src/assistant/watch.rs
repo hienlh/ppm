@@ -520,7 +520,11 @@ impl WatchService {
                     }
                 }
             }
-            Lifecycle::ApprovalShown { session_id, card, .. } => {
+            Lifecycle::ApprovalShown { session_id, request_id, card } => {
+                // A deferred script schedule offered off PPM holds nothing: the chat goes on, so no watch hears it.
+                if crate::collab::deferred::is_deferred_id(&request_id) {
+                    return;
+                }
                 // Every watch on the chat relays it: `notifyOn` picks which ends wake the Assistant.
                 for w in list(&db, &Filter { status: Some("active"), target: Some(&self.canon(&session_id)), ..Default::default() }).unwrap_or_default() {
                     self.relay_card(&w, &card);

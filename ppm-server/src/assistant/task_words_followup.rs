@@ -446,7 +446,8 @@ pub fn start(s: Server) {
                     Ok(Lifecycle::Migrated { old_session_id, new_session_id }) => {
                         tracker.on_migrated(&old_session_id, &new_session_id);
                     }
-                    Ok(Lifecycle::ApprovalShown { session_id, card, .. }) => {
+                    // A deferred script schedule offered off PPM holds nothing: the chat goes on, so it is not waiting on it.
+                    Ok(Lifecycle::ApprovalShown { session_id, request_id, card }) if !crate::collab::deferred::is_deferred_id(&request_id) => {
                         let waiting = if card_store::truthy(&card["isQuestion"]) {
                             TaskWaitingFor::Question
                         } else {

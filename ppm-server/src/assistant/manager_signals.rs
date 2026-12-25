@@ -285,7 +285,10 @@ impl ManagerSignals {
                         cards.create(waiting_cards::mirror_card_input(&owner, &card, session_id, cards, Default::default()));
                     }
                 }
-                self.arm_overdue(session_id, request_id);
+                // A deferred script schedule offered off PPM holds nothing (the chat goes on), so it is never overdue.
+                if !crate::collab::deferred::is_deferred_id(request_id) {
+                    self.arm_overdue(session_id, request_id);
+                }
             }
             Lifecycle::ApprovalQueued { session_id, card } => {
                 waiting_cards::mirror_queued(self.owner_of(session_id).as_ref(), &self.live_card(card), session_id, cards);
