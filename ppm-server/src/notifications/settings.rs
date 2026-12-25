@@ -24,11 +24,6 @@ pub fn default_on(event: &str) -> bool {
     !OFF_BY_DEFAULT.contains(&event)
 }
 
-/// Whether the user switched `event` off themselves (the stored row says `false`), not just left it at its default.
-pub fn switched_off(raw: Option<&Value>, event: &str) -> bool {
-    raw.and_then(|r| r["events"].get(event)).and_then(Value::as_bool) == Some(false)
-}
-
 fn valid_delay(v: &Value) -> bool {
     v.as_f64()
         .is_some_and(|n| n.fract() == 0.0 && (0.0..=MAX_DELAY).contains(&n))
@@ -124,9 +119,6 @@ mod tests {
         }
         let chosen = resolve(Some(&json!({"events": {"memory": true, "schedule_created": true}})));
         assert_eq!((chosen["events"]["schedule_created"].as_bool(), chosen["events"]["memory"].as_bool()), (Some(true), Some(true)));
-        assert!(!switched_off(None, "memory"), "left at its default is not switched off");
-        assert!(switched_off(Some(&json!({"events": {"memory": false}})), "memory"));
-        assert!(!switched_off(Some(&json!({"events": {"memory": true}})), "memory"));
     }
     #[test]
     fn a_patch_is_strict_and_partial() {

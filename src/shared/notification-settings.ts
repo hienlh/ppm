@@ -55,7 +55,7 @@ export const NOTIFICATION_EVENT_COPY: Record<NotificationEvent, { label: string;
   design_review: { label: "Reviewer comments", note: "Someone commented on a design you shared." },
   spec_review: { label: "Spec waiting for your approval", note: "A spec chat submitted requirements, a design or tasks for you to approve. When the project's manager chat manages its specs, it gets 5 minutes to review the document first." },
   extension: { label: "Extensions", note: "An extension asked to tell you something." },
-  memory: { label: "Low memory", note: "The machine is running out of memory (which chat is growing fastest). Off by default; \"PPM is down\" is still sent unless you switch this off." },
+  memory: { label: "Low memory", note: "The machine is running out of memory (which chat is growing fastest). Off by default. \"PPM is down\" is sent whatever this says." },
 };
 
 function isValidDelay(value: unknown): value is number {

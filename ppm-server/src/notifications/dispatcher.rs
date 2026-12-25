@@ -292,14 +292,10 @@ pub async fn broadcast_standalone(
     let event_for_db = event.clone();
     let loaded = tokio::task::spawn_blocking(move || {
         let db = storage::open(&home_buf).map_err(|e| e.to_string())?;
-        let raw = super::read(&db, "notifications");
-        let config = settings::resolve(raw.as_ref());
-        // The watchdog's "PPM is down" goes out under `memory`, which is off by default: it still goes unless the user
-        // switched that event off themselves, since nothing else tells them PPM stopped.
-        let wanted = config["events"][&kind_owned] == true || (!settings::default_on(&kind_owned) && !settings::switched_off(raw.as_ref(), &kind_owned));
-        if !wanted {
-            return Ok(None);
-        }
+        let config = settings::resolve(super::read(&db, "notifications").as_ref());
+        // Only the watchdog's "PPM is down" comes here. It is filed under `memory`, which is off by default since
+        // ppm/343, and a saved row cannot tell a choice from a default; nothing else tells the user PPM stopped, so it
+        // goes whatever the event switches say (the Telegram and ntfy switches still apply).
         let _ = feed::record(
             &db,
             &feed::Input {
