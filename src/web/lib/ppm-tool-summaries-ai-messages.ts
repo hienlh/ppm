@@ -36,6 +36,8 @@ function outcomeOf(ctx: PpmToolContext, queuedWord: string): string | undefined 
     case "queued":
     case "started": return queuedWord;
     case "duplicate": return "already sent";
+    // A routed or passed-on message that could not reach that manager (ppm/475): PPM gave it to the Assistant.
+    case "handed_to_assistant": return "not delivered: the Assistant was told";
     case "refused": return reason(answer);
     default: break;
   }
@@ -67,8 +69,11 @@ function messageManager(ctx: PpmToolContext): PpmToolSummary {
   const session = targetSession
     ? { sessionId: targetSession, ...(targetProject ? { project: targetProject } : {}) }
     : about.chat ? { sessionId: about.chat } : undefined;
+  // `forward`: "not my project's work, pass it on" (ppm/475).
+  const forward = isObj(ctx.args.forward);
+  const to = project ? `${oneLine(project, 40)}'s manager` : "a manager";
   return {
-    label: project ? `Message to ${oneLine(project, 40)}'s manager` : "Message to a manager",
+    label: forward ? `Passed on to ${to}` : project ? `Message to ${to}` : "Message to a manager",
     detail: joinParts(firstLine(ctx.args.text), outcomeOf(ctx, "delivered")),
     ...(about.task ? { task: about.task } : {}),
     ...(session ? { session } : {}),

@@ -15,7 +15,7 @@ pub(crate) struct NewMessage {
     pub from_session: String,
     pub from_project: String,
     pub from_title: String,
-    /// `manager` (step 1 only has manager senders).
+    /// `manager`, or `session` for a chat whose message PPM routed (`collab::route`).
     pub from_kind: &'static str,
     /// `assistant` or `manager`.
     pub to_kind: &'static str,
@@ -25,7 +25,8 @@ pub(crate) struct NewMessage {
     pub text: String,
     pub about: Option<Value>,
     pub urgent: bool,
-    /// `tool` (`message_assistant`) or `blocked_card` (a card's `needs`).
+    /// `tool` (`message_assistant`), `blocked_card` (a card's `needs`), `route` / `forward` / `auto` (`collab::route`),
+    /// or `route_failed` (one of those that went to the Assistant instead).
     pub via: &'static str,
 }
 

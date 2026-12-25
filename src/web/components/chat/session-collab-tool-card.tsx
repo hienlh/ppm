@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils";
 import { useSessionListStore } from "@/stores/session-list-store";
 import { openLinkedSession, providerLabel, stopWaiting } from "@/lib/session-collab-client";
 import {
-  sentAwaitingReply, sessionCollabCardState, sessionCollabToolResult, sessionStatusText, stoppedCallText, waitEndedText,
+  routedToText, sentAwaitingReply, sessionCollabCardState, sessionCollabToolResult, sessionStatusText, stoppedCallText, waitEndedText,
   withLiveStatus, type SessionCollabToolCall,
 } from "@/lib/session-collab-tool-call";
 import { useLinkedSessionStatus } from "@/hooks/use-linked-sessions";
@@ -55,9 +55,12 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const result = output === undefined || isError ? null : sessionCollabToolResult(output);
   const rawText = output === undefined ? "" : tabToolResultText(output);
 
-  const targetId = call.tool === "create_session" ? result?.sessionId : call.tool === "send_to_session" ? call.sessionId : undefined;
+  // A send about another project that PPM took to that project's manager (ppm/475), read even when it was refused.
+  const routedTo = output === undefined ? undefined : sessionCollabToolResult(output)?.routedTo;
+  const routedProject = routedTo?.project ?? (call.tool === "send_to_session" && !call.sessionId ? call.forProject : undefined);
+  const targetId = call.tool === "create_session" ? result?.sessionId : call.tool === "send_to_session" && !routedProject ? call.sessionId : undefined;
   const known = useKnownSession(targetId);
-  const title = result?.title ?? known.title ?? (call.tool === "create_session" ? call.title : undefined);
+  const title = routedProject ? `${routedProject}'s manager` : result?.title ?? known.title ?? (call.tool === "create_session" ? call.title : undefined);
   const providerId = result?.providerId ?? known.providerId ?? (call.tool === "create_session" ? call.provider : undefined) ?? chat?.providerId;
   // A create shows the model and effort the new chat was given, so a pick made at creation is seen without a separate card.
   const pick = call.tool === "create_session"
@@ -73,7 +76,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const interrupted = reply && !reply.replied && reply.reason === "interrupted";
 
   const role = call.tool === "create_session" ? call.role : undefined;
-  const verb = call.tool === "create_session" ? (role ? "Created agent" : "Created") : call.tool === "send_to_session" ? "Message to" : "Session status";
+  const verb = call.tool === "create_session" ? (role ? "Created agent" : "Created") : call.tool === "send_to_session" ? (routedProject ? "Routed to" : "Message to") : "Session status";
   const Icon = call.tool === "create_session" ? UserPlus : call.tool === "send_to_session" ? MessageSquare : Search;
   // The PPM Assistant's calls reach other projects: the server names the target's project, and a
   // target with none named is never opened in the Assistant's own.
@@ -104,7 +107,12 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
       {result?.routed && (
         <p className="text-warning break-words select-text" data-collab-routed="">Asked for on Codex, started on Claude: the Codex week is down to its reserve for images, video and scripts. {result.routed.reason}</p>
       )}
-      {isError && rawText && <p className="text-error whitespace-pre-wrap break-words select-text">{rawText}</p>}
+      {routedTo && (
+        <p className={`break-words select-text ${routedTo.state === "delivered" ? "text-text-subtle" : "text-warning"}`} data-collab-routed-to={routedTo.state}>
+          {routedToText(routedTo)}
+        </p>
+      )}
+      {isError && rawText && !routedTo && <p className="text-error whitespace-pre-wrap break-words select-text">{rawText}</p>}
       {reply && !reply.replied && <p className="text-text-subtle" data-collab-no-reply={reply.reason}>{waitEndedText(reply)}</p>}
       {stopped && (
         <p className="text-text-subtle" {...(stoppedWait ? { "data-collab-no-reply": "cancelled" } : { "data-collab-no-result": "" })}>

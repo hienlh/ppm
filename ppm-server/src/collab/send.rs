@@ -227,11 +227,23 @@ pub(super) fn quote(value: &Value) -> String {
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
 }
-pub(super) fn envelope(project: &str, sender: &Session, message: &str) -> String {
-    envelope_for(project, sender, message, false)
+#[cfg(test)]
+pub(super) fn envelope_for(project: &str, sender: &Session, message: &str, design: bool) -> String {
+    envelope_with(project, sender, message, design, None)
 }
 
-pub(super) fn envelope_for(project: &str, sender: &Session, message: &str, design: bool) -> String {
+/// The from-session envelope, with `extra`'s keys added to the block's JSON (`forProject`, `about`: the project a message handed
+/// down is for, `route::plan_send`). The header line does not change, so the web still rebuilds it.
+pub(super) fn envelope_with(project: &str, sender: &Session, message: &str, design: bool, extra: Option<&Value>) -> String {
+    let add = |meta: &mut Value| {
+        if let (Some(m), Some(Value::Object(e))) = (meta.as_object_mut(), extra) {
+            for (k, v) in e {
+                if !m.contains_key(k) {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    };
     let title = sender
         .title
         .split_whitespace()
@@ -250,6 +262,7 @@ pub(super) fn envelope_for(project: &str, sender: &Session, message: &str, desig
         if design {
             meta_val["replyVia"] = json!("answer");
         }
+        add(&mut meta_val);
         let meta = quote(&meta_val);
         return format!("{message}\n\n<ppm-from-session-v1>\n{header}\n{meta}\n</ppm-from-session-v1>");
     }
@@ -268,13 +281,15 @@ pub(super) fn envelope_for(project: &str, sender: &Session, message: &str, desig
     if design {
         meta_val["replyVia"] = json!("answer");
     }
+    add(&mut meta_val);
     let meta = quote(&meta_val);
     format!("{message}\n\n<ppm-from-session-v1>\n{header}\n{meta}\n</ppm-from-session-v1>")
 }
 
 /// `send_to_session`, with one log line saying what came of it (delivered, held behind a card, refused).
 pub(crate) async fn call(s: Server, project: String, caller: String, args: Value) -> Result<Value, Failure> {
-    let target = args["session_id"].as_str().unwrap_or("").to_owned();
+    // With `for_project` alone there is no chat id: the message went to that project's manager (`route::plan_send`).
+    let target = args["session_id"].as_str().filter(|t| !t.is_empty()).unwrap_or("another project's manager").to_owned();
     let out = call_inner(s, project, caller.clone(), args).await;
     match &out {
         Ok(v) if v["isError"] == true => plog!(Info, "collab", &caller, "send_to_session to {target} refused: {}", crate::mcp_http::outcome_line(v)),
@@ -300,14 +315,23 @@ async fn call_inner(
     if args.get("wait").is_some_and(|w| !w.is_boolean()) {
         return Ok(text_result("`wait` must be true or false.", true));
     }
-    let target = args["session_id"].as_str().unwrap_or("").to_string();
     let is_assistant = project == crate::assistant::sessions::PROJECT;
+    // A message about another project (`for_project`, `about.task`, or the origin of the turn it is sent from) that
+    // goes up to the caller's own manager, or to no chat, is taken to that project's manager instead (ppm/475).
+    let extra_meta = match super::route::plan_send(&s, &project, &caller, &args, is_assistant).await? {
+        super::route::SendPlan::Answer(out) => return Ok(out),
+        super::route::SendPlan::Deliver(meta) => meta,
+    };
+    let target = args["session_id"].as_str().unwrap_or("").to_string();
     let scope = project.clone();
     let target_lookup = target.clone();
     let waits = s.collab_waits.clone();
     let (from, to, (limit, pair_limit, window), minutes, replying, allowed, is_manager) = api::db(s.clone(), move |db| {
         let ai = crate::chat::prepare::config(db)?;
         let from = resolve_caller(db, &scope, &caller, &ai)?;
+        if target_lookup.is_empty() {
+            return Err(api::bad("`session_id` is required, unless `for_project` names another project (then PPM takes the message to that project's manager chat)."));
+        }
         if !valid(&target_lookup) {
             return Err(api::bad("`session_id` is not a session id."));
         }
@@ -516,9 +540,9 @@ async fn call_inner(
             let turn_id = s.chats.assistant_canonical(&from.id);
             let prov = s.assistant_provenance.provenance(&turn_id, Some(&to.project));
             let with_prov = crate::assistant::provenance::encode_provenance(message, &prov);
-            envelope(&project, &from, &with_prov)
+            envelope_with(&project, &from, &with_prov, false, extra_meta.as_ref())
         } else {
-            envelope_for(&project, &from, message, to.design)
+            envelope_with(&project, &from, message, to.design, extra_meta.as_ref())
         };
         let queued = crate::chat::socket::deliver_collab(
             s.clone(),

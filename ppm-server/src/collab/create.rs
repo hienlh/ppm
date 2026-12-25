@@ -211,7 +211,9 @@ async fn create_manager(
         } else {
             task.clone()
         };
-        let message = super::send::envelope(&caller_project, &parent, &body);
+        // Work handed down in a turn another project opened carries that project (`turn_routing`).
+        let origin = super::route::origin_meta(&s, &caller_project, &[parent.id.as_str(), parent.original.as_str()]);
+        let message = super::send::envelope_with(&caller_project, &parent, &body, false, origin.as_ref());
         match crate::chat::socket::deliver_collab(
             s.clone(),
             target_project.clone(),
@@ -646,7 +648,8 @@ where
     } else {
         None
     };
-    let message = super::send::envelope_for(&project, &parent, task, design.is_some());
+    let origin = super::route::origin_meta(&s, &project, &[parent.id.as_str(), parent.original.as_str()]);
+    let message = super::send::envelope_with(&project, &parent, task, design.is_some(), origin.as_ref());
     if let Err(e) = deliver(
         s.clone(),
         target_project.clone(),

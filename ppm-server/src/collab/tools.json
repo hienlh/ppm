@@ -184,13 +184,27 @@
   {
     "name": "send_to_session",
     "title": "Message another PPM session",
-    "description": "Send a message to another chat session of this project: one you created, the one that created you, or any session the user pointed you at. Use it to reply to a session that messaged you (a reply reaches the other AI only through this tool: your final answer is not forwarded), to ask a session that already holds the context, or to hand a running session more to do. A running session reads the message at its next step; an idle one starts a turn. To give a session work, send without waiting and go on, asking it to answer through send_to_session: its reply comes back to you as a new message. The user sees every message in both sessions. Sending to a session with more permissions than yours, and sending many messages back and forth, asks the user first. A Design chat answers in its reply instead of calling this tool: send to it with wait: true to get that answer. The PPM Assistant may message a chat of any registered project: a project's manager chat without asking (within limits), every other chat only after the user allows it on a card.",
+    "description": "Send a message to another chat session of this project: one you created, the one that created you, or any session the user pointed you at. Use it to reply to a session that messaged you (a reply reaches the other AI only through this tool: your final answer is not forwarded), to ask a session that already holds the context, or to hand a running session more to do. A running session reads the message at its next step; an idle one starts a turn. To give a session work, send without waiting and go on, asking it to answer through send_to_session: its reply comes back to you as a new message. The user sees every message in both sessions. Sending to a session with more permissions than yours, and sending many messages back and forth, asks the user first. A Design chat answers in its reply instead of calling this tool: send to it with wait: true to get that answer. The PPM Assistant may message a chat of any registered project: a project's manager chat without asking (within limits), every other chat only after the user allows it on a card. A message about another project goes to that project's manager chat by itself: name the project in `for_project` (or a task of it in `about.task`, such as ppm/396) and send it to your own manager, or with no `session_id`. A manager chat may name any project; any other chat only the project its turn was handed down for, and otherwise tells its own manager. In a turn another project's message opened, your messages carry that project unless you name one yourself.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "session_id": {
           "type": "string",
-          "description": "The receiving session's id."
+          "description": "The receiving session's id. Leave it out only with `for_project`."
+        },
+        "for_project": {
+          "type": "string",
+          "description": "The project this message is about, by its name in PPM, when it is not your own: sent to your own manager chat (or with no session_id), it goes to that project's manager chat instead (from a chat that is no manager, only to the project its turn was handed down for); handed to another chat of your project, it tells that chat which project the work is for."
+        },
+        "about": {
+          "type": "object",
+          "description": "What it is about, when it names something: `task` (`ppm/396`; a task of another project routes the message as `for_project` does), `card` (a card id), `chat` (a chat id).",
+          "properties": {
+            "task": { "type": "string" },
+            "card": { "type": "string" },
+            "chat": { "type": "string" }
+          },
+          "additionalProperties": false
         },
         "message": {
           "type": "string",
@@ -202,7 +216,6 @@
         }
       },
       "required": [
-        "session_id",
         "message"
       ],
       "additionalProperties": false
@@ -817,7 +830,7 @@
   {
     "name": "message_manager",
     "title": "Message another project's manager",
-    "description": "Only for a project's manager chat. Writes straight to the manager chat of another project (by its name in PPM), for something only that project can do: open or check one of its chats, a fix in its code, a question about its work. The message runs in that chat under that project's own rules and permissions, and it reads it as a message from you, never as the user's words, so it can never stand for the user's OK. If that chat runs with more permissions than yours, the user is asked first. To answer a message from another manager, call this tool back (send_to_session stays inside your project). Limits: at most 8 AI messages an hour per manager (the user's setting); the same text twice within an hour is sent once; text that looks like a password, key or token is refused; after 8 messages in a row between two chats with no word from the user, PPM pauses the two until the user writes in either chat. Answers started or queued (delivered), duplicate, or refused with the reason.",
+    "description": "Only for a project's manager chat. Writes straight to the manager chat of another project (by its name in PPM), for something only that project can do: open or check one of its chats, a fix in its code, a question about its work. The message runs in that chat under that project's own rules and permissions, and it reads it as a message from you, never as the user's words, so it can never stand for the user's OK. If that chat runs with more permissions than yours, the user is asked first. To answer a message from another manager, call this tool back (send_to_session stays inside your project). Limits: at most 8 AI messages an hour per manager (the user's setting); the same text twice within an hour is sent once; text that looks like a password, key or token is refused; after 8 messages in a row between two chats with no word from the user, PPM pauses the two until the user writes in either chat. Answers started or queued (delivered), duplicate, or refused with the reason. A message that is not your project's work: pass it on with `forward` naming the chat that wrote it; PPM delivers it, or tells the PPM Assistant when it cannot (no manager chat there, a refusal), and never passes it back to the project it came from.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -831,6 +844,15 @@
             "task": { "type": "string" },
             "chat": { "type": "string" }
           },
+          "additionalProperties": false
+        },
+        "forward": {
+          "type": "object",
+          "description": "Pass on a message that is that project's work, not yours: `from` is the id of the chat that wrote it (yours, or one that wrote to you). Put its words in `text` as you got them.",
+          "properties": {
+            "from": { "type": "string" }
+          },
+          "required": ["from"],
           "additionalProperties": false
         }
       },
