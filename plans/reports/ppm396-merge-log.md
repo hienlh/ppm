@@ -1197,3 +1197,7 @@ Không chắc (chỉ lộ khi chạy):
 - Mọi module test `#[cfg(all(test, unix))]` (socket_*_tests, test_fakes) chỉ biên dịch trên Mac/Linux.
 - `tab_tools/codex_turns.rs`: `let lines = vec![..]; f(&lines)` có thể bị `useless_vec`, nhưng mẫu này có từ trước `f166ef94e` (không thuộc phần đổi).
 | 25/12 07:55 | Gộp soát test trước lượt full (`merge/ppm396-w4d` b5ea74c48, `merge/ppm396-w5c` e5db4773f) | Phần Assistant: 3 chỗ (helper trả `storage::Db`, mượn ở biểu thức cuối, move một phần trong async). Phần lõi chat: 8 chỗ (helper `test_fakes::write_fake` 2, fixture rr `live_mode_tests` thay bằng fixture riêng 1, clippy useless_vec/needless_borrow 5). Sẵn sàng lượt full cargo test + clippy |
+
+### Chuẩn bị heavy_gate (25/12 07:58)
+- Thử gộp `feat/ppm467-heavy-queue` @dc4beb13c (8 commit trên b2d536b9a, 21 file) vào nhánh gộp @667de9c4d bằng `git merge-tree`: **sạch, không xung đột**. Kế hoạch QL: lượt test lại của 467 xanh → merge --no-ff 467 vào nhánh gộp → đợt 5 phần 2 → lượt full; 467 hỏng → lượt full trên e5db4773f.
+- Đợt 5 phần 2 (commit rr vùng memory_guard): **bỏ** 34120f517 (nhiều việc nặng cùng lúc) và 9521aaaad (công tắc Settings, mặc định tắt) theo QL #2; **xét** 591fe9055 (nhận lệnh nặng sau quoting, node options, PowerShell, cmd — port TS), a8bd6b479 (đi ngược tổ tiên kiểm giờ bắt đầu, bỏ lần quét cũ), f03507c83 (xếp lần quét theo đồng hồ đơn điệu): lấy phần sửa lỗi nếu áp được lên heavy_gate bên mình + ppm467, không lấy hành vi chạy song song.
