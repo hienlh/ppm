@@ -112,7 +112,7 @@ pub fn decide(
             |r| r.get(0),
         )?,
     };
-    // The ones in flight are counted too: they show before this one.
+    // Its place among the held cards; a card in flight shows before them all.
     let held_before: i64 = db.query_row("SELECT count(*) FROM assistant_card_queue WHERE series=?1 AND released_at IS NULL", params![key], |r| r.get(0))?;
     Ok(Decision::Hold { key, position: held_before + 1, behind })
 }
@@ -261,25 +261,58 @@ pub fn record_outcome(db: &Connection, id: &str, card_id: Option<&str>, outcome:
     Ok(())
 }
 
-/// The refs `report_withdraw`'s `cards` names: a list, or one string (comma or space separated).
+/// Marks a let-through row whose filing named a card without marking the row (an existing card answered for it).
+pub fn settle_unmarked(db: &Connection, id: &str, card_id: Option<&str>) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE assistant_card_queue SET released_card=?2, outcome='answered by an existing card' WHERE id=?1 AND outcome IS NULL",
+        params![id, card_id],
+    )?;
+    Ok(())
+}
+
+/// The refs `report_withdraw`'s `cards` names: a list, a JSON list written as text, or one string of ids separated by
+/// commas, semicolons or spaces (quotes stripped), as `report_tools::card_ref_list` reads it.
 fn card_refs(cards: &Value) -> Vec<String> {
+    let words = |text: &str| -> Vec<String> {
+        let text = text.trim();
+        if text.starts_with('[') {
+            if let Ok(Value::Array(all)) = serde_json::from_str::<Value>(text) {
+                return all.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+            }
+        }
+        text.trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .map(|t| t.trim_matches(['"', '\'', '`']))
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
     match cards {
         Value::Array(all) => all.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
-        Value::String(one) => one.split([',', ' ', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+        Value::String(one) => words(one),
         _ => Vec::new(),
     }
 }
 
+/// A word that names a card: its id or an 8+ character prefix of it.
+fn looks_like_card(word: &str) -> bool {
+    word.len() >= 8 && word.chars().next().is_some_and(|c| c.is_ascii_hexdigit()) && word.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
 /// What `report_withdraw` does with held cards (`q-…` ids): drops the ones this manager chat holds, and leaves the
 /// rest of the call to the ordinary withdrawal. Returns the call left over (`None` when it named only held cards) and
-/// a line for the manager's answer.
-pub fn withdraw_held(db: &Connection, session_id: &str, args: &Map<String, Value>, now: i64) -> rusqlite::Result<(Option<Map<String, Value>>, Option<String>)> {
-    let Some(cards) = args.get("cards") else { return Ok((Some(args.clone()), None)) };
+/// a line for the manager's answer, which is an error when the call named only held cards and none could be dropped.
+pub fn withdraw_held(db: &Connection, session_id: &str, args: &Map<String, Value>, now: i64) -> rusqlite::Result<(Option<Map<String, Value>>, Option<String>, bool)> {
+    let Some(cards) = args.get("cards") else { return Ok((Some(args.clone()), None, false)) };
     let refs = card_refs(cards);
     let (held, rest): (Vec<String>, Vec<String>) = refs.into_iter().partition(|r| r.starts_with(ID_PREFIX));
     if held.is_empty() {
-        return Ok((Some(args.clone()), None));
+        return Ok((Some(args.clone()), None, false));
     }
+    // Words around the ids ("q-… and 916285e9, both moot") are prose, not more cards.
+    let ids: Vec<String> = rest.iter().filter(|w| looks_like_card(w)).cloned().collect();
+    let rest = if ids.is_empty() { rest } else { ids };
     let mut dropped = 0;
     for id in &held {
         dropped += db.execute(
@@ -293,11 +326,11 @@ pub fn withdraw_held(db: &Connection, session_id: &str, args: &Map<String, Value
         if dropped < held.len() { "; the others were already shown, dropped, or are not yours" } else { "" }
     );
     if rest.is_empty() {
-        return Ok((None, Some(note)));
+        return Ok((None, Some(note), dropped == 0));
     }
     let mut left = args.clone();
     left.insert("cards".into(), json!(rest));
-    Ok((Some(left), Some(note)))
+    Ok((Some(left), Some(note), false))
 }
 
 /// Lets through whatever may go now and files it, one after another, so a series never gets two cards at once.
@@ -318,9 +351,14 @@ async fn release(s: &Server) {
     };
     for item in claimed {
         let filed = super::report_tools::file_queued(s.clone(), item.session_id.clone(), item.args.clone(), item.id.clone()).await;
-        // A filed card marked its row in the transaction that filed it; anything else is noted here.
+        // A filed card marked its row in the transaction that filed it. An answer naming a card that is not new (the
+        // chat's own approval card stood in for it) leaves the row unmarked: mark it, or the series waits forever.
         let outcome = match &filed {
-            Ok(v) if v["isError"] != true && text_card_id(v).is_some() => continue,
+            Ok(v) if v["isError"] != true && text_card_id(v).is_some() => {
+                let (id, card) = (item.id.clone(), text_card_id(v));
+                let _ = api::db(s.clone(), move |db| Ok(settle_unmarked(db, &id, card.as_deref())?)).await;
+                continue;
+            }
             Ok(v) if v["isError"] != true => format!("not filed: {}", crate::mcp_http::outcome_line(v)),
             Ok(v) => format!("refused: {}", crate::mcp_http::outcome_line(v)),
             Err(e) => format!("failed: {}", e.1),

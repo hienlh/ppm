@@ -2738,9 +2738,9 @@ pub(crate) async fn call_withdraw(
     // Cards still held in the series queue (`q-…`) are dropped there; the rest is an ordinary withdrawal.
     let held_sid = session_id.clone();
     let held_args = args.clone();
-    let (args, held_note) = api::db(s.clone(), move |db| Ok(super::card_queue::withdraw_held(db, &held_sid, &held_args, now)?)).await?;
+    let (args, held_note, none_dropped) = api::db(s.clone(), move |db| Ok(super::card_queue::withdraw_held(db, &held_sid, &held_args, now)?)).await?;
     let Some(args) = args else {
-        return Ok(text_result(&json!({"note": held_note}).to_string(), false));
+        return Ok(text_result(&json!({"note": held_note}).to_string(), none_dropped));
     };
 
     let (body, is_err, announcements) = api::db(s.clone(), move |db| {
@@ -2752,8 +2752,10 @@ pub(crate) async fn call_withdraw(
         card_store::announce(&s, &card, waiting_moved, "changed").await;
     }
 
+    // The held cards' line rides on the answer, refused or not: those cards are gone either way.
     let body = match (&held_note, is_err) {
         (Some(note), false) => with_note(&body, note),
+        (Some(note), true) => format!("{body}\n\n{note}"),
         _ => body,
     };
     Ok(text_result(&body, is_err))
@@ -3071,7 +3073,7 @@ mod tests {
             let args = normalize_report_args(raw.as_object().unwrap());
             assert_eq!(field_error(&args), None);
             let requested = args["kind"].as_str().unwrap().to_owned();
-            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(, &Filing::NeverHold)).unwrap();
+            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(), &Filing::NeverHold).unwrap();
             assert!(out.ok, "{}", out.body);
             let id: String = serde_json::from_str::<Value>(&out.body).unwrap()["cardId"].as_str().unwrap().to_owned();
             card_store::read(conn, &id).unwrap().unwrap()
@@ -3120,7 +3122,7 @@ mod tests {
             let args = normalize_report_args(raw.as_object().unwrap());
             assert_eq!(field_error(&args), None);
             let requested = args["kind"].as_str().unwrap().to_owned();
-            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(, &Filing::NeverHold)).unwrap();
+            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(), &Filing::NeverHold).unwrap();
             assert!(out.ok, "{}", out.body);
             let id: String = serde_json::from_str::<Value>(&out.body).unwrap()["cardId"].as_str().unwrap().to_owned();
             card_store::read(conn, &id).unwrap().unwrap()
@@ -3146,7 +3148,7 @@ mod tests {
         let file = |conn: &mut Connection, raw: Value| {
             let args = normalize_report_args(raw.as_object().unwrap());
             assert_eq!(field_error(&args), None);
-            execute_report_tx(conn, &home, &caller, &args, "urgent", &[], true, None, now, &HashMap::new(, &Filing::NeverHold)).unwrap()
+            execute_report_tx(conn, &home, &caller, &args, "urgent", &[], true, None, now, &HashMap::new(), &Filing::NeverHold).unwrap()
         };
         let second = file(&mut conn, json!({"kind":"urgent","title":"Still down","does":"Restarts the API now."}));
         assert!(second.ok, "{}", second.body);
@@ -3457,7 +3459,7 @@ mod tests {
             assert_eq!(field_error(&args), None);
             let mut conn = Connection::open(&db_path).unwrap();
             let requested = args["kind"].as_str().unwrap().to_owned();
-            let out = execute_report_tx(&mut conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(, &Filing::NeverHold)).unwrap();
+            let out = execute_report_tx(&mut conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(), &Filing::NeverHold).unwrap();
             assert!(out.ok, "{}", out.body);
             let body: Value = serde_json::from_str(&out.body).unwrap();
             let payload: Value = conn
@@ -3491,7 +3493,7 @@ mod tests {
         let args = normalize_report_args(raw.as_object().unwrap());
         assert_eq!(field_error(&args), None);
         let mut conn = Connection::open(&db_path).unwrap();
-        let out = execute_report_tx(&mut conn, &home, &caller, &args, "done", &[], true, None, 1_765_000_000_000, &HashMap::new(, &Filing::NeverHold)).unwrap();
+        let out = execute_report_tx(&mut conn, &home, &caller, &args, "done", &[], true, None, 1_765_000_000_000, &HashMap::new(), &Filing::NeverHold).unwrap();
         let body: Value = serde_json::from_str(&out.body).unwrap();
         assert_eq!(body["note"], DRAFT_LINK_WITHOUT_DRAFT_NOTE);
         let payload: String = conn.query_row("SELECT payload_json FROM assistant_cards", [], |r| r.get(0)).unwrap();

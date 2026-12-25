@@ -251,21 +251,45 @@ fn the_manager_drops_a_held_card_with_report_withdraw() {
 
     // Another manager chat cannot drop it.
     let other = json!({"cards": [held.clone()]}).as_object().unwrap().clone();
-    let (left, note) = withdraw_held(&db, "mgr-2", &other, NOW + 5).unwrap();
-    assert!(left.is_none());
+    let (left, note, none_dropped) = withdraw_held(&db, "mgr-2", &other, NOW + 5).unwrap();
+    assert!(left.is_none() && none_dropped);
     assert!(note.unwrap().starts_with("0 of the 1 held card(s)"));
 
     // Its own manager drops it; a card id in the same call is left to the ordinary withdrawal.
-    let mixed = json!({"cards": [held.clone(), "c1"], "reason": "moot"}).as_object().unwrap().clone();
-    let (left, note) = withdraw_held(&db, MANAGER, &mixed, NOW + 6).unwrap();
-    assert_eq!(left.unwrap()["cards"], json!(["c1"]));
+    let mixed = json!({"cards": format!("{held}; aaaaaaaa-1111, both moot"), "reason": "moot"}).as_object().unwrap().clone();
+    let (left, note, none_dropped) = withdraw_held(&db, MANAGER, &mixed, NOW + 6).unwrap();
+    assert!(!none_dropped);
+    assert_eq!(left.unwrap()["cards"], json!(["aaaaaaaa-1111"]), "the prose around the ids is dropped");
     assert!(note.unwrap().starts_with("1 of the 1 held card(s) named were dropped"));
     close(&db, "c1", "answered");
     assert!(claim_due(&db, true, NOW + 10, TODAY).unwrap().is_empty(), "the dropped card never shows");
 
     // A call with no held card passes through untouched.
     let plain = json!({"cards": "c1"}).as_object().unwrap().clone();
-    assert_eq!(withdraw_held(&db, MANAGER, &plain, NOW).unwrap(), (Some(plain.clone()), None));
+    assert_eq!(withdraw_held(&db, MANAGER, &plain, NOW).unwrap(), (Some(plain.clone()), None, false));
+    let listed_as_text = json!({"cards": format!("[\"{held}\"]")}).as_object().unwrap().clone();
+    let (left, note, _) = withdraw_held(&db, MANAGER, &listed_as_text, NOW).unwrap();
+    assert!(left.is_none());
+    assert!(note.unwrap().starts_with("0 of the 1"), "already dropped above");
+}
+
+#[test]
+fn a_row_an_existing_card_answered_for_is_settled_so_its_series_moves_on() {
+    let db = db();
+    let on = json!({});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    send(&db, &on, "c3", "HAL: code để repo nào?", Some("t-508"), NOW + 2);
+    close(&db, "c1", "answered");
+    let released = claim_due(&db, true, NOW + 10, TODAY).unwrap();
+    // Filing answered with a chat's approval card instead of a new one: the row was not marked.
+    settle_unmarked(&db, &released[0].id, Some("mirror-card")).unwrap();
+    assert_eq!(titles(&claim_due(&db, true, NOW + 20, TODAY).unwrap()), ["HAL: code để repo nào?"]);
+    // A row filing already marked keeps its outcome.
+    mark_filed(&db, &released[0].id, "c2").unwrap();
+    settle_unmarked(&db, &released[0].id, Some("other")).unwrap();
+    let card: String = db.query_row("SELECT released_card FROM assistant_card_queue WHERE id=?1", params![released[0].id], |r| r.get(0)).unwrap();
+    assert_eq!(card, "c2");
 }
 
 #[test]
