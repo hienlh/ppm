@@ -60,6 +60,9 @@ export const LOOSER_SWITCHES: Record<LooserKey, { label: string; hint: string; c
   },
 };
 
+/** Under a Full-only switch that is on while the mode is Ask. */
+export const FULL_ONLY_IN_ASK_NOTE = "Still on: it applies again as soon as you switch to Full mode.";
+
 /**
  * Buttons follow the chip-row standard (docs/design-guidelines.md rule 3): 28px with text on a
  * desktop, 26px on a phone. The switches keep their own size.
@@ -156,8 +159,10 @@ export function AssistantPermissionsSettings() {
           <Switch aria-label={ACT_ON_OWN_LABEL} checked={full || saved.actOnOwn} disabled={saving || full}
             onCheckedChange={(on) => { if (on) setConfirming("act_on_own"); else void save({ act_on_own: false }); }} />
         </SettingLine>
-        {(Object.keys(LOOSER_SWITCHES) as LooserKey[]).filter((key) => full || !LOOSER_SWITCHES[key].fullOnly).map((key) => (
-          <SettingLine key={key} label={LOOSER_SWITCHES[key].label} note={LOOSER_SWITCHES[key].hint}>
+        {/* A Full-only switch left on stays in sight in Ask mode, so switching back to Full holds no hidden surprise. */}
+        {(Object.keys(LOOSER_SWITCHES) as LooserKey[]).filter((key) => full || !LOOSER_SWITCHES[key].fullOnly || saved.looser[key]).map((key) => (
+          <SettingLine key={key} label={LOOSER_SWITCHES[key].label}
+            note={!full && LOOSER_SWITCHES[key].fullOnly ? `${LOOSER_SWITCHES[key].hint} ${FULL_ONLY_IN_ASK_NOTE}` : LOOSER_SWITCHES[key].hint}>
             <Switch aria-label={LOOSER_SWITCHES[key].label} checked={saved.looser[key]} disabled={saving} data-looser-switch={key}
               onCheckedChange={(on) => { if (on) setConfirming(key); else saveLooser(key, false); }} />
           </SettingLine>

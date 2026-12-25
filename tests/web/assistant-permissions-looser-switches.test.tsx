@@ -1,7 +1,7 @@
 /**
  * Settings → PPM Assistant → Permissions, the three switches that let Full mode ask less (ppm/343): each is off until
  * the user turns it on, turning one on asks first and saves only after "Turn on", turning one off saves at once, and the
- * two that only matter in Full mode are shown only in Full mode.
+ * two that only matter in Full mode are shown in Ask mode only while they are on, so none stays on out of sight.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { click, installDom, installGlobal, mount, uninstallDom, type Mounted } from "./helpers/react-dom";
@@ -11,7 +11,7 @@ installGlobal("DocumentFragment", (window as unknown as { DocumentFragment: unkn
 installGlobal("MutationObserver", (window as unknown as { MutationObserver: unknown }).MutationObserver);
 const { act, createElement } = await import("react");
 const { api } = await import("../../src/web/lib/api-client");
-const { AssistantPermissionsSettings, LOOSER_SWITCHES } = await import("../../src/web/components/settings/assistant/assistant-permissions-settings");
+const { AssistantPermissionsSettings, LOOSER_SWITCHES, FULL_ONLY_IN_ASK_NOTE } = await import("../../src/web/components/settings/assistant/assistant-permissions-settings");
 
 let stored: Record<string, unknown> = {};
 const puts: Record<string, unknown>[] = [];
@@ -58,6 +58,16 @@ describe("Full mode asking less", () => {
     expect(toggle("full_mode_uncapped")).toBeNull();
     expect(toggle("full_mode_escalation")).toBeNull();
     expect(toggle("telegram_script_approval")?.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("keeps a Full-only switch left on in sight in Ask mode, and it can be turned off there", async () => {
+    await show({ permission_mode: "ask", full_mode_uncapped: true });
+    expect(toggle("full_mode_uncapped")?.getAttribute("aria-checked")).toBe("true");
+    expect(toggle("full_mode_escalation")).toBeNull();
+    expect(document.body.textContent).toContain(FULL_ONLY_IN_ASK_NOTE);
+    await click(toggle("full_mode_uncapped")!);
+    await settle();
+    expect(puts).toEqual([{ full_mode_uncapped: false }]);
   });
 
   it("asks before turning one on: Cancel saves nothing, Turn on saves only that key", async () => {
