@@ -384,7 +384,8 @@ fn assistant_rows() -> Vec<Entry> {
         assistant_row("card_queue", "Show me one card of a matter at a time", direct, BOOL(), |s| s["card_queue"].clone(), |s, v| s["card_queue"] = v.clone()),
         // Turning it on sends the user's typed replies to Claude Haiku each week, on their account: that asks first.
         assistant_row("card_weekly_stats", "Measure each week how often I ask back on cards", direct, BOOL(), |s| s["card_weekly_stats"].clone(), |s, v| s["card_weekly_stats"] = v.clone())
-            .when(|_, after| after == &serde_json::json!(true), "when it starts sending your replies to Claude Haiku"),
+            .when(|_, after| after == &serde_json::json!(true), "when it starts sending your replies to Claude Haiku")
+            .reason("It sends what you typed on cards to Claude Haiku every week, on your account"),
         assistant_row("card_lint", "Check that cards say what I need to do", direct, BOOL(), |s| s["card_lint"].clone(), |s, v| s["card_lint"] = v.clone()),
         assistant_row(
             "report_expiry_days",
