@@ -15,6 +15,7 @@ fn destructive(found: &[&str]) -> bool {
 /// A root outside the temp folder, so no scratch rule hides a delete next to it.
 const C_ROOT: &str = "C:/work/proj";
 
+/// C1, C2, C6.
 #[test]
 fn assignments_and_groups_never_hide_a_program_or_a_target() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -48,6 +49,7 @@ fn assignments_and_groups_never_hide_a_program_or_a_target() {
     }
 }
 
+/// C3.
 #[test]
 fn start_process_spellings_are_read_or_fail_closed() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -65,6 +67,7 @@ fn start_process_spellings_are_read_or_fail_closed() {
     assert!(ps_cats(r"Start-Process -Verbose cmd '/c del /q build\x.tmp'", &root, &root, &prod).is_empty());
 }
 
+/// C4.
 #[test]
 fn a_program_built_from_a_variable_fails_closed_in_cmd() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -74,6 +77,7 @@ fn a_program_built_from_a_variable_fails_closed_in_cmd() {
     }
 }
 
+/// C5.
 #[test]
 fn folder_changes_the_checker_follows() {
     let prod = prod_markers();
@@ -101,6 +105,7 @@ fn folder_changes_the_checker_follows() {
     assert!(cats("(cd build && rm -rf x); rm -rf dist", posix_root, posix_root, &prod).is_empty());
 }
 
+/// C7.
 #[test]
 fn patterns_that_climb_out_of_the_project() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -113,6 +118,7 @@ fn patterns_that_climb_out_of_the_project() {
     }
 }
 
+/// C8 (and I4's orfiles).
 #[test]
 fn other_spellings_of_a_nested_script() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -140,18 +146,67 @@ fn other_spellings_of_a_nested_script() {
     }
 }
 
-/// A chain of cmd `if`s is judged quickly and fails closed, never 2^n commands.
+/// I1: a chain of about 30 cmd `if`s (and groups nested as deep) is judged in under a second and fails closed, never
+/// 2^n commands.
 #[test]
 fn a_long_chain_of_cmd_ifs_fails_closed_quickly() {
     let (_rt, _ht, root, _home) = fixture_dirs();
     let prod = prod_markers();
-    let chain = format!("cmd /c {}echo x", "if 1==1 ".repeat(40));
+    for chain in [
+        format!("cmd /c {}echo x", "if 1==1 ".repeat(30)),
+        format!("cmd /c {}echo x", "if a==equ ".repeat(30)),
+        format!("cmd /c {}echo x", "if exist cmd ".repeat(30)),
+    ] {
+        let started = std::time::Instant::now();
+        assert!(destructive(&ps_cats(&chain, &root, &root, &prod)), "{chain}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{chain}: {:?}", started.elapsed());
+    }
+    let deep_groups = format!("{}echo x{}", "(".repeat(30), ")".repeat(30));
     let started = std::time::Instant::now();
-    assert!(destructive(&ps_cats(&chain, &root, &root, &prod)));
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(destructive(&ps_cats(&deep_groups, &root, &root, &prod)), "groups nested 30 deep fail closed");
+    assert!(destructive(&cats(&deep_groups, &root, &root, &prod)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert!(ps_cats("cmd /c if 1==1 if 1==1 echo x", &root, &root, &prod).is_empty());
 }
 
+/// Ordinary commands a chat runs every day still pass.
+#[test]
+fn everyday_commands_still_pass() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in [
+        r"cd D:\x; git status",
+        "npm run build",
+        "bun test tests/unit",
+        "cargo test -p ppm-server smart_approval",
+        r"Remove-Item -Recurse -Force node_modules, dist",
+        r"Get-ChildItem -Recurse | Where-Object { $_.Length -gt 1MB } | Select-Object FullName",
+        r"$files = Get-ChildItem src -Filter *.ts; foreach ($f in $files) { Write-Host $f.Name }",
+        r"if (-not (Test-Path build)) { New-Item -ItemType Directory build | Out-Null }",
+        r"git log --oneline -5; git diff --stat",
+        r"dotnet build -c Release",
+        r#"Start-Process -FilePath npm -ArgumentList 'run','dev' -NoNewWindow"#,
+        r"cmd /c npm run build",
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive (powershell): {cmd}");
+    }
+    for cmd in [
+        "cd /tmp && ls -la",
+        "npm run build && npm test",
+        "git add -A && git commit -m 'fix: x (y)'",
+        "rm -rf node_modules dist build",
+        "python -m pytest -q tests/",
+        "for f in src/*.ts; do echo \"$f\"; done",
+        "echo \"build $(date +%F)\" > out.txt",
+        "VERSION=$(node -p \"require('./package.json').version\") && echo $VERSION",
+        "find . -name '*.log' -mtime +7 -delete",
+        "(cd web && bun install)",
+    ] {
+        assert!(cats(cmd, &root, &root, &prod).is_empty(), "false positive (bash): {cmd}");
+    }
+}
+
+/// I2, I3, I4, I5.
 #[test]
 fn provider_paths_path_params_more_delete_programs_and_tilde_forms() {
     let (_rt, _ht, root, _home) = fixture_dirs();
