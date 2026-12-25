@@ -745,12 +745,13 @@ mod tests {
                 })
             }
             fn deliver(&self, w: DeliverWords) -> BoxFut<Result<Delivered, String>> {
+                let client_message_id = w.client_message_id;
                 *self.0.lock().unwrap() = w.card_context;
                 Box::pin(async move {
                     Ok(Delivered {
                         session_id: "mgr-1".into(),
                         delivered: "inserted".into(),
-                        client_message_id: w.client_message_id,
+                        client_message_id,
                     })
                 })
             }
