@@ -420,9 +420,10 @@ impl Scope {
             return Some("names another user's home".to_owned());
         } else if let Some(rest) = literal.strip_prefix('/') {
             // `/re/` in awk or a commit message is not a path: count it only when its first folder exists (or it is
-            // `/` itself, or a glob, or where output goes).
+            // `/` itself, or a glob, or where output goes). `/proc` is always a path: the rule that keeps a night out of
+            // other processes' `environ` holds on every system, also where there is no `/proc` (macOS) to read.
             let first = rest.split('/').next().unwrap_or("");
-            if !redirect && !glob && !rest.is_empty() && !Path::new("/").join(first).exists() {
+            if !redirect && !glob && !rest.is_empty() && first != "proc" && !Path::new("/").join(first).exists() {
                 return None;
             }
             PathBuf::from(literal)
