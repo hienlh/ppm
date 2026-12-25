@@ -7,6 +7,7 @@ has one line per gotcha; the details follow under "Gotchas".
 
 1. Cargo reuses a stale path crate when a synced tree keeps commit-time mtimes
 2. A Mac lane retry under the same label reads an old "both lanes busy" and answers exit 75 while its job is queued
+3. The heavy-job queue (memory guard) sees a job only through a shell call it gates or a process line it knows
 
 ## Gotchas
 
@@ -36,3 +37,30 @@ has one line per gotcha; the details follow under "Gotchas".
     running; do not send again.
   - Give each attempt its own label, or remove `~/.ppm-lane-run-<label>.log` before sending.
   - Calling `lane.sh run` directly (not through `lane-send.ps1`) behaves the same.
+- **The heavy-job queue (memory guard) sees a job only through a shell call it gates or a process line it knows**:
+  `memory_guard/heavy_queue.rs` holds memory for each heavy job by its estimate (`heavy_kind.rs`) and runs at most
+  `ai.heavy_max_parallel` (1 by default) at once, machine-wide. Seen 24/12/2026 (ppm/467): two type checks, vitest and
+  Whisper ran together because a hook's `tsc`, a Python model run and Codex's commands passed no gate.
+  - A command is classified by its words (`heavy_gate::is_heavy_command`) and, in the gate, with its folder
+    (`heavy_job_for`): `git commit`/`push`… read the repo's hooks (`heavy_git_hooks.rs`), `python x.py` reads the
+    script's imports (`heavy_python_ml.rs`). Anything that hides the job (a script that runs `npm test`, a wrapper the
+    words do not show) is seen only once its process runs, through `heavy_process_kind`.
+  - Codex commands are gated only in Bypass, where the machine guard brings them to PPM (`codex_guard_only`); in other
+    modes they are not held (Claude's are, after the card).
+  - Claude's `tool_result` of a `run_in_background` command comes at once: its lease waits for the task's end
+    (`task_notification`). Every other lease of a chat goes when its turn ends (Claude's `result`, Codex's
+    `turn/completed`, interrupted turns included, with or without a result for the call), else with the chat loop
+    (`SessionLeases`) or after 2 hours.
+  - An AI chat cannot lower `ai.memory_block_free_gb` through `ppm ai set` or `ppm config set` (raising is fine), and
+    no command line sets `ai.heavy_max_parallel`: the Settings pane or the Assistant's card do
+    (`memory_guard::config::lowered_floor_refusal`). That refusal rests on the `PPM_AI_CHAT=1` mark PPM puts in every
+    chat's environment (`Server::chat_child_env`), which the CLI turns into `X-PPM-AI-Chat: 1`. A chat could drop the
+    mark, so the machine guard (`machine_guard/memory_bypass.rs`) refuses commands that change or unset
+    `PPM_AI_CHAT`, run `ppm config|ai` under `env -i`/`sudo`, or write the guard's keys straight to `/api/settings`.
+    Text-based: a script that hides all of this is not seen.
+  - Each release writes `heavy-gate released … estimate=… lowest …` to ppm.log: tune the estimates from those lines.
+  - A lease claims every heavy process of its family (JS tools, Python, cargo, JVM/.NET, docker) first seen since it
+    was given, so a job's shell wrapper, `.cmd` shim or the jest a package script starts is not counted again. The
+    price: a terminal's job of the same family started while a lease is held is taken for that lease's.
+  - In Bypass, a call that Bypass's hard-limit hook stops on a card is not gated by the `heavy-gate` hook; the gate
+    runs once the card is approved, so a pending card never holds the machine's slot.

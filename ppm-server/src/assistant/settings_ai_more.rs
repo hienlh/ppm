@@ -31,6 +31,10 @@ fn raised_or_unlimited(before: &Value, after: &Value) -> bool {
 fn lowered(before: &Value, after: &Value) -> bool {
     matches!((n(before), n(after)), (Some(b), Some(a)) if a < b)
 }
+/// A limit with no "off": raising it loosens.
+fn raised(before: &Value, after: &Value) -> bool {
+    matches!((n(before), n(after)), (Some(b), Some(a)) if a > b)
+}
 /// An optional budget: removing it (`null`) or raising it loosens.
 fn budget_loosened(before: &Value, after: &Value) -> bool {
     match (n(before), n(after)) {
@@ -74,6 +78,11 @@ pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
         Base::direct("ai.memory_block_free_gb", PROVIDER, "AI Provider → Hold heavy commands while free memory is under (0 = never)", Spec::Int { min: 0, max: 512, unit: Some("GB") })
             .with(|db| json!(guard(db).block_free_gb), top("memory_block_free_gb"))
             .when(lowered, "when it lowers the threshold")
+            .reason(GUARD_WEAKER),
+        // The machine-wide heavy-job queue (`memory_guard::heavy_queue`): 1 unless the user raised it.
+        Base::direct("ai.heavy_max_parallel", PROVIDER, "AI Provider → Heavy jobs that may run at once on this machine", Spec::Int { min: 1, max: 8, unit: Some("jobs") })
+            .with(|db| json!(crate::memory_guard::heavy_queue::heavy_max_parallel_from_ai(&ai(db))), top("heavy_max_parallel"))
+            .when(raised, "when it raises the limit")
             .reason(GUARD_WEAKER),
         Base::direct("ai.idle_cli_release_minutes", PROVIDER, "AI Provider → Release a quiet chat's subprocess after (0 = never)", Spec::Int { min: 0, max: 10080, unit: Some("minutes") })
             .with(|db| json!(guard(db).idle_cli_release_minutes), top("idle_cli_release_minutes")),
@@ -309,6 +318,11 @@ mod tests {
         assert_eq!(change_tier(&budget, &Value::Null, &json!(5)), Tier::Direct);
         assert_eq!(change_tier(&entry(&db, "ai.memory_block_free_gb"), &json!(10), &json!(0)), Tier::Card);
         assert_eq!(change_tier(&entry(&db, "ai.memory_block_free_gb"), &json!(10), &json!(12)), Tier::Direct);
+        let parallel = entry(&db, "ai.heavy_max_parallel");
+        assert_eq!((parallel.read)(&db), json!(1), "one heavy job at a time unless raised");
+        assert_eq!((parallel.write)(&db, &json!(2)).body, json!({"heavy_max_parallel": 2}));
+        assert_eq!(change_tier(&parallel, &json!(1), &json!(2)), Tier::Card, "more at once asks");
+        assert_eq!(change_tier(&parallel, &json!(3), &json!(1)), Tier::Direct, "fewer at once does not");
         assert_eq!(change_tier(&entry(&db, "ai.chat_memory_max_gb"), &json!(8), &json!(0)), Tier::Card);
         assert_eq!(change_tier(&entry(&db, "ai.chat_memory_max_gb"), &json!(0), &json!(8)), Tier::Direct);
         assert_eq!(change_tier(&entry(&db, "ai.providers.claude.agent_teams"), &json!(false), &json!(true)), Tier::Card);

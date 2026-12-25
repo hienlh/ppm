@@ -4,6 +4,10 @@
 pub(crate) mod alert;
 pub(crate) mod config;
 pub(crate) mod heavy_gate;
+pub(crate) mod heavy_git_hooks;
+pub(crate) mod heavy_kind;
+pub(crate) mod heavy_python_ml;
+pub(crate) mod heavy_queue;
 pub(crate) mod idle_release;
 pub(crate) mod pulse;
 pub(crate) mod supervisor;
@@ -69,6 +73,8 @@ impl MemoryGuard {
         .unwrap_or_default();
 
         let free_mb = sample.commit.as_ref().map(|c| c.free_mb);
+        // The heavy-job queue notes this reading against each job it holds memory for, and drops leases held too long.
+        server.memory_heavy_gate.pulse(free_mb);
         let pressure = pressure_of(free_mb, &settings);
         if pressure != idle_release::MemoryPressure::None {
             server.references.close_idle();

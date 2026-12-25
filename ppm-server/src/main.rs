@@ -155,7 +155,7 @@ pub struct Server {
     notify_budget:extensions::notify::Budget,
     pub(crate) unread_order:notifications::chat_notify::UnreadOrder,
     pub(crate) memory_waits: memory_guard::waits::MemoryWaits,
-    pub(crate) memory_heavy_gate: memory_guard::heavy_gate::HeavyCommandGate,
+    pub(crate) memory_heavy_gate: memory_guard::heavy_queue::HeavyCommandGate,
     pub(crate) spawn_tracker: memory_guard::pulse::SpawnTracker,
     protected: std::sync::Arc<protected::Protected>,
     discards:std::sync::Arc<tokio::sync::Mutex<()>>,

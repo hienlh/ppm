@@ -132,6 +132,23 @@ pub fn memory_guard_from_raw(raw: Option<&Value>) -> MemoryGuardSettings {
     }
 }
 
+/// Why an AI chat may not set the heavy-job floor `ai.memory_block_free_gb` to `new_gb` from a command line
+/// (`ppm ai set`, `ppm config set`): it may raise the floor, never lower it (0 included), because a chat must not get
+/// past PPM's memory guard. `ai` is the stored `ai` settings, from which the floor in force is read.
+pub fn lowered_floor_refusal(ai: &Value, new_gb: f64) -> Option<String> {
+    let current = memory_guard_settings(ai).block_free_gb;
+    (new_gb < current).then(|| {
+        format!(
+            "\"ai.memory_block_free_gb\" is the free memory under which PPM holds heavy jobs: an AI chat may raise it but \
+             not lower it ({} GB now, {} GB asked). Lowering it is the user's, in PPM's Settings → AI Provider or through \
+             the PPM Assistant, which asks the user on a card. When a heavy job is held, call memory_wait with the free GB \
+             it needs and end your turn.",
+            fmt_gb_number(current),
+            fmt_gb_number(new_gb)
+        )
+    })
+}
+
 /// Whether `free_mb` is below a threshold in GB; a threshold of 0 is off.
 pub fn below_free_gb(free_mb: i64, threshold_gb: f64) -> bool {
     threshold_gb > 0.0 && (free_mb as f64) < threshold_gb * 1024.0
@@ -195,6 +212,20 @@ mod tests {
         assert!(memory_wait_tool_on(&json!({})));
         assert!(!memory_wait_tool_on(&json!({"ppm_tools": {"memory_wait": false}})));
         assert!(memory_wait_tool_on(&json!({"ppm_tools": {"memory_wait": true}})));
+    }
+
+    #[test]
+    fn an_ai_chat_may_raise_the_floor_but_never_lower_it() {
+        let set = json!({"memory_block_free_gb": 10});
+        let r = lowered_floor_refusal(&set, 6.0).expect("lowering is refused");
+        assert!(r.contains("10 GB now, 6 GB asked"), "{r}");
+        assert!(r.contains("Settings → AI Provider") && r.contains("PPM Assistant") && r.contains("memory_wait"), "{r}");
+        assert!(lowered_floor_refusal(&set, 0.0).is_some(), "0 (off) is the lowest of all");
+        assert!(lowered_floor_refusal(&set, 10.0).is_none(), "the same value changes nothing");
+        assert!(lowered_floor_refusal(&set, 12.5).is_none(), "raising is fine");
+        // Unset: the floor in force is the default.
+        assert!(lowered_floor_refusal(&json!({}), 9.5).is_some());
+        assert!(lowered_floor_refusal(&json!({"memory_block_free_gb": 0}), 0.0).is_none());
     }
 
     const GB: i64 = 1024;

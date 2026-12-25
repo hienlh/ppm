@@ -7447,6 +7447,8 @@ impl Turn {
             hard_limits: Vec<crate::smart_approval::types::HardLimitHit>,
             /// Bypass's hard-limit hook: a refusal is the bare "User denied tool execution".
             limit_hook: bool,
+            /// The call's `tool_use_id`: the heavy-job lease an approved command takes is let go by its result.
+            call_id: Option<String>,
         }
         let mut pending: HashMap<String, PendingClaudeApproval> = HashMap::new();
         let cwd_str = self.cwd.to_string_lossy().into_owned();
@@ -7503,6 +7505,7 @@ impl Turn {
                 request: Value,
                 outcome: super::smart::SmartOutcome,
                 deny_reason: Option<String>,
+                call_id: Option<String>,
             },
         }
         struct GateCancelOnDrop(tokio::sync::watch::Sender<bool>);
@@ -7514,6 +7517,11 @@ impl Turn {
         let (gate_tx, mut gate_rx) = mpsc::unbounded_channel::<(u64, GateComplete)>();
         let (gate_cancel_init, mut gate_cancel_rx) = tokio::sync::watch::channel(false);
         let mut gate_cancel = GateCancelOnDrop(gate_cancel_init);
+        // However this loop ends (the turn, the CLI, the chat), the heavy-job leases its calls hold go with it.
+        let _heavy_leases = crate::memory_guard::heavy_queue::SessionLeases {
+            gate: self.server.memory_heavy_gate.clone(),
+            session_id: self.id.clone(),
+        };
         let mut gate_gen: u64 = 0;
         let mut nested_spy = super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id)
             .ok()
@@ -7571,7 +7579,7 @@ impl Turn {
                                 return Err(e);
                             }
                         }
-                        GateComplete::Smart { mut request, outcome, deny_reason } => {
+                        GateComplete::Smart { mut request, outcome, deny_reason, call_id } => {
                             let id = request["requestId"].as_str().unwrap_or("").to_owned();
                             let tool_name = request["tool"].as_str().unwrap_or("").to_owned();
                             if let Some(row) = outcome.judgement {
@@ -7615,6 +7623,7 @@ impl Turn {
                                         rule,
                                         hard_limits,
                                         limit_hook: false,
+                                        call_id,
                                     });
                                     self.approval_with(request, is_extension_turn, false);
                                 }
@@ -7705,6 +7714,8 @@ impl Turn {
                     gate_cancel = GateCancelOnDrop(next_cancel_tx);
                     gate_cancel_rx = next_cancel_rx;
                     gate_gen = gate_gen.wrapping_add(1);
+                    // The old CLI's calls never run nor answer: the heavy-job leases they took go with them.
+                    self.server.memory_heavy_gate.release_session(&self.id, "CLI restarted");
                     conn=match &host_options{
                         Some(options)=>super::claude_spawn::open_turn_host(&self.server,&self.project,&self.id,&ai,restricted,login.token.as_deref(),
                             options,&hooks_init,Some(args.contains(&"--resume"))).await?,
@@ -7971,16 +7982,14 @@ impl Turn {
                                 cmd: v,
                             };
                             if entry.hook && approved && crate::memory_guard::heavy_gate::is_shell_tool(&entry.tool) {
-                                if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&entry.input)
-                                    .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
-                                    .map(str::to_owned)
+                                if let Some(cmd_str) = crate::memory_guard::heavy_queue::shell_request(&entry.input, entry.call_id.as_deref(), &self.cwd, None, &self.id, &self.project, "claude")
                                 {
                                     let srv = self.server.clone();
                                     let tx = gate_tx.clone();
                                     let cancel = gate_cancel_rx.clone();
                                     let req_gen = gate_gen;
                                     tokio::spawn(async move {
-                                        let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                        let deny_reason = srv.memory_heavy_gate.check(&srv, cmd_str, cancel).await;
                                         let _ = tx.send((req_gen, GateComplete::UserApproved {
                                             entry,
                                             decision,
@@ -8386,6 +8395,7 @@ impl Turn {
                         if subtype == "task_notification" && terminal {
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             if let Some(uid)=f["tool_use_id"].as_str().filter(|s|!s.is_empty()){
+                                self.server.memory_heavy_gate.task_ended(&self.id, uid);
                                 if let Some(spy)=nested_spy.as_mut(){
                                     for child in spy.stop_card(uid){self.emit(child);}
                                 }
@@ -8603,10 +8613,14 @@ impl Turn {
                             let tool_name = tool["tool_name"].as_str().unwrap_or("");
                             // Registered in every mode, since the mode can change while the CLI runs: outside Bypass the
                             // permission hook (`approve-write`) holds a heavy command itself, once the call is allowed.
-                            if mode == "bypassPermissions" && crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
-                                if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
-                                    .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
-                                    .map(str::to_owned)
+                            // A call Bypass's hard-limit hook stops on a card is held by the gate once that card is
+                            // approved (`GateComplete::UserApproved`), not here: a lease taken now would hold the
+                            // machine's slot while the user decides, and the second check would wait behind it.
+                            let to_card = mode == "bypassPermissions"
+                                && super::smart::limits_in_bypass(&self.server)
+                                && !super::smart::fixed_hard_limits(&self.server, tool_name, &tool["tool_input"], &cwd_str, tool["cwd"].as_str()).is_empty();
+                            if mode == "bypassPermissions" && !to_card && crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                                if let Some(cmd_str) = crate::memory_guard::heavy_queue::shell_request(&tool["tool_input"], tool["tool_use_id"].as_str(), &self.cwd, tool["cwd"].as_str(), &self.id, &self.project, "claude")
                                 {
                                     let srv = self.server.clone();
                                     let tx = gate_tx.clone();
@@ -8614,7 +8628,7 @@ impl Turn {
                                     let req_gen = gate_gen;
                                     let req_id = id.to_owned();
                                     tokio::spawn(async move {
-                                        let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                        let deny_reason = srv.memory_heavy_gate.check(&srv, cmd_str, cancel).await;
                                         let _ = tx.send((req_gen, GateComplete::Bypass { id: req_id, deny_reason }));
                                     });
                                     continue;
@@ -8712,6 +8726,7 @@ impl Turn {
                                 rule: legacy_rule.clone(),
                                 hard_limits: Vec::new(),
                                 limit_hook: false,
+                                call_id: f["request"]["tool_use_id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                             });
                             // A provider's own card carries no `origin` (TS strips it); only PPM's own cards say "ppm".
                             let mut ev = json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"]});
@@ -8777,9 +8792,7 @@ impl Turn {
                                             if let Some(uid) = call_id { auto_approved_readonly.insert(uid.to_owned()); }
                                         }
                                         if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
-                                            if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
-                                                .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
-                                                .map(str::to_owned)
+                                            if let Some(cmd_str) = crate::memory_guard::heavy_queue::shell_request(&tool["tool_input"], tool["tool_use_id"].as_str(), &self.cwd, tool["cwd"].as_str(), &self.id, &self.project, "claude")
                                             {
                                                 let srv = self.server.clone();
                                                 let tx = gate_tx.clone();
@@ -8787,7 +8800,7 @@ impl Turn {
                                                 let req_gen = gate_gen;
                                                 let req_id = id.to_owned();
                                                 tokio::spawn(async move {
-                                                    let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                                    let deny_reason = srv.memory_heavy_gate.check(&srv, cmd_str, cancel).await;
                                                     let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: None }));
                                                 });
                                                 continue;
@@ -8832,9 +8845,7 @@ impl Turn {
                                 ).is_some()
                             {
                                 if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
-                                    if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
-                                        .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
-                                        .map(str::to_owned)
+                                    if let Some(cmd_str) = crate::memory_guard::heavy_queue::shell_request(&tool["tool_input"], tool["tool_use_id"].as_str(), &self.cwd, tool["cwd"].as_str(), &self.id, &self.project, "claude")
                                     {
                                         let srv = self.server.clone();
                                         let tx = gate_tx.clone();
@@ -8842,7 +8853,7 @@ impl Turn {
                                         let req_gen = gate_gen;
                                         let req_id = id.to_owned();
                                         tokio::spawn(async move {
-                                            let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                            let deny_reason = srv.memory_heavy_gate.check(&srv, cmd_str, cancel).await;
                                             let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: None }));
                                         });
                                         continue;
@@ -8853,9 +8864,7 @@ impl Turn {
                             }
                             // In Bypass the heavy-command gate is a hook of its own.
                             let heavy = if !limit_hook && crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
-                                crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
-                                    .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
-                                    .map(str::to_owned)
+                                crate::memory_guard::heavy_queue::shell_request(&tool["tool_input"], tool["tool_use_id"].as_str(), &self.cwd, tool["cwd"].as_str(), &self.id, &self.project, "claude")
                             } else {
                                 None
                             };
@@ -8893,7 +8902,7 @@ impl Turn {
                                         let req_gen = gate_gen;
                                         let req_id = id.to_owned();
                                         tokio::spawn(async move {
-                                            let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                            let deny_reason = srv.memory_heavy_gate.check(&srv, cmd_str, cancel).await;
                                             let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: None }));
                                         });
                                         continue;
@@ -8928,7 +8937,7 @@ impl Turn {
                                         let req_gen = gate_gen;
                                         let req_id = id.to_owned();
                                         tokio::spawn(async move {
-                                            let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                            let deny_reason = srv.memory_heavy_gate.check(&srv, cmd_str, cancel).await;
                                             let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: Some(auto_ev) }));
                                         });
                                         continue;
@@ -8962,14 +8971,15 @@ impl Turn {
                                 let cancel = gate_cancel_rx.clone();
                                 let req_gen = gate_gen;
                                 let request = ev;
+                                let call_id = tool["tool_use_id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
                                 tokio::spawn(async move {
                                     let srv = job.server.clone();
                                     let outcome = super::smart::shell_check_then_answer(job).await;
                                     let deny_reason = match (&outcome.answer, heavy) {
                                         (super::smart::SmartAnswer::Card { .. }, _) | (_, None) => None,
-                                        (_, Some(cmd_str)) => srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await,
+                                        (_, Some(cmd_str)) => srv.memory_heavy_gate.check(&srv, cmd_str, cancel).await,
                                     };
-                                    let _ = tx.send((req_gen, GateComplete::Smart { request, outcome, deny_reason }));
+                                    let _ = tx.send((req_gen, GateComplete::Smart { request, outcome, deny_reason, call_id }));
                                 });
                                 continue;
                             }
@@ -8999,6 +9009,7 @@ impl Turn {
                                 rule: legacy_rule,
                                 hard_limits: asked,
                                 limit_hook,
+                                call_id: tool["tool_use_id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                             });
                             self.approval(ev, is_extension_turn);
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
@@ -9055,6 +9066,8 @@ impl Turn {
                         },
                         Some("tool_result")=>{
                             let uid = block["tool_use_id"].as_str().unwrap_or("");
+                            // The heavy-job queue lets this call's lease go (a background command's waits for its task).
+                            self.server.memory_heavy_gate.call_finished(&self.id, uid);
                             // As text, as TS sends it: an MCP tool's block array reached the tool card as an array.
                             let output = crate::basic::jsonl_parse::tool_result_output(block);
                             if parent_id.is_none() && !uid.is_empty() {
@@ -9094,6 +9107,9 @@ impl Turn {
                         if !notification_turn && empty_delivery {
                             continue 'frames;
                         }
+                        // The turn is over, finished or interrupted: its foreground calls are too, whether or not the
+                        // CLI sent their results. Background commands that run on keep theirs until their task ends.
+                        self.server.memory_heavy_gate.turn_ended(&self.id);
                         // The CLI answered the task ends itself: nothing is left for PPM's own note (ppm/371).
                         // A task that ended during this turn may still get a follow-up of its own: it is kept.
                         if notification_turn {self.preview.lock().unwrap().task_ends.retain(|e|!followup_ids.contains(&e.task_id));}
@@ -10214,6 +10230,22 @@ impl Turn {
         };
         let (smart_tx, mut smart_rx) = mpsc::unbounded_channel::<(Value, super::smart::SmartOutcome)>();
         let mut smart_waiting: HashMap<String, (Value, super::codex_mcp_approval::CodexApprovalAnswer)> = HashMap::new();
+        // Commands Bypass would run at once that wait in the machine's heavy-job queue first: the request's key, then
+        // the queue's answer (a refusal, or None to run) and the call's item id.
+        let (heavy_tx, mut heavy_rx) = mpsc::unbounded_channel::<(String, Option<String>, Option<String>)>();
+        let mut heavy_waiting: HashMap<String, (Value, super::codex_mcp_approval::CodexApprovalAnswer)> = HashMap::new();
+        let (heavy_cancel_tx, heavy_cancel_rx) = tokio::sync::watch::channel(false);
+        struct CancelOnDrop(tokio::sync::watch::Sender<bool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let _heavy_cancel = CancelOnDrop(heavy_cancel_tx);
+        let _heavy_leases = crate::memory_guard::heavy_queue::SessionLeases {
+            gate: self.server.memory_heavy_gate.clone(),
+            session_id: self.id.clone(),
+        };
         let mut turn_tool_uses = super::smart::TurnToolUses::default();
         let mut auto_approved_items = std::collections::HashSet::<String>::new();
         // The tool call each open approval request is about, by request id: a call only waiting for its card has not started,
@@ -10258,7 +10290,9 @@ impl Turn {
                                 }
                             }
                             account=Some((next,dir));
-                            pending.clear();steer_calls.clear();name_calls.clear();smart_waiting.clear();turn_error=None;
+                            pending.clear();steer_calls.clear();name_calls.clear();smart_waiting.clear();heavy_waiting.clear();turn_error=None;
+                            // The replaced app-server's commands end with it: no `item/completed` will let their leases go.
+                            self.server.memory_heavy_gate.release_session(&self.id, "Codex app-server replaced");
                             params["threadId"]=json!(canonical);
                             // Set here too: a new chat's turn opened with `thread/start`, whose params have none.
                             params["excludeTurns"]=json!(true);
@@ -10506,6 +10540,24 @@ impl Turn {
                         }
                     }
                 }
+                Some((key, deny, item))=heavy_rx.recv()=>{
+                    // The app-server that asked is gone (replaced on another account): a lease taken for it goes too.
+                    let Some((rpc_id, answer)) = heavy_waiting.remove(&key) else {
+                        if let Some(item) = item { self.server.memory_heavy_gate.call_finished(&self.id, &item); }
+                        continue;
+                    };
+                    match deny {
+                        None => rpc.send(&json!({"id":rpc_id,"result":answer.result(true)})).await?,
+                        Some(reason) => {
+                            log_warn!("heavy-gate", "session={} held a codex command", self.id);
+                            rpc.send(&json!({"id":rpc_id,"result":answer.result(false)})).await?;
+                            if !turn.is_empty() {
+                                let text = format!("[PPM memory guard] Your last command was declined. {reason}");
+                                rpc.call("turn/steer", json!({"threadId":canonical,"expectedTurnId":turn,"input":[{"type":"text","text":text,"text_elements":[]}]})).await?;
+                            }
+                        }
+                    }
+                },
                 Some((mut request, outcome))=smart_rx.recv()=>{
                     let key = request["requestId"].as_str().unwrap_or("").to_owned();
                     // Withdrawn while it was checked (the turn was stopped for a new mode): its card is never shown.
@@ -10557,7 +10609,11 @@ impl Turn {
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
                     // Ahead of the guards below (`recordFileChangeBaselines`): a patch codex finished is on disk whatever becomes
                     // of the turn, and a spawned agent's patches belong to this session's review too.
-                    if method=="item/completed"{crate::basic::file_changes::codex_patch::record_file_change_baselines(&self.server,&canonical,&p["item"],&self.cwd);}
+                    if method=="item/completed"{
+                        crate::basic::file_changes::codex_patch::record_file_change_baselines(&self.server,&canonical,&p["item"],&self.cwd);
+                        // A command that waited in the heavy-job queue lets its lease go when it ends.
+                        if let Some(item)=p["item"]["id"].as_str(){self.server.memory_heavy_gate.call_finished(&self.id,item);}
+                    }
                     if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{if method=="item/agentMessage/delta"{self.emit(json!({"type":"text","content":p["delta"],"parentToolUseId":format!("subagent-{foreign}")}));}if let Some(mut ev)=super::codex_events::reasoning_event(method,p){ev["parentToolUseId"]=json!(format!("subagent-{foreign}"));self.emit(ev);}if f.get("id").is_some(){rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":"Unknown thread"}})).await?;}continue;}}
                     if f.get("id").is_some() && !method.is_empty(){
                         match method{
@@ -10620,6 +10676,21 @@ impl Turn {
                                     }
                                 }
                                 if codex_guard_only && !matches!(answer, CodexApprovalAnswer::Mcp(_)) {
+                                    // A heavy command waits its turn in the machine's queue before Bypass runs it.
+                                    if method.contains("ommand") {
+                                        let line = crate::machine_guard::codex_command_line(&p["command"]);
+                                        let item = p["itemId"].as_str().or(p["callId"].as_str()).filter(|i| !i.is_empty()).map(str::to_owned);
+                                        if let Some(req) = crate::memory_guard::heavy_queue::shell_request(&json!({"command": line}), item.as_deref(), &self.cwd, p["cwd"].as_str(), &self.id, &self.project, "codex") {
+                                            let key = uuid::Uuid::new_v4().to_string();
+                                            heavy_waiting.insert(key.clone(), (f["id"].clone(), answer));
+                                            let (srv, tx, cancel) = (self.server.clone(), heavy_tx.clone(), heavy_cancel_rx.clone());
+                                            tokio::spawn(async move {
+                                                let deny = srv.memory_heavy_gate.check(&srv, req, cancel).await;
+                                                let _ = tx.send((key, deny, item));
+                                            });
+                                            continue;
+                                        }
+                                    }
                                     rpc.send(&json!({"id":f["id"],"result":answer.result(true)})).await?;
                                     continue;
                                 }
@@ -10813,6 +10884,9 @@ impl Turn {
                                 refusal=Some((p["turn"].clone(),false));
                                 continue;
                             }
+                            // The turn is over, finished or interrupted: its commands are too, whether or not an
+                            // `item/completed` said so.
+                            self.server.memory_heavy_gate.turn_ended(&self.id);
                             // A failed turn's own error is shown, picked and redacted as a notification's is, unless it repeats the
                             // error still standing as the turn's last word (deviation: the reference never reads `turn.error`).
                             if p["turn"]["error"]["message"].is_string() {

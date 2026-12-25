@@ -1,24 +1,16 @@
-//! Heavy-command gate for Claude `PreToolUse` shell hooks
-//! (`src/services/memory-guard/heavy-command-gate.ts`).
+//! Which shell commands start heavy jobs (`src/services/memory-guard/heavy-command-gate.ts`), and which running
+//! processes are heavy jobs. The machine-wide queue that holds them is `heavy_queue`.
 
-use super::config::{below_free_gb, fmt_gb_number, memory_guard_settings};
-use crate::{api, metrics::read_system_commit, Server};
+use super::heavy_kind::{HeavyJob, HeavyKind};
 use regex::Regex;
-use rusqlite::OptionalExtension;
 use serde_json::Value;
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
-use tokio::sync::{watch, Mutex};
+use std::sync::OnceLock;
 
 /// Seconds the CLI waits for a shell call's `PreToolUse` hook in bypass mode.
 pub const SHELL_GATE_HOOK_TIMEOUT_SECONDS: u64 = 600;
-/// How long a command waits for another heavy job to finish before it is refused.
+/// How long a command waits in the queue before it is refused.
 pub const HEAVY_QUEUE_WAIT_MS: i64 = 5 * 60_000;
 pub const HEAVY_QUEUE_POLL_MS: i64 = 15_000;
-/// Lease held after allowing a heavy command while its processes start up.
-pub const LEASE_MS: i64 = 30_000;
 
 pub fn is_shell_tool(tool_name: &str) -> bool {
     matches!(tool_name, "Bash" | "PowerShell")
@@ -428,33 +420,121 @@ fn node_script_playwright_re() -> &'static Regex {
     })
 }
 
+/// What a classification may read from disk to see a job the words alone do not show (a git hook, a
+/// Python script's imports): the folder the command runs in, followed through `cd`, and the variables
+/// set earlier on the line (`HUSKY=0`). `cwd: None` reads the words alone.
+#[derive(Debug, Clone, Default)]
+pub struct Probe {
+    pub cwd: Option<std::path::PathBuf>,
+    pub env: Vec<(String, String)>,
+    /// Hook scripts are read one level deep: a hook's own `git` commands are not followed.
+    pub depth: u8,
+}
+
+impl Probe {
+    pub fn words_only() -> Probe {
+        Probe::default()
+    }
+    pub fn at(cwd: impl Into<std::path::PathBuf>) -> Probe {
+        Probe { cwd: Some(cwd.into()), env: Vec::new(), depth: 0 }
+    }
+    /// The value a variable has for this command (the last assignment wins).
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+    fn change_dir(&mut self, dir: &str) {
+        if let Some(cwd) = self.cwd.as_mut() {
+            let dir = dir.trim_matches(['"', '\'']);
+            if dir.is_empty() || dir == "-" || dir.starts_with('~') || dir.starts_with('$') {
+                return;
+            }
+            *cwd = cwd.join(dir);
+        }
+    }
+}
+
+/// A heavy job one simple command starts: its kind and how to name it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub kind: HeavyKind,
+    pub label: String,
+}
+
+pub(crate) fn hit(kind: HeavyKind) -> Option<Hit> {
+    Some(Hit { kind, label: kind.label().to_owned() })
+}
+
+fn hit_if(cond: bool, kind: HeavyKind) -> Option<Hit> {
+    if cond {
+        hit(kind)
+    } else {
+        None
+    }
+}
+
+/// The heavier of two hits, by estimate (the first on a tie).
+pub(crate) fn heavier_hit(a: Option<Hit>, b: Option<Hit>) -> Option<Hit> {
+    let b_heavier = matches!((&a, &b), (Some(x), Some(y)) if y.kind.estimate_gb() > x.kind.estimate_gb());
+    if b_heavier || a.is_none() {
+        b
+    } else {
+        a
+    }
+}
+
+fn tool_kind(p: &str) -> HeavyKind {
+    match p {
+        "tsc" | "vue-tsc" => HeavyKind::TypeCheck,
+        "pytest" => HeavyKind::Pytest,
+        _ => HeavyKind::TestRunner,
+    }
+}
+
+/// `NAME=value` and `$env:NAME=value` as one word: the name and the value.
+fn env_assignment(w: &str) -> Option<(String, String)> {
+    if !is_leading_env_assign(w) {
+        return None;
+    }
+    let w = if w.as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"$env:")) { &w[5..] } else { w };
+    let (k, v) = w.split_once('=')?;
+    Some((k.to_owned(), v.to_owned()))
+}
+
 /// Whether one simple command starts a heavy job (`isHeavySegment`). `quoted` marks the words that
 /// began with a quote; a shorter slice (or none) reads the rest as unquoted.
 pub fn is_heavy_segment(words: &[String], quoted: &[bool]) -> bool {
+    segment_hit(words, quoted, &Probe::words_only()).is_some()
+}
+
+/// The heavy job one simple command starts, if any. With a `probe` that has a folder, a `git` command
+/// whose hooks run a heavy job and a Python script that imports a model library are heavy too.
+pub(crate) fn segment_hit(words: &[String], quoted: &[bool], probe: &Probe) -> Option<Hit> {
     let is_quoted = |i: usize| quoted.get(i).copied().unwrap_or(false);
     let mut i = 0;
     let mut first: Option<&str> = None;
+    let mut local = probe.clone();
     // Leading assignments: `FOO=1`, `$env:NODE_OPTIONS=…`, `export X=…`, `cross-env A=B`, and
     // PowerShell's `$out = node …` / `$out=node …`, which keeps a command's output in a variable. A
     // quoted word there is a string, not a command (`$tool = "tsc"`): running one takes `&`.
     loop {
-        let Some(w) = words.get(i) else {
-            return false;
-        };
+        let w = words.get(i)?;
         if is_leading_env_assign(w) {
+            if let Some(kv) = env_assignment(w) {
+                local.env.push(kv);
+            }
             i += 1;
             continue;
         }
         if is_ps_variable(w) && words.get(i + 1).map(String::as_str) == Some("=") {
             if is_quoted(i + 2) {
-                return false;
+                return None;
             }
             i += 2;
             continue;
         }
         if let Some(value) = ps_inline_assignment_value(w) {
             if is_quoted(i) {
-                return false;
+                return None;
             }
             first = Some(value);
             break;
@@ -466,6 +546,7 @@ pub fn is_heavy_segment(words: &[String], quoted: &[bool]) -> bool {
         }
         break;
     }
+    let probe = &local;
     let mut prog = program_name(first.unwrap_or(&words[i]));
     let mut rest: &[String] = &words[i + 1..];
     loop {
@@ -473,6 +554,13 @@ pub fn is_heavy_segment(words: &[String], quoted: &[bool]) -> bool {
             // `bun x tsc` is `bunx tsc`.
             prog = "bunx".to_owned();
             rest = &rest[1..];
+        } else if let Some(after) = super::heavy_python_ml::python_runner_rest(&prog, rest) {
+            // `uv run …`, `poetry run …`, `conda run -n env …`: the job is the command they run.
+            let Some(next) = after.first() else {
+                return None;
+            };
+            prog = program_name(next);
+            rest = &after[1..];
         } else if is_wrapper(&prog) && !rest.is_empty() {
             let package_runner = is_package_runner(&prog);
             while rest.len() > 1 && rest[0].starts_with('-') {
@@ -480,7 +568,7 @@ pub fn is_heavy_segment(words: &[String], quoted: &[bool]) -> bool {
                 rest = &rest[skip.min(rest.len())..];
             }
             let Some(next) = rest.first() else {
-                return false;
+                return None;
             };
             prog = program_name(next);
             rest = &rest[1..];
@@ -506,7 +594,7 @@ pub fn is_heavy_segment(words: &[String], quoted: &[bool]) -> bool {
             }
         }
         let Some(next) = args.first() else {
-            return false;
+            return None;
         };
         prog = program_name(next);
         rest = &args[1..];
@@ -527,21 +615,21 @@ pub fn is_heavy_segment(words: &[String], quoted: &[bool]) -> bool {
     };
     if let Some(at) = handed {
         let Some(at) = at.filter(|&at| at < rest.len()) else {
-            return false;
+            return None;
         };
         if is_shell(&prog) || at == rest.len() - 1 {
-            return is_heavy_command(&rest[at]);
+            return command_hit(&rest[at], &mut probe.clone());
         }
         // `rest` is always a tail of `words`, so its quote marks are the same tail of `quoted`.
         let offset = words.len() - rest.len() + at;
         let rest_quoted = quoted.get(offset..).unwrap_or(&[]);
-        return is_heavy_segment(&rest[at..], rest_quoted);
+        return segment_hit(&rest[at..], rest_quoted, probe);
     }
     let watching = watching_for(&prog, rest);
     if prog == "node" || prog == "bun" {
         // `node [options] node_modules/jest/bin/jest.js …`: the script names the tool.
         let (script, args, runtime_watching) = match runtime_script(&prog, rest) {
-            RuntimeRun::Inline => return false,
+            RuntimeRun::Inline => return None,
             RuntimeRun::Nothing => (String::new(), &[] as &[String], false),
             RuntimeRun::Script { script, rest, watching } => {
                 (ungrouped(script).to_ascii_lowercase().replace('\\', "/"), rest, watching)
@@ -550,42 +638,48 @@ pub fn is_heavy_segment(words: &[String], quoted: &[bool]) -> bool {
         let watching_tool = |tool: &str| runtime_watching || watching_for(tool, args);
         if prog == "node" || script.contains('/') {
             if node_script_tsc_re().is_match(&script) {
-                return !watching_tool("tsc");
+                return hit_if(!watching_tool("tsc"), HeavyKind::TypeCheck);
             }
             if node_script_test_runner_re().is_match(&script) {
-                return !watching_tool(&prog);
+                return hit_if(!watching_tool(&prog), HeavyKind::TestRunner);
             }
             if node_script_bundler_re().is_match(&script) {
-                return args.iter().any(|w| w == "build") || (script.contains("webpack") && !watching_tool(&prog));
+                return hit_if(
+                    args.iter().any(|w| w == "build") || (script.contains("webpack") && !watching_tool(&prog)),
+                    HeavyKind::Bundler,
+                );
             }
             if node_script_playwright_re().is_match(&script) {
-                return args.first().map(String::as_str) == Some("test");
+                return hit_if(args.first().map(String::as_str) == Some("test"), HeavyKind::BrowserTests);
             }
             if prog == "node" {
-                return false;
+                return None;
             }
         }
     }
     if is_heavy_tool(&prog) {
-        return !watching;
+        return hit_if(!watching, tool_kind(&prog));
     }
     if prog == "webpack" || prog == "webpack-cli" {
-        return !watching;
+        return hit_if(!watching, HeavyKind::Bundler);
     }
     if matches!(prog.as_str(), "vite" | "next" | "nuxt" | "astro") {
-        return rest.first().map(String::as_str) == Some("build");
+        return hit_if(rest.first().map(String::as_str) == Some("build"), HeavyKind::Bundler);
     }
     if prog == "playwright" {
-        return rest.first().map(String::as_str) == Some("test");
+        return hit_if(rest.first().map(String::as_str) == Some("test"), HeavyKind::BrowserTests);
     }
     if prog == "cypress" {
-        return rest.first().map(String::as_str) == Some("run");
+        return hit_if(rest.first().map(String::as_str) == Some("run"), HeavyKind::BrowserTests);
     }
     if prog == "nx" {
-        return matches!(
-            rest.first().map(String::as_str),
-            Some("run-many" | "affected" | "test" | "build" | "e2e")
+        return hit_if(
+            matches!(rest.first().map(String::as_str), Some("run-many" | "affected" | "test" | "build" | "e2e")),
+            HeavyKind::ScriptGoal,
         );
+    }
+    if prog == "git" {
+        return super::heavy_git_hooks::git_hook_hit(rest, probe);
     }
     if matches!(prog.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
         let mut args = rest;
@@ -613,76 +707,156 @@ pub fn is_heavy_segment(words: &[String], quoted: &[bool]) -> bool {
             .map(|s| ungrouped(s).to_ascii_lowercase())
             .unwrap_or_default();
         if prog == "bun" && goal == "test" {
-            return !watching;
+            return hit_if(!watching, HeavyKind::BunTest);
         }
-        if is_script_goal(&goal) || is_heavy_tool(&goal) {
-            return !watching;
+        if is_heavy_tool(&goal) {
+            return hit_if(!watching, tool_kind(&goal));
         }
-        return false;
+        if is_script_goal(&goal) {
+            return hit_if(!watching, HeavyKind::ScriptGoal);
+        }
+        return None;
     }
     if matches!(prog.as_str(), "docker" | "docker-compose" | "podman") {
         if prog == "docker-compose" {
-            return matches!(rest.first().map(String::as_str), Some("up" | "run" | "build"));
+            return hit_if(matches!(rest.first().map(String::as_str), Some("up" | "run" | "build")), HeavyKind::Docker);
         }
         if matches!(rest.first().map(String::as_str), Some("run" | "build")) {
-            return true;
+            return hit(HeavyKind::Docker);
         }
-        return rest.first().map(String::as_str) == Some("compose")
-            && matches!(rest.get(1).map(String::as_str), Some("up" | "run" | "build"));
+        return hit_if(
+            rest.first().map(String::as_str) == Some("compose")
+                && matches!(rest.get(1).map(String::as_str), Some("up" | "run" | "build")),
+            HeavyKind::Docker,
+        );
     }
-    if prog == "cargo" || prog == "dotnet" {
-        return matches!(rest.first().map(String::as_str), Some("build" | "test"));
+    if prog == "cargo" {
+        return hit_if(matches!(rest.first().map(String::as_str), Some("build" | "test")), HeavyKind::Cargo);
+    }
+    if prog == "dotnet" {
+        return hit_if(matches!(rest.first().map(String::as_str), Some("build" | "test")), HeavyKind::JvmDotnet);
     }
     if prog == "mvn" || prog == "mvnw" {
-        return rest
-            .iter()
-            .any(|w| matches!(w.as_str(), "test" | "package" | "install" | "verify" | "compile"));
+        return hit_if(
+            rest.iter().any(|w| matches!(w.as_str(), "test" | "package" | "install" | "verify" | "compile")),
+            HeavyKind::JvmDotnet,
+        );
     }
     if prog == "gradle" || prog == "gradlew" {
-        return rest
-            .iter()
-            .any(|w| matches!(w.as_str(), "test" | "build" | "assemble" | "check"));
+        return hit_if(rest.iter().any(|w| matches!(w.as_str(), "test" | "build" | "assemble" | "check")), HeavyKind::JvmDotnet);
     }
-    if matches!(prog.as_str(), "python" | "python3" | "py") {
-        return rest.first().map(String::as_str) == Some("-m")
-            && rest.get(1).map(String::as_str) == Some("pytest");
+    if super::heavy_python_ml::is_python(&prog) {
+        return super::heavy_python_ml::python_hit(rest, probe);
     }
-    false
+    super::heavy_python_ml::model_cli_hit(&prog, rest)
 }
 
-/// Whether a shell command starts a heavy job in any of its simple commands (`isHeavyCommand`).
+/// Whether a shell command starts a heavy job in any of its simple commands (`isHeavyCommand`), from
+/// its words alone.
 pub fn is_heavy_command(command: &str) -> bool {
-    split_command(command)
-        .iter()
-        .any(|seg| is_heavy_segment(&seg.words, &seg.quoted))
+    command_hit(command, &mut Probe::words_only()).is_some()
 }
 
-fn heavy_process_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        let pattern = [
-            r"[\\/](jest|jest-cli)[\\/]bin[\\/]jest(\.js)?\b",
-            r"[\\/]\.bin[\\/]jest(\.cmd)?\b",
-            r"[\\/]vitest[\\/]vitest\.mjs\b",
-            r"[\\/]\.bin[\\/]vitest(\.cmd)?\b",
-            r"[\\/]typescript[\\/]bin[\\/]tsc\b",
-            r"[\\/]typescript[\\/]lib[\\/]tsc\.js\b",
-            r"[\\/]\.bin[\\/]tsc(\.cmd)?\b",
-            r"[\\/]vue-tsc[\\/]bin[\\/]",
-            r#"[\\/]vite[\\/]bin[\\/]vite\.js["\s]+build\b"#,
-            r#"[\\/]next[\\/]dist[\\/]bin[\\/]next["\s]+build\b"#,
-            r"[\\/]webpack(-cli)?[\\/]bin[\\/]",
-            r#"playwright[\\/]cli\.js["\s]+test\b"#,
-            r#"[\\/]\.bin[\\/]playwright(\.cmd)?["\s]+test\b"#,
-            r#"\bbun(\.exe)?"?\s+test\b"#,
-            r"[\\/]pytest(\.exe)?\b",
-            r#"^"?pytest\b"#,
-            r#"python[0-9.]*(\.exe)?"?\s+-m\s+pytest\b"#,
-            r#"[\\/]cypress(\.cmd)?"?\s+run\b"#,
-        ]
-        .join("|");
-        Regex::new(&format!("(?i){pattern}")).expect("heavy_process_re")
+/// An assignment a simple command makes for the commands after it on the line: `HUSKY=0`,
+/// `export HUSKY=0`, `$env:HUSKY = '0'`, `$env:HUSKY=0`, `set HUSKY=0`.
+fn line_assignments(words: &[String]) -> Option<Vec<(String, String)>> {
+    let words: &[String] = match words.first().map(String::as_str) {
+        Some("export" | "set") => &words[1..],
+        _ => words,
+    };
+    if words.len() == 3 && words[1] == "=" && words[0].to_ascii_lowercase().starts_with("$env:") {
+        return Some(vec![(words[0][5..].to_owned(), words[2].clone())]);
+    }
+    if words.is_empty() {
+        return None;
+    }
+    words.iter().map(|w| env_assignment(w)).collect()
+}
+
+/// The heaviest job a command line starts, reading what `probe` lets it read. Folder changes (`cd`,
+/// `Set-Location`, `pushd`) and assignments on the line apply to the commands after them.
+pub(crate) fn command_hit(command: &str, probe: &mut Probe) -> Option<Hit> {
+    let mut found = None;
+    for seg in split_command(command) {
+        let first = seg.words.first().map(|w| program_name(w)).unwrap_or_default();
+        if matches!(first.as_str(), "cd" | "set-location" | "sl" | "pushd" | "chdir") {
+            if let Some(dir) = seg.words.iter().skip(1).find(|w| !w.starts_with('-')) {
+                probe.change_dir(ungrouped(dir));
+            }
+            continue;
+        }
+        if let Some(vars) = line_assignments(&seg.words) {
+            probe.env.extend(vars);
+            continue;
+        }
+        found = heavier_hit(found, segment_hit(&seg.words, &seg.quoted, probe));
+    }
+    found
+}
+
+/// The heavy job a shell command starts, run in `cwd`: what its words say, its git hooks and its Python
+/// script's imports included. Reads the disk (and runs `git rev-parse` for a git command), so it is
+/// called off the async threads.
+pub fn heavy_job_for(command: &str, cwd: Option<&std::path::Path>) -> Option<HeavyJob> {
+    let mut probe = match cwd {
+        Some(dir) => Probe::at(dir),
+        None => Probe::words_only(),
+    };
+    let found = command_hit(command, &mut probe)?;
+    Some(HeavyJob::of(found.kind, command, found.label))
+}
+
+/// Whether a command may start a heavy job once the disk is read: heavy by its words, or a git or
+/// Python command whose hooks or script decide. Cheap and pure, for the chat loop to pick the calls
+/// it sends through the gate.
+pub fn may_be_heavy(command: &str) -> bool {
+    is_heavy_command(command)
+        || split_command(command).iter().any(|seg| {
+            seg.words.iter().take(8).any(|w| {
+                let p = program_name(w);
+                p == "git" || super::heavy_python_ml::is_python(&p)
+            })
+        })
+}
+
+/// Command lines of running heavy jobs, each with the kind of job it is.
+fn heavy_process_res() -> &'static [(Regex, HeavyKind)] {
+    static RES: OnceLock<Vec<(Regex, HeavyKind)>> = OnceLock::new();
+    RES.get_or_init(|| {
+        let mut patterns: Vec<(&str, HeavyKind)> = vec![
+            (r"[\\/](jest|jest-cli)[\\/]bin[\\/]jest(\.js)?\b", HeavyKind::TestRunner),
+            (r"[\\/]\.bin[\\/]jest(\.cmd)?\b", HeavyKind::TestRunner),
+            (r"[\\/]vitest[\\/]vitest\.mjs\b", HeavyKind::TestRunner),
+            (r"[\\/]\.bin[\\/]vitest(\.cmd)?\b", HeavyKind::TestRunner),
+            (r"[\\/]typescript[\\/]bin[\\/]tsc\b", HeavyKind::TypeCheck),
+            (r"[\\/]typescript[\\/]lib[\\/]tsc\.js\b", HeavyKind::TypeCheck),
+            (r"[\\/]\.bin[\\/]tsc(\.cmd)?\b", HeavyKind::TypeCheck),
+            (r"[\\/]vue-tsc[\\/]bin[\\/]", HeavyKind::TypeCheck),
+            (r#"[\\/]vite[\\/]bin[\\/]vite\.js["\s]+build\b"#, HeavyKind::Bundler),
+            (r#"[\\/]next[\\/]dist[\\/]bin[\\/]next["\s]+build\b"#, HeavyKind::Bundler),
+            (r"[\\/]webpack(-cli)?[\\/]bin[\\/]", HeavyKind::Bundler),
+            (r#"playwright[\\/]cli\.js["\s]+test\b"#, HeavyKind::BrowserTests),
+            (r#"[\\/]\.bin[\\/]playwright(\.cmd)?["\s]+test\b"#, HeavyKind::BrowserTests),
+            (r#"\bbun(\.exe)?"?\s+test\b"#, HeavyKind::BunTest),
+            (r"[\\/]pytest(\.exe)?\b", HeavyKind::Pytest),
+            (r#"^"?pytest\b"#, HeavyKind::Pytest),
+            (r#"python[0-9.]*(\.exe)?"?\s+-m\s+pytest\b"#, HeavyKind::Pytest),
+            (r#"[\\/]cypress(\.cmd)?"?\s+run\b"#, HeavyKind::BrowserTests),
+        ];
+        patterns.extend(super::heavy_python_ml::PROCESS_PATTERNS.iter().map(|p| (*p, HeavyKind::PythonMl)));
+        patterns
+            .into_iter()
+            .map(|(p, k)| (Regex::new(&format!("(?i){p}")).expect("heavy_process_res"), k))
+            .collect()
     })
+}
+
+/// The kind of heavy job a running process's command line is, if it is one.
+pub fn heavy_process_kind(cmdline: &str) -> Option<HeavyKind> {
+    if not_heavy_process_re().is_match(cmdline) {
+        return None;
+    }
+    heavy_process_res().iter().find(|(re, _)| re.is_match(cmdline)).map(|(_, k)| *k)
 }
 
 fn not_heavy_process_re() -> &'static Regex {
@@ -697,81 +871,13 @@ fn not_heavy_process_re() -> &'static Regex {
 
 /// Whether a running process command line represents an active heavy job (`isHeavyProcess`).
 pub fn is_heavy_process(cmdline: &str) -> bool {
-    heavy_process_re().is_match(cmdline) && !not_heavy_process_re().is_match(cmdline)
+    heavy_process_kind(cmdline).is_some()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcLine {
     pub pid: u32,
     pub cmdline: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GateVerdict {
-    Allow,
-    Wait(Vec<ProcLine>),
-    Deny(String),
-}
-
-fn short_cmd(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() > 120 {
-        format!("{}…", chars[..117].iter().collect::<String>())
-    } else {
-        s.to_owned()
-    }
-}
-
-fn fmt_gb1(mb: i64) -> String {
-    format!("{:.1}", mb as f64 / 1024.0)
-}
-
-/// Pure gate decision (`decideHeavyGate`).
-pub fn decide_heavy_gate(
-    command: &str,
-    free_mb: Option<i64>,
-    block_gb: f64,
-    running: &[ProcLine],
-    leased: bool,
-    waited_ms: i64,
-) -> GateVerdict {
-    if !is_heavy_command(command) {
-        return GateVerdict::Allow;
-    }
-    if let Some(mb) = free_mb {
-        if below_free_gb(mb, block_gb) {
-            return GateVerdict::Deny(format!(
-                "PPM held this command: the machine has only {} GB of memory free (under {} GB), and heavy jobs \
-                 (tests, type checks, builds, e2e) are not started until memory comes back. Do not wait for it with a loop, a \
-                 sleep or a background watcher: that keeps this chat's process, about 1.2 GB. Call memory_wait with the free GB \
-                 this job needs and end your turn, and PPM wakes you once it is free (without that tool, end your turn and say \
-                 what is waiting). Or run less at once (for jest: --maxWorkers=1, and no --max-old-space-size above 4096).",
-                fmt_gb1(mb),
-                fmt_gb_number(block_gb)
-            ));
-        }
-    }
-    if running.is_empty() && !leased {
-        return GateVerdict::Allow;
-    }
-    if waited_ms < HEAVY_QUEUE_WAIT_MS {
-        return GateVerdict::Wait(running.to_vec());
-    }
-    let what = if !running.is_empty() {
-        running
-            .iter()
-            .take(3)
-            .map(|p| format!("pid {}: {}", p.pid, short_cmd(&p.cmdline)))
-            .collect::<Vec<_>>()
-            .join("; ")
-    } else {
-        "a heavy command another chat just started".into()
-    };
-    let mins = (waited_ms as f64 / 60_000.0).round() as i64;
-    GateVerdict::Deny(format!(
-        "PPM held this command: only one heavy job (tests, type checks, builds, e2e) runs on this machine at a time, and \
-         {what} is still running after {mins} min. Try again once it has finished."
-    ))
 }
 
 /// Every running process's command line (`listCommandLines`).
@@ -861,95 +967,6 @@ pub fn filter_running_heavy_processes(procs: Vec<ProcLine>, own_pid: u32) -> Vec
         .into_iter()
         .filter(|p| p.pid != own_pid && is_heavy_process(&p.cmdline))
         .collect()
-}
-
-struct GateState {
-    lease_until: i64,
-}
-
-/// Live server heavy-command gate, serializing checks across concurrent chats.
-#[derive(Clone)]
-pub struct HeavyCommandGate(Arc<Mutex<GateState>>);
-
-impl Default for HeavyCommandGate {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(GateState { lease_until: 0 })))
-    }
-}
-
-impl HeavyCommandGate {
-    /// Returns `None` to allow the command, or `Some(reason)` to deny it.
-    /// Returns `None` immediately if `cancel` fires while waiting in queue.
-    pub async fn check(
-        &self,
-        server: &Server,
-        command: &str,
-        mut cancel: watch::Receiver<bool>,
-    ) -> Option<String> {
-        if !is_heavy_command(command) {
-            return None;
-        }
-        let started_ms = jiff::Timestamp::now().as_millisecond();
-        loop {
-            if *cancel.borrow() {
-                return None;
-            }
-            let block_gb = api::db(server.clone(), |db| {
-                let raw: Option<String> = db
-                    .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
-                    .optional()?;
-                let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))
-                    .unwrap_or(Value::Null);
-                Ok(memory_guard_settings(&ai).block_free_gb)
-            })
-            .await
-            .unwrap_or(super::config::DEFAULT_MEMORY_BLOCK_FREE_GB);
-
-            let own_pid = std::process::id();
-            let (free_mb, running) = tokio::task::spawn_blocking(move || {
-                let free_mb = read_system_commit().map(|c| c.free_mb);
-                let running = filter_running_heavy_processes(list_command_lines(), own_pid);
-                (free_mb, running)
-            })
-            .await
-            .unwrap_or((None, Vec::new()));
-
-            if *cancel.borrow() {
-                return None;
-            }
-
-            let verdict = {
-                let mut state = self.0.lock().await;
-                let now = jiff::Timestamp::now().as_millisecond();
-                // Once a scan sees a running heavy process, the lease is handed over to the scan.
-                if !running.is_empty() {
-                    state.lease_until = 0;
-                }
-                let leased = now < state.lease_until;
-                let waited = now.saturating_sub(started_ms);
-                let v = decide_heavy_gate(command, free_mb, block_gb, &running, leased, waited);
-                if matches!(v, GateVerdict::Allow) {
-                    state.lease_until = now + LEASE_MS;
-                }
-                v
-            };
-
-            match verdict {
-                GateVerdict::Allow => return None,
-                GateVerdict::Deny(reason) => return Some(reason),
-                GateVerdict::Wait(_) => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(HEAVY_QUEUE_POLL_MS as u64)) => {}
-                        _ = cancel.changed() => {
-                            if *cancel.borrow() {
-                                return None;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1131,37 +1148,41 @@ mod tests {
         assert!(!is_heavy_process("git commit -m 'fix jest runner'"));
     }
 
+    /// Each heavy command and process is named by the kind of job it is, which sets the memory held for it.
     #[test]
-    fn decide_heavy_gate_covers_allow_low_memory_wait_and_timeout() {
-        assert_eq!(
-            decide_heavy_gate("git status", Some(500), 10.0, &[], false, 0),
-            GateVerdict::Allow
-        );
-        match decide_heavy_gate("npx jest", Some(5 * 1024), 10.0, &[], false, 0) {
-            GateVerdict::Deny(r) => {
-                assert!(r.contains("5.0 GB of memory free (under 10 GB)"));
-                assert!(r.contains("Call memory_wait"));
-                assert!(r.contains("--maxWorkers=1"));
-            }
-            other => panic!("expected deny, got {other:?}"),
+    fn commands_and_processes_carry_their_kind() {
+        let kind = |c: &str| heavy_job_for(c, None).map(|j| j.kind);
+        assert_eq!(kind("npx tsc --noEmit"), Some(HeavyKind::TypeCheck));
+        assert_eq!(kind("node node_modules/jest/bin/jest.js"), Some(HeavyKind::TestRunner));
+        assert_eq!(kind("npx vitest run"), Some(HeavyKind::TestRunner));
+        assert_eq!(kind("bun test"), Some(HeavyKind::BunTest));
+        assert_eq!(kind("npm run typecheck"), Some(HeavyKind::ScriptGoal));
+        assert_eq!(kind("pnpm exec vitest"), Some(HeavyKind::TestRunner));
+        assert_eq!(kind("npm run tsc"), Some(HeavyKind::TypeCheck), "a script named for a tool is that tool");
+        assert_eq!(kind("vite build"), Some(HeavyKind::Bundler));
+        assert_eq!(kind("npx playwright test"), Some(HeavyKind::BrowserTests));
+        assert_eq!(kind("cargo test"), Some(HeavyKind::Cargo));
+        assert_eq!(kind("dotnet test"), Some(HeavyKind::JvmDotnet));
+        assert_eq!(kind("docker compose up"), Some(HeavyKind::Docker));
+        assert_eq!(kind("python3 -m pytest"), Some(HeavyKind::Pytest));
+        assert_eq!(kind("npx tsc --noEmit && npx jest"), Some(HeavyKind::TestRunner), "the heavier of the two");
+        assert_eq!(kind("git status"), None);
+        assert_eq!(heavy_job_for("node --max-old-space-size=6144 node_modules/typescript/bin/tsc", None).unwrap().estimate_gb, 6.5);
+
+        assert_eq!(heavy_process_kind("node /r/node_modules/typescript/lib/tsc.js --noEmit"), Some(HeavyKind::TypeCheck));
+        assert_eq!(heavy_process_kind("node /r/node_modules/vitest/vitest.mjs run"), Some(HeavyKind::TestRunner));
+        assert_eq!(heavy_process_kind("bun test tests/unit"), Some(HeavyKind::BunTest));
+        assert_eq!(heavy_process_kind("python -m whisper a.mp3"), Some(HeavyKind::PythonMl));
+        assert_eq!(heavy_process_kind("node /r/node_modules/typescript/lib/tsc.js -w"), None);
+    }
+
+    #[test]
+    fn may_be_heavy_sends_git_and_python_to_the_gate_and_little_else() {
+        for c in ["npx jest", "git commit -m x", "cd x && git push", "python run.py", "uv run python x.py"] {
+            assert!(may_be_heavy(c), "{c}");
         }
-        // block_gb = 0 disables low-memory refusal
-        assert_eq!(
-            decide_heavy_gate("npx jest", Some(500), 0.0, &[], false, 0),
-            GateVerdict::Allow
-        );
-        // Active heavy process -> wait, then deny after HEAVY_QUEUE_WAIT_MS
-        let running = vec![ProcLine { pid: 123, cmdline: "bun test".into() }];
-        assert!(matches!(
-            decide_heavy_gate("npx jest", Some(20 * 1024), 10.0, &running, false, 30_000),
-            GateVerdict::Wait(_)
-        ));
-        match decide_heavy_gate("npx jest", Some(20 * 1024), 10.0, &running, false, HEAVY_QUEUE_WAIT_MS) {
-            GateVerdict::Deny(r) => {
-                assert!(r.contains("pid 123: bun test"));
-                assert!(r.contains("after 5 min"));
-            }
-            other => panic!("expected queue deny, got {other:?}"),
+        for c in ["ls -la", "cat x", "echo hi", "node scripts/hello.js"] {
+            assert!(!may_be_heavy(c), "{c}");
         }
     }
 
