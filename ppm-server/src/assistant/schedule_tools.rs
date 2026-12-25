@@ -427,6 +427,22 @@ fn run_now_summary(id: i64, s: &Settings, provider: &str, running: bool) -> Valu
 fn present(s: &Value, k: &str) -> Option<Value> {
     s.get(k).cloned()
 }
+/// Why PPM paused the schedule itself (a chat schedule whose turns kept failing, or whose chat is gone), if it did. A paused
+/// schedule keeps its switch on, so `enabled` alone would read as running.
+fn paused_reason(s: &Value) -> Option<&str> {
+    s["paused_reason"].as_str().filter(|r| !r.is_empty())
+}
+/// Whether the schedule will fire: its switch is on and PPM has not paused it.
+fn switched_on(s: &Value) -> bool {
+    s["enabled"] == 1 && paused_reason(s).is_none()
+}
+/// `paused` and `pausedReason`, only on a schedule PPM paused; turning it on again resumes it.
+fn put_paused(put: &mut impl FnMut(&str, Option<Value>), s: &Value) {
+    if let Some(reason) = paused_reason(s) {
+        put("paused", Some(json!(true)));
+        put("pausedReason", Some(json!(reason)));
+    }
+}
 /// A schedule as the tools describe it: camelCase, the project by name, the folder kept, and the zone its cron is read in.
 fn view(s: &Value, project: Option<&Listed>, machine: &str) -> Value {
     let mut v = Map::new();
@@ -454,7 +470,8 @@ fn view(s: &Value, project: Option<&Listed>, machine: &str) -> Value {
     put("folder", present(s, "project_path"));
     put("provider", present(s, "provider_id"));
     put("permissionMode", s.get("effective_permission_mode").filter(|m| !m.is_null()).cloned().or_else(|| present(s, "permission_mode")));
-    put("enabled", Some(json!(s["enabled"] == 1)));
+    put("enabled", Some(json!(switched_on(s))));
+    put_paused(&mut put, s);
     put("maxTurns", present(s, "max_turns"));
     put("timeoutMinutes", s["timeout_ms"].as_f64().map(|ms| js_number(ms / 60_000.0)));
     put("nextFireAt", present(s, "next_fire_at"));
@@ -615,7 +632,8 @@ async fn list(ctx: &Ctx<'_>, args: &Value) -> Answer {
         put("folder", present(s, "project_path"));
         put("provider", present(s, "provider_id"));
         put("permissionMode", s.get("effective_permission_mode").filter(|m| !m.is_null()).cloned().or_else(|| present(s, "permission_mode")));
-        put("enabled", Some(json!(s["enabled"] == 1)));
+        put("enabled", Some(json!(switched_on(s))));
+        put_paused(&mut put, s);
         put("nextFireAt", present(s, "next_fire_at"));
         put("lastRunAt", present(s, "last_run_at"));
         let prompt = s["prompt"].as_str().unwrap_or_default();
@@ -628,7 +646,7 @@ async fn list(ctx: &Ctx<'_>, args: &Value) -> Answer {
     Ok(json!({
         "schedules": schedules,
         "machineTimeZone": machine,
-        "note": "Each schedule's cron is read in its own `timeZone`: a chat reminder keeps the zone it was saved with, every other schedule (and a reminder saved with none, marked `timeZoneIsMachineLocal`) uses the machine's. `nextFireAt` is UTC. `project` is null when the schedule's folder is not a registered project: such a schedule can be read here but changed only from Settings → Schedules. schedule_get gives the whole prompt and the recent runs.",
+        "note": "Each schedule's cron is read in its own `timeZone`: a chat reminder keeps the zone it was saved with, every other schedule (and a reminder saved with none, marked `timeZoneIsMachineLocal`) uses the machine's. `nextFireAt` is UTC. `project` is null when the schedule's folder is not a registered project: such a schedule can be read here but changed only from Settings → Schedules. A schedule PPM paused itself reads `enabled: false` with `paused: true` and `pausedReason`. schedule_get gives the whole prompt and the recent runs.",
     }))
 }
 
@@ -1027,6 +1045,21 @@ mod tests {
         assert_eq!(mode_label("plan"), "Plan — no changes until a plan is approved");
         assert_eq!(mode_label("acceptEdits"), "Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask");
         assert_eq!(mode_label("other"), "other");
+    }
+
+    #[test]
+    fn a_schedule_ppm_paused_reads_as_paused_with_its_reason_in_get_and_list() {
+        let reason = "Its turn failed: the provider crashed. Schedules in this chat failed 4 times in a row.";
+        let paused = json!({"id":359,"name":"digest","kind":"session","timezone":"UTC","recurring":1,"target_session_id":"abc","project_path":"/w/app","enabled":1,"paused_reason":reason});
+        let v = view(&paused, None, "UTC");
+        assert_eq!((&v["enabled"], &v["paused"], &v["pausedReason"]), (&json!(false), &json!(true), &json!(reason)));
+        let running = json!({"id":360,"name":"digest","kind":"session","timezone":"UTC","recurring":1,"target_session_id":"abc","project_path":"/w/app","enabled":1,"paused_reason":null});
+        let v = view(&running, None, "UTC");
+        assert_eq!(v["enabled"], json!(true));
+        assert!(v.get("paused").is_none() && v.get("pausedReason").is_none(), "{v}");
+        let off = json!({"id":361,"name":"digest","kind":"prompt","enabled":0,"paused_reason":null});
+        assert_eq!(view(&off, None, "UTC")["enabled"], json!(false));
+        assert!(!switched_on(&paused) && switched_on(&running) && !switched_on(&off));
     }
 
     #[test]

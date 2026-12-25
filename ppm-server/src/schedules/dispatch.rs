@@ -5,10 +5,12 @@
 //!
 //! A fire counts as run only from the turn its own message opened. A Stop in the chat holds its
 //! pending schedules until a later turn ends or a fire comes due. A failure that may pass is tried
-//! again after 1, 5 and 15 minutes, and then the chat's schedules pause together. The hold, the
+//! again after 1, 5 and 15 minutes, and then the chat's schedules pause together, and the chat and the project's
+//! manager are told (`pause_notice`). A failure that is the account's (usage cap, signed out) is not counted: the fire
+//! waits and the chat is tried again every `ACCOUNT_RETRY`. The hold, the
 //! backoff and the waiting list live in memory; the database (`pending_since`) is the truth, and a
 //! restart hands every pending fire over again. No chat is ever created.
-use super::{run_block, session, store};
+use super::{pause_notice, run_block, session, store};
 use crate::{api, chat::socket::{open_for_delivery, DeliveryChat}, notifications, Server};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -22,6 +24,9 @@ use tokio::task::AbortHandle;
 const FLIGHT_CHECK: Duration = Duration::from_secs(60);
 const QUEUED_CHECK: Duration = Duration::from_secs(3);
 const BACKOFF: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(900)];
+/// How long a chat waits before it is tried again after a failure that is its account's (capped, signed out): not the
+/// schedule's fault, so no count and no pause, and no point in trying sooner than the account can change.
+const ACCOUNT_RETRY: Duration = Duration::from_secs(900);
 /// Idle looks a message still said to be queued survives before it is taken as lost.
 const QUEUED_IDLE_CHECKS: u32 = 3;
 const OUTPUT_KEEP: usize = 2000;
@@ -82,6 +87,8 @@ struct Backoff {
     timer: Option<AbortHandle>,
     /// Tries in a row that met a busy database (`wait_for_database`), not counted as failures up to `BUSY_TRIES`.
     busy: usize,
+    /// The user was already told the chat waits on its account, so a retry that meets the same trouble stays quiet.
+    account_told: bool,
 }
 
 #[derive(Default)]
@@ -725,6 +732,7 @@ fn wake_after(s: &Server, session: &str) {
 // ---- what happens to a schedule that cannot go out now --------------------------------------------
 
 fn succeeded(s: &Server, session: &str) {
+    // Dropping the entry also forgets what the user was told about the account.
     if let Some(b) = s.schedules.dispatch().0.lock().unwrap().backoff.remove(session) {
         if let Some(t) = b.timer {
             t.abort();
@@ -786,6 +794,9 @@ fn describe_wait(d: Duration) -> String {
 async fn failed(s: &Server, session: &str, schedule: Value, chat: Chat, reason: String, tell_first: bool) {
     if crate::storage::busy_wait::is_busy_message(&reason) && wait_for_database(s, session, &schedule, &reason) {
         return;
+    }
+    if pause_notice::account_trouble(&reason) {
+        return wait_for_account(s, session, &schedule, &chat, &reason).await;
     }
     let d = s.schedules.dispatch().clone();
     let (failures, delay) = {
@@ -858,6 +869,37 @@ fn arm_retry(s: &Server, session: &str, delay: Duration) {
     }
 }
 
+/// The turn failed because of the account behind the chat (capped, signed out, rate limited): nothing is wrong with the
+/// schedule, so the failure is not counted toward a pause. The fire stays pending, the chat is tried again after
+/// `ACCOUNT_RETRY`, and the user is told once that it waits on the account.
+async fn wait_for_account(s: &Server, session: &str, schedule: &Value, chat: &Chat, reason: &str) {
+    let first = {
+        let mut g = s.schedules.dispatch().0.lock().unwrap();
+        g.waiting.entry(session.to_owned()).or_default().insert(schedule["id"].as_i64().unwrap_or(0));
+        let b = g.backoff.entry(session.to_owned()).or_default();
+        if let Some(t) = b.timer.take() {
+            t.abort();
+        }
+        b.until_ms = Some(now_ms() + ACCOUNT_RETRY.as_millis() as i64);
+        !std::mem::replace(&mut b.account_told, true)
+    };
+    plog!(Warn, "scheduler", "", "session={session} schedule {} ({}) waits on its account, not counted as a failure: {reason} Trying the chat again in {}", schedule["id"], schedule["name"].as_str().unwrap_or(""), describe_wait(ACCOUNT_RETRY));
+    arm_retry(s, session, ACCOUNT_RETRY);
+    if first {
+        notify(
+            s,
+            chat,
+            std::slice::from_ref(schedule),
+            format!("account:{}", schedule["id"]),
+            format!("Schedule is waiting on its account: {}", schedule["name"].as_str().unwrap_or("")),
+            format!("{reason} This is the account's problem, not the schedule's, so PPM keeps the schedule waiting and does not pause it. It tries again in {}.", describe_wait(ACCOUNT_RETRY)),
+            None,
+        )
+        .await;
+    }
+    announce(s);
+}
+
 /// The schedule could not go in because PPM's database was busy (its turn never started): nothing ran, so it is not
 /// a failure of the schedule. It is not counted, nobody is told, and the chat is tried again shortly; the fire stays
 /// pending.
@@ -913,6 +955,9 @@ async fn failed_partway(s: &Server, session: &str, schedule: &Value, chat: &Chat
         None,
     )
     .await;
+    if !recurring {
+        tell_pause(s, vec![schedule.clone()], chat, format!("The scheduled turn failed partway ({why})"));
+    }
     announce(s);
 }
 
@@ -946,6 +991,17 @@ async fn notify_paused(s: &Server, paused: &[Value], chat: &Chat, reason: &str) 
         None,
     )
     .await;
+    tell_pause(s, paused.to_vec(), chat, reason.to_owned());
+}
+
+/// Tells the chat the schedules belong to and the project's manager that PPM paused them, off the dispatcher's own
+/// path: a manager's wake can take a while. A chat with no project (`pause_all`: it cannot be reached) gets no note.
+fn tell_pause(s: &Server, paused: Vec<Value>, chat: &Chat, reason: String) {
+    let (server, chat) = (s.clone(), chat.clone());
+    tokio::spawn(async move {
+        let owner = (!chat.project.is_empty()).then(|| pause_notice::Owner { session: &chat.session_id, project: &chat.project, provider: &chat.provider });
+        pause_notice::tell(&pause_notice::LiveEnv(server), &paused, owner, &reason).await;
+    });
 }
 
 /// Every schedule still waiting for the chat, removed from the list.
@@ -998,7 +1054,7 @@ mod tests {
             g.held.insert("orig-1".into());
             g.backoff.insert(
                 "orig-1".into(),
-                Backoff { failures: 2, until_ms: Some(9_999), timer: Some(dummy.clone()), busy: 0 },
+                Backoff { failures: 2, until_ms: Some(9_999), timer: Some(dummy.clone()), busy: 0, ..Default::default() },
             );
             g.flights.insert(
                 "orig-1".into(),
@@ -1163,3 +1219,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dispatch_pause_tests.rs"]
+mod pause_tests;

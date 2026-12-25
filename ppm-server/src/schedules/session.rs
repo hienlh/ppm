@@ -416,6 +416,31 @@ mod tests {
     }
 
     #[test]
+    fn turning_on_a_schedule_ppm_paused_resumes_it_though_its_switch_is_already_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        let proj = dir.path().to_string_lossy().into_owned();
+        let chat = "00000000-0000-4000-8000-00000000e001";
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj]).unwrap();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Chat','2026-12-02T00:00:00.000Z')", [chat]).unwrap();
+        db.execute(
+            "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled,recurring,paused_reason,next_fire_at)
+             VALUES('digest','0 9 * * *','claude',?1,'ping','session',?2,1,1,'Its turn failed: the provider crashed. Schedules in this chat failed 4 times in a row.',NULL)",
+            rusqlite::params![proj, chat],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        let current = store::get(&db, id).unwrap().unwrap();
+        let mut body = Map::new();
+        body.insert("enabled".into(), Value::Bool(true));
+        assert!(patch(&db, &current, &body).is_ok(), "turning it on is accepted");
+        let after = store::get(&db, id).unwrap().unwrap();
+        assert!(after["paused_reason"].is_null(), "{after}");
+        assert!(!after["next_fire_at"].is_null(), "it has a next fire again: {after}");
+        assert_eq!(after["enabled"], 1);
+    }
+
+    #[test]
     fn resolve_target_propagates_classification_db_errors() {
         let ok_chat = "00000000-0000-4000-8000-00000000d001";
 

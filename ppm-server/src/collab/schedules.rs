@@ -506,6 +506,12 @@ fn describe_own(s: &Value, local_zone: &str, held: bool) -> Map<String, Value> {
     m
 }
 
+/// Whether the schedule fires: its switch is on and PPM has not paused it. A schedule PPM paused itself keeps its switch on,
+/// so it is not running, and turning it on is what resumes it.
+fn is_running(schedule: &Value) -> bool {
+    schedule["enabled"].as_i64() == Some(1) && schedule["paused_reason"].as_str().is_none_or(str::is_empty)
+}
+
 fn describe_project_schedule(s: &Value, local_zone: &str) -> Value {
     let zone = s["timezone"].as_str().unwrap_or(local_zone);
     let enabled = s["enabled"].as_i64() == Some(1);
@@ -979,7 +985,7 @@ async fn set_enabled(
             }
             false
         };
-        if (seen["enabled"].as_i64() == Some(1)) == enabled {
+        if is_running(&seen) == enabled {
             return Ok(Err(format!(
                 "Schedule {id} is already {}; nothing to do.",
                 if enabled { "on" } else { "paused" }
@@ -1083,6 +1089,14 @@ mod tests {
     use crate::assistant::telegram::deciding_input::deciding_input;
 
     const SCRIPT: &str = "export default async function main(ctx) {\n  ctx.log('hi');\n}\n";
+
+    #[test]
+    fn a_schedule_ppm_paused_is_not_running_even_with_its_switch_on() {
+        assert!(is_running(&json!({"enabled": 1, "paused_reason": null})));
+        assert!(!is_running(&json!({"enabled": 0, "paused_reason": null})));
+        assert!(!is_running(&json!({"enabled": 1, "paused_reason": "Its turn failed: the provider crashed. Schedules in this chat failed 4 times in a row."})));
+        assert!(is_running(&json!({"enabled": 1, "paused_reason": ""})));
+    }
 
     fn parse_text(v: &Value) -> Value {
         serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap()
