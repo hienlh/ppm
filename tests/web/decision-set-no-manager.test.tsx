@@ -14,7 +14,7 @@ afterAll(uninstallDom);
 const store = await import("../../src/web/stores/assistant-open-cards-store");
 const { useOpenCardsStore } = store;
 const { DecisionSet } = await import("../../src/web/components/assistant/cards/decision-set/decision-set");
-const { cardHasManager } = await import("../../src/web/lib/decision-set/decision-set-model");
+const { cardHasManager, cardOffersAnswers } = await import("../../src/web/lib/decision-set/decision-set-model");
 const { api } = await import("../../src/web/lib/api-client");
 const { resetDecisionSet } = await import("../../src/web/stores/decision-set-store");
 const { act } = await import("react");
@@ -101,6 +101,21 @@ describe("a decision card with no manager chat", () => {
     await settle();
     expect(q("[data-card-tasks] button[title^='Open the chat working on']")?.textContent).toContain("Open chat");
     expect(q("[data-decision-card] button[title='Open manager chat']")).toBeNull();
+  });
+
+  it("keeps the choices of an Overnight card PPM asks itself, which has no manager chat either", async () => {
+    const evening = handedOff({
+      id: "00000162-1111-1111-1111-111111111111", title: "Overnight tonight? [Off]", body: "1. **Bump the app**", okOffered: true,
+      payload: { detected: true, overnight: { night: "2030-01-07", autonomy: "off" }, options: [{ id: "start", label: "Start tonight" }, { id: "skip", label: "Not tonight" }] },
+    } as Partial<Card>);
+    expect(cardOffersAnswers(evening)).toBe(true);
+    expect(cardOffersAnswers(handedOff())).toBe(false);
+    openList = [evening];
+    view = await mount(createElement(DecisionSet));
+    await settle();
+    expect(q("[data-decision-no-manager]")).toBeNull();
+    expect(view.container.querySelector("[data-decision-card]")?.textContent).toContain("Start tonight");
+    expect(q("[data-decision-card] textarea")).toBeNull();
   });
 
   it("is unchanged for a card with a manager chat", async () => {
