@@ -1287,6 +1287,79 @@ impl WithdrawActor<'_> {
     }
 }
 
+/// Withdraws `refs` as replaced by the open card `by_id`, in one transaction, and lists them on that card as a card filed
+/// with `supersedes` lists them: the lines the manager reads, and the changes to announce.
+pub(super) fn withdraw_replaced(
+    db: &mut Connection,
+    caller: &ManagerRow,
+    turn_id: Option<&str>,
+    refs: &[String],
+    by_id: &str,
+    now: i64,
+) -> rusqlite::Result<(String, Vec<(Value, bool)>)> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let title = card_store::read(&tx, by_id)?.and_then(|c| c["title"].as_str().map(str::to_owned)).unwrap_or_default();
+    let reason = withdraw_reason(Some(&json!(format!("Replaced by \"{title}\"")))).unwrap_or_else(|_| "Replaced".into());
+    let (items, mut announcements) = withdraw_cards_in_db(
+        &tx,
+        &caller.session_id,
+        WithdrawActor::Manager { project_key: &caller.project_key },
+        turn_id,
+        refs,
+        &reason,
+        Some((by_id, &title)),
+        None,
+        now,
+        false,
+    )?;
+    if let Some(after) = record_replaced(&tx, by_id, &withdrawn_cards(&items), now)? {
+        announcements.push((after, false));
+    }
+    tx.commit()?;
+    Ok((describe_withdrawals(&items), announcements))
+}
+
+/// The cards a withdrawal took away, as a card's `supersedes` lists them.
+fn withdrawn_cards(items: &[WithdrawItem]) -> Vec<Value> {
+    items
+        .iter()
+        .filter(|w| w.outcome == "withdrawn")
+        .filter_map(|w| w.card.as_ref().map(|(id, t, _)| json!({"id": id, "title": t})))
+        .collect()
+}
+
+/// Adds `replaced` to the open card `card_id`'s `supersedes`, each card once: the card as it is now, or `None` when
+/// nothing was added (no card replaced, or the card no longer waits).
+fn record_replaced(tx: &Transaction<'_>, card_id: &str, replaced: &[Value], now: i64) -> rusqlite::Result<Option<Value>> {
+    if replaced.is_empty() {
+        return Ok(None);
+    }
+    let Some(existing) = card_store::read(tx, card_id)? else { return Ok(None) };
+    if existing["status"] != "open" {
+        return Ok(None);
+    }
+    let mut payload = existing["payload"].clone();
+    if !payload.is_object() {
+        payload = json!({});
+    }
+    let mut known = payload["supersedes"].as_array().cloned().unwrap_or_default();
+    for r in replaced {
+        if !known.iter().any(|k| k["id"] == r["id"]) {
+            known.push(r.clone());
+        }
+    }
+    payload["supersedes"] = Value::Array(known);
+    // Reading a card takes `projectName` out of its payload; it goes back as stored.
+    if let Some(pn) = existing["projectName"].as_str() {
+        payload["projectName"] = json!(pn);
+    }
+    tx.execute(
+        "UPDATE assistant_cards SET payload_json=?, updated_at=? WHERE id=? AND status='open'",
+        params![payload.to_string(), now, card_id],
+    )?;
+    card_store::read(tx, card_id)
+}
+
 fn withdraw_cards_in_db(
     tx: &Transaction<'_>,
     session_id: &str,
@@ -1694,6 +1767,24 @@ async fn call_report_inner(
         return Ok(text_result(&err, true));
     }
 
+    // `supersedes` naming a card of this chat still waiting on the user, of the same kind: that card is rewritten in place
+    // instead of a new one taking its place (`report_supersede_in_place`). A rewrite refused because the user answered
+    // that card meanwhile is filed anew below, as before; any other refusal is the answer.
+    if !args.contains_key("update") && withdraw_on(&ai) {
+        let (c, a) = (caller.clone(), args.clone());
+        if let Some(plan) = api::db(s.clone(), move |db| Ok(super::report_supersede_in_place::plan(db, &c, &a))).await? {
+            let call = super::report_supersede_in_place::update_call(&plan.target, &args);
+            let out = super::report_update::call_update(s.clone(), session_id.clone(), call).await?;
+            if out["isError"] != true {
+                return finish_in_place(&s, &caller, &plan, &out).await;
+            }
+            let target = plan.target.clone();
+            if api::db(s.clone(), move |db| Ok(super::report_supersede_in_place::still_open(db, &target))).await? {
+                return Ok(out);
+            }
+        }
+    }
+
     // `update`: the card is the one already waiting, rewritten in place (`report_update`), and nothing is filed.
     if let Some(target) = args.get("update").and_then(Value::as_str) {
         let mut update = Map::new();
@@ -1815,6 +1906,31 @@ async fn call_report_inner(
         _ => outcome.body,
     };
     Ok(text_result(&body, !outcome.ok))
+}
+
+/// A report that became a rewrite of the card `plan.target`: the other cards `supersedes` named are withdrawn as replaced
+/// by it, and the manager reads what happened.
+async fn finish_in_place(
+    s: &Server,
+    caller: &ManagerRow,
+    plan: &super::report_supersede_in_place::InPlace,
+    out: &Value,
+) -> Result<Value, Failure> {
+    let text = out["content"][0]["text"].as_str().unwrap_or("").to_owned();
+    let mut replaced = None;
+    if !plan.others.is_empty() {
+        let turn_id = s.chats.session_live(&caller.session_id).and_then(|l| l.turn_id);
+        let (c, others, target) = (caller.clone(), plan.others.clone(), plan.target.clone());
+        let now = jiff::Timestamp::now().as_millisecond();
+        let (list, announcements) =
+            api::db(s.clone(), move |db| Ok(withdraw_replaced(db, &c, turn_id.as_deref(), &others, &target, now)?)).await?;
+        for (card, moved) in announcements {
+            card_store::announce(s, &card, moved, "changed").await;
+        }
+        replaced = Some(list);
+    }
+    let body = with_note(&text, &super::report_supersede_in_place::note(&plan.target, replaced.as_deref()));
+    Ok(text_result(&body, false))
 }
 
 async fn finalize_report_db_result(
@@ -1995,39 +2111,9 @@ fn execute_report_tx(
                     if !items.is_empty() {
                         notes.push(format!("Cards it replaces:\n{}", describe_withdrawals(&items)));
                     }
-                    let replaced: Vec<Value> = items
-                        .iter()
-                        .filter(|w| w.outcome == "withdrawn")
-                        .filter_map(|w| w.card.as_ref().map(|(id, t, _)| json!({"id": id, "title": t})))
-                        .collect();
-                    if !created && !replaced.is_empty() {
-                        if let Some(existing) = card_store::read(&tx, &card_id)? {
-                            if existing["status"] == "open" {
-                                let mut payload = existing["payload"].clone();
-                                if !payload.is_object() {
-                                    payload = json!({});
-                                }
-                                let mut known = payload["supersedes"]
-                                    .as_array()
-                                    .cloned()
-                                    .unwrap_or_default();
-                                for r in replaced {
-                                    if !known.iter().any(|k| k["id"] == r["id"]) {
-                                        known.push(r);
-                                    }
-                                }
-                                payload["supersedes"] = Value::Array(known);
-                                if let Some(pn) = existing["projectName"].as_str() {
-                                    payload["projectName"] = json!(pn);
-                                }
-                                tx.execute(
-                                    "UPDATE assistant_cards SET payload_json=?, updated_at=? WHERE id=? AND status='open'",
-                                    params![payload.to_string(), now, card_id],
-                                )?;
-                                if let Some(after) = card_store::read(&tx, &card_id)? {
-                                    announcements.push((after, false, "changed"));
-                                }
-                            }
+                    if !created {
+                        if let Some(after) = record_replaced(&tx, &card_id, &withdrawn_cards(&items), now)? {
+                            announcements.push((after, false, "changed"));
                         }
                     }
                     withdrawn_json = Some(

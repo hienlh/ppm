@@ -151,6 +151,7 @@ pub(crate) mod rules_propose_tool;
 pub(crate) mod report_duplicates;
 pub(crate) mod report_tools;
 pub(crate) mod report_update;
+pub(crate) mod report_supersede_in_place;
 pub(crate) mod report_cleanup;
 pub(crate) mod card_button_check;
 pub(crate) mod card_glossary;
