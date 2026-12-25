@@ -353,8 +353,9 @@ send({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1', 'tool_
     assert_eq!(phases(&frames[done..]), vec!["idle"], "the chat stays idle: {frames:?}");
 }
 
-/// A task that ends after the turn's result; the parked CLI then opens a turn of its own (its `init`) to answer it, on the
-/// account it is signed in to.
+/// A task that ends after the turn's result while the chat still reads its CLI (a task runs): the notification is
+/// heard in the turn loop, where the CLI is about to answer it in a turn of its own, on the account it is signed in to.
+/// (The same stop runs for a parked CLI whose own turn opens with `init`.)
 const LATE_END: &str = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
 assistant('a-1', 'started it')\n\
 result()\n\

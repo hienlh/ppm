@@ -6483,7 +6483,10 @@ impl Turn {
         let session = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
         // The turn may be one no lifecycle event reports (an internal turn's follow-up), and the card can be dismissed:
         // the chat's manager and the stall watch hear of it directly, so the chat does not stand still unseen.
-        crate::tasks::child_alerts::chat_held_by_account(&session, message.lines().next().unwrap_or(""));
+        // Not while a queued message carries the chat on (it starts at once on an account that can take it).
+        if !self.queue_ready() {
+            crate::tasks::child_alerts::chat_held_by_account(&session, message.lines().next().unwrap_or(""));
+        }
         self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
         Ok(())
     }
@@ -6510,6 +6513,10 @@ impl Turn {
     /// spent, no Overnight night holds the chat to its account (it keeps the account the night's budget gave it), and
     /// the account pick would hand another one out.
     async fn another_account_can_take_capped_turn(&self, fable: bool) -> bool {
+        // A chat PPM opened in a loose folder (`__internal__`) cannot be handed a note: `deliver_system_note` refuses that project.
+        if self.project == super::internal::PROJECT {
+            return false;
+        }
         let (ends, session) = {
             let p = self.preview.lock().unwrap();
             (p.task_ends.len(), p.canonical.clone().unwrap_or_else(|| self.id.clone()))
@@ -6518,7 +6525,8 @@ impl Turn {
             return false;
         }
         let id = self.id.clone();
-        let night = api::db(self.server.clone(), move |db| Ok(crate::overnight::store::binding(db, &id).ok().flatten().is_some())).await.unwrap_or(true);
+        // A read that fails counts as a night: the chat then keeps its account and is stopped.
+        let night = api::db(self.server.clone(), move |db| Ok(crate::overnight::store::binding(db, &id)?.is_some())).await.unwrap_or(true);
         !night && crate::accounts::claude_account_can_take_turn(self.server.clone(), fable).await
     }
     /// The chat goes on with another account: PPM closes the CLI that is on the capped one before it spends and tells the
@@ -6530,8 +6538,8 @@ impl Turn {
             super::prompt_turn_binder::forget(&self.id);
         }
         self.close_capped_cli(conn, nested_spy).await?;
+        // The turn that follows says it switched account ("… reached its cap; switched to …") when it picks one.
         self.emit(json!({"type":"phase_changed","phase":"idle"}));
-        self.emit(json!({"type":"status_update","phase":"notice","message":format!("{label} reached its usage cap; the chat goes on with another account")}));
         self.wake_for_task_ends("account_capped", Some(label));
         Ok(())
     }
@@ -9798,8 +9806,20 @@ impl Turn {
         }
         let text = bw::background_message(&ends, &reason_text, bw::read_tail);
         let (server, project, id) = (self.server.clone(), self.project.clone(), self.id.clone());
+        // A chat moved off a capped account whose note cannot be delivered is stopped for want of one, as before the move.
+        let moved_off = (why == "account_capped").then(|| (capped_account.unwrap_or("its account").to_owned(), server.clone(), project.clone(), id.clone()));
         tokio::spawn(async move {
             let sent = deliver_system_note(server, project, id, "claude".into(), text).await;
+            if let (Err(e), Some((label, server, project, id))) = (&sent, &moved_off) {
+                for end in &ends {
+                    crate::tasks::child_alerts::background_task_ended(session.clone(), &end.task_id, Some(end.command.as_str()).filter(|c| !c.is_empty()), &end.status);
+                }
+                let message = format!("{label} reached its usage cap, and PPM could not hand this chat on to another account: {}.\nSend a message, or press Continue, to go on.", e.1);
+                if let Err(w) = crate::accounts::session_status::waiting(server, project, id, &message, crate::accounts::usage_caps::STOP_SUBTYPE).await {
+                    log_warn!("chat", "session={session} hold report failed: {}", w.1);
+                }
+                crate::tasks::child_alerts::chat_held_by_account(&session, message.lines().next().unwrap_or(""));
+            }
             // A wake no turn answers is told to the chat's manager, as the memory guard's is.
             if let (Ok(queued), Some(ports)) = (&sent, crate::assistant::telegram::ports::get()) {
                 let _ = ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::Woken {
