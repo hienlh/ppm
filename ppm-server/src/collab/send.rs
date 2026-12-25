@@ -812,7 +812,8 @@ mod card_withdrawal_tests {
 
     /// TS 8477662a5: a message PPM itself started (the morning digest, restart news: the Assistant's turn started by PPM)
     /// never withdraws the card a manager waits on, which a user may be about to answer; the sender hears what it waits
-    /// behind. The same message from a turn the user started withdraws it.
+    /// behind. Only the user's own words withdraw a PPM card, so the same message from an Assistant turn the user started
+    /// waits behind the card too: it is still an AI's message. The user's answer settles the card.
     #[tokio::test]
     async fn a_message_ppm_itself_started_never_withdraws_the_managers_card() {
         let dir = tempfile::tempdir().unwrap();
@@ -864,8 +865,12 @@ mod card_withdrawal_tests {
 
         let out = send(by_user, "How is the build going?").await;
         assert!(commands.try_recv().is_ok());
-        assert!(!s.collab_approvals.has(&card), "a message the user's turn sent withdraws it: {out}");
-        assert!(matches!(task.await.unwrap(), super::super::approvals::Outcome::Refused { reason: "withdrawn", .. }));
+        assert!(s.collab_approvals.has(&card), "an AI's message never withdraws it, even from a turn the user started: {out}");
+        assert_ne!(out["delivered"], "inserted", "{out}");
+        assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("never withdraws")), "{out}");
+        assert!(!task.is_finished());
+        assert!(s.collab_approvals.settle_test(&card, "allow_once"));
+        assert_eq!(task.await.unwrap(), super::super::approvals::Outcome::Allowed("allow_once".into()));
     }
 
     /// TS `deliverToSession`: a message queued behind the provider's own card (nothing withdraws it) tells the sender

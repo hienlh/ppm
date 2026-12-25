@@ -78,6 +78,9 @@ async fn fixture(accounts: bool, flags: &[&str]) -> Fixture {
             db.execute("INSERT INTO managed_accounts(provider,id,metadata,credentials) VALUES('codex',?,?,'')", rusqlite::params![id, record.to_string()]).unwrap();
             server.account_codex.set_quota(id, json!({"sevenDay":0.1,"weekly":{"utilization":0.1,"resetsAt":"2099-01-07T00:00:00.000Z","windowHours":168.0},"activeAccountId":id}));
         }
+        // A refused account is replaced only by one the project approved as a fallback (`codex_fallback::allowed`).
+        let approved = json!({"codexFallbackAccounts": ACCOUNTS}).to_string();
+        db.execute("INSERT INTO project_settings(name,extra) VALUES('demo',?1)", [approved]).unwrap();
     }
     let cli_dir = tmp.path().join("cli");
     std::fs::create_dir_all(&cli_dir).unwrap();

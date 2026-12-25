@@ -121,8 +121,9 @@ async fn a_turn_the_cli_opened_by_itself_is_told_as_running_and_cut() {
     dones(&mut rig, 1).await;
     settle(1000).await;
     let row = status_row(&rig).await;
-    // As the live PPM read when a deploy counted nobody: idle, in a turn all the same.
-    assert_eq!(row["phase"], "idle", "{row}");
+    // The chat shows the CLI's own turn working from its first block (`queued_turn_started`), and the row still marks it
+    // as a turn the CLI opened by itself, which a deploy has to count as cut.
+    assert_eq!(row["phase"], "thinking", "{row}");
     assert_eq!((&row["ownTurn"], &row["lastTurn"]["outcome"]), (&json!(true), &json!("running")), "{row}");
     let (cut_off, background) = restart_now(&rig);
     assert_eq!(cut_off.len(), 1, "{cut_off:?}");
