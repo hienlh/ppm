@@ -1156,3 +1156,20 @@ Rủi ro biên dịch (mốc 3): `model_change::claude_offers` đổi chữ ký 
 | 25/12 07:00 | Gộp sửa ngoặc của đợt 5 (8b77cfb6f) | merge `977c2622a`; quét cân ngoặc 457 file .rs đổi kể từ 0.28.0: 0 lỗi. Xin lượt check |
 | 25/12 07:20 | Mac `ppm396-977c2622a-check4` (cargo check) | **FAILED** sau 80 s, 8 lỗi (4 nguồn): `claude_host.rs` gọi `tasks::child_check::strip_ansi` (child_check không đăng ký) → `chat::background_wake::strip_ansi`; `codex/cli.rs` gọi `platform::hide_console` (của rr) → `hidden_spawn::hide` (4 lỗi theo sau là hệ quả); `claude.rs::cancel_confirmed` (đợt 5 viết) `link.close().await.is_err()` nhưng `HostLink::close` đồng bộ → `link.close()` rồi `wait_for_confirmed_close`; `schedules/run.rs` `limits_in_bypass(s)` → `(s, false)`. Sửa một lần, xin lượt lại |
 | 25/12 07:43 | Mac `ppm396-4c17ae009-check5` (cargo check; swap chờ 3 lần 8,47→8,07→8,00→7,77 GiB) | **XANH** (90 s, exit 0). Nhánh gộp biên dịch được với mọi đợt (0–4, 4b, 4c, 6, 1b, 7a, 5 trừ heavy_gate). Chưa biên dịch code test của đợt 5/4b/4c |
+
+## Soát test trước lượt full (đợt 5, nhánh `merge/ppm396-w5c`, gốc `8fd9f17d6`)
+
+Phạm vi: code test trong 72 file `.rs` đổi từ `f166ef94e` thuộc vùng đợt 5 (chat/**, claude.rs, claude_host.rs, codex*, vault/**, proxy/**, basic/**, schedules/**, specs/**, tab_tools/**, agent_transcript/**, accounts/**, collab/**). Không cargo; đọc lời gọi trong test với chữ ký hiện tại (5 người soát song song, kết quả kiểm lại trước khi sửa). Không đụng assistant/learn/overnight/ops/next_step.
+
+| Loại | Chỗ | Commit |
+|---|---|---|
+| Helper đổi tên | `claude.rs:1713`, `claude_host.rs:827`: `crate::test_fake_script::write_fake_script` → `crate::test_fakes::write_fake` | `10459d311` |
+| Thiếu thứ bên mình không có | `chat/socket_codex_vault_tests.rs`: import `super::live_mode_tests::{fixture_with, Fixture}` (fixture của rr) → fixture riêng trong file (`write_fake`) | `61ae90c11` |
+| Clippy | `vault/agy_store.rs` test: 4 `vec!` chỉ dùng như slice → mảng (`useless_vec`); `&body` ở lần dùng cuối → `body` | `c840946b8` |
+| Chữ ký / đường dẫn / field struct | không thấy lỗi: `pick_mode` 6 tham số, `LiveSessionState` 5 field, `Turn` 21 field, `Handle` 16 field, `SmartChat` 6 field, `SharedProviderContextOptions` 6 field, `TurnFacts`, `CodexCut`, `VaultRequestContext`… đều khớp | — |
+
+Không chắc (chỉ lộ khi chạy):
+- `socket_peer_turn_tests.rs`: 2 ca dựa vào cửa sổ 2 s của rr (đã biết; sửa theo hành vi bên mình nếu đỏ).
+- `tab_tools/work_stats` (ca range) cần `chat_provider` coi hàng `chat_sessions` trơn là claude; `basic/chat_fork` test Codex phụ thuộc `rollout::read` tìm file dưới home tài khoản.
+- Mọi module test `#[cfg(all(test, unix))]` (socket_*_tests, test_fakes) chỉ biên dịch trên Mac/Linux.
+- `tab_tools/codex_turns.rs`: `let lines = vec![..]; f(&lines)` có thể bị `useless_vec`, nhưng mẫu này có từ trước `f166ef94e` (không thuộc phần đổi).
