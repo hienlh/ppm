@@ -14,6 +14,13 @@ static WRAPPERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 static ASSIGNMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").unwrap());
 
+/// What a PowerShell assignment's left side looks like: a variable, or a hashtable key.
+static PS_ASSIGN_TARGET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\$[\w:{}.]+|[A-Za-z_]\w*)$").unwrap());
+static PS_ASSIGN_OP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([-+*/%]|\?\?)?=$").unwrap());
+static PS_GLUED_ASSIGN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\$[\w:{}.]+|[A-Za-z_]\w*)=(.*)$").unwrap());
+
 /// Which shell's quoting a command string follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dialect {
@@ -84,6 +91,10 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
                 if chars[i] != '\n' {
                     word.push(chars[i]);
                 }
+            } else if ps && q == '"' && ch == '`' && i + 1 < chars.len() {
+                // Inside "...", PowerShell's backtick escapes the next character.
+                i += 1;
+                word.push(chars[i]);
             } else {
                 word.push(ch);
             }
@@ -107,6 +118,20 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
             i += 2;
             continue;
         }
+        if ps && ch == '`' {
+            // PowerShell's escape: `` Re`move-Item `` is `Remove-Item`; a backtick before a line end continues the line.
+            match chars.get(i + 1) {
+                Some('\r') => i += if chars.get(i + 2) == Some(&'\n') { 3 } else { 2 },
+                Some('\n') => i += 2,
+                Some(&next) => {
+                    word.push(next);
+                    in_word = true;
+                    i += 2;
+                }
+                None => i += 1,
+            }
+            continue;
+        }
         if escapes && ch == '\\' && i + 1 < chars.len() {
             i += 1;
             word.push(chars[i]);
@@ -116,11 +141,16 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
         }
         if ps && ch == '{' {
             // A script block's `{` starts the commands inside it (`if (…) { Remove-Item … }`,
-            // `ForEach-Object { … }`, `try { … }`); `${…}` and `@{…}` stay one word.
-            if word.ends_with('$') || word.ends_with('@') {
+            // `ForEach-Object { … }`, `try { … }`); so does a hashtable's `@{`, whose values run commands
+            // (`@{ x = Remove-Item … }`). `${…}` stays one word.
+            if word.ends_with('$') {
                 word.push(ch);
                 word_braces += 1;
             } else {
+                if word.ends_with('@') {
+                    word.pop();
+                    in_word = !word.is_empty();
+                }
                 end_command(&mut out, &mut words, &mut word, &mut in_word);
                 word_braces = 0;
             }
@@ -186,6 +216,26 @@ pub(crate) fn unwrap_in(mut words: Vec<String>, dialect: Dialect) -> Vec<String>
             }
             if matches!(words[i].to_ascii_lowercase().as_str(), "call" | "do" | "else") {
                 i += 1;
+                continue;
+            }
+        }
+        if dialect == Dialect::Bash && words[i] == "function" {
+            // `function f { rm …; }`: the name, then `{`, lead to the body.
+            i += 2;
+            continue;
+        }
+        if dialect == Dialect::PowerShell {
+            // `$r = Remove-Item …` and a hashtable entry `x = Remove-Item …` run the command on the right.
+            if PS_ASSIGN_TARGET.is_match(&words[i]) && words.get(i + 1).is_some_and(|w| PS_ASSIGN_OP.is_match(w)) {
+                i += 2;
+                continue;
+            }
+            if let Some(rhs) = PS_GLUED_ASSIGN.captures(&words[i]).map(|c| c[1].to_owned()) {
+                if rhs.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    words[i] = rhs;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
         }

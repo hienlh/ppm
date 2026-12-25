@@ -20,7 +20,7 @@ use crate::chat::remembered_approvals::{
 use serde_json::json;
 use std::{collections::HashMap, path::PathBuf};
 
-fn fixture_dirs() -> (tempfile::TempDir, tempfile::TempDir, String, PathBuf) {
+pub(super) fn fixture_dirs() -> (tempfile::TempDir, tempfile::TempDir, String, PathBuf) {
     // A project root is a plain path, as PPM stores it: on Windows `canonicalize` gives the verbatim `\\?\C:\…`
     // form, which the read-only check rightly refuses as a device path.
     let root_tmp = tempfile::tempdir().unwrap();
@@ -33,14 +33,14 @@ fn fixture_dirs() -> (tempfile::TempDir, tempfile::TempDir, String, PathBuf) {
     (root_tmp, home_tmp, root_str, home)
 }
 
-fn prod_markers() -> ProductionMarkers {
+pub(super) fn prod_markers() -> ProductionMarkers {
     ProductionMarkers {
         keywords: vec!["prod".into()],
         hosts: vec!["db.acme.io".into()],
     }
 }
 
-fn cats(command: &str, root: &str, cwd: &str, prod: &ProductionMarkers) -> Vec<&'static str> {
+pub(super) fn cats(command: &str, root: &str, cwd: &str, prod: &ProductionMarkers) -> Vec<&'static str> {
     let call = claude_smart_call("Bash", &json!({"command": command}), Some(cwd));
     hard_limits_of(
         &call,
@@ -55,7 +55,7 @@ fn cats(command: &str, root: &str, cwd: &str, prod: &ProductionMarkers) -> Vec<&
     .collect()
 }
 
-fn ps_cats(command: &str, root: &str, cwd: &str, prod: &ProductionMarkers) -> Vec<&'static str> {
+pub(super) fn ps_cats(command: &str, root: &str, cwd: &str, prod: &ProductionMarkers) -> Vec<&'static str> {
     let call = claude_smart_call("PowerShell", &json!({"command": command}), Some(cwd));
     hard_limits_of(
         &call,
@@ -130,14 +130,14 @@ m""#, false),
             vec!["rm", "a"],
         ]
     );
-    // PowerShell: a script block's `{` `}` cut commands and `try`/`catch`/… lead to the next word; `${…}` and
-    // `@{…}` stay one word.
+    // PowerShell: a script block's `{` `}` cut commands and `try`/`catch`/… lead to the next word; `${…}` stays
+    // one word. A hashtable's `@{` cuts too (its values run commands), and an assignment leads to its right side, so
+    // `$h = @{a=1}` leaves no command.
     assert_eq!(
         simple_commands(r"try { Remove-Item -Recurse C:\x } catch {}; Remove-Item ${env:TEMP}\a; $h = @{a=1}", true),
         vec![
             vec!["remove-item", "-Recurse", r"C:\x"],
             vec!["remove-item", r"${env:TEMP}\a"],
-            vec!["$h", "=", "@{a=1}"],
         ]
     );
     // Unquoted, bash still eats every `\`; single quotes keep it.
