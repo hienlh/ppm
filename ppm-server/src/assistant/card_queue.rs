@@ -3,20 +3,26 @@
 //! Managers often send several cards about one matter at once ("mục 1/8" … "mục 8/8", or five cards about one task in
 //! three minutes). The user answers them one by one anyway, and a card read while seven others of the same matter wait
 //! is harder to answer than one read alone. So a `needs_decision` card whose series already has a card waiting — the
-//! same task (`aboutTask`), or the same numbered run in its title — is held here instead of filed. When that card
-//! leaves Waiting on you (answered, pressed, withdrawn, replaced, expired), the next card of the series is filed through
-//! the ordinary report path, at once: the user's answer goes to the manager straight away as always, and the next card
-//! does not wait for the manager to finish acting on it.
+//! same task (`aboutTask`), or the same numbered run in its title — is held here instead of filed. It is held inside the
+//! filing transaction, after every check filing makes (so a held card is one PPM already accepted), and the decision and
+//! the hold are one step, so two cards of a series sent at once cannot both get through.
+//!
+//! When that card leaves Waiting on you (answered, pressed, withdrawn, replaced, expired), the next card of the series is
+//! filed at once through the ordinary report path (`report_tools::file_queued`): the user's answer goes to the manager
+//! straight away as always, and the next card does not wait for the manager to finish acting on it. A row is marked
+//! filed in the same transaction that files its card, so a restart between the two never loses or doubles it.
 //!
 //! When several series free up at once, the card of the most pressing task goes first (task urgency, then importance,
-//! then age); within one series cards keep the order the manager sent them. Urgent cards and cards that replace an
-//! earlier one (`supersedes`) are never held. Off when the user turns off Settings → PPM Assistant → "Show me one card
-//! of a matter at a time" (`assistant.card_queue`); turning it off files everything held.
-use super::card_lint::series_position;
+//! then age); within one series cards keep the order the manager sent them. Urgent cards, cards that replace an earlier
+//! one (`supersedes`), cards with files or images and reports with a hand-off (`needs`) are never held. A manager drops
+//! a held card with `report_withdraw` and its `q-…` id; a held card whose task closed is dropped. Off when the user turns
+//! off Settings → PPM Assistant → "Show me one card of a matter at a time" (`assistant.card_queue`); turning it off files
+//! everything held.
+use super::card_lint::series_match;
 use crate::{api, Server};
 use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 
 /// The settings key, under the Assistant's settings.
@@ -25,28 +31,23 @@ pub const SETTING: &str = "card_queue";
 pub const STALE_MS: i64 = 72 * 60 * 60_000;
 /// How often the queue is looked at even without a card change (a card that expired without an announcement).
 const TICK: Duration = Duration::from_secs(30);
+/// A held card's id starts with this, so `report_withdraw` can tell it from a card id.
+pub const ID_PREFIX: &str = "q-";
 
 /// Whether the user left the queue on (default on: it is how every user sees a series, not one user's rule).
 pub fn enabled(assistant_settings: &Value) -> bool {
     assistant_settings[SETTING].as_bool().unwrap_or(true)
 }
 
-/// The part of a numbered title before its counter, lowercased: "#508 mục 6/8: tailnet" → "#508 mục".
-fn series_stem(title: &str, n: u32, total: u32) -> Option<String> {
-    let counter = regex::Regex::new(&format!(r"{n}\s*/\s*{total}")).ok()?;
-    let at = counter.find(title)?.start();
-    let stem = title[..at].trim_end_matches(|c: char| c.is_whitespace() || "([·:-–—".contains(c));
-    Some(stem.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-/// The series a card belongs to: its task when it names one, else its numbered run (per manager chat). `None`: the
-/// card stands alone.
+/// The series a card belongs to: its task when it names one, else its numbered run (per manager chat), keyed by the
+/// part of the title before the counter and the run's length. `None`: the card stands alone.
 pub fn series_key(project_key: &str, session_id: &str, title: &str, task_id: Option<&str>) -> Option<String> {
     if let Some(task) = task_id.filter(|t| !t.is_empty()) {
         return Some(format!("task\n{project_key}\n{task}"));
     }
-    let (n, total) = series_position(title)?;
-    let stem = series_stem(title, n, total)?;
+    let (at, _, total) = series_match(title)?;
+    let stem = title[..at].trim_end_matches(|c: char| c.is_whitespace() || "([·:-–—".contains(c) || c.is_alphabetic() && c.eq_ignore_ascii_case(&'q'));
+    let stem = stem.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     Some(format!("series\n{session_id}\n{stem}\n{total}"))
 }
 
@@ -68,8 +69,11 @@ fn open_in_series(db: &Connection, project_key: &str, key: &str) -> rusqlite::Re
     Ok(None)
 }
 
-fn pending_in_series(db: &Connection, key: &str) -> rusqlite::Result<i64> {
-    db.query_row("SELECT count(*) FROM assistant_card_queue WHERE series=?1 AND released_at IS NULL", params![key], |r| r.get(0))
+/// Rows of a series still to come: held, or let through and not yet filed (in flight).
+const WAITING_ROWS: &str = "released_at IS NULL OR outcome IS NULL";
+
+fn waiting_in_series(db: &Connection, key: &str) -> rusqlite::Result<i64> {
+    db.query_row(&format!("SELECT count(*) FROM assistant_card_queue WHERE series=?1 AND ({WAITING_ROWS})"), params![key], |r| r.get(0))
 }
 
 /// What becomes of a report: filed now, or held behind the series' waiting card.
@@ -80,7 +84,7 @@ pub enum Decision {
     Hold { key: String, position: i64, behind: String },
 }
 
-/// Whether this report is held. `task_id` is the task its `task` names, when the user allows `task` at all.
+/// Whether this report is held. `task_id` is the task filing resolved its `task` to.
 pub fn decide(
     db: &Connection,
     assistant_settings: &Value,
@@ -95,31 +99,58 @@ pub fn decide(
     }
     let title = args.get("title").and_then(Value::as_str).unwrap_or("");
     let Some(key) = series_key(project_key, session_id, title, task_id) else { return Ok(Decision::File) };
-    let pending = pending_in_series(db, &key)?;
+    let waiting = waiting_in_series(db, &key)?;
     let open = open_in_series(db, project_key, &key)?;
-    if open.is_none() && pending == 0 {
+    if open.is_none() && waiting == 0 {
         return Ok(Decision::File);
     }
     let behind = match open {
         Some((_, title)) => title,
         None => db.query_row(
-            "SELECT title FROM assistant_card_queue WHERE series=?1 AND released_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            &format!("SELECT title FROM assistant_card_queue WHERE series=?1 AND ({WAITING_ROWS}) ORDER BY created_at DESC, rowid DESC LIMIT 1"),
             params![key],
             |r| r.get(0),
         )?,
     };
-    Ok(Decision::Hold { key, position: pending + 1, behind })
+    // The ones in flight are counted too: they show before this one.
+    let held_before: i64 = db.query_row("SELECT count(*) FROM assistant_card_queue WHERE series=?1 AND released_at IS NULL", params![key], |r| r.get(0))?;
+    Ok(Decision::Hold { key, position: held_before + 1, behind })
 }
 
 /// Holds a checked report; returns the row's id.
 pub fn enqueue(db: &Connection, key: &str, project_key: &str, session_id: &str, task_id: Option<&str>, args: &Map<String, Value>, now: i64) -> rusqlite::Result<String> {
-    let id = format!("q-{}", uuid::Uuid::new_v4());
+    let id = format!("{ID_PREFIX}{}", uuid::Uuid::new_v4());
     let title = args.get("title").and_then(Value::as_str).unwrap_or("");
     db.execute(
         "INSERT INTO assistant_card_queue(id,project_key,session_id,series,task_id,title,args_json,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![id, project_key, session_id, key, task_id, title, Value::Object(args.clone()).to_string(), now],
     )?;
     Ok(id)
+}
+
+/// Called by filing, inside its transaction, once the report passed every check: holds it when its series already has a
+/// card waiting, returning the manager's answer; `None` files it now.
+pub fn hold_in_tx(
+    db: &Connection,
+    assistant_settings: &Value,
+    project_key: &str,
+    session_id: &str,
+    args: &Map<String, Value>,
+    task_id: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
+    Ok(match decide(db, assistant_settings, project_key, session_id, args, task_id)? {
+        Decision::File => None,
+        Decision::Hold { key, position, behind } => {
+            let id = enqueue(db, &key, project_key, session_id, task_id, args, now)?;
+            Some(held_answer(&id, position, &behind))
+        }
+    })
+}
+
+/// Called by filing, inside the transaction that files a released report's card.
+pub fn mark_filed(db: &Connection, queue_id: &str, card_id: &str) -> rusqlite::Result<()> {
+    record_outcome(db, queue_id, Some(card_id), "filed")
 }
 
 /// What the manager is told about a held card.
@@ -130,7 +161,7 @@ pub fn held_answer(id: &str, position: i64, behind: &str) -> String {
         "queueId": id,
         "position": position,
         "note": format!(
-            "Not shown yet: the user sees one card of a matter at a time. This card is {place} behind \"{behind}\" and goes to them by itself as soon as they answer that card or it leaves Waiting on you (withdrawn, replaced, expired). Their answer to each card reaches you the moment they give it: act on it at once, without waiting for the rest. A card held more than 72 hours is dropped as stale."
+            "Not shown yet: the user sees one card of a matter at a time. This card is {place} behind \"{behind}\" and goes to them by itself as soon as they answer that card or it leaves Waiting on you (withdrawn, replaced, expired). Their answer to each card reaches you the moment they give it: act on it at once, without waiting for the rest. If this card is no longer needed, drop it with `report_withdraw` and cards: [\"{id}\"]. A card held more than 72 hours is dropped as stale."
         ),
     })
     .to_string()
@@ -160,89 +191,44 @@ fn rank(priority: &Value) -> (u8, u8) {
     (urgency, importance)
 }
 
-/// Whether the duplicate guard (`report_duplicates`) will ask the manager what this card is to one already waiting:
-/// replace it, update it, or a different matter. Such a card is filed, not held, so that question still comes; the
-/// queue holds what the guard lets through (a card marked `distinct`, or one that looks like no waiting card).
-pub fn guard_would_ask(
-    db: &Connection,
-    assistant_settings: &Value,
-    project_key: &str,
-    args: &Map<String, Value>,
-    task_id: Option<&str>,
-    withdraw_enabled: bool,
-) -> rusqlite::Result<bool> {
-    use super::report_duplicates as dup;
-    if !withdraw_enabled || !dup::enabled(assistant_settings) || args.get("distinct") == Some(&json!(true)) {
-        return Ok(false);
-    }
-    let Some(class) = dup::class_of("needs_decision") else { return Ok(false) };
-    let task = task_id.map(|id| json!({"taskId": id, "ref": ""}));
-    let title = args.get("title").and_then(Value::as_str).unwrap_or("");
-    let new = dup::NewCard { class, title, task: task.as_ref(), chat: None };
-    let open = super::report_tools::open_cards_of_manager(db, project_key, None)?;
-    Ok(!dup::find_related(&open, &new, dup::title_threshold(assistant_settings)).is_empty())
+/// After a restart: rows let through whose card was never filed (filing marks its row in the same transaction) wait
+/// again, so none is lost.
+pub fn recover(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute("UPDATE assistant_card_queue SET released_at=NULL WHERE released_at IS NOT NULL AND outcome IS NULL", [])
 }
 
-/// Holds a decision card behind its series' waiting card, when it belongs to one. Returns the manager's answer when it
-/// was held, `None` to file it now. Fails open: a card the queue could not read or write is filed.
-pub(crate) async fn hold_if_series(
-    s: &Server,
-    project_key: &str,
-    session_id: &str,
-    args: &Map<String, Value>,
-    task_allowed: bool,
-    assistant_settings: &Value,
-) -> Option<String> {
-    if !enabled(assistant_settings) || args.get("kind").and_then(Value::as_str) != Some("needs_decision") {
-        return None;
-    }
-    let (project_key, session_id, args, settings) = (project_key.to_owned(), session_id.to_owned(), args.clone(), assistant_settings.clone());
-    let now = jiff::Timestamp::now().as_millisecond();
-    let held = api::db(s.clone(), move |db| {
-        // `task` is only honoured when the user allows it; otherwise filing refuses the card and it must not be held.
-        let task_id = match (task_allowed, args.get("task").and_then(Value::as_str)) {
-            (true, Some(task)) => super::card_user_said::task_id(db, &project_key, task)?,
-            _ => None,
-        };
-        if guard_would_ask(db, &settings, &project_key, &args, task_id.as_deref(), task_allowed)? {
-            return Ok(None);
-        }
-        Ok(match decide(db, &settings, &project_key, &session_id, &args, task_id.as_deref())? {
-            Decision::File => None,
-            Decision::Hold { key, position, behind } => {
-                let id = enqueue(db, &key, &project_key, &session_id, task_id.as_deref(), &args, now)?;
-                Some(held_answer(&id, position, &behind))
-            }
-        })
-    })
-    .await;
-    held.unwrap_or_else(|e| {
-        log_warn!("assistant-cards", "could not check the card series queue, card filed: {}", e.1);
-        None
-    })
-}
-
-/// Takes every held report that may go now: the oldest of each series whose open card is gone (or every held report
-/// when the queue is off), most pressing first. Each is marked released here, so a report is never let through twice.
-/// Stale ones are dropped. `today` is the local date (`YYYY-MM-DD`) the task urgency is read for.
+/// Takes every held report that may go now: the oldest of each series whose open card is gone and that has nothing in
+/// flight (or every held report when the queue is off), most pressing first. Each is marked let through here, so a
+/// report is never let through twice. Stale ones and ones whose task closed are dropped. `today` is the local date
+/// (`YYYY-MM-DD`) the task urgency is read for.
 pub fn claim_due(db: &Connection, queue_on: bool, now: i64, today: &str) -> rusqlite::Result<Vec<Released>> {
     let stale = db.execute(
         "UPDATE assistant_card_queue SET released_at=?1, outcome='dropped: stale' WHERE released_at IS NULL AND created_at<?2",
         params![now, now - STALE_MS],
     )?;
-    if stale > 0 {
-        log_warn!("assistant-cards", "dropped {stale} held decision card(s) older than 72 hours");
+    let closed = db.execute(
+        "UPDATE assistant_card_queue SET released_at=?1, outcome='dropped: task closed' WHERE released_at IS NULL AND task_id IN
+           (SELECT id FROM tasks WHERE closed_at IS NOT NULL OR deleted_at IS NOT NULL)",
+        params![now],
+    )?;
+    if stale + closed > 0 {
+        log_warn!("assistant-cards", "dropped {stale} held decision card(s) older than 72 hours and {closed} whose task closed");
     }
+    // A series with a card in flight waits for it to be filed.
+    let mut seen: HashSet<String> = {
+        let mut stmt = db.prepare("SELECT DISTINCT series FROM assistant_card_queue WHERE released_at IS NOT NULL AND outcome IS NULL")?;
+        let busy = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+        if queue_on { busy } else { HashSet::new() }
+    };
     let mut stmt = db.prepare(
-        "SELECT q.id, q.project_key, q.session_id, q.series, q.task_id, q.args_json, q.created_at FROM assistant_card_queue q
-         WHERE q.released_at IS NULL ORDER BY q.created_at, q.rowid",
+        "SELECT id, project_key, session_id, series, task_id, args_json, created_at FROM assistant_card_queue
+         WHERE released_at IS NULL ORDER BY created_at, rowid",
     )?;
     let rows = stmt
         .query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut seen = std::collections::HashSet::new();
     let mut due = Vec::new();
     for (id, project_key, session_id, series, task_id, args, created_at) in rows {
         if queue_on {
@@ -269,10 +255,49 @@ pub fn claim_due(db: &Connection, queue_on: bool, now: i64, today: &str) -> rusq
     Ok(released)
 }
 
-/// Notes what filing a released report gave: the card's id, or why it was not filed.
+/// Notes what became of a row: the card filed for it, or why there is none.
 pub fn record_outcome(db: &Connection, id: &str, card_id: Option<&str>, outcome: &str) -> rusqlite::Result<()> {
     db.execute("UPDATE assistant_card_queue SET released_card=?2, outcome=?3 WHERE id=?1", params![id, card_id, outcome])?;
     Ok(())
+}
+
+/// The refs `report_withdraw`'s `cards` names: a list, or one string (comma or space separated).
+fn card_refs(cards: &Value) -> Vec<String> {
+    match cards {
+        Value::Array(all) => all.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
+        Value::String(one) => one.split([',', ' ', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// What `report_withdraw` does with held cards (`q-…` ids): drops the ones this manager chat holds, and leaves the
+/// rest of the call to the ordinary withdrawal. Returns the call left over (`None` when it named only held cards) and
+/// a line for the manager's answer.
+pub fn withdraw_held(db: &Connection, session_id: &str, args: &Map<String, Value>, now: i64) -> rusqlite::Result<(Option<Map<String, Value>>, Option<String>)> {
+    let Some(cards) = args.get("cards") else { return Ok((Some(args.clone()), None)) };
+    let refs = card_refs(cards);
+    let (held, rest): (Vec<String>, Vec<String>) = refs.into_iter().partition(|r| r.starts_with(ID_PREFIX));
+    if held.is_empty() {
+        return Ok((Some(args.clone()), None));
+    }
+    let mut dropped = 0;
+    for id in &held {
+        dropped += db.execute(
+            "UPDATE assistant_card_queue SET released_at=?3, outcome='withdrawn by the manager' WHERE id=?1 AND session_id=?2 AND released_at IS NULL",
+            params![id, session_id, now],
+        )?;
+    }
+    let note = format!(
+        "{dropped} of the {} held card(s) named were dropped before the user saw them{}.",
+        held.len(),
+        if dropped < held.len() { "; the others were already shown, dropped, or are not yours" } else { "" }
+    );
+    if rest.is_empty() {
+        return Ok((None, Some(note)));
+    }
+    let mut left = args.clone();
+    left.insert("cards".into(), json!(rest));
+    Ok((Some(left), Some(note)))
 }
 
 /// Lets through whatever may go now and files it, one after another, so a series never gets two cards at once.
@@ -292,21 +317,17 @@ async fn release(s: &Server) {
         }
     };
     for item in claimed {
-        let filed = super::report_tools::file_queued(s.clone(), item.session_id.clone(), item.args.clone()).await;
-        let (card_id, outcome) = match &filed {
-            Ok(v) if v["isError"] != true => {
-                let text = crate::mcp_http::outcome_line(v);
-                let card = text_card_id(v);
-                (card, if text.is_empty() { "filed".to_owned() } else { text })
-            }
-            Ok(v) => (None, format!("refused: {}", crate::mcp_http::outcome_line(v))),
-            Err(e) => (None, format!("failed: {}", e.1)),
+        let filed = super::report_tools::file_queued(s.clone(), item.session_id.clone(), item.args.clone(), item.id.clone()).await;
+        // A filed card marked its row in the transaction that filed it; anything else is noted here.
+        let outcome = match &filed {
+            Ok(v) if v["isError"] != true && text_card_id(v).is_some() => continue,
+            Ok(v) if v["isError"] != true => format!("not filed: {}", crate::mcp_http::outcome_line(v)),
+            Ok(v) => format!("refused: {}", crate::mcp_http::outcome_line(v)),
+            Err(e) => format!("failed: {}", e.1),
         };
-        if card_id.is_none() {
-            log_warn!("assistant-cards", "a held decision card was not filed when its turn came: {outcome}");
-        }
+        log_warn!("assistant-cards", "a held decision card was not filed when its turn came: {outcome}");
         let id = item.id.clone();
-        let _ = api::db(s.clone(), move |db| Ok(record_outcome(db, &id, card_id.as_deref(), &outcome)?)).await;
+        let _ = api::db(s.clone(), move |db| Ok(record_outcome(db, &id, None, &outcome)?)).await;
     }
 }
 
@@ -321,12 +342,17 @@ fn text_card_id(answer: &Value) -> Option<String> {
 pub(crate) fn start(s: Server) -> tokio::task::JoinHandle<()> {
     let mut changes = super::card_store::changes().subscribe();
     tokio::spawn(async move {
+        match api::db(s.clone(), |db| Ok(recover(db)?)).await {
+            Ok(n) if n > 0 => log_info!("assistant-cards", "{n} held decision card(s) cut off by the restart wait again"),
+            Ok(_) => {}
+            Err(e) => log_warn!("assistant-cards", "could not recover held decision cards: {}", e.1),
+        }
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 change = changes.recv() => match change {
-                    // Only a decision card leaving Waiting on you can free a series.
+                    // A card that is still open frees nothing, unless it changed (an update can move it out of a series).
                     Ok(c) if c.card["status"] == "open" && c.change != "changed" => continue,
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,

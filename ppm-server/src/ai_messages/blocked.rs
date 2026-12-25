@@ -159,7 +159,12 @@ pub(crate) async fn report_to_assistant(s: Server, session: String, raw: Value) 
     if let Some(o) = args.as_object_mut() {
         o.remove("needs");
     }
-    let out = crate::assistant::report_tools::call_report(s.clone(), session.clone(), args).await?;
+    // The hand-off names the card, so a report that carries one is never held in the series queue.
+    let out = if needs.is_some() {
+        crate::assistant::report_tools::call_report_now(s.clone(), session.clone(), args).await?
+    } else {
+        crate::assistant::report_tools::call_report(s.clone(), session.clone(), args).await?
+    };
     let (Some((from, ask)), false) = (needs, out["isError"] == true) else { return Ok(out) };
     let Some(card) = card_id_of(&out) else { return Ok(out) };
     let handed = hand(&s, &session, &card, from, ask, kind == "urgent", true).await;

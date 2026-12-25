@@ -92,16 +92,6 @@ fn a_task_the_user_never_spoke_about_adds_nothing() {
 }
 
 #[test]
-fn task_references_resolve_within_the_project_only() {
-    let db = db();
-    assert_eq!(task_id(&db, "/nxsys", "nxsys/508").unwrap().as_deref(), Some("t-508"));
-    assert_eq!(task_id(&db, "/nxsys", "#621").unwrap().as_deref(), Some("t-621"));
-    assert_eq!(task_id(&db, "/other", "#508").unwrap().as_deref(), Some("t-9"));
-    assert_eq!(task_id(&db, "/nxsys", "#999").unwrap(), None);
-    assert_eq!(task_id(&db, "/nxsys", "no task").unwrap(), None);
-}
-
-#[test]
 fn corrections_are_told_apart_from_plain_answers() {
     for text in ["ticket này của alden mà? không phải của anh", "anh nói rồi, dùng SSH", "Sandbox anh tạo rồi", "I already said no"] {
         assert!(is_correction(text), "{text}");

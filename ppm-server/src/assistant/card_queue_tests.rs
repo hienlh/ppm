@@ -12,9 +12,9 @@ const MANAGER: &str = "mgr-1";
 fn db() -> Connection {
     let db = memory_db();
     db.execute_batch(
-        "CREATE TABLE tasks(id TEXT PRIMARY KEY, project_key TEXT, number INTEGER, urgency TEXT, importance TEXT, due_date TEXT, deleted_at INTEGER);
-         INSERT INTO tasks VALUES('t-508','/nxsys',508,'later','nice',NULL,NULL),('t-621','/nxsys',621,'now','must',NULL,NULL),
-                                 ('t-700','/nxsys',700,'week','should',NULL,NULL);",
+        "CREATE TABLE tasks(id TEXT PRIMARY KEY, project_key TEXT, number INTEGER, urgency TEXT, importance TEXT, due_date TEXT, closed_at INTEGER, deleted_at INTEGER);
+         INSERT INTO tasks VALUES('t-508','/nxsys',508,'later','nice',NULL,NULL,NULL),('t-621','/nxsys',621,'now','must',NULL,NULL,NULL),
+                                 ('t-700','/nxsys',700,'week','should',NULL,NULL,NULL);",
     )
     .unwrap();
     db
@@ -45,16 +45,24 @@ fn close(db: &Connection, id: &str, status: &str) {
     db.execute("UPDATE assistant_cards SET status=?2 WHERE id=?1", params![id, status]).unwrap();
 }
 
-/// Sends a report through the queue the way `hold_if_series` does (without the duplicate guard): held, or filed.
+/// Sends a report the way filing does once its checks pass: held (`hold_in_tx`), or filed.
 fn send(db: &Connection, settings: &Value, card_id: &str, title: &str, task: Option<&str>, at: i64) -> Decision {
     let decision = decide(db, settings, PROJECT, MANAGER, &report(title), task).unwrap();
-    match &decision {
-        Decision::File => file(db, card_id, title, task, at),
-        Decision::Hold { key, .. } => {
-            enqueue(db, key, PROJECT, MANAGER, task, &report(title), at).unwrap();
-        }
+    match hold_in_tx(db, settings, PROJECT, MANAGER, &report(title), task, at).unwrap() {
+        None => file(db, card_id, title, task, at),
+        Some(answer) => assert_eq!(serde_json::from_str::<Value>(&answer).unwrap()["queued"], true),
     }
     decision
+}
+
+/// Files a released report the way `file_queued` does: the card, and its row marked filed in the same step.
+fn file_released(db: &Connection, item: &Released, card_id: &str, at: i64) {
+    let title = item.args["title"].as_str().unwrap();
+    let task = db
+        .query_row("SELECT task_id FROM assistant_card_queue WHERE id=?1", params![item.id], |r| r.get::<_, Option<String>>(0))
+        .unwrap();
+    file(db, card_id, title, task.as_deref(), at);
+    mark_filed(db, &item.id, card_id).unwrap();
 }
 
 fn titles(released: &[Released]) -> Vec<String> {
@@ -78,11 +86,13 @@ fn three_cards_of_a_task_show_one_at_a_time() {
     let released = claim_due(&db, true, NOW + 20, TODAY).unwrap();
     assert_eq!(titles(&released), ["HAL: ai dựng máy pilot?"]);
     assert_eq!(released[0].session_id, MANAGER);
-    file(&db, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 21);
+    file_released(&db, &released[0], "c2", NOW + 21);
     assert!(claim_due(&db, true, NOW + 30, TODAY).unwrap().is_empty(), "card 3 waits for card 2");
 
     close(&db, "c2", "answered");
-    assert_eq!(titles(&claim_due(&db, true, NOW + 40, TODAY).unwrap()), ["HAL: code để repo nào?"]);
+    let third = claim_due(&db, true, NOW + 40, TODAY).unwrap();
+    assert_eq!(titles(&third), ["HAL: code để repo nào?"]);
+    file_released(&db, &third[0], "c3", NOW + 41);
     // A report is let through once only.
     assert!(claim_due(&db, true, NOW + 50, TODAY).unwrap().is_empty());
 }
@@ -121,7 +131,7 @@ fn turned_off_it_files_everything_at_once() {
     assert_eq!(send(&db, &off, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1), Decision::File);
 
     // Cards held while it was on all go when it is turned off, though the card ahead still waits.
-    let db = db();
+    let db = self::db();
     let on = json!({});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
@@ -197,17 +207,65 @@ fn the_manager_hears_where_its_card_waits_and_to_act_on_answers_at_once() {
 }
 
 #[test]
-fn a_look_alike_card_is_left_to_the_duplicate_guard() {
+fn a_card_in_flight_holds_its_series_and_comes_back_after_a_restart() {
     let db = db();
-    file(&db, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
-    let second = report("HAL: ai dựng máy pilot?");
-    // Same task, no `distinct`: the guard will ask the manager what it is to card 1, so it is filed, not held.
-    assert!(guard_would_ask(&db, &json!({}), PROJECT, &second, Some("t-508"), true).unwrap());
-    let mut distinct = second.clone();
-    distinct.insert("distinct".into(), json!(true));
-    assert!(!guard_would_ask(&db, &json!({}), PROJECT, &distinct, Some("t-508"), true).unwrap(), "marked distinct: held");
-    assert!(!guard_would_ask(&db, &json!({}), PROJECT, &second, Some("t-508"), false).unwrap(), "no withdrawal: no guard");
-    assert!(!guard_would_ask(&db, &json!({"duplicate_card_guard": false}), PROJECT, &second, Some("t-508"), true).unwrap());
+    let on = json!({});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    close(&db, "c1", "answered");
+    let released = claim_due(&db, true, NOW + 10, TODAY).unwrap();
+    assert_eq!(released.len(), 1);
+    // Let through, not filed yet: a card the manager sends now is held behind it, and nothing else goes.
+    assert!(matches!(send(&db, &on, "c9", "HAL: code để repo nào?", Some("t-508"), NOW + 11), Decision::Hold { position: 1, .. }));
+    assert!(claim_due(&db, true, NOW + 12, TODAY).unwrap().is_empty());
+    // PPM stopped before filing it: after the restart it waits again and goes once more.
+    assert_eq!(recover(&db).unwrap(), 1);
+    assert_eq!(titles(&claim_due(&db, true, NOW + 20, TODAY).unwrap()), ["HAL: ai dựng máy pilot?"]);
+    // A row marked filed is never put back.
+    let again = db.query_row("SELECT id FROM assistant_card_queue WHERE title='HAL: ai dựng máy pilot?'", [], |r| r.get::<_, String>(0)).unwrap();
+    mark_filed(&db, &again, "c2").unwrap();
+    assert_eq!(recover(&db).unwrap(), 0);
+}
+
+#[test]
+fn a_held_card_whose_task_closed_is_dropped() {
+    let db = db();
+    let on = json!({});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    db.execute("UPDATE tasks SET closed_at=1 WHERE id='t-508'", []).unwrap();
+    close(&db, "c1", "answered");
+    assert!(claim_due(&db, true, NOW + 10, TODAY).unwrap().is_empty());
+    let outcome: String = db.query_row("SELECT outcome FROM assistant_card_queue", [], |r| r.get(0)).unwrap();
+    assert_eq!(outcome, "dropped: task closed");
+}
+
+#[test]
+fn the_manager_drops_a_held_card_with_report_withdraw() {
+    let db = db();
+    let on = json!({});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    let held: String = db.query_row("SELECT id FROM assistant_card_queue", [], |r| r.get(0)).unwrap();
+    assert!(held.starts_with(ID_PREFIX));
+
+    // Another manager chat cannot drop it.
+    let other = json!({"cards": [held.clone()]}).as_object().unwrap().clone();
+    let (left, note) = withdraw_held(&db, "mgr-2", &other, NOW + 5).unwrap();
+    assert!(left.is_none());
+    assert!(note.unwrap().starts_with("0 of the 1 held card(s)"));
+
+    // Its own manager drops it; a card id in the same call is left to the ordinary withdrawal.
+    let mixed = json!({"cards": [held.clone(), "c1"], "reason": "moot"}).as_object().unwrap().clone();
+    let (left, note) = withdraw_held(&db, MANAGER, &mixed, NOW + 6).unwrap();
+    assert_eq!(left.unwrap()["cards"], json!(["c1"]));
+    assert!(note.unwrap().starts_with("1 of the 1 held card(s) named were dropped"));
+    close(&db, "c1", "answered");
+    assert!(claim_due(&db, true, NOW + 10, TODAY).unwrap().is_empty(), "the dropped card never shows");
+
+    // A call with no held card passes through untouched.
+    let plain = json!({"cards": "c1"}).as_object().unwrap().clone();
+    assert_eq!(withdraw_held(&db, MANAGER, &plain, NOW).unwrap(), (Some(plain.clone()), None));
 }
 
 #[test]

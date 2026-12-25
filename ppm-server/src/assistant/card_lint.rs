@@ -155,6 +155,11 @@ fn dangling_reference(card: &CardText<'_>) -> Option<String> {
 
 /// "N/M" when the title is one card of a numbered series.
 pub fn series_position(title: &str) -> Option<(u32, u32)> {
+    series_match(title).map(|(_, n, total)| (n, total))
+}
+
+/// Where a numbered series' counter starts in the title (a byte offset), with N and M.
+pub fn series_match(title: &str) -> Option<(usize, u32, u32)> {
     for m in SERIES.captures_iter(title) {
         let (Ok(n), Ok(total)) = (m[2].parse::<u32>(), m[3].parse::<u32>()) else { continue };
         if !(1..=total).contains(&n) || !(2..=50).contains(&total) {
@@ -165,7 +170,7 @@ pub fn series_position(title: &str) -> Option<(u32, u32)> {
         let bracket = whole.as_str().starts_with(['(', '[']);
         let at_start = title[..whole.start()].trim().is_empty();
         if word || bracket || at_start {
-            return Some((n, total));
+            return Some((m.get(2).unwrap().start(), n, total));
         }
     }
     None
@@ -258,7 +263,12 @@ pub fn gate(args: &Map<String, Value>, session_id: &str, assistant_settings: &Va
     if !enabled(assistant_settings) {
         return Gate::File(None);
     }
-    let found = check(&CardText::from_args(args));
+    let card = CardText::from_args(args);
+    if !matches!(card.kind, "needs_decision" | "urgent") {
+        // A report is not a card the check reads: it neither counts as a fixed card nor resets the count.
+        return Gate::File(None);
+    }
+    let found = check(&card);
     let advice = (!found.advise.is_empty()).then(|| bullets(&found.advise));
     if found.refuse.is_empty() {
         forget_refusals(session_id);

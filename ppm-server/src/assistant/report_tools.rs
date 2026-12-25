@@ -972,7 +972,7 @@ fn parse_task_ref(raw: &str) -> Option<(Option<String>, i64)> {
     Some((project, number))
 }
 
-fn resolve_project_task(
+pub(super) fn resolve_project_task(
     db: &Connection,
     project_key: &str,
     project_name: &str,
@@ -1729,10 +1729,32 @@ fn report_file_dirs(db: &Connection) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// How a report reaches filing.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Filing {
+    /// A manager's call: every check runs, and a decision card whose series already has a card waiting is held
+    /// (`card_queue`).
+    Fresh,
+    /// A manager's call that must become a card now: its `needs` hand-off names the card.
+    NeverHold,
+    /// A held report whose turn came (the queue row's id). Checked when it was held, so the card checks, the identical
+    /// card check and the duplicate guard do not run again: what is open now must not refuse a card already accepted.
+    Released(String),
+}
+
 /// `report_to_assistant`, with one log line saying what came of it (filed, held, merged, refused).
 pub(crate) async fn call_report(s: Server, session_id: String, raw_args: Value) -> Result<Value, Failure> {
+    call_report_as(s, session_id, raw_args, Filing::Fresh).await
+}
+
+/// `report_to_assistant` that is never held in the series queue (a report with `needs`).
+pub(crate) async fn call_report_now(s: Server, session_id: String, raw_args: Value) -> Result<Value, Failure> {
+    call_report_as(s, session_id, raw_args, Filing::NeverHold).await
+}
+
+async fn call_report_as(s: Server, session_id: String, raw_args: Value, filing: Filing) -> Result<Value, Failure> {
     let kind = raw_args["kind"].as_str().unwrap_or("?").to_owned();
-    let out = call_report_inner(s, session_id.clone(), raw_args, false).await;
+    let out = call_report_inner(s, session_id.clone(), raw_args, filing).await;
     match &out {
         Ok(v) if v["isError"] == true => plog!(Info, "assistant-cards", &session_id, "report_to_assistant kind={kind} refused: {}", crate::mcp_http::outcome_line(v)),
         Ok(v) => plog!(Info, "assistant-cards", &session_id, "report_to_assistant kind={kind}: {}", crate::mcp_http::outcome_line(v)),
@@ -1742,17 +1764,18 @@ pub(crate) async fn call_report(s: Server, session_id: String, raw_args: Value) 
 }
 
 /// Files a card PPM held in the series queue (`card_queue`) now that its turn came. The checks it passed when the manager
-/// sent it are not run again, and it is never held a second time.
-pub(crate) async fn file_queued(s: Server, session_id: String, raw_args: Value) -> Result<Value, Failure> {
-    call_report_inner(s, session_id, raw_args, true).await
+/// sent it are not run again, and it is never held a second time; the queue row is marked filed with the card.
+pub(crate) async fn file_queued(s: Server, session_id: String, raw_args: Value, queue_id: String) -> Result<Value, Failure> {
+    call_report_as(s, session_id, raw_args, Filing::Released(queue_id)).await
 }
 
 async fn call_report_inner(
     s: Server,
     session_id: String,
     raw_args: Value,
-    queued: bool,
+    filing: Filing,
 ) -> Result<Value, Failure> {
+    let released = matches!(filing, Filing::Released(_));
     let args = raw_args.as_object().map(normalize_report_args).unwrap_or_default();
     let sid = session_id.clone();
     let (manager, allowed_dirs, ai, assistant) = api::db(s.clone(), move |db| {
@@ -1811,7 +1834,7 @@ async fn call_report_inner(
     }
 
     // The fixed-rule card check runs first: it costs nothing, and a card it sends back never reaches the AI check.
-    let lint_note = match queued {
+    let lint_note = match released {
         true => None,
         false => match super::card_lint::gate(&args, &caller.session_id, &assistant, jiff::Timestamp::now().as_millisecond()) {
             super::card_lint::Gate::Refuse(refusal) => return Ok(text_result(&refusal, true)),
@@ -1820,7 +1843,7 @@ async fn call_report_inner(
     };
 
     let check_key = super::card_button_check::report_key(&caller.session_id, args.get("title").and_then(Value::as_str).unwrap_or(""));
-    let check_note = match queued {
+    let check_note = match released {
         true => None,
         false => match button_check(&s, &args, &caller.project_key, &check_key, &assistant).await {
             ButtonCheck::Refuse(refusal) => return Ok(text_result(&refusal, true)),
@@ -1828,14 +1851,6 @@ async fn call_report_inner(
             ButtonCheck::File => None,
         },
     };
-
-    // One card of a series in front of the user at a time: a decision card whose task or numbered run already has a
-    // card waiting is held, and filed when that card leaves Waiting on you.
-    if !queued {
-        if let Some(held) = super::card_queue::hold_if_series(&s, &caller.project_key, &caller.session_id, &args, withdraw_on(&ai), &assistant).await {
-            return Ok(text_result(&held, false));
-        }
-    }
 
     let requested = args.get("kind").and_then(Value::as_str).unwrap_or("").to_owned();
     if requested == "digest" {
@@ -1897,11 +1912,13 @@ async fn call_report_inner(
     let mut args = args;
     let user_said = match args.get("task").and_then(Value::as_str) {
         Some(task) => {
-            let (project_key, task) = (caller.project_key.clone(), task.to_owned());
+            let (project_key, project_name, task) = (caller.project_key.clone(), caller.project_name.clone(), task.to_owned());
             let now = jiff::Timestamp::now().as_millisecond();
             api::db(s.clone(), move |db| {
                 use super::card_user_said as said;
-                Ok(match said::task_id(db, &project_key, &task)? {
+                // The same lookup filing does: a task of another project is no task here.
+                let task_id = resolve_project_task(db, &project_key, &project_name, &task).ok().and_then(|t| t["taskId"].as_str().map(str::to_owned));
+                Ok(match task_id {
                     Some(id) => said::lookup(db, &project_key, &id, now, said::MANAGER_MAX)?,
                     None => Vec::new(),
                 })
@@ -1944,6 +1961,7 @@ async fn call_report_inner(
             turn_id.as_deref(),
             now,
             &staged_by_path,
+            &filing,
         )
     })
     .await;
@@ -2050,7 +2068,9 @@ fn execute_report_tx(
     turn_id: Option<&str>,
     now: i64,
     staged_by_path: &HashMap<String, Result<CardFile, String>>,
+    filing: &Filing,
 ) -> Result<ReportOutcome, Failure> {
+    let released = matches!(filing, Filing::Released(_));
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut taken_files = HashSet::new();
     let mut announcements: Vec<(Value, bool, &'static str)> = Vec::new();
@@ -2430,6 +2450,7 @@ fn execute_report_tx(
         .query_map(params![kind, caller.session_id, title, body], super::cards::render)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
+    let existing = if released { Vec::new() } else { existing };
     for open in existing {
         if same_report_key(
             open["kind"].as_str().unwrap_or(""),
@@ -2466,7 +2487,7 @@ fn execute_report_tx(
     // that card (`supersedes`, `update` or `distinct`); `report_duplicates` has the rules. After the identical-card
     // check above, so sending the very same card twice still just returns the first.
     let mut duplicate_check: Option<Value> = None;
-    if withdraw_enabled {
+    if withdraw_enabled && !released {
         let distinct_reason = (args.get("distinct") == Some(&json!(true)))
             .then(|| args.get("distinct_reason").and_then(Value::as_str))
             .flatten();
@@ -2501,6 +2522,24 @@ fn execute_report_tx(
         }
     }
 
+    // One card of a series in front of the user at a time: a decision card that passed every check above, whose task or
+    // numbered run already has a card waiting, is held in this same transaction and filed when that card leaves Waiting
+    // on you. A card with files or images is never held: its staged copies live only as long as this call.
+    if *filing == Filing::Fresh && files.is_none() && payload_val.get("images").is_none() {
+        let held = super::card_queue::hold_in_tx(
+            &tx,
+            &assistant_settings(&tx),
+            &caller.project_key,
+            &caller.session_id,
+            args,
+            payload_val.get("aboutTask").and_then(|t| t["taskId"].as_str()),
+            now,
+        )?;
+        if let Some(body) = held {
+            tx.commit()?;
+            return Ok(ReportOutcome { ok: true, body, taken_files: HashSet::new(), announcements: Vec::new() });
+        }
+    }
     if let Some(ref fs) = files {
         for f in fs {
             taken_files.insert(f.id.clone());
@@ -2534,6 +2573,9 @@ fn execute_report_tx(
             now
         ],
     )?;
+    if let Filing::Released(queue_id) = filing {
+        super::card_queue::mark_filed(&tx, queue_id, &card_id)?;
+    }
     let card = card_store::read(&tx, &card_id)?.ok_or_else(|| {
         Failure(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -2693,6 +2735,14 @@ pub(crate) async fn call_withdraw(
     let turn_id = s.chats.session_live(&session_id).and_then(|l| l.turn_id);
     let now = jiff::Timestamp::now().as_millisecond();
 
+    // Cards still held in the series queue (`q-…`) are dropped there; the rest is an ordinary withdrawal.
+    let held_sid = session_id.clone();
+    let held_args = args.clone();
+    let (args, held_note) = api::db(s.clone(), move |db| Ok(super::card_queue::withdraw_held(db, &held_sid, &held_args, now)?)).await?;
+    let Some(args) = args else {
+        return Ok(text_result(&json!({"note": held_note}).to_string(), false));
+    };
+
     let (body, is_err, announcements) = api::db(s.clone(), move |db| {
         execute_withdraw_tx(db, &sid, &args, turn_id.as_deref(), now)
     })
@@ -2702,6 +2752,10 @@ pub(crate) async fn call_withdraw(
         card_store::announce(&s, &card, waiting_moved, "changed").await;
     }
 
+    let body = match (&held_note, is_err) {
+        (Some(note), false) => with_note(&body, note),
+        _ => body,
+    };
     Ok(text_result(&body, is_err))
 }
 
@@ -3017,7 +3071,7 @@ mod tests {
             let args = normalize_report_args(raw.as_object().unwrap());
             assert_eq!(field_error(&args), None);
             let requested = args["kind"].as_str().unwrap().to_owned();
-            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(, &Filing::NeverHold)).unwrap();
             assert!(out.ok, "{}", out.body);
             let id: String = serde_json::from_str::<Value>(&out.body).unwrap()["cardId"].as_str().unwrap().to_owned();
             card_store::read(conn, &id).unwrap().unwrap()
@@ -3066,7 +3120,7 @@ mod tests {
             let args = normalize_report_args(raw.as_object().unwrap());
             assert_eq!(field_error(&args), None);
             let requested = args["kind"].as_str().unwrap().to_owned();
-            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(, &Filing::NeverHold)).unwrap();
             assert!(out.ok, "{}", out.body);
             let id: String = serde_json::from_str::<Value>(&out.body).unwrap()["cardId"].as_str().unwrap().to_owned();
             card_store::read(conn, &id).unwrap().unwrap()
@@ -3092,7 +3146,7 @@ mod tests {
         let file = |conn: &mut Connection, raw: Value| {
             let args = normalize_report_args(raw.as_object().unwrap());
             assert_eq!(field_error(&args), None);
-            execute_report_tx(conn, &home, &caller, &args, "urgent", &[], true, None, now, &HashMap::new()).unwrap()
+            execute_report_tx(conn, &home, &caller, &args, "urgent", &[], true, None, now, &HashMap::new(, &Filing::NeverHold)).unwrap()
         };
         let second = file(&mut conn, json!({"kind":"urgent","title":"Still down","does":"Restarts the API now."}));
         assert!(second.ok, "{}", second.body);
@@ -3178,7 +3232,7 @@ mod tests {
         assert_eq!(field_error(&args), None);
         let requested = args["kind"].as_str().unwrap().to_owned();
         let mut conn = Connection::open(db_path).unwrap();
-        execute_report_tx(&mut conn, home, caller, &args, &requested, &[], withdraw_enabled, None, now, &HashMap::new()).unwrap()
+        execute_report_tx(&mut conn, home, caller, &args, &requested, &[], withdraw_enabled, None, now, &HashMap::new(), &Filing::NeverHold).unwrap()
     }
 
     fn card_count(db_path: &Path) -> i64 {
@@ -3403,7 +3457,7 @@ mod tests {
             assert_eq!(field_error(&args), None);
             let mut conn = Connection::open(&db_path).unwrap();
             let requested = args["kind"].as_str().unwrap().to_owned();
-            let out = execute_report_tx(&mut conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+            let out = execute_report_tx(&mut conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new(, &Filing::NeverHold)).unwrap();
             assert!(out.ok, "{}", out.body);
             let body: Value = serde_json::from_str(&out.body).unwrap();
             let payload: Value = conn
@@ -3437,7 +3491,7 @@ mod tests {
         let args = normalize_report_args(raw.as_object().unwrap());
         assert_eq!(field_error(&args), None);
         let mut conn = Connection::open(&db_path).unwrap();
-        let out = execute_report_tx(&mut conn, &home, &caller, &args, "done", &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+        let out = execute_report_tx(&mut conn, &home, &caller, &args, "done", &[], true, None, 1_765_000_000_000, &HashMap::new(, &Filing::NeverHold)).unwrap();
         let body: Value = serde_json::from_str(&out.body).unwrap();
         assert_eq!(body["note"], DRAFT_LINK_WITHOUT_DRAFT_NOTE);
         let payload: String = conn.query_row("SELECT payload_json FROM assistant_cards", [], |r| r.get(0)).unwrap();
@@ -3694,7 +3748,7 @@ mod tests {
                         .clone();
                     let empty_staged = HashMap::new();
                     b.wait();
-                    let out = execute_report_tx(&mut conn, &home, &caller, &args, "urgent", &[], true, None, now, &empty_staged).unwrap();
+                    let out = execute_report_tx(&mut conn, &home, &caller, &args, "urgent", &[], true, None, now, &empty_staged, &Filing::NeverHold).unwrap();
                     assert!(out.ok, "{}", out.body);
                     let v: Value = serde_json::from_str(&out.body).unwrap();
                     v["kind"].as_str().unwrap().to_owned()
@@ -3755,7 +3809,7 @@ mod tests {
                     .clone();
                 let empty_staged = HashMap::new();
                 b.wait();
-                let out = execute_report_tx(&mut conn, &home, &caller, &args, "needs_decision", &[], true, Some("turn-sup"), now, &empty_staged).unwrap();
+                let out = execute_report_tx(&mut conn, &home, &caller, &args, "needs_decision", &[], true, Some("turn-sup"), now, &empty_staged, &Filing::NeverHold).unwrap();
                 assert!(out.ok, "{}", out.body);
                 let v: Value = serde_json::from_str(&out.body).unwrap();
                 (
@@ -3823,7 +3877,7 @@ mod tests {
             .unwrap()
             .clone();
         let mut conn = Connection::open(&db_path).unwrap();
-        let db_res = execute_report_tx(&mut conn, &home, &caller, &args, "needs_decision", &["report.txt".into()], true, None, now, &staged.by_path);
+        let db_res = execute_report_tx(&mut conn, &home, &caller, &args, "needs_decision", &["report.txt".into()], true, None, now, &staged.by_path, &Filing::NeverHold);
         let finalized = finalize_report_db_result(&home_arc, Some(staged), db_res).await;
         assert!(finalized.is_err(), "expected synthetic trigger failure");
 
@@ -3854,7 +3908,7 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        let db_res_b = execute_report_tx(&mut conn, &home, &caller, &args_b, "needs_decision", &["report.txt".into()], true, None, now, &staged_b.by_path);
+        let db_res_b = execute_report_tx(&mut conn, &home, &caller, &args_b, "needs_decision", &["report.txt".into()], true, None, now, &staged_b.by_path, &Filing::NeverHold);
         let finalized_b = finalize_report_db_result(&home_arc, Some(staged_b), db_res_b).await;
         assert!(finalized_b.is_err());
         assert!(!home.join("card-files").join(format!("{fid_b}.bin")).exists());

@@ -6,7 +6,7 @@
 //! replies and the buttons pressed on cards about the same task in the last 14 days — and puts them in the manager's
 //! tool answer, with a nudge to fix the card when it contradicts them. The card itself carries the latest few, folded,
 //! so the user sees at once whether the manager kept track.
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 
@@ -66,18 +66,6 @@ fn press_text(answer: &Value) -> Option<String> {
         }
     }
     (answer["ok"] == true).then(|| "OK".to_owned())
-}
-
-/// The task id a report's `task` reference names in this project ("ppm/76", "#76"), or `None`.
-pub fn task_id(db: &Connection, project_key: &str, reference: &str) -> rusqlite::Result<Option<String>> {
-    let digits: String = reference.rsplit(['/', '#']).next().unwrap_or("").trim().chars().filter(char::is_ascii_digit).collect();
-    let Ok(number) = digits.parse::<i64>() else { return Ok(None) };
-    db.query_row(
-        "SELECT id FROM tasks WHERE project_key=?1 AND number=?2 AND deleted_at IS NULL",
-        params![project_key, number],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
 }
 
 /// The user's typed replies and presses on cards about this task, newest first, at most `limit`.
