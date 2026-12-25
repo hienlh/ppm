@@ -1710,7 +1710,7 @@ for line in sys.stdin:
     fn gone_cli(body: &str) -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.sh");
-        crate::test_fake_script::write_fake_script(&cli, &format!("#!/bin/sh\n{body}\n"));
+        crate::test_fakes::write_fake(&cli, &format!("#!/bin/sh\n{body}\n"));
         let conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
         (dir, conn)
     }
