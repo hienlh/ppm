@@ -36,7 +36,13 @@ pub(crate) async fn call(s: &Server, args: &Value) -> Result<Value, String> {
         .map(|r| {
             let first = r.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
             let first: String = first.chars().take(160).collect();
-            format!("{} → you [{}]: {first}", r.from_title, r.state)
+            // Routed and passed-on messages go to another project's manager: the line says where, and how it went.
+            let to = match (r.to_kind.as_str(), r.to_project.as_deref()) {
+                ("manager", Some(p)) => format!("{p}'s manager"),
+                _ => "you".to_owned(),
+            };
+            let how = if r.via == "tool" { r.state.clone() } else { format!("{}, {}", r.state, r.via) };
+            format!("{} ({}) → {to} [{how}]: {first}", r.from_title, r.from_project)
         })
         .collect();
     Ok(json!({

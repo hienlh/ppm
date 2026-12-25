@@ -33,12 +33,19 @@ export function provenanceLine(p: AssistantProvenance, name = "PPM Assistant"): 
 
 /**
  * Who a message is from: the PPM Assistant by its name; another project's manager chat as
- * "<title> · manager of <project>"; any other session by its title. `kind` is read as a plain string
- * because the manager kind is newer than the shared reference's type.
+ * "<title> · manager of <project>"; a message PPM routed from another project with that project and how it
+ * came; any other session by its title. `kind` is read as a plain string because the manager kind is newer than the
+ * shared reference's type.
  */
-export function fromSessionSenderName(from: { kind?: string; title: string; projectName: string }, assistantName: string): string {
+export function fromSessionSenderName(from: { kind?: string; via?: string; title: string; projectName: string }, assistantName: string): string {
   if (from.kind === "assistant") return assistantName;
   if (from.kind === "manager") return `${from.title} · manager of ${from.projectName}`;
+  // PPM took another project's message here (ppm/475): who wrote it, and that PPM or that manager passed it on.
+  if (from.kind === "routed") {
+    if (from.via === "auto") return `${from.title} · manager of ${from.projectName} · passed on by PPM`;
+    if (from.via === "forward") return `${from.title} · manager of ${from.projectName} · passed on`;
+    return `${from.title} · ${from.projectName}`;
+  }
   return from.title;
 }
 

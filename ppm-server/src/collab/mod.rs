@@ -19,6 +19,8 @@ pub(crate) mod waits;
 pub(crate) mod approvals;
 pub(crate) mod deferred;
 pub(crate) mod deferred_live;
+pub(crate) mod route;
+pub(crate) mod turn_routing;
 #[cfg(test)]
 mod cross_project_routing_tests;
 

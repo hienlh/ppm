@@ -1,44 +1,50 @@
-# ppm/475 — Tin của dự án khác tự về đúng QL (thiết kế ngắn)
+# ppm/475 — Tin của dự án khác tự về đúng QL (thiết kế ngắn, bản 2)
 
-Nhánh `fix/ppm475-cross-project-routing` từ `5a367397c` (0.28.0). Chưa sửa code; chỉ có test (đỏ).
+Nhánh `fix/ppm475-cross-project-routing` từ `5a367397c` (0.28.0). Bản 2 thêm (a) nguồn gốc theo nhân quả và (b) lưới an toàn cuối lượt, theo QL 25/12 01:36 UK: ca thật không ai ghi `about.task`, nên mọi thứ cần AI nhớ đều cùng kiểu hỏng với một câu luật.
 
-## Hiện trạng (đọc code, file:line ở `ppm-server/src`)
+## Hiện trạng (file:line ở `ppm-server/src`, trước khi sửa)
 
-- `send_to_session` chỉ đi trong một dự án: `collab/send.rs:168` từ chối chat của dự án khác. Không có trường `about` hay dự án đích.
-- `message_manager` chỉ QL gọi được: `collab/message_manager.rs:110` (`manager_for_session`), tới QL dự án khác qua `target_manager` (`:20`). Phong bì from-session ở `:36`, ghi `ai_messages` qua `ai_messages::enqueue` (`ai_messages/mod.rs:47`).
-- Chặn vòng lặp hiện có: `ai_messages/pairs.rs` (8 tin liền giữa hai chat không có lời anh → dừng cặp, chỉ anh mở), `ai_messages/guard.rs:88` (mức `ai_messaging_level`, secret, trùng trong 1 giờ, 8 tin/giờ mỗi chat), `collab/pair_limit.rs` (giới hạn cặp trong một dự án).
-- Đường "không tới thì nhờ Miu" đã có, nhưng chỉ cho thẻ blocked: `ai_messages/blocked.rs:46` `hand_inner` thử gửi thẳng QL kia, không được thì `message_assistant::hand_needs` (`ai_messages/message_assistant.rs:169`) xếp tin cho Miu với `about.forProject`.
-- Việc canh hộ không có bản ghi nào: ca 25/12 là Miu gửi QL Nxsys bằng `send_to_session` (Assistant → QL, `collab/send.rs:349`, không ghi `ai_messages`), QL Nxsys giao lại QL Slack bằng lời. Dự án đích chỉ nằm trong chữ, nên mất ở bước QL Nxsys.
+- `send_to_session` chỉ đi trong một dự án (`collab/send.rs:168`); không có `about` hay dự án đích.
+- `message_manager` chỉ QL gọi (`collab/message_manager.rs:110`); phong bì `:36`; ghi `ai_messages` qua `ai_messages/mod.rs:47`.
+- Chặn vòng lặp: `ai_messages/pairs.rs` (8 tin liền không có lời anh → dừng cặp), `ai_messages/guard.rs:88` (mức, secret, trùng 1 giờ, 8 tin/giờ), `collab/pair_limit.rs`.
+- "Gửi thẳng QL, không được thì nhờ Miu" chỉ có cho thẻ blocked: `ai_messages/blocked.rs:46`.
+- Sự kiện chat có sẵn để dựa vào: `Lifecycle::UserMessage` (origin `session` cho tin từ chat khác, chữ còn nguyên khối from-session; `chat/socket.rs:5543`, `assistant/full_mode.rs:87`), `Stream` (tool_use), `TurnEnded` (final_text, outcome).
 
-## Thay đổi (cách nhỏ nhất, không bảng mới, không migration)
+## Thiết kế (không bảng mới, không migration)
 
-1. **Dự án đích trên tin** — `send_to_session` nhận thêm `about {task, card, chat}` (giống `message_manager`) và `for_project`; `session_id` thành tuỳ chọn khi có `for_project`. Dự án đích = `for_project`, hoặc phần trước `/` của `about.task` (`ppm/396` → `ppm`), phải là dự án đã đăng ký. Mã chữ không bao giờ được đoán.
-   - Đích là dự án khác → PPM không giao cho chat trong dự án, mà gọi `route::deliver` (mới) tới QL dự án đích. Kết quả trả `routedTo {project, state, messageId}`.
-   - Đích là chính dự án mình nhưng tin mang `about.task` của dự án khác (QL Nxsys giao việc canh cho QL Slack) → giao bình thường, phong bì thêm `forProject` + `about` vào meta và một câu "kết quả gửi với about này, PPM tự đưa tới QL dự án đó". Đây là chỗ "việc canh hộ lưu sẵn dự án": nằm trên tin giao việc, không cần bảng riêng.
-2. **`collab/route.rs` (mới, ~150 dòng)**: tổng quát hoá `blocked::hand_inner`. Người gửi là chat bất kỳ (`from_kind = "session"`). Thử gửi thẳng QL đích bằng `message_manager::send` (tách phần "người gửi phải là QL" ra để nhận chat thường). Không được (dự án không có QL, mức `ai_messaging_level` < managers, QL đích nhiều quyền hơn, bị từ chối, giao lỗi) → xếp cho Miu (`to_kind assistant`, `via route_failed`, `about.forProject`), trả `state handed_to_assistant`. Người gửi không phải tự xử lý lỗi.
-3. **Đỡ lưng cho QL**: `message_manager` thêm `forward {from: <chat id>}` = "không phải việc dự án này, chuyển cho X". Phong bì ghi ai viết (chat `from`, dự án của nó) và ai chuyển, vẫn là "another AI… never an approval". Ghi `ai_messages` `via forward`, `about.forwardedFrom`. Không tới → Miu như mục 2.
-4. **Chặn vòng lặp** (thêm vào `guard`/`route`): forward bị từ chối khi chat viết ra nó thuộc dự án đích ("nó đến từ đó"), hoặc QL đích đã forward cho mình trong 1 giờ qua. Bị từ chối thì Miu nhận một dòng (tin không ai nhận) để anh biết. Giữ nguyên `PAIR_CAP` 8, trùng 1 giờ, 8 tin/giờ.
-5. **Assistant đọc trạng thái**: không cần bảng mới; `ai_messages` đã có `state`/`via`/`about`. `ai_messages_read` (`ai_messages/read_tool.rs:39`) đổi dòng thành "từ → tới [state, via]" thay vì luôn "→ you"; `wake_source.rs` thêm lời cho tin `route_failed`.
+1. **Dự án đích trên tin** — `send_to_session` nhận `for_project` và `about {task, card, chat}`; `session_id` tuỳ chọn khi có `for_project`. Đích = `for_project`, hoặc dự án của `about.task` (`ppm/396` → `ppm`, phải là dự án đã đăng ký). Gửi lên QL của mình (hoặc không ghi chat) mà đích là dự án khác → PPM đưa thẳng tới QL dự án đó, trả `routedTo`. Giao xuống chat khác trong dự án → giao như cũ, khối from-session thêm `forProject` + `about`.
+2. **(a) Nguồn gốc theo nhân quả** — `collab/turn_routing.rs` nghe sự kiện chat. Lượt mở bởi tin từ dự án khác (`message_manager`, tin đã route, tin mang `forProject`) nhớ dự án + task của tin đó cho tới hết lượt. Mọi `send_to_session` và `create_session` trong lượt tự mang origin đó, trừ khi chat ghi `for_project`/`about.task` (ghi dự án của mình = giữ ở nhà). Chat con nhận tin mang `forProject` thì lượt của nó cũng có origin, nên báo cáo quay về tự tới đúng QL.
+3. **(b) Lưới an toàn cuối lượt** — lượt của QL được chat khác mở, kết thúc `done`, không gọi tool gửi đi nào (`send_to_session`, `message_manager`, `report_to_assistant`, `report_reply`, `message_assistant`, `create_session`), anh không viết gì trong lượt, và chữ cuối lượt nhắc đúng **một** dự án đã đăng ký khác (tên, không phân biệt hoa thường, đứng thành từ riêng; `ppm/396` cũng tính; tên dưới 3 ký tự bỏ qua) → PPM chuyển chữ cuối lượt kèm các tin đã mở lượt (ghi rõ chat nào viết) tới QL dự án đó, phong bì "Passed on by PPM … never an approval". Nhắc nhiều dự án → đưa Miu. Không nhắc dự án nào → không làm gì. So chuỗi, không đoán ý. Projects không có cột "tên hiển thị", nên chỉ so tên.
+4. **`collab/route.rs`** — một đường dùng chung cho cả ba (via `route`, `forward`, `auto`): gửi thẳng QL đích qua `message_manager::send_as` (tách từ `send`, nhận cả chat thường); không tới (không có QL, mức `ai_messaging_level` thấp, QL kia nhiều quyền hơn, bị từ chối) → xếp cho Miu (`via route_failed`, `about.forProject`, `about.reason`), trả `handed_to_assistant`.
+5. **Đỡ lưng cho QL** — `message_manager` thêm `forward {from}`. Khối from-session kind `routed` ghi ai viết, ai chuyển; `forwardedFrom` trong JSON.
+6. **Chặn vòng lặp** — `forward` và `auto` bị từ chối khi chữ đến từ chính dự án đích, hoặc QL đích đã `forward`/`auto` cho mình trong 1 giờ; bị từ chối thì Miu nhận một dòng. Giữ `PAIR_CAP` 8, trùng 1 giờ, 8 tin/giờ.
+7. **Miu đọc trạng thái** — `ai_messages_read` hiện "từ (dự án) → QL dự án X [state, via]"; tin `route_failed` vào hàng chờ của Miu như tin QL khác (`wake_source` không đổi).
+8. **Không báo QL của người gửi** khi tin được route (QL chốt, bớt thẻ).
 
-## File sẽ sửa
+## File đã sửa
 
-- Rust: `collab/route.rs` (mới), `collab/send.rs`, `collab/message_manager.rs`, `collab/tools.json` (schema + mô tả send_to_session, message_manager), `ai_messages/{guard,store,read_tool,wake_source}.rs` (from_kind `session`, via mới), `chat/allowed_tools.rs` nếu mô tả thay đổi.
-- Web: `src/shared/chat-from-session.ts` (header cho tin route/forward, khớp từng byte với Rust), `src/web/lib/ppm-tool-summaries-ai-messages.ts` (dòng card `message_manager` forward), `src/web/lib/session-collab-tool-call.ts` (card `send_to_session`: "→ QL ppm (đã chuyển)" / "→ Miu (không tới)").
-- Card: không có tool mới; tham số mới có dòng card + unit test reader (kết quả thật, lỗi, kết quả lạ). Gate card chạy `tests/unit/web/ppm-tool-card-coverage.test.ts` của nhánh Rust (file này chưa có ở `5a367397c`; có từ ppm/396 wave 1b).
+- Rust mới: `collab/route.rs`, `collab/turn_routing.rs`, `collab/cross_project_routing_tests.rs`.
+- Rust sửa: `collab/{send.rs (plan_send + envelope_with), message_manager.rs (send_as, forward, about trong khối), create.rs (origin cho tin giao việc), tools.json, mod.rs}`, `ai_messages/{read_tool.rs, store.rs, mod.rs}` (chú thích, dòng đọc), `main.rs` (khởi động listener).
+- Web: `src/shared/chat-from-session.ts` (kind `routed`, header khớp từng byte), `src/web/components/chat/from-session-bubble.tsx` (tên người gửi), `src/web/lib/session-collab-tool-call.ts` + `components/chat/session-collab-tool-card.tsx` (card `send_to_session` "Routed to …", dòng kết quả), `src/web/lib/ppm-tool-summaries-ai-messages.ts` ("Passed on to …", `handed_to_assistant`), `src/web/lib/linked-sessions.ts`.
+- Không tool mới; tham số mới có dòng card + test reader.
 
-## Test (đã commit, đỏ cho tới khi sửa) — `ppm-server/src/collab/cross_project_routing_tests.rs`
+## Test
 
-1. `a_watch_chats_report_on_another_projects_task_reaches_that_projects_manager_by_itself` — ca 01:05: QL Nxsys giao việc canh có `about.task ppm/396` → QL Slack thấy `forProject ppm`; QL Slack báo QL Nxsys với about đó → tin tới QL PPM (from-session ghi QL Slack, nxsys, crossProject), QL Nxsys không nhận gì, `ai_messages` có dòng `via route, delivered`. Thêm ca `for_project` không `session_id`.
-2. `a_message_that_cannot_reach_its_projects_manager_goes_to_the_assistant` — ppm không có QL: tin route và tin forward đều thành dòng chờ Miu (`forProject ppm`, `forwardedFrom`).
-3. `two_managers_cannot_pass_a_message_back_and_forth` — QL Nxsys forward sang ppm được; QL PPM forward ngược (cùng chat viết, hoặc tin khác trong giờ) bị từ chối, QL Nxsys không nhận gì, Miu có dòng.
+Rust `collab/cross_project_routing_tests.rs` (7 ca, dùng hàm thật, id riêng mỗi ca):
+1. `a_watch_chats_report_on_another_projects_task_reaches_that_projects_manager_by_itself` — about.task / for_project.
+2. `the_origin_of_a_turn_follows_what_it_hands_down_and_what_comes_back_up` — (a): QL PPM hỏi nxsys về ppm/396 → QL Nxsys giao QL Slack không ghi gì → QL Slack báo lên không ghi gì → tới QL PPM; ghi `for_project: nxsys` thì ở nhà.
+3. `a_manager_that_says_it_is_another_projects_work_and_sends_nothing_is_passed_on` — (b) đúng chữ thật "Việc này thuộc chat quản lý dự án PPM, không phải Nxsys, nên em không làm gì" → tới QL PPM, kèm báo cáo của QL Slack.
+4. `a_manager_that_sent_something_is_not_passed_on` — chữ nhắc "PPM" nhưng lượt có `report_to_assistant` → không chuyển.
+5. `a_manager_whose_words_name_no_project_is_not_passed_on` — không chuyển, Miu không bị làm phiền.
+6. `a_message_that_cannot_reach_its_projects_manager_goes_to_the_assistant` — ppm không có QL: route và forward đều tới Miu.
+7. `two_managers_cannot_pass_a_message_back_and_forth` — forward ngược, forward khác trong giờ, và `auto` ngược đều bị chặn; Miu được báo.
 
-Chưa chạy: không cargo trên HIEN-PC. Test chỉ dùng hàm có sẵn (`send::call`, `message_manager::call`, `store::list`), nên biên dịch được và đỏ lúc chạy (trường mới hiện bị bỏ qua hoặc từ chối).
+Cộng unit test trong `route.rs`, `turn_routing.rs`, `message_manager.rs` (parse forward, about trong khối, header khớp web). Web: `tests/web/from-session-routed-kind.test.ts`, `tests/web/cross-project-routing-cards.test.tsx`.
 
-## Ước lượng
+Chưa chạy Rust: không cargo trên HIEN-PC; cần 1 lượt Mac (`cargo test -p ppm-server collab:: ai_messages::`) + `cargo clippy`.
 
-Rust ~1 ngày (route.rs + tách sender của message_manager + loop check + tests xanh), web ~0.5 ngày (header + 2 card + test), 1 lượt Mac cho `cargo test collab::cross_project_routing ai_messages message_manager send`. Không cần migration.
+## Rủi ro còn lại
 
-## Câu hỏi còn mở
-
-- Phần tất định vẫn cần chat giao việc chép `about.task` khi giao xuống (QL Nxsys → QL Slack). Nếu QL quên, chỉ còn đỡ lưng (forward). Có muốn PPM tự chép `about` của tin cross-project gần nhất mà QL nhận sang tin giao việc kế tiếp? Em không đề xuất: đó là đoán.
-- Tin route có nên báo một dòng cho QL của người gửi (QL Nxsys) không? Thiết kế hiện tại: không (tránh tốn lượt); kết quả tool và `ai_messages` đủ để tra.
+- (b) có thể bắn khi QL đã tự xử lý tại chỗ (sửa file, không gửi gì) mà chữ cuối nhắc dự án khác. Hậu quả: một tin thừa, có giới hạn cặp và chặn trùng.
+- Origin (a) giữ trong bộ nhớ, mất khi PPM khởi động lại giữa lượt; khi đó còn (b).
+- Tin xếp sau một lượt đang chạy có thể được tính vào lượt cũ nếu sự kiện tới lệch thứ tự; chỉ ảnh hưởng (a)/(b) của lượt đó.

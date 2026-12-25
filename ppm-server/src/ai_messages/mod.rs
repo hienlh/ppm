@@ -5,8 +5,9 @@
 //! - It is an AI's text, never the user's: it is never encoded as `<ppm-user-words-v1>`, never answers a card, never
 //!   spends a card-answer credit and never lifts the Assistant's send pause. The turn it starts is PPM's own (origin
 //!   `watch`, provenance `started_by = ppm` with reason `news`), so the Assistant may only message manager chats in it.
-//! - Only a project's manager chat sends one; a child chat goes through its manager. The text passes
-//!   `neutralize_ppm_tags`, so it can never open or close a block PPM writes.
+//! - A project's manager chat sends one; any other chat only when PPM routes its message to the manager of the
+//!   project it names (`collab::route`, `from_kind` `session`), or hands what could not reach there to the Assistant
+//!   (`via route_failed`). The text passes `neutralize_ppm_tags`, so it can never open or close a block PPM writes.
 //! - Each one passes `guard::check` (the user's level switch, the secret check, the duplicate drop, the hourly cap) and
 //!   is kept in `ai_messages` (`store`), whatever the outcome, for the Assistant's history tool.
 pub(crate) mod block;

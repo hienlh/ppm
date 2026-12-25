@@ -90,7 +90,8 @@ export function collectLinkedSessions({ sessionId, list, messages, liveLinks, an
       const at = (result?.reply?.replied ? epoch(result.reply.sentAt) : undefined) ?? epoch(m.timestamp);
       if (call.tool === "create_session") add(result?.sessionId, "child", result?.title ?? call.title, result?.providerId, at);
       // Only a send the server took: a refused one names whatever id the AI wrote.
-      else if (result) add(result.sessionId ?? call.sessionId, "messaged", result.title, result.providerId, at);
+      // A send PPM routed to another project's manager (ppm/475) reached no chat of this project.
+      else if (result && !result.routedTo) add(result.sessionId ?? call.sessionId, "messaged", result.title, result.providerId, at);
     }
   }
 

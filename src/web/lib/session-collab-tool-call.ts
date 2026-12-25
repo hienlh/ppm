@@ -24,7 +24,8 @@ const TOOL_NAME = new RegExp(
 
 export type SessionCollabToolCall =
   | { tool: typeof CREATE_SESSION_TOOL; title: string; task: string; provider?: string; model?: string; effort?: string; kind?: string; wait: boolean; role?: CreateRole }
-  | { tool: typeof SEND_TO_SESSION_TOOL; sessionId: string; message: string; wait: boolean }
+  /** `sessionId` is empty for a message sent with `for_project` alone, which PPM routes to that project's manager. */
+  | { tool: typeof SEND_TO_SESSION_TOOL; sessionId: string; message: string; wait: boolean; forProject?: string }
   | { tool: typeof SESSION_STATUS_TOOL; sessionIds: string[] };
 
 /** The role a create asked for: the chat becomes an agent of the project's team. */
@@ -58,6 +59,29 @@ export interface SessionCollabToolResult {
   kind?: string;
   /** The work was asked for on Codex and started on Claude instead, because the Codex week is at its reserve. */
   routed?: { reason: string };
+  /**
+   * A send about another project that PPM took to that project's manager chat instead (ppm/475): `delivered`, or
+   * `handed_to_assistant` / `refused` with the reason.
+   */
+  routedTo?: { project: string; state: "delivered" | "handed_to_assistant" | "refused"; reason?: string };
+}
+
+/** `routedTo` as the server wrote it (`collab/route.rs`), or undefined. */
+function readRoutedTo(v: unknown): SessionCollabToolResult["routedTo"] {
+  if (!isObj(v) || !text(v.project)) return undefined;
+  const state = v.state === "started" || v.state === "queued" || v.state === "duplicate" ? "delivered"
+    : v.state === "handed_to_assistant" || v.state === "refused" ? v.state : undefined;
+  if (!state) return undefined;
+  return { project: v.project as string, state, ...(text(v.reason) ? { reason: v.reason as string } : {}) };
+}
+
+/** The line a routed send's card shows under its header. */
+export function routedToText(r: NonNullable<SessionCollabToolResult["routedTo"]>): string {
+  if (r.state === "delivered") return `PPM took it to ${r.project}'s manager chat: it is about that project.`;
+  const why = r.reason ? ` (${r.reason})` : "";
+  return r.state === "handed_to_assistant"
+    ? `It could not reach ${r.project}'s manager chat${why}, so PPM gave it to the PPM Assistant.`
+    : `Not sent to ${r.project}'s manager chat${why}.`;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -86,7 +110,10 @@ export function sessionCollabToolCall(toolName: string, input: unknown): Session
   }
   if (tool === SEND_TO_SESSION_TOOL) {
     const sessionId = text(args.session_id);
-    return sessionId ? { tool, sessionId, message: typeof args.message === "string" ? args.message : "", wait } : null;
+    const forProject = text(args.for_project);
+    return sessionId || forProject
+      ? { tool, sessionId: sessionId ?? "", message: typeof args.message === "string" ? args.message : "", wait, ...(forProject ? { forProject } : {}) }
+      : null;
   }
   const ids = Array.isArray(args.session_ids) ? args.session_ids.filter((id): id is string => typeof id === "string" && !!id.trim()) : [];
   return { tool, sessionIds: ids };
@@ -188,6 +215,7 @@ export function sessionCollabToolResult(output: string): SessionCollabToolResult
     ...(text(parsed.note) ? { note: parsed.note as string } : {}),
     ...(text(parsed.kind) ? { kind: parsed.kind as string } : {}),
     ...(isObj(parsed.routed) && text(parsed.routed.reason) ? { routed: { reason: parsed.routed.reason as string } } : {}),
+    ...(readRoutedTo(parsed.routedTo) ? { routedTo: readRoutedTo(parsed.routedTo) } : {}),
   };
   return Object.keys(result).length > 0 ? result : null;
 }
