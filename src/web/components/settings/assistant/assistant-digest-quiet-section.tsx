@@ -26,6 +26,8 @@ export const RESTART_NEWS_HINT = "After every restart, PPM wakes the Assistant w
 export const CARD_BUTTON_AI_LABEL = "Check card buttons with Claude Haiku";
 export const CARD_LINT_LABEL = "Check that cards say what I need to do";
 export const CARD_LINT_HINT = "Before a manager's decision card reaches you, PPM checks a few plain rules: the title says what you are to do and fits in 90 characters, the card explains any \"step 2\" or \"option B\" it mentions, and a numbered card (3/8) can be read on its own. A card that breaks one goes back to the manager to fix; after two tries in a row it reaches you anyway. No AI call.";
+export const CARD_WEEKLY_STATS_LABEL = "Measure each week how often I ask back on cards";
+export const CARD_WEEKLY_STATS_HINT = "Every Monday PPM counts last week's decision cards: how many you had to ask back about, how many you decided within 15 minutes, matters that took 3 cards or more, cards nobody answered. One Claude Haiku call reads your typed replies; the figures go in the morning digest. Uses your Claude account.";
 export const CARD_BUTTON_AI_HINT = "Before a manager's decision card reaches you, one short Haiku call checks its buttons: a label that can be read two ways, two buttons that look alike but do opposite things, a glossary word used in another sense. Such a card goes back to the manager to rewrite. The same call reads a Telegram reply in words, to offer you the button it picks. Uses your Claude account."
 
 export const REPORT_EXPIRY_LABEL = "Reports leave Waiting on you after";
@@ -38,7 +40,7 @@ export const SECOND_ZONE_HINT = "The Assistant also sees the time in this zone, 
 
 interface Saved {
   digest: DigestSettings; quiet: QuietHours; timezone: string | undefined; timezoneSecondary: string | undefined;
-  restartNews: boolean; cardButtonAi: boolean; cardLint: boolean; reportExpiryDays: number;
+  restartNews: boolean; cardButtonAi: boolean; cardLint: boolean; cardWeeklyStats: boolean; reportExpiryDays: number;
 }
 
 function savedFrom(res: AssistantSettingsResponse): Saved {
@@ -46,7 +48,7 @@ function savedFrom(res: AssistantSettingsResponse): Saved {
   // A server older than the switch sends none; the news is on unless switched off.
   return {
     digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, timezoneSecondary: s.timezone_secondary,
-    restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false, cardLint: s.card_lint !== false, reportExpiryDays: s.report_expiry_days ?? DEFAULT_REPORT_EXPIRY_DAYS,
+    restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false, cardLint: s.card_lint !== false, cardWeeklyStats: s.card_weekly_stats === true, reportExpiryDays: s.report_expiry_days ?? DEFAULT_REPORT_EXPIRY_DAYS,
   };
 }
 
@@ -137,7 +139,7 @@ export function AssistantDigestQuietSection() {
   // A time needs a zone to be read in: the first time saved with none chosen takes this browser's.
   // After that the zone changes only through its picker, so saving from a phone in another zone
   // never moves quiet hours or the digest.
-  const save = async (patch: { digest?: DigestSettings; quiet_hours?: QuietHours; timezone?: string; timezone_secondary?: string; restart_news?: boolean; card_button_ai?: boolean; card_lint?: boolean; report_expiry_days?: number }) => {
+  const save = async (patch: { digest?: DigestSettings; quiet_hours?: QuietHours; timezone?: string; timezone_secondary?: string; restart_news?: boolean; card_button_ai?: boolean; card_lint?: boolean; card_weekly_stats?: boolean; report_expiry_days?: number }) => {
     setSaving(true);
     try {
       const holdsTime = patch.digest !== undefined || patch.quiet_hours !== undefined;
@@ -194,6 +196,10 @@ export function AssistantDigestQuietSection() {
           <SettingLine label={CARD_LINT_LABEL} note={CARD_LINT_HINT}>
             <Switch aria-label={CARD_LINT_LABEL} checked={saved.cardLint} disabled={saving}
               onCheckedChange={(card_lint) => void save({ card_lint })} />
+          </SettingLine>
+          <SettingLine label={CARD_WEEKLY_STATS_LABEL} note={CARD_WEEKLY_STATS_HINT}>
+            <Switch aria-label={CARD_WEEKLY_STATS_LABEL} checked={saved.cardWeeklyStats} disabled={saving}
+              onCheckedChange={(card_weekly_stats) => void save({ card_weekly_stats })} />
           </SettingLine>
           <SettingLine label={REPORT_EXPIRY_LABEL} note={REPORT_EXPIRY_HINT}>
             <DaysField label={REPORT_EXPIRY_LABEL} value={saved.reportExpiryDays} disabled={saving}

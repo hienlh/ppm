@@ -21,7 +21,7 @@ export interface AssistantSettingsResponse {
 export const KEYS_SAVED_ELSEWHERE = [
   "digest", "quiet_hours", "timezone", "timezone_secondary", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders",
   "auto_readonly_commands", "act_on_own", "permission_mode", "db_write_connections", "settings_tools",
-  "report_file_dirs", "rule_changes_need_approval", "card_button_ai", "card_lint", "report_expiry_days",
+  "report_file_dirs", "rule_changes_need_approval", "card_button_ai", "card_lint", "card_weekly_stats", "report_expiry_days",
   "ai_messaging_level", "ai_messaging_per_hour",
   "full_mode_uncapped", "full_mode_escalation", "telegram_script_approval",
 ] as const;

@@ -158,6 +158,7 @@ pub(crate) mod report_cleanup;
 pub(crate) mod card_button_check;
 pub(crate) mod card_lint;
 pub(crate) mod card_glossary;
+pub(crate) mod card_weekly_stats;
 pub(crate) mod held_file;
 pub(crate) mod child_rules;
 pub(crate) mod card_reply_pick;
