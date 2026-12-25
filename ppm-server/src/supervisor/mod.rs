@@ -20,6 +20,7 @@ pub mod stopped_page;
 pub(crate) mod too_old;
 pub mod tunnel;
 pub mod ts_upgrade;
+mod start_refusal_log;
 pub(crate) mod stalled_027;
 pub(crate) mod stalled_027_serve_role;
 // Reads the Windows process table (`win_proc_tree`, built on Windows and for tests only).
@@ -3115,7 +3116,7 @@ pub async fn run_supervisor(
             }
         }
         Err(e) => {
-            write_log_line(&home, "ERROR", &format!("Not starting: {e}"));
+            start_refusal_log::log_refusal(&home, &e);
             eprintln!("✗ {e}");
             std::process::exit(1);
         }
@@ -3152,8 +3153,13 @@ pub async fn run_supervisor(
                 too_old::hold(&home, &opts, &old.ts_db, old.ts_schema).await;
             }
             Err(e) => {
-                write_log_line(&home, "ERROR", &format!("Not starting: {e}"));
-                eprintln!("✗ {e}");
+                // A refusal can span lines (the commands that fix it): see `start_refusal_log`.
+                start_refusal_log::log_refusal(&home, &e.to_string());
+                // Where stderr is ppm.log itself (a 0.27 supervisor started this one for its upgrade), the lines are
+                // already there.
+                if std::env::var(STDIO_IS_LOG_ENV).ok().as_deref() != Some("1") {
+                    eprintln!("✗ {e}");
+                }
                 std::process::exit(1);
             }
         }

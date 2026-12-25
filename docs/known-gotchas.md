@@ -8,6 +8,7 @@ has one line per gotcha; the details follow under "Gotchas".
 1. Cargo reuses a stale path crate when a synced tree keeps commit-time mtimes
 2. A Mac lane retry under the same label reads an old "both lanes busy" and answers exit 75 while its job is queued
 3. The heavy-job queue (memory guard) sees a job only through a shell call it gates or a process line it knows
+4. A 0.28 supervisor that refuses before taking over from 0.27 does not leave 0.27 running: its files are already replaced
 
 ## Gotchas
 
@@ -64,3 +65,14 @@ has one line per gotcha; the details follow under "Gotchas".
     price: a terminal's job of the same family started while a lease is held is taken for that lease's.
   - In Bypass, a call that Bypass's hard-limit hook stops on a card is not gated by the `heavy-gate` hook; the gate
     runs once the card is approved, so a pending card never holds the machine's slot.
+- **A 0.28 supervisor that refuses before taking over from 0.27 does not leave 0.27 running: its files are already
+  replaced**: when 0.27's Upgrade starts the 0.28 supervisor, npm/bun (or `install.sh`) has already replaced 0.27's
+  package or binary on disk, and 0.27 has stopped its own server for the handoff. If 0.28 exits before writing
+  `supervisorPid` (`ts_upgrade::hand_off`), 0.27.4's `selfReplace` logs "Self-replace failed … keeping this
+  supervisor" and restarts its server from what is now on disk: `bun run <pkg>/src/server/index.ts` (not in the 0.28
+  package: "Module not found") or `<exe> __serve__` (now 0.28's binary, which refuses the same way). It retries 10
+  times and gives up: the edge and tunnel stay, the web is down, and nothing is in the 0.27 app (its Upgrade request
+  already answered "success"). Seen by ppm/394's e2e (F1) and weighed again for ppm/462 (24/12/2026).
+  - Any check that should refuse an upgrade from 0.27 cannot keep 0.27 alive by refusing early. It can only take over
+    (so 0.27 exits cleanly) and then refuse with what to do, as the both-databases refusal in `import/adopt.rs` does.
+  - Under systemd or launchd 0.27 exits for the restart anyway, so the order does not matter there.

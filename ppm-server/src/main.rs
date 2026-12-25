@@ -273,7 +273,25 @@ pub(crate) fn process_uptime_secs() -> f64 {
         .as_secs_f64()
 }
 
-fn main() -> storage::Result<()> {
+fn main() -> std::process::ExitCode {
+    match main_inner() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            // Rust's own report (`main` returning the error) prints its Debug form, which writes a message of several
+            // lines as one escaped line: a refusal that gives the commands fixing it (ppm/462, which a server started
+            // by PPM 0.27 for its upgrade prints into ppm.log) is printed as written. Every other error as before.
+            let text = e.to_string();
+            if text.contains('\n') {
+                eprintln!("Error: {text}");
+            } else {
+                eprintln!("Error: {e:?}");
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn main_inner() -> storage::Result<()> {
     platform::ensure_home_env();
     let _ = PROCESS_STARTED.set(std::time::Instant::now());
     plog::install_panic_hook();
