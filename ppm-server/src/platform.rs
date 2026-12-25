@@ -1804,6 +1804,14 @@ pub(crate) fn evaluate_windows_dacl_privacy(
     WindowsPrivacyCheck::Private
 }
 
+#[cfg(windows)]
+#[path = "platform_admin_owner_repair.rs"]
+mod admin_owner_repair;
+#[cfg(windows)]
+pub(crate) use admin_owner_repair::repair_admin_owned_private_path;
+#[cfg(all(windows, test))]
+pub(crate) use admin_owner_repair::test_set_path_owner_sid;
+
 /// Inspects an already-opened `file` (or directory) handle's owner SID and DACL without any
 /// pathname TOCTOU, refusing non-owner handles, NULL/missing DACLs, and any allow ACE for a
 /// principal other than the current user or `LOCAL_SYSTEM`.
@@ -2839,6 +2847,23 @@ fn windows_path_owned_by_current_user(path: &Path) -> io::Result<bool> {
 
 #[cfg(windows)]
 fn windows_check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck> {
+    let (owner, dacl) = windows_file_privacy_parts(file)?;
+    Ok(if owner == WindowsOwner::CurrentUser { dacl } else { WindowsPrivacyCheck::NotOwnedByCurrentUser })
+}
+
+/// Who owns a file or folder, as the privacy checks tell owners apart.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsOwner {
+    CurrentUser,
+    /// `BUILTIN\Administrators`: an elevated process's default owner.
+    Administrators,
+    Other,
+}
+
+/// The owner of `file`, and its DACL judged as if the owner were the current user.
+#[cfg(windows)]
+fn windows_file_privacy_parts(file: &File) -> io::Result<(WindowsOwner, WindowsPrivacyCheck)> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
 
@@ -2910,6 +2935,14 @@ fn windows_check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck> {
         return Err(io::Error::last_os_error());
     }
     let _system_guard = LocalMemGuard(system_sid);
+    let admins_sid_w: Vec<u16> = "S-1-5-32-544\0".encode_utf16().collect();
+    let mut admins_sid: *mut c_void = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(admins_sid_w.as_ptr(), &mut admins_sid) } == 0
+        || admins_sid.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _admins_guard = LocalMemGuard(admins_sid);
 
     let mut owner_sid: *mut c_void = std::ptr::null_mut();
     let mut dacl: *mut c_void = std::ptr::null_mut();
@@ -2931,8 +2964,14 @@ fn windows_check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck> {
     }
     let _sd_guard = LocalMemGuard(sd);
 
-    let owner_matches = !owner_sid.is_null()
-        && unsafe { IsValidSid(owner_sid) != 0 && EqualSid(owner_sid, current.as_ptr()) != 0 };
+    let owner_valid = !owner_sid.is_null() && unsafe { IsValidSid(owner_sid) != 0 };
+    let owner = if owner_valid && unsafe { EqualSid(owner_sid, current.as_ptr()) != 0 } {
+        WindowsOwner::CurrentUser
+    } else if owner_valid && unsafe { EqualSid(owner_sid, admins_sid) != 0 } {
+        WindowsOwner::Administrators
+    } else {
+        WindowsOwner::Other
+    };
 
     let mut control: u16 = 0;
     let mut revision: u32 = 0;
@@ -3006,12 +3045,7 @@ fn windows_check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck> {
         }
     }
 
-    Ok(evaluate_windows_dacl_privacy(
-        owner_matches,
-        dacl_present,
-        dacl_is_null,
-        &aces,
-    ))
+    Ok((owner, evaluate_windows_dacl_privacy(true, dacl_present, dacl_is_null, &aces)))
 }
 
 /// Test helper: sets a protected owner+SYSTEM DACL plus optional `extra_aces` SDDL fragment

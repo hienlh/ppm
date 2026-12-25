@@ -83,11 +83,25 @@ fn validate_dir_handle(dir_handle: &std::fs::File) -> io::Result<()> {
 /// Opens an existing `secrets/` directory without following symlinks/reparse points and validates
 /// ownership and privacy on the retained handle. Propagates `NotFound` when the folder is absent.
 fn open_existing_private_dir(dir: &Path) -> io::Result<std::fs::File> {
-    let dir_handle = match crate::platform::open_dir_nofollow(dir) {
-        Ok(h) => h,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
-        Err(_) => return Err(refuse("The secrets folder is not a folder")),
+    let open = || match crate::platform::open_dir_nofollow(dir) {
+        Ok(h) => Ok(h),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+        Err(_) => Err(refuse("The secrets folder is not a folder")),
     };
+    let dir_handle = open()?;
+    #[cfg(not(unix))]
+    {
+        // A folder an elevated run made before PPM named the owner belongs to the Administrators group: give it back
+        // to the user once (only when it is otherwise private), then judge it afresh.
+        if crate::platform::check_file_privacy(&dir_handle)? == crate::platform::WindowsPrivacyCheck::NotOwnedByCurrentUser
+            && crate::platform::repair_admin_owned_private_path(dir).unwrap_or(false)
+        {
+            drop(dir_handle);
+            let reopened = open()?;
+            validate_dir_handle(&reopened)?;
+            return Ok(reopened);
+        }
+    }
     validate_dir_handle(&dir_handle)?;
     Ok(dir_handle)
 }
@@ -121,7 +135,7 @@ fn open_or_create_private_dir(dir: &Path) -> io::Result<std::fs::File> {
     open_existing_private_dir(dir)
 }
 
-fn read_key_at(dir_handle: &std::fs::File) -> io::Result<[u8; 32]> {
+fn read_key_at(dir_handle: &std::fs::File, #[cfg_attr(unix, allow(unused_variables))] dir: &Path) -> io::Result<[u8; 32]> {
     let mut file = crate::platform::openat_file_nofollow(dir_handle, KEY_FILE)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -138,8 +152,16 @@ fn read_key_at(dir_handle: &std::fs::File) -> io::Result<[u8; 32]> {
     }
     #[cfg(not(unix))]
     {
-        // Validate both owner SID and DACL on the opened handle before reading any key bytes.
-        validate_windows_key_privacy(crate::platform::check_file_privacy(&file)?)?;
+        // Validate both owner SID and DACL on the opened handle before reading any key bytes. A key an elevated run
+        // left to the Administrators group is given back once (inside the private folder just validated), and the
+        // same handle is judged again.
+        let mut check = crate::platform::check_file_privacy(&file)?;
+        if check == crate::platform::WindowsPrivacyCheck::NotOwnedByCurrentUser
+            && crate::platform::repair_admin_owned_private_path(&dir.join(KEY_FILE)).unwrap_or(false)
+        {
+            check = crate::platform::check_file_privacy(&file)?;
+        }
+        validate_windows_key_privacy(check)?;
     }
     if crate::platform::file_nlink(&file)? != 1 {
         return Err(refuse("The database key has another hard link"));
@@ -156,7 +178,7 @@ fn read_key_at(dir_handle: &std::fs::File) -> io::Result<[u8; 32]> {
 fn read_key(path: &Path) -> io::Result<[u8; 32]> {
     let dir = path.parent().expect("key has a folder");
     let dir_handle = open_existing_private_dir(dir)?;
-    read_key_at(&dir_handle)
+    read_key_at(&dir_handle, dir)
 }
 
 fn create_key_at(dir_handle: &std::fs::File) -> io::Result<()> {
@@ -174,14 +196,14 @@ pub(crate) fn load_key(data: &Path, guard: &Protected) -> io::Result<[u8; 32]> {
     // Validate and retain the secrets directory handle before any existing-key lookup so a
     // widened parent DACL/mode or swapped symlink/reparse-point parent is always rejected.
     let dir_handle = open_or_create_private_dir(dir)?;
-    match read_key_at(&dir_handle) {
+    match read_key_at(&dir_handle, dir) {
         Ok(key) => return Ok(key),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         Err(_) => (),
     }
     create_key_at(&dir_handle)?;
     guard.refresh()?;
-    read_key_at(&dir_handle)
+    read_key_at(&dir_handle, dir)
 }
 
 pub(crate) fn seal(key: &[u8; 32], plain: &str) -> io::Result<String> {
@@ -440,6 +462,26 @@ mod tests {
             crate::platform::test_set_path_dacl_sddl(&dir, true, "").unwrap();
             assert_eq!(load_key(&data, &guard).unwrap(), expected);
         }
+    }
+
+    /// A secrets folder and key an elevated run made before PPM named the owner belong to the Administrators group;
+    /// they still load, given back to the user. Making that state needs an elevated test process (Windows Sandbox is
+    /// one); elsewhere it says so and passes.
+    #[cfg(windows)]
+    #[test]
+    fn a_secrets_folder_and_key_an_elevated_run_left_to_administrators_still_load() {
+        let (_t, data, _home, guard) = setup();
+        let expected = load_key(&data, &guard).unwrap();
+        let dir = data.join("secrets");
+        for p in [dir.clone(), dir.join(KEY_FILE)] {
+            if let Err(e) = crate::platform::test_set_path_owner_sid(&p, "S-1-5-32-544") {
+                eprintln!("skipped: making Administrators the owner needs an elevated process ({e})");
+                return;
+            }
+        }
+        assert_eq!(load_key(&data, &guard).unwrap(), expected);
+        assert!(crate::platform::is_path_owned_by_current_user(&dir).unwrap());
+        assert!(crate::platform::is_path_owned_by_current_user(&dir.join(KEY_FILE)).unwrap());
     }
 
     #[test]
