@@ -2,8 +2,8 @@
 //! count and cooldown parking, each account's name and on/off switch, Codex's and Antigravity's rotation, and
 //! Codex's per-account daily guard. Every write is the pane's own route.
 //!
-//! Protection: switching an account on or off and changing a rotation decide which subscription a chat spends, so
-//! they always ask with a card. Switching a daily guard off lets an account be spent past its daily share, so that
+//! Protection: switching an account on or off, changing a rotation and changing an account's priority decide which
+//! subscription a chat spends, so they always ask with a card. Switching a daily guard off lets an account be spent past its daily share, so that
 //! direction asks too. A name, the retry count and cooldown parking are direct. Signing in, adding, removing,
 //! exporting and importing accounts stay refused (`accounts.sign_in`).
 //!
@@ -204,6 +204,18 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
             Base::direct(format!("accounts.claude.{id}.label"), CATEGORY, format!("Accounts → Claude → {name} → Name"), Spec::Text { max_length: 100, multiline: false })
                 .with(move |db| claude_field(db, &r1, "label"), move |_, v| patch(format!("/api/accounts/{w1}"), json!({"label": v}))),
         );
+        let (r5, w5) = (id.clone(), id.clone());
+        out.push(
+            Base::card(
+                format!("accounts.claude.{id}.priority"),
+                CATEGORY,
+                format!("Accounts → Claude → {name} → Priority"),
+                Spec::Int { min: crate::accounts::MIN_PRIORITY, max: crate::accounts::MAX_PRIORITY, unit: None },
+            )
+            .with(move |db| json!(crate::accounts::priority_of(&claude_field_record(db, &r5))), move |_, v| patch(format!("/api/accounts/{w5}"), json!({"priority": v})))
+            .reason("It changes which account is charged")
+            .noted("The account with the highest priority that still has room is used first; when it is full, chats move on to the next priority by themselves. Accounts with the same priority follow the rotation strategy. 0 is the default. It decides which subscription pays first, but each account's On switch and usage caps still apply."),
+        );
         out.push(
             Base::card(format!("accounts.claude.{id}.enabled"), CATEGORY, format!("Accounts → Claude → {name} → On"), Spec::Boolean)
                 .with(move |db| json!(claude_field(db, &r2, "status") != "disabled"), move |_, v| patch(format!("/api/accounts/{w2}"), status_body(v)))
@@ -296,6 +308,9 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
     out
 }
 
+fn claude_field_record(db: &Connection, id: &str) -> Value {
+    crate::accounts::store::account(db, "claude", id).ok().flatten().unwrap_or(Value::Null)
+}
 fn claude_field(db: &Connection, id: &str, field: &str) -> Value {
     crate::accounts::store::account(db, "claude", id).ok().flatten().map(|a| a[field].clone()).unwrap_or(Value::Null)
 }
@@ -364,6 +379,27 @@ mod tests {
         assert_eq!((entry(&db, "accounts.codex.strategy").read)(&db), json!("round-robin"));
         assert_eq!((entry(&db, "accounts.max_retry").write)(&db, &json!(3)).body, json!({"maxRetry":3}));
         assert!(matches!(lookup(&db, "accounts.claude.c-2.enabled"), Lookup::Unknown));
+    }
+
+    /// Which account is tried first decides which subscription pays for every new chat, so changing it asks with a
+    /// card, for the same reason as the rotation strategy; reading it is free.
+    #[test]
+    fn an_account_s_priority_reads_zero_by_default_and_changing_it_asks() {
+        let db = scratch();
+        let priority = entry(&db, "accounts.claude.c-1.priority");
+        assert_eq!(priority.label, "Accounts → Claude → Work → Priority");
+        assert_eq!((priority.read)(&db), json!(0), "an account nobody ranked");
+        assert_eq!((priority.write)(&db, &json!(10)), WriteCall { method: "PATCH", path: "/api/accounts/c-1".into(), body: json!({"priority":10}) });
+        assert_eq!(change_tier(&priority, &json!(0), &json!(10)), Tier::Card);
+        assert_eq!(change_tier(&priority, &json!(10), &json!(0)), Tier::Card, "either direction asks");
+        assert_eq!(priority.card_reason, Some("It changes which account is charged"));
+        assert_eq!(priority.card_reason, entry(&db, "accounts.strategy").card_reason, "the strategy's own reason");
+        assert!(priority.note.is_some());
+        db.execute("UPDATE managed_accounts SET metadata='{\"id\":\"c-1\",\"label\":\"Work\",\"status\":\"active\",\"priority\":7}' WHERE id='c-1'", []).unwrap();
+        assert_eq!((entry(&db, "accounts.claude.c-1.priority").read)(&db), json!(7));
+        db.execute("UPDATE managed_accounts SET metadata='{\"id\":\"c-1\",\"label\":\"Work\",\"status\":\"active\",\"priority\":500}' WHERE id='c-1'", []).unwrap();
+        assert_eq!((entry(&db, "accounts.claude.c-1.priority").read)(&db), json!(100), "a value out of range reads as the router uses it");
+        assert!(matches!(lookup(&db, "accounts.codex.x-1.priority"), Lookup::Unknown), "Codex accounts have no priority");
     }
 
     #[test]

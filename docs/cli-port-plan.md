@@ -258,7 +258,7 @@ Global options (root program): `--profile <name>` (pre-subcommand), `--instance 
 | `ppm mcp remove <name>` | `server` | — | DELETE /api/settings/mcp/:name (direct fallback) |
 | `ppm mcp import [file]` | `server` | — | POST /api/settings/mcp/import or POST /api/settings/mcp (direct fallback) |
 
-### ppm accounts — The Claude and Codex accounts chats rotate across (9)
+### ppm accounts — The Claude and Codex accounts chats rotate across (10)
 
 | Command | Routing | Flags | Route / Execution |
 |---|---|---|---|
@@ -267,6 +267,7 @@ Global options (root program): `--profile <name>` (pre-subcommand), `--instance 
 | `ppm accounts pick` | `server` | `--provider <provider> — claude or codex [default: claude]` | POST /api/accounts/pick or /api/codex-accounts/pick (direct fallback) |
 | `ppm accounts verify <id>` | `server` | — | POST /api/accounts/:id/verify (direct fallback) |
 | `ppm accounts rename <id> <label>` | `server` | — | PATCH /api/accounts/:id (direct fallback) |
+| `ppm accounts priority <id> <n>` | `server` | — | PATCH /api/accounts/:id (direct fallback) |
 | `ppm accounts enable <id>` | `server` | — | PATCH /api/accounts/:id or /api/codex-accounts/:id (direct fallback) |
 | `ppm accounts disable <id>` | `server` | — | PATCH /api/accounts/:id or /api/codex-accounts/:id (direct fallback) |
 | `ppm accounts remove <id>` | `server` | `--yes — Confirm the removal` | DELETE /api/accounts/:id or /api/codex-accounts/:id (direct fallback) |

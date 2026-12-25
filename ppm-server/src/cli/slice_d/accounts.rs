@@ -36,6 +36,10 @@ pub(super) fn family() -> Cmd {
         ))
         .sub(Cmd::new("rename <id> <label>", "Rename a Claude account"))
         .sub(Cmd::new(
+            "priority <id> <n>",
+            "Set which Claude account chats use first: the highest priority with room goes first (0 is the default)",
+        ))
+        .sub(Cmd::new(
             "enable <id>",
             "Put an account back in the rotation (a Claude sign-in is proved first)",
         ))
@@ -69,6 +73,7 @@ pub(super) async fn run(client: &mut CliClient, m: Matches) {
         ["accounts", "pick"] => pick(client, &m).await,
         ["accounts", "verify"] => verify(client, &m).await,
         ["accounts", "rename"] => rename(client, &m).await,
+        ["accounts", "priority"] => priority(client, &m).await,
         ["accounts", "enable"] => enable_disable(client, &m, "enable", "active").await,
         ["accounts", "disable"] => enable_disable(client, &m, "disable", "disabled").await,
         ["accounts", "remove"] => remove(client, &m).await,
@@ -124,6 +129,8 @@ struct Row {
     email: Option<Value>,
     status: Option<Value>,
     note: Option<String>,
+    /// A Claude account's priority when it is not the default 0.
+    priority: Option<i64>,
 }
 
 impl Row {
@@ -141,6 +148,9 @@ impl Row {
             }
         }
         m.insert("note".into(), self.note.as_ref().map_or(Value::Null, |n| json!(n)));
+        if let Some(p) = self.priority {
+            m.insert("priority".into(), json!(p));
+        }
         Value::Object(m)
     }
 }
@@ -161,6 +171,7 @@ fn claude_row(a: &Value) -> Row {
         email: a.get("email").cloned(),
         status: a.get("status").cloned(),
         note,
+        priority: Some(crate::accounts::priority_of(a)).filter(|p| *p != 0),
     }
 }
 
@@ -189,6 +200,7 @@ fn codex_row(a: &Value) -> Row {
         } else {
             kind
         }),
+        priority: None,
     }
 }
 
@@ -263,6 +275,10 @@ async fn list(client: &mut CliClient, m: &Matches) {
         let note = match &r.note {
             Some(n) if !n.is_empty() => format!("  {C_YELLOW}{n}{C_RESET}"),
             _ => String::new(),
+        };
+        let note = match r.priority {
+            Some(p) => format!("  {C_DIM}priority {p}{C_RESET}{note}"),
+            None => note,
         };
         println!(
             "{}  {} {} {}{email}{note}",
@@ -339,6 +355,34 @@ async fn rename(client: &mut CliClient, m: &Matches) {
     )
     .await;
     println!("{C_GREEN}Renamed:{C_RESET} {} → {label}", a.id_text());
+}
+
+/// The `<n>` of `ppm accounts priority`: a whole number inside the range the server takes.
+fn parse_priority(raw: &str) -> Result<i64, String> {
+    let (min, max) = (crate::accounts::MIN_PRIORITY, crate::accounts::MAX_PRIORITY);
+    raw.parse::<i64>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("<n> is a whole number from {min} to {max}"))
+}
+
+async fn priority(client: &mut CliClient, m: &Matches) {
+    let (id, raw) = (arg(m, 0), arg(m, 1));
+    let n = parse_priority(raw).unwrap_or_else(|e| fail(&e));
+    let rows = list_accounts(client, None).await;
+    let a = find_account(rows, id);
+    if a.provider != Provider::Claude {
+        fail("Priority is a Claude setting; Codex accounts rotate by their own strategy");
+    }
+    api(
+        client,
+        "PATCH",
+        &format!("/accounts/{}", encode_uri_component(&a.id_text())),
+        Some(json!({ "priority": n })),
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+    println!("{C_GREEN}Priority:{C_RESET} {} → {n}", a.id_text());
 }
 
 async fn enable_disable(client: &mut CliClient, m: &Matches, name: &str, status: &str) {
@@ -468,6 +512,80 @@ mod tests {
             c.json().to_string(),
             r#"{"id":"c","provider":"codex","label":"L","email":null,"status":"active","note":"ChatGPT"}"#
         );
+    }
+
+    #[test]
+    fn priority_is_a_whole_number_in_the_servers_range() {
+        assert_eq!(parse_priority("10"), Ok(10));
+        assert_eq!(parse_priority("0"), Ok(0));
+        assert_eq!(parse_priority("-5"), Ok(-5));
+        for bad in ["", "abc", "1.5", "101", "-101", "1e1", " 3"] {
+            assert!(parse_priority(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn root() -> Cmd {
+        Cmd::program("ppm", "x", "9.9.9").sub(family())
+    }
+
+    /// `-5` is a value, not an option, once it goes through the parser the real command line uses.
+    #[test]
+    fn a_negative_priority_reaches_the_command_as_an_operand() {
+        match super::super::cmdr::parse(&root(), &argv(&["accounts", "priority", "abcd1111", "-5"])) {
+            Ok(m) => {
+                assert_eq!(m.path, vec!["accounts", "priority"]);
+                assert_eq!((m.arg(0), m.arg(1)), (Some("abcd1111"), Some("-5")));
+                assert_eq!(parse_priority(m.arg(1).unwrap()), Ok(-5));
+            }
+            Err(_) => panic!("`accounts priority abcd1111 -5` was refused by the parser"),
+        }
+        assert!(super::super::cmdr::parse(&root(), &argv(&["accounts", "priority", "abcd1111"])).is_err(), "<n> is required");
+    }
+
+    /// Both CLI references are written by hand now that no generator is left, so each `ppm accounts` command must be in
+    /// them with the name, operands and description its `Cmd` has.
+    #[test]
+    fn every_account_command_is_in_both_cli_references() {
+        const ASSISTANT: &str = include_str!("../../assistant/cli-reference.md");
+        const SKILL: &str = include_str!("../../../assets/skills/ppm/references/cli-reference.md");
+        let help = |args: &[&str]| match super::super::cmdr::parse(&root(), &argv(args)) {
+            Err(e) => e.stdout,
+            Ok(_) => panic!("{args:?} printed no help"),
+        };
+        let listing = help(&["accounts", "--help"]);
+        let names: Vec<&str> = listing
+            .lines()
+            .skip_while(|l| *l != "Commands:")
+            .skip(1)
+            .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|n| *n != "help")
+            .collect();
+        assert!(names.contains(&"priority") && names.len() >= 10, "{names:?}");
+        for name in names {
+            let text = help(&["accounts", name, "--help"]);
+            let mut parts = text.split("\n\n");
+            let usage = parts.next().unwrap().trim_start_matches("Usage: ppm accounts ").to_owned();
+            let desc = parts.next().unwrap().replace('\n', " ");
+            let operands = usage.strip_prefix(name).unwrap().replace(" [options]", "");
+            assert!(ASSISTANT.contains(&format!("ppm accounts {name}{operands}\n  {desc}\n")), "assistant cli-reference.md lacks `{name}{operands}`: {desc}");
+            assert!(SKILL.contains(&format!("### `ppm accounts {name}`\n\n{desc}\n")), "skill cli-reference.md lacks `{name}`: {desc}");
+        }
+    }
+
+    #[test]
+    fn a_priority_shows_in_the_row_json_only_when_it_is_not_the_default() {
+        let none = claude_row(&json!({"id": "a", "status": "active", "priority": 0}));
+        assert_eq!(none.json().to_string(), r#"{"id":"a","provider":"claude","status":"active","note":null}"#);
+        let set = claude_row(&json!({"id": "a", "status": "active", "priority": 10}));
+        assert_eq!(set.json()["priority"], 10);
+        let edited = claude_row(&json!({"id": "a", "status": "active", "priority": 500}));
+        assert_eq!(edited.json()["priority"], 100, "the number the router uses");
+        assert_eq!(codex_row(&json!({"id": "c"})).json().get("priority"), None);
     }
 
     #[test]

@@ -34,7 +34,7 @@ const SERVER_COMMANDS: &[&str] = &[
     "telegram-bot get", "telegram-bot set", "telegram-bot remove", "telegram-bot test",
     "ppmbot get", "ppmbot set", "ppmbot token", "ppmbot chats", "ppmbot revoke", "ppmbot connect",
     "mcp list", "mcp add", "mcp edit", "mcp remove", "mcp import",
-    "accounts list", "accounts pick", "accounts verify", "accounts rename", "accounts enable", "accounts disable",
+    "accounts list", "accounts pick", "accounts verify", "accounts rename", "accounts priority", "accounts enable", "accounts disable",
     "accounts remove", "accounts settings",
     "ext list", "ext install", "ext remove", "ext enable", "ext disable", "ext dev", "ext run",
     "lsp list", "lsp install", "lsp remove",

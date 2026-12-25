@@ -23,6 +23,8 @@ import { refreshAccountUsage, patchAccount, deleteAccount, type OAuthProfileData
 import { AccountProfilePanel } from "./account-profile-panel";
 import { AccountDeleteConfirm } from "./account-delete-confirm";
 import { AccountRenameDialog } from "./account-rename-dialog";
+import { AccountPriorityDialog } from "./account-priority-dialog";
+import { priorityOf } from "../../../../shared/account-priority";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
 import { claudeCapWindows, type CapWindow, type UsageCaps } from "../../../../shared/account-usage-caps";
 import { AccountCard } from "./account-card";
@@ -45,6 +47,7 @@ export function ClaudeAccountsSection() {
   const [guardTogglingId, setGuardTogglingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; display: string } | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ id: string; current: string } | null>(null);
+  const [priorityTarget, setPriorityTarget] = useState<{ id: string; name: string; current: number } | null>(null);
   const [capsTarget, setCapsTarget] = useState<{ id: string; name: string; caps?: UsageCaps; windows: CapWindow[] } | null>(null);
   const [profileView, setProfileView] = useState<{ profile: OAuthProfileData; accountId: string } | null>(null);
   const [exportPreselect, setExportPreselect] = useState<string | null>(null);
@@ -184,6 +187,11 @@ export function ClaudeAccountsSection() {
                 onViewProfile={(profile, accountId) => setProfileView({ profile, accountId })}
                 usageCaps={accountMap.get(entry.accountId)?.usageCaps}
                 capState={accountMap.get(entry.accountId)?.capState}
+                onEditPriority={() => setPriorityTarget({
+                  id: entry.accountId,
+                  name: entry.accountLabel ?? entry.accountId.slice(0, 8),
+                  current: priorityOf(accountMap.get(entry.accountId)),
+                })}
                 onEditCaps={() => setCapsTarget({
                   id: entry.accountId,
                   name: entry.accountLabel ?? entry.accountId.slice(0, 8),
@@ -236,6 +244,20 @@ export function ClaudeAccountsSection() {
             void reload();
           }}
           onCancel={() => setCapsTarget(null)}
+        />
+      )}
+
+      {priorityTarget && (
+        <AccountPriorityDialog
+          accountName={priorityTarget.name}
+          current={priorityTarget.current}
+          onSave={async (priority) => {
+            await patchAccount(priorityTarget.id, { priority });
+            setPriorityTarget(null);
+            setMessage(`Priority ${priority} saved for ${priorityTarget.name}.`);
+            void reload();
+          }}
+          onCancel={() => setPriorityTarget(null)}
         />
       )}
 
