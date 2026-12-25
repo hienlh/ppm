@@ -1070,7 +1070,7 @@ mod tests {
             server.clone(),
             "demo".into(),
             caller_id.into(),
-            json!({"title":"Hero sketch","task":"draw a hero section","design":"hero","model":"sonnet"}),
+            json!({"title":"Hero sketch","task":"draw a hero section","design":"hero","model":"claude-sonnet-5-5"}),
             allow_providers,
             move |_s, _proj, _child, _delivery, _sender, body, _mode, _model| {
                 *capture.lock().unwrap() = Some(body);
@@ -1096,7 +1096,7 @@ mod tests {
                 .unwrap();
             assert_eq!(mode, "acceptEdits");
             // TS `persistChild`: the model the creator named is the chat's own pick, so `session_status` and later turns keep it.
-            assert_eq!(crate::chat::session_picks::stored(&db, child_id).unwrap().0.as_deref(), Some("sonnet"));
+            assert_eq!(crate::chat::session_picks::stored(&db, child_id).unwrap().0.as_deref(), Some("claude-sonnet-5-5"));
         }
         // Verify open_for_delivery STILL refuses the Design chat (ordinary-only policy preserved).
         let ordinary_err = crate::chat::socket::open_for_delivery(
