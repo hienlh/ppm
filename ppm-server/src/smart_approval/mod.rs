@@ -35,7 +35,9 @@ mod tests;
 #[cfg(test)]
 mod windows_path_holes_tests;
 #[cfg(test)]
-mod review_bypass_tests;
+mod shell_bypass_tests;
+#[cfg(test)]
+mod shell_syntax_bypass_tests;
 
 pub(crate) use judge_check::run_smart_judge_check_cli;
 

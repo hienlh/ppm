@@ -2,7 +2,7 @@
 //! Exact port of `src/services/smart-approval/shell-words.ts` (TS `76b70b9d1`).
 
 use super::shell_groups::{
-    find_backtick_close, find_close, heredoc_at, is_marker, skip_heredoc, GROUP_WORD, MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL,
+    ansi_c_end, block_comment_end, find_backtick_close, find_close, here_string_end, heredoc_at, is_marker, line_end, skip_heredoc, GROUP_WORD, MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL,
     MARK_TOO_DEEP, MAX_GROUP_DEPTH,
 };
 use regex::Regex;
@@ -11,22 +11,39 @@ use std::{collections::HashSet, sync::LazyLock};
 static WRAPPERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         "sudo", "env", "time", "nohup", "nice", "exec", "command", "npx", "bunx", "pnpx", "doas",
-        "stdbuf", "wsl", "conhost",
+        "stdbuf", "wsl", "conhost", "timeout", "busybox", "setsid", "ionice", "taskset", "chrt", "flock",
+        "builtin",
     ])
 });
+
+/// A wrapper's options that take a value, and how many operands it takes before the command it runs
+/// (`timeout 5 cmd`, `flock /tmp/l cmd`, `taskset 0x1 cmd`, `chrt 10 cmd`).
+fn wrapper_shape(wrapper: &str) -> (&'static [&'static str], usize) {
+    match wrapper {
+        "timeout" => (&["-s", "-k", "--signal", "--kill-after"], 1),
+        "flock" => (&["-w", "-E", "--timeout", "--conflict-exit-code"], 1),
+        "taskset" => (&[], 1),
+        "chrt" => (&[], 1),
+        "ionice" => (&["-c", "-n", "-p", "-t"], 0),
+        "stdbuf" => (&["-i", "-o", "-e"], 0),
+        "exec" => (&["-a"], 0),
+        "wsl" => (&["-d", "--distribution", "-u", "--user", "--cd", "--shell-type"], 0),
+        "env" => (&["-u", "--unset", "-C", "--chdir", "-S", "--split-string"], 0),
+        _ => (&["-u", "-n", "-g"], 0),
+    }
+}
 
 static ASSIGNMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").unwrap());
 
-/// What a PowerShell assignment's left side looks like: a variable, or a hashtable key.
-static PS_ASSIGN_TARGET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\$[\w:{}.]+|[A-Za-z_]\w*)$").unwrap());
 static PS_ASSIGN_OP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([-+*/%]|\?\?)?=$").unwrap());
-/// A PowerShell variable as an assignment's left side, outside a hashtable.
-static PS_VAR_TARGET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$[\w:{}.]+$").unwrap());
-static PS_GLUED_VAR_ASSIGN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$[\w:{}.]+=(.*)$").unwrap());
-static PS_GLUED_ASSIGN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\$[\w:{}.]+|[A-Za-z_]\w*)=(.*)$").unwrap());
+/// A PowerShell variable, typed or not (`$r`, `[string]$r`), as an assignment's left side.
+static PS_VAR_TARGET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\[[^\]]+\])*\$[\w:{}.]+$").unwrap());
+static PS_GLUED_VAR_ASSIGN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\[[^\]]+\])*\$[\w:{}.]+=(.*)$").unwrap());
+/// A hashtable entry glued to its value (`key=value`, `'a-b'=value`, `1=value`): any key.
+static PS_GLUED_KEY_ASSIGN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^=\s]+=(.*)$").unwrap());
 
 /// Which shell's quoting a command string follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,13 +74,29 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
 pub(crate) fn split_commands(command: &str, dialect: Dialect) -> Vec<Vec<String>> {
     let chars: Vec<char> = command.chars().collect();
     let mut out = Vec::new();
-    split_into(&chars, dialect, false, 0, &mut out);
+    split_into(&chars, dialect, Mode { hashtable: false, raw: false }, 0, &mut out);
     out
 }
 
-/// Splits `chars` into `out`. `hashtable`: the text is a PowerShell hashtable's body, whose `key = value` entries run
-/// the command on the right. `depth`: how many groups deep this text is.
-fn split_into(chars: &[char], dialect: Dialect, hashtable: bool, depth: usize, out: &mut Vec<Vec<String>>) {
+/// [`split_commands`] with each command's words as written: no wrapper, assignment or keyword dropped and the program
+/// not reduced to its base name.
+pub(crate) fn split_commands_raw(command: &str, dialect: Dialect) -> Vec<Vec<String>> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = Vec::new();
+    split_into(&chars, dialect, Mode { hashtable: false, raw: true }, 0, &mut out);
+    out
+}
+
+/// How a text is split. `hashtable`: the text is a PowerShell hashtable's body, whose `key = value` entries run the
+/// command on the right. `raw`: words are kept as written ([`split_commands_raw`]).
+#[derive(Clone, Copy)]
+struct Mode {
+    hashtable: bool,
+    raw: bool,
+}
+
+/// Splits `chars` into `out`. `depth`: how many groups deep this text is.
+fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &mut Vec<Vec<String>>) {
     if depth > MAX_GROUP_DEPTH {
         out.push(vec![MARK_TOO_DEEP.to_owned()]);
         return;
@@ -91,17 +124,32 @@ fn split_into(chars: &[char], dialect: Dialect, hashtable: bool, depth: usize, o
                        word: &mut String,
                        in_word: &mut bool| {
         end_word(words, word, in_word);
-        if !words.is_empty() {
-            let unwrapped = unwrap_with(std::mem::take(words), dialect, hashtable);
-            if !unwrapped.is_empty() {
+        if words.is_empty() {
+            return;
+        }
+        if mode.raw {
+            out.push(std::mem::take(words));
+            return;
+        }
+        let (unwrapped, folder) = unwrap_with(std::mem::take(words), dialect, mode.hashtable);
+        if unwrapped.is_empty() {
+            return;
+        }
+        match folder {
+            // `env -C dir cmd` and `wsl --cd dir cmd` run the command in `dir`: a `cd` for it alone.
+            Some(dir) => {
+                out.push(vec![MARK_OPEN_SUBSHELL.to_owned()]);
+                out.push(vec!["cd".to_owned(), dir]);
                 out.push(unwrapped);
+                out.push(vec![MARK_CLOSE.to_owned()]);
             }
+            None => out.push(unwrapped),
         }
     };
     // The commands of the group `chars[from..to]`, between markers. A bash subshell's folder changes stay inside it.
     let group = |out: &mut Vec<Vec<String>>, from: usize, to: usize, subshell: bool, table: bool| {
         out.push(vec![if subshell { MARK_OPEN_SUBSHELL } else { MARK_OPEN_INLINE }.to_owned()]);
-        split_into(&chars[from..to], dialect, table, depth + 1, out);
+        split_into(&chars[from..to], dialect, Mode { hashtable: table, raw: mode.raw }, depth + 1, out);
         out.push(vec![MARK_CLOSE.to_owned()]);
     };
 
@@ -145,6 +193,51 @@ fn split_into(chars: &[char], dialect: Dialect, hashtable: bool, depth: usize, o
             i += 1;
             continue;
         }
+        if !cmd && !in_word && ch == '#' {
+            // A comment runs to the end of its line: `# don't …` opens no quote and hides no command.
+            i = line_end(chars, i);
+            continue;
+        }
+        if ps && ch == '<' && chars.get(i + 1) == Some(&'#') {
+            i = block_comment_end(chars, i);
+            continue;
+        }
+        if ps && ch == '@' && matches!(chars.get(i + 1), Some('"' | '\'')) {
+            if let Some(end) = here_string_end(chars, i) {
+                // A here-string is one word; an expandable one (`@" … "@`) runs the `$( … )` inside it.
+                if chars[i + 1] == '"' {
+                    let mut k = i + 2;
+                    while k < end {
+                        if chars[k] == '$' && chars.get(k + 1) == Some(&'(') {
+                            let close = find_close(chars, k + 1, dialect).unwrap_or(end).min(end);
+                            group(out, k + 2, close, false, false);
+                            k = close + 1;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                }
+                word.push_str(GROUP_WORD);
+                in_word = true;
+                i = end;
+                continue;
+            }
+        }
+        if escapes && ch == '$' && chars.get(i + 1) == Some(&'\'') {
+            // Bash's `$'…'`: `\` escapes inside it, so `$'\''` is one quote character.
+            let end = ansi_c_end(chars, i + 1);
+            let mut k = i + 2;
+            while k < end.saturating_sub(1) {
+                if chars[k] == '\\' && k + 1 < end - 1 {
+                    k += 1;
+                }
+                word.push(chars[k]);
+                k += 1;
+            }
+            in_word = true;
+            i = end;
+            continue;
+        }
         if ch == '"' || (ch == '\'' && !cmd) {
             quote = Some(ch);
             in_word = true;
@@ -176,7 +269,7 @@ fn split_into(chars: &[char], dialect: Dialect, hashtable: bool, depth: usize, o
             }
             continue;
         }
-        if escapes {
+        if escapes && !word.contains("$[") {
             if let Some((delim, strip, next)) = heredoc_at(chars, i) {
                 end_word(&mut words, &mut word, &mut in_word);
                 heredocs.push((delim, strip));
@@ -282,12 +375,14 @@ const BASH_KEYWORDS: [&str; 9] = ["then", "do", "else", "elif", "if", "while", "
 /// program to its base name. For cmd,
 /// `rd/s/q` is `rd /s /q`: cmd ends a command's name at `/`.
 pub(crate) fn unwrap_in(words: Vec<String>, dialect: Dialect) -> Vec<String> {
-    unwrap_with(words, dialect, false)
+    unwrap_with(words, dialect, false).0
 }
 
-/// [`unwrap_in`]; `hashtable`: the words are an entry of a PowerShell hashtable, where a bare `key = value` runs the
-/// command on the right. Outside one, a bare name before `=` is a program (`cmd = /c …` runs cmd).
-fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> Vec<String> {
+/// [`unwrap_in`], and the folder a wrapper runs the command in (`env -C dir`, `env --chdir=dir`, `wsl --cd dir`).
+/// `hashtable`: the words are an entry of a PowerShell hashtable, where any `key = value` runs the command on the
+/// right. Outside one, a bare name before `=` is a program (`cmd = /c …` runs cmd).
+fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> (Vec<String>, Option<String>) {
+    let mut folder: Option<String> = None;
     let mut i = 0usize;
     while i < words.len() {
         if dialect == Dialect::Cmd {
@@ -312,13 +407,13 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> Vec
         }
         if dialect == Dialect::PowerShell {
             // `$r = Remove-Item …` and a hashtable entry `x = Remove-Item …` run the command on the right.
-            let target = |w: &str| if hashtable { PS_ASSIGN_TARGET.is_match(w) } else { PS_VAR_TARGET.is_match(w) };
+            let target = |w: &str| hashtable || PS_VAR_TARGET.is_match(w);
             if target(&words[i]) && words.get(i + 1).is_some_and(|w| PS_ASSIGN_OP.is_match(w)) {
                 i += 2;
                 continue;
             }
-            let glued = if hashtable { &*PS_GLUED_ASSIGN } else { &*PS_GLUED_VAR_ASSIGN };
-            if let Some(rhs) = glued.captures(&words[i]).map(|c| c[1].to_owned()) {
+            let glued = if hashtable { &*PS_GLUED_KEY_ASSIGN } else { &*PS_GLUED_VAR_ASSIGN };
+            if let Some(rhs) = glued.captures(&words[i]).and_then(|c| c.iter().last().flatten()).map(|m| m.as_str().to_owned()) {
                 if rhs.starts_with(|c: char| c.is_ascii_alphabetic()) {
                     words[i] = rhs;
                 } else {
@@ -334,7 +429,7 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> Vec
         if dialect == Dialect::PowerShell
             && matches!(
                 words[i].to_ascii_lowercase().as_str(),
-                "try" | "finally" | "else" | "elseif" | "do" | "catch"
+                "try" | "finally" | "else" | "elseif" | "do" | "catch" | "." | "return" | "throw"
             )
         {
             i += 1;
@@ -346,14 +441,38 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> Vec
             continue;
         }
         if WRAPPERS.contains(base_name(w).as_str()) {
-            // `wsl` takes a distribution, a user or a folder before the Linux command it runs.
-            let wsl = base_name(w) == "wsl";
+            let wrapper = base_name(w);
+            let (value_options, operands) = wrapper_shape(&wrapper);
             i += 1;
-            while i < words.len() && words[i].starts_with('-') {
-                let takes_val = matches!(words[i].as_str(), "-u" | "-n" | "-g")
-                    || (wsl && matches!(words[i].as_str(), "-d" | "--distribution" | "--user" | "--cd"));
-                i += if takes_val { 2 } else { 1 };
+            while i < words.len() && words[i].starts_with('-') && words[i] != "--" {
+                let option = words[i].clone();
+                let (name, glued) = match option.split_once('=') {
+                    Some((n, v)) if n.starts_with("--") => (n.to_owned(), Some(v.to_owned())),
+                    _ => (option.clone(), None),
+                };
+                let takes_val = value_options.contains(&name.as_str());
+                let value = if takes_val && glued.is_none() { words.get(i + 1).cloned() } else { glued };
+                if matches!(name.as_str(), "-C" | "--chdir" | "--cd") {
+                    folder = value.clone();
+                }
+                if matches!(name.as_str(), "-S" | "--split-string") {
+                    // `env -S 'rm -rf x'` splits its value into the command and its arguments.
+                    if let Some(v) = value {
+                        let at = if glued_value(&option) { i + 1 } else { i + 2 };
+                        let split: Vec<String> = v.split_whitespace().map(str::to_owned).collect();
+                        let tail: Vec<String> = words.drain(at.min(words.len())..).collect();
+                        words.truncate(i);
+                        words.extend(split);
+                        words.extend(tail);
+                        break;
+                    }
+                }
+                i += if takes_val && !glued_value(&option) { 2 } else { 1 };
             }
+            if words.get(i).is_some_and(|w| w == "--") {
+                i += 1;
+            }
+            i += operands.min(words.len().saturating_sub(i));
             continue;
         }
         break;
@@ -366,10 +485,13 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> Vec
         // cmd and PowerShell run `cd..` and `cd\x` as `cd ..` and `cd \x`.
         split_glued_cd(&mut rest);
     }
-    rest.into_iter()
-        .enumerate()
-        .map(|(n, w)| if n == 0 { base_name(&w) } else { w })
-        .collect()
+    let words = rest.into_iter().enumerate().map(|(n, w)| if n == 0 { base_name(&w) } else { w }).collect();
+    (words, folder)
+}
+
+/// `--opt=value` carries its value in the same word.
+fn glued_value(option: &str) -> bool {
+    option.starts_with("--") && option.contains('=')
 }
 
 fn split_glued_cd(words: &mut Vec<String>) {

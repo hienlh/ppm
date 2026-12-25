@@ -26,51 +26,76 @@ pub(crate) fn is_marker(words: &[String]) -> bool {
     words.len() == 1 && words[0].starts_with('\u{1}')
 }
 
-/// The index of the character that closes the group opened at `open` (`(` or `{`), honoring the dialect's quotes and
-/// escapes and nested groups of the same kind; `None` when it is never closed.
+/// The index of the character that closes the group opened at `open` (`(` or `{`); `None` when it is never closed.
+/// It reads the text by the same rules as the splitter: the dialect's quotes and escapes, `$( … )` and backticks inside
+/// double quotes, bash's `$'…'`, heredocs and `#` comments, PowerShell's here-strings and `<# … #>` comments.
 pub(crate) fn find_close(chars: &[char], open: usize, dialect: Dialect) -> Option<usize> {
+    find_close_at(chars, open, dialect, 0)
+}
+
+/// Substitutions nested inside quotes deeper than this are not followed: the group then runs to the end of the text.
+const MAX_SCAN_DEPTH: usize = 64;
+
+fn find_close_at(chars: &[char], open: usize, dialect: Dialect, nesting: usize) -> Option<usize> {
+    if nesting > MAX_SCAN_DEPTH {
+        return None;
+    }
     let (opener, closer) = match chars[open] {
         '(' => ('(', ')'),
         '{' => ('{', '}'),
         _ => return None,
     };
+    let bash = dialect == Dialect::Bash;
+    let ps = dialect == Dialect::PowerShell;
     let mut depth = 1usize;
-    let mut quote: Option<char> = None;
     let mut heredocs: Vec<(String, bool)> = Vec::new();
+    // Inside bash's `$[ … ]`, `<<` is a shift, not a heredoc.
+    let mut arithmetic = 0usize;
+    let mut word_start = true;
     let mut i = open + 1;
     while i < chars.len() {
         let ch = chars[i];
-        if quote.is_none() && dialect == Dialect::Bash {
+        if escape_at(chars, i, dialect, None) {
+            i += 2;
+            word_start = false;
+            continue;
+        }
+        if (bash || ps) && ch == '#' && word_start {
+            i = line_end(chars, i);
+            continue;
+        }
+        if ps && ch == '<' && chars.get(i + 1) == Some(&'#') {
+            i = block_comment_end(chars, i);
+            continue;
+        }
+        if bash && arithmetic == 0 {
             if let Some((delim, strip, next)) = heredoc_at(chars, i) {
                 heredocs.push((delim, strip));
                 i = next;
                 continue;
             }
-            if ch == '\n' && !heredocs.is_empty() {
-                for (delim, strip) in heredocs.drain(..) {
-                    i = skip_heredoc(chars, i, &delim, strip);
-                }
-                continue;
-            }
         }
-        if let Some(q) = quote {
-            if escape_at(chars, i, dialect, Some(q)) {
-                i += 2;
-                continue;
+        if bash && ch == '\n' && !heredocs.is_empty() {
+            for (delim, strip) in std::mem::take(&mut heredocs) {
+                i = skip_heredoc(chars, i, &delim, strip);
             }
-            if ch == q {
-                quote = None;
-            }
-            i += 1;
             continue;
         }
-        if escape_at(chars, i, dialect, None) {
+        if bash && ch == '$' && chars.get(i + 1) == Some(&'[') {
+            arithmetic += 1;
             i += 2;
+            word_start = false;
             continue;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        } else if ch == opener {
+        if bash && ch == ']' && arithmetic > 0 {
+            arithmetic -= 1;
+        }
+        if let Some(next) = skip_quoted(chars, i, dialect, nesting) {
+            i = next;
+            word_start = false;
+            continue;
+        }
+        if ch == opener {
             depth += 1;
         } else if ch == closer {
             depth -= 1;
@@ -78,11 +103,101 @@ pub(crate) fn find_close(chars: &[char], open: usize, dialect: Dialect) -> Optio
                 return Some(i);
             }
         }
+        word_start = ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '{' | '}');
         i += 1;
     }
     None
 }
 
+/// When a quoted run starts at `i` (`'…'`, `"…"` with its substitutions, bash's `` `…` `` and `$'…'`, PowerShell's
+/// here-strings `@" … "@` / `@' … '@`), the index just after it (the end of the text when it never closes).
+pub(crate) fn skip_quoted(chars: &[char], i: usize, dialect: Dialect, nesting: usize) -> Option<usize> {
+    let ch = chars[i];
+    let bash = dialect == Dialect::Bash;
+    let ps = dialect == Dialect::PowerShell;
+    if dialect == Dialect::Cmd {
+        return (ch == '"').then(|| (i + 1..chars.len()).find(|&k| chars[k] == '"').map_or(chars.len(), |k| k + 1));
+    }
+    if ps && ch == '@' && matches!(chars.get(i + 1), Some('"' | '\'')) {
+        if let Some(end) = here_string_end(chars, i) {
+            return Some(end);
+        }
+    }
+    if bash && ch == '$' && chars.get(i + 1) == Some(&'\'') {
+        return Some(ansi_c_end(chars, i + 1));
+    }
+    if bash && ch == '`' {
+        return Some(find_backtick_close(chars, i).map_or(chars.len(), |k| k + 1));
+    }
+    if ch == '\'' {
+        return Some((i + 1..chars.len()).find(|&k| chars[k] == '\'').map_or(chars.len(), |k| k + 1));
+    }
+    if ch != '"' {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < chars.len() {
+        let c = chars[j];
+        if (bash && c == '\\') || (ps && c == '`') {
+            j += 2;
+            continue;
+        }
+        if c == '$' && chars.get(j + 1) == Some(&'(') {
+            j = find_close_at(chars, j + 1, dialect, nesting + 1).map_or(chars.len(), |k| k + 1);
+            continue;
+        }
+        if bash && c == '`' {
+            j = find_backtick_close(chars, j).map_or(chars.len(), |k| k + 1);
+            continue;
+        }
+        if c == '"' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    Some(chars.len())
+}
+
+/// The index of the newline that ends the line `i` is on (or the end).
+pub(crate) fn line_end(chars: &[char], i: usize) -> usize {
+    (i..chars.len()).find(|&k| chars[k] == '\n').unwrap_or(chars.len())
+}
+
+/// The index just after PowerShell's `<# … #>` comment starting at `i`.
+pub(crate) fn block_comment_end(chars: &[char], i: usize) -> usize {
+    (i + 2..chars.len()).find(|&k| chars[k] == '#' && chars.get(k + 1) == Some(&'>')).map_or(chars.len(), |k| k + 2)
+}
+
+/// The index just after bash's `$'…'` whose `'` is at `quote` (`\` escapes inside it).
+pub(crate) fn ansi_c_end(chars: &[char], quote: usize) -> usize {
+    let mut k = quote + 1;
+    while k < chars.len() {
+        match chars[k] {
+            '\\' => k += 2,
+            '\'' => return k + 1,
+            _ => k += 1,
+        }
+    }
+    chars.len()
+}
+
+/// PowerShell's here-string `@"` / `@'` at `i`, which must end its line: the index just after the `"@` / `'@` that
+/// starts a later line (the end of the text when it never closes). `None` when `@"` does not end its line.
+pub(crate) fn here_string_end(chars: &[char], i: usize) -> Option<usize> {
+    let q = *chars.get(i + 1)?;
+    let newline = line_end(chars, i + 2);
+    if newline >= chars.len() || !chars[i + 2..newline].iter().all(|c| c.is_whitespace()) {
+        return None;
+    }
+    let mut start = newline + 1;
+    while start < chars.len() {
+        if chars[start] == q && chars.get(start + 1) == Some(&'@') {
+            return Some(start + 2);
+        }
+        start = line_end(chars, start) + 1;
+    }
+    Some(chars.len())
+}
 /// Bash's `<<WORD`, `<<-WORD`, `<<'WORD'` or `<<"WORD"` at `i` (its first `<`): the delimiter, whether the body's
 /// leading tabs are stripped, and the index after the delimiter word. Not `<<<` (a here-string).
 pub(crate) fn heredoc_at(chars: &[char], i: usize) -> Option<(String, bool, usize)> {

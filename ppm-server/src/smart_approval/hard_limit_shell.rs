@@ -6,7 +6,7 @@ use super::{
     pr_discussion::PR_API_COMMENT_PATH,
     shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP},
     shell_launchers::{cmd_inner_commands, is_cmd_variable_program, is_comspec, started_process, WorkingDir},
-    shell_nested_script::{nested_script, NestedScript},
+    shell_nested_script::{nested_script, NestedScript, ScriptFolder},
     shell_path_anchor::{anchor, drive_of},
     shell_temp_paths::{
         expand_word, inside_temp, is_abs_like, lexical_resolve, shell_variables, ExpandedWord,
@@ -329,9 +329,18 @@ fn path_basename(p: &str) -> String {
     norm.rsplit('/').next().unwrap_or("").to_owned()
 }
 
-/// `~`, `~/x`, and also `~-` (the previous folder), `~+` and `~user`: never a name inside the project.
-fn is_home_tilde(target: &str) -> bool {
-    target.starts_with('~')
+/// `~`, `~/x`, and also `~-` (the previous folder), `~+` and `~user`: never a name inside the project. cmd has no `~`
+/// expansion (`del ~tmp.txt` is a file here).
+fn is_home_tilde(target: &str, dialect: Dialect) -> bool {
+    target.starts_with('~') && dialect != Dialect::Cmd
+}
+
+/// A word naming the user's home or profile folders through a variable (`$HOME`, `$env:USERPROFILE`, `%APPDATA%`).
+fn names_home_folder(word: &str) -> bool {
+    static HOME_VAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(\$\{?|\$env:|%)(home|userprofile|homepath|homedrive|appdata|localappdata|onedrive)\b").unwrap()
+    });
+    HOME_VAR.is_match(word)
 }
 
 /// Bash's brace expansion of one `{a,b}` group (repeated for further groups), at most 32 words; `None` when a
@@ -348,7 +357,12 @@ fn expand_braces(word: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for alt in inner.split(',') {
         for tail in expand_braces(&word[close + 1..])? {
-            out.push(format!("{}{alt}{tail}", &word[..open]));
+            let expanded = format!("{}{alt}{tail}", &word[..open]);
+            // Bash drops a word that expands to nothing: `{,src}` is just `src`.
+            if expanded.is_empty() {
+                continue;
+            }
+            out.push(expanded);
             if out.len() > 32 {
                 return None;
             }
@@ -358,7 +372,7 @@ fn expand_braces(word: &str) -> Option<Vec<String>> {
 }
 
 fn scratch_path(target: &str, base: Option<&str>, project_root: Option<&str>, dialect: Dialect) -> bool {
-    if is_home_tilde(target) {
+    if is_home_tilde(target, dialect) {
         return false;
     }
     // Git Bash's `/tmp` is a mount of the user's temp folder, not a folder on the shell's drive, so bash's rooted
@@ -405,13 +419,16 @@ fn deletes_outside(target: &str, base: Option<&str>, project_root: Option<&str>,
         || target.contains('`')
         || target.contains('%')
         || (dialect == Dialect::Cmd && target.contains('!'))
-        || is_home_tilde(target)
+        // PowerShell's splat `@p` passes a hashtable of parameters (its `Path` among them).
+        || (dialect == Dialect::PowerShell && target.starts_with('@'))
+        || is_home_tilde(target, dialect)
     {
         return true;
     }
     if dialect == Dialect::Bash && target.contains('{') {
         // `x{,/../../..}` expands to `x` and `x/../../..`: each is judged.
         return match expand_braces(target) {
+            Some(words) if words.is_empty() => false,
             Some(words) if words.len() > 1 || words[0] != target => {
                 words.iter().any(|w| deletes_outside(w, base, project_root, dialect))
             }
@@ -513,6 +530,15 @@ fn shell_hard_limits_inner(
 
     if MESSAGE_HOSTS.is_match(command) {
         add(HardLimitCategory::Message, "it calls a messaging service".into());
+    }
+    // PowerShell deleting through .NET (`[IO.Directory]::Delete(…)`, `(Get-Item x).Delete()`): no path to judge.
+    static DOTNET_DELETE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)::Delete(Directory|File)?\s*\(|\.Delete\s*\(").unwrap());
+    if dialect == Dialect::PowerShell && DOTNET_DELETE.is_match(command) {
+        add(
+            HardLimitCategory::Destructive,
+            "it deletes through .NET, which names no path to check".into(),
+        );
     }
     if SQL_DESTRUCTIVE.is_match(command) {
         add(
@@ -632,15 +658,21 @@ fn shell_hard_limits_inner(
         // A program the command does not name (`$R`, `$(…)`, `` `…` ``, `& ('Remove'+'-Item')`) run on a path written
         // out that lies outside the project is judged like a delete there.
         let unnamed_program = prog.starts_with('$') || (dialect == Dialect::Bash && prog.contains('`'));
-        if unnamed_program
-            && args
-                .iter()
-                .filter(|a| !a.starts_with('-') && !a.contains(['$', '`']))
-                .any(|a| deletes_outside(a, base.as_deref(), project_root, dialect))
-        {
+        let outside_word = |a: &String| {
+            if names_home_folder(a) {
+                return true;
+            }
+            match expand_word(a, &vars) {
+                Some(ExpandedWord::Text(text)) if !text.contains(['$', '`']) => {
+                    deletes_outside(&text, base.as_deref(), project_root, dialect)
+                }
+                _ => false,
+            }
+        };
+        if unnamed_program && args.iter().filter(|a| !a.starts_with('-')).any(outside_word) {
             add(
                 HardLimitCategory::Destructive,
-                "it runs a program it does not name on a path outside the project".into(),
+                "it runs a program it cannot read on a path outside the project".into(),
             );
         }
         // Bash expands a program written as a pattern (`{rm,-rf,/x}`, `r?`): what runs cannot be read.
@@ -701,8 +733,13 @@ fn shell_hard_limits_inner(
         // name inside the project; cmd also has no `'` quote and escapes with `^`.
         match nested_script(prog, args, dialect) {
             NestedScript::None => {}
-            NestedScript::Script { script, dialect: nested, unknown_folder } => {
-                nest(&mut add, &script, if unknown_folder { None } else { base.clone() }, nested);
+            NestedScript::Script { script, dialect: nested, folder } => {
+                let script_base = match folder {
+                    ScriptFolder::Same => base.clone(),
+                    ScriptFolder::At(dir) => anchor(base.as_deref(), &dir, dialect),
+                    ScriptFolder::Unknown => None,
+                };
+                nest(&mut add, &script, script_base, nested);
             }
             NestedScript::Unreadable(reason) => add(HardLimitCategory::Destructive, reason.into()),
         }
@@ -892,11 +929,24 @@ fn shell_hard_limits_inner(
         }
 
         // `robocopy <empty> <dest> /MIR` (or `/PURGE`) deletes what `<dest>` holds beyond the source.
-        let robocopy_mirror = prog == "robocopy"
-            && args.iter().any(|a| matches!(a.to_ascii_lowercase().trim_start_matches(['/', '-']), "mir" | "purge"));
-        if DELETE_PROGRAMS.contains(prog) || robocopy_mirror {
-            let targets: Vec<&str> = if robocopy_mirror {
-                args.iter().map(String::as_str).filter(|a| !a.starts_with(['/', '-'])).skip(1).take(1).collect()
+        // `/MOVE` (`/MOV`) deletes the source once copied.
+        let robocopy_switch = |names: &[&str]| {
+            prog == "robocopy"
+                && args.iter().any(|a| names.contains(&a.to_ascii_lowercase().trim_start_matches(['/', '-'])))
+        };
+        let robocopy_mirror = robocopy_switch(&["mir", "purge"]);
+        let robocopy_move = robocopy_switch(&["move", "mov"]);
+        if DELETE_PROGRAMS.contains(prog) || robocopy_mirror || robocopy_move {
+            let targets: Vec<&str> = if robocopy_mirror || robocopy_move {
+                let positional: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with(['/', '-'])).collect();
+                let mut t = Vec::new();
+                if robocopy_move {
+                    t.extend(positional.first().copied());
+                }
+                if robocopy_mirror {
+                    t.extend(positional.get(1).copied());
+                }
+                t
             } else {
                 args.iter()
                     .map(String::as_str)

@@ -3,7 +3,7 @@
 
 use super::{
     shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP},
-    shell_words::{split_commands, Dialect},
+    shell_words::{split_commands, split_commands_raw, Dialect},
     smart_call::{mcp_parts, SmartCall},
 };
 use regex::Regex;
@@ -21,22 +21,41 @@ static GITHUB_PR_TOOLS: LazyLock<Regex> = LazyLock::new(|| {
 /// `gh pr create|comment|review|edit`, `gh issue comment`, and `gh api` PR/issue comments/replies.
 /// Only a command that does nothing else counts (no chaining).
 pub(crate) fn is_pr_discussion_command(command: &str) -> bool {
-    // A body written as `"$(cat <<'EOF' … EOF)"` is still one command: what runs inside a group may only print text.
-    let mut top: Vec<Vec<String>> = Vec::new();
+    // A body written as `"$(cat <<'EOF' … EOF)"` is still one command. What runs inside a group may only print text it
+    // was given: `cat` of a heredoc (no file), `echo`, `printf`, read as written (no wrapper such as `npx`) and with no
+    // redirection.
     let mut depth = 0usize;
-    for words in split_commands(command, Dialect::Bash) {
+    for words in split_commands_raw(command, Dialect::Bash) {
         match words.first().map(String::as_str) {
             Some(MARK_OPEN_SUBSHELL | MARK_OPEN_INLINE) => depth += 1,
             Some(MARK_CLOSE) => depth = depth.saturating_sub(1),
             Some(MARK_TOO_DEEP) => return false,
             Some(prog) if depth > 0 => {
-                if !matches!(prog, "cat" | "echo" | "printf") {
+                let prints = match prog {
+                    "cat" => words.len() == 1,
+                    "echo" | "printf" => true,
+                    _ => false,
+                };
+                if !prints || words.iter().any(|w| w.contains(['<', '>'])) {
                     return false;
                 }
             }
-            _ => top.push(words),
+            _ => {}
         }
     }
+    let top: Vec<Vec<String>> = split_commands(command, Dialect::Bash)
+        .into_iter()
+        .scan(0usize, |depth, words| {
+            let first = words.first().map(String::as_str);
+            match first {
+                Some(MARK_OPEN_SUBSHELL | MARK_OPEN_INLINE) => *depth += 1,
+                Some(MARK_CLOSE) => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            Some((*depth == 0 && !matches!(first, Some(MARK_CLOSE | MARK_TOO_DEEP))).then_some(words))
+        })
+        .flatten()
+        .collect();
     if top.len() != 1 {
         return false;
     }
@@ -65,7 +84,8 @@ pub(crate) fn is_pr_discussion_tool(tool: &str) -> bool {
 /// Why the call is a PR/issue discussion action, or `None`.
 pub(crate) fn pr_discussion_reason(call: &SmartCall) -> Option<&'static str> {
     match call {
-        SmartCall::Shell { command, .. } if is_pr_discussion_command(command) => {
+        // Read by bash's rules, a PowerShell command could hide another one (`\"` is no escape there): not exempt.
+        SmartCall::Shell { tool, command, .. } if tool != "PowerShell" && is_pr_discussion_command(command) => {
             Some("it opens or comments on a pull request or issue")
         }
         SmartCall::Tool { tool, .. } if is_pr_discussion_tool(tool) => {

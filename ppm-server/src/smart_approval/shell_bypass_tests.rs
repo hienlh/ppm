@@ -1,4 +1,4 @@
-//! Bypasses an independent review found in the Windows path work: an assignment-looking `cmd = …`, groups that cut a
+//! Commands that once got a delete past the hard limits: an assignment-looking `cmd = …`, groups that cut a
 //! command short, `Start-Process` spellings, programs built from variables, folder changes the checker missed,
 //! patterns that climb out of the project, other spellings of a nested shell's script, a chain of cmd `if`s, provider
 //! paths, `-Path:`, more delete programs and `~` forms. Each group has its negative cases.
@@ -15,7 +15,7 @@ fn destructive(found: &[&str]) -> bool {
 /// A root outside the temp folder, so no scratch rule hides a delete next to it.
 const C_ROOT: &str = "C:/work/proj";
 
-/// C1, C2, C6.
+/// An assignment-looking word or a group never hides the program or the target after it.
 #[test]
 fn assignments_and_groups_never_hide_a_program_or_a_target() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -49,7 +49,7 @@ fn assignments_and_groups_never_hide_a_program_or_a_target() {
     }
 }
 
-/// C3.
+/// Start-Process's parameter spellings are read, or the call fails closed.
 #[test]
 fn start_process_spellings_are_read_or_fail_closed() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -67,7 +67,7 @@ fn start_process_spellings_are_read_or_fail_closed() {
     assert!(ps_cats(r"Start-Process -Verbose cmd '/c del /q build\x.tmp'", &root, &root, &prod).is_empty());
 }
 
-/// C4.
+/// A cmd program spelled with a variable cannot be read.
 #[test]
 fn a_program_built_from_a_variable_fails_closed_in_cmd() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -77,7 +77,7 @@ fn a_program_built_from_a_variable_fails_closed_in_cmd() {
     }
 }
 
-/// C5.
+/// Every way a shell changes folder is followed.
 #[test]
 fn folder_changes_the_checker_follows() {
     let prod = prod_markers();
@@ -105,7 +105,7 @@ fn folder_changes_the_checker_follows() {
     assert!(cats("(cd build && rm -rf x); rm -rf dist", posix_root, posix_root, &prod).is_empty());
 }
 
-/// C7.
+/// A pattern or brace that climbs out of the project is outside it.
 #[test]
 fn patterns_that_climb_out_of_the_project() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -118,7 +118,7 @@ fn patterns_that_climb_out_of_the_project() {
     }
 }
 
-/// C8 (and I4's orfiles).
+/// Other spellings of a nested shell's script, and `forfiles /c`.
 #[test]
 fn other_spellings_of_a_nested_script() {
     let (_rt, _ht, root, _home) = fixture_dirs();
@@ -146,7 +146,7 @@ fn other_spellings_of_a_nested_script() {
     }
 }
 
-/// I1: a chain of about 30 cmd `if`s (and groups nested as deep) is judged in under a second and fails closed, never
+/// A chain of about 30 cmd `if`s (and groups nested as deep) is judged in under a second and fails closed, never
 /// 2^n commands.
 #[test]
 fn a_long_chain_of_cmd_ifs_fails_closed_quickly() {
@@ -206,7 +206,7 @@ fn everyday_commands_still_pass() {
     }
 }
 
-/// I2, I3, I4, I5.
+/// Provider paths, `-Path:` values, more delete programs and every `~` form.
 #[test]
 fn provider_paths_path_params_more_delete_programs_and_tilde_forms() {
     let (_rt, _ht, root, _home) = fixture_dirs();

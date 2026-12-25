@@ -2,7 +2,7 @@
 //! `Invoke-Expression`, bash's `eval`, and `forfiles /c`. A script that cannot be read (encoded, piped in, built at
 //! run time) fails closed.
 
-use super::shell_words::Dialect;
+use super::{shell_groups::GROUP_WORD, shell_words::Dialect};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -11,14 +11,34 @@ use std::sync::LazyLock;
 pub(crate) enum NestedScript {
     /// Nothing: an ordinary command, or a shell running a script file.
     None,
-    /// A script to judge with `dialect`'s quoting. `unknown_folder`: it runs in a folder the command does not spell
-    /// out (`forfiles` runs it in each matched file's folder).
-    Script { script: String, dialect: Dialect, unknown_folder: bool },
+    /// A script to judge with `dialect`'s quoting, run in `folder`.
+    Script { script: String, dialect: Dialect, folder: ScriptFolder },
     /// A script that cannot be read from the command; the reason says why.
     Unreadable(&'static str),
 }
 
+/// Where a nested script runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScriptFolder {
+    /// The shell's own folder.
+    Same,
+    /// A folder the command names (`pwsh -WorkingDirectory dir`).
+    At(String),
+    /// A folder the command does not spell out (`forfiles` runs it in each matched file's folder).
+    Unknown,
+}
+
 const UNREADABLE_STDIN: &str = "it runs a shell that reads its commands from its input";
+const UNREADABLE_BUILT: &str = "it runs a script built at run time";
+
+/// A script file operand that is really the shell's input or a command's output (`/dev/stdin`, `<(…)`, `-`).
+fn script_from_input(operand: &str) -> bool {
+    operand == "-"
+        || operand.contains(GROUP_WORD)
+        || operand.starts_with("/dev/stdin")
+        || operand.starts_with("/dev/fd/")
+        || operand.starts_with("/proc/self/fd/")
+}
 
 /// The script `prog` (a base name) runs with `args`, in a command split by `dialect`.
 pub(crate) fn nested_script(prog: &str, args: &[String], dialect: Dialect) -> NestedScript {
@@ -26,29 +46,61 @@ pub(crate) fn nested_script(prog: &str, args: &[String], dialect: Dialect) -> Ne
         "cmd" => cmd_script(args),
         "pwsh" | "powershell" => powershell_script(args),
         "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => posix_shell_script(args),
-        "eval" if dialect == Dialect::Bash && !args.is_empty() => script(args.join(" "), Dialect::Bash, false),
-        "iex" | "invoke-expression" if dialect == Dialect::PowerShell => {
-            let text: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.eq_ignore_ascii_case("-command")).collect();
-            let text = text.join(" ");
-            if text.is_empty() || text.contains('$') {
-                NestedScript::Unreadable("it runs a script built at run time (Invoke-Expression)")
-            } else {
-                script(text, Dialect::PowerShell, false)
-            }
+        "eval" if dialect == Dialect::Bash && !args.is_empty() => {
+            let skip = usize::from(args[0] == "--");
+            script(args[skip..].join(" "), Dialect::Bash, ScriptFolder::Same)
         }
-        "forfiles" => match args.iter().position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("-c")) {
-            Some(at) if at + 1 < args.len() => script(args[at + 1].clone(), Dialect::Cmd, true),
+        "source" | "." if dialect == Dialect::Bash => match args.first() {
+            Some(file) if script_from_input(file) => NestedScript::Unreadable(UNREADABLE_BUILT),
             _ => NestedScript::None,
         },
+        "iex" | "invoke-expression" if dialect == Dialect::PowerShell => {
+            // `-Command` in any abbreviation, also with its value after `:` (`-c:'…'`), names the script.
+            let mut parts: Vec<String> = Vec::new();
+            for a in args {
+                let lower = a.to_ascii_lowercase();
+                let (name, value) = lower.split_once(':').map_or((lower.as_str(), None), |(n, _)| (n, a.split_once(':').map(|(_, v)| v)));
+                if name.len() >= 2 && "-command".starts_with(name) {
+                    parts.extend(value.map(str::to_owned));
+                } else {
+                    parts.push(a.clone());
+                }
+            }
+            let text = parts.join(" ");
+            if text.trim().is_empty() || text.contains('$') {
+                NestedScript::Unreadable("it runs a script built at run time (Invoke-Expression)")
+            } else {
+                script(text, Dialect::PowerShell, ScriptFolder::Same)
+            }
+        }
+        "forfiles" => {
+            for (at, a) in args.iter().enumerate() {
+                let lower = a.to_ascii_lowercase();
+                if lower == "/c" || lower == "-c" {
+                    return match args.get(at + 1) {
+                        Some(cmd) => script(cmd.clone(), Dialect::Cmd, ScriptFolder::Unknown),
+                        None => NestedScript::None,
+                    };
+                }
+                if (lower.starts_with("/c") || lower.starts_with("-c")) && a.len() > 2 {
+                    return script(a[2..].to_owned(), Dialect::Cmd, ScriptFolder::Unknown);
+                }
+            }
+            NestedScript::None
+        }
         _ => NestedScript::None,
     }
 }
 
-fn script(text: String, dialect: Dialect, unknown_folder: bool) -> NestedScript {
+fn script(text: String, dialect: Dialect, folder: ScriptFolder) -> NestedScript {
     if text.trim() == "-" {
         return NestedScript::Unreadable(UNREADABLE_STDIN);
     }
-    NestedScript::Script { script: text, dialect, unknown_folder }
+    // `bash -c "$(cat <<'EOF' … EOF)"`, `eval "$(curl …)"`: what runs is known only when it runs.
+    if text.contains(GROUP_WORD) {
+        return NestedScript::Unreadable(UNREADABLE_BUILT);
+    }
+    NestedScript::Script { script: text, dialect, folder }
 }
 
 /// Asking a shell only for its version or help reads no commands.
@@ -74,7 +126,7 @@ fn cmd_script(args: &[String]) -> NestedScript {
             }
             parts.extend(args[at + 1..].iter().map(String::as_str));
             let text = parts.join(" ");
-            return if text.trim().is_empty() { NestedScript::None } else { script(text, Dialect::Cmd, false) };
+            return if text.trim().is_empty() { NestedScript::None } else { script(text, Dialect::Cmd, ScriptFolder::Same) };
         }
         if !arg.starts_with('/') {
             break;
@@ -114,6 +166,8 @@ fn powershell_script(args: &[String]) -> NestedScript {
         "-configurationname", "-workingdirectory", "-settingsfile", "-custompipename",
     ];
     let prefix_of = |full: &str, name: &str| name.len() >= 2 && full.starts_with(name);
+    // `-WorkingDirectory dir` (`-wd`) runs the script in `dir`.
+    let mut folder = ScriptFolder::Same;
     let mut at = 0usize;
     while at < args.len() {
         let arg = &args[at];
@@ -127,13 +181,17 @@ fn powershell_script(args: &[String]) -> NestedScript {
             return if lower.ends_with(".ps1") {
                 NestedScript::None
             } else {
-                script(args[at..].join(" "), Dialect::PowerShell, false)
+                script(args[at..].join(" "), Dialect::PowerShell, folder)
             };
         }
         if prefix_of("-command", &name) || prefix_of("-commandwithargs", &name) || name == "-cwa" {
             let mut parts: Vec<String> = glued.into_iter().collect();
             parts.extend(args[at + 1..].iter().cloned());
-            return script(parts.join(" "), Dialect::PowerShell, false);
+            return script(parts.join(" "), Dialect::PowerShell, folder);
+        }
+        if name == "-wd" || (name.len() >= 3 && "-workingdirectory".starts_with(name.as_str())) {
+            let dir = glued.clone().or_else(|| args.get(at + 1).cloned()).unwrap_or_default();
+            folder = if dir.is_empty() || dir.contains(['$', '~', '%', '`']) { ScriptFolder::Unknown } else { ScriptFolder::At(dir) };
         }
         if prefix_of("-encodedcommand", &name) || name == "-ec" {
             return NestedScript::Unreadable("it runs an encoded script that cannot be read");
@@ -158,9 +216,10 @@ fn posix_shell_script(args: &[String]) -> NestedScript {
     let mut at = 0usize;
     while at < args.len() {
         let arg = args[at].as_str();
-        if CLUSTER_WITH_C.is_match(arg) || arg == "--command" {
+        // fish's `-C` / `--init-command` runs a command too.
+        if CLUSTER_WITH_C.is_match(arg) || matches!(arg, "--command" | "-C" | "--init-command") {
             let text = args[at + 1..].join(" ");
-            return if text.is_empty() { NestedScript::None } else { script(text, Dialect::Bash, false) };
+            return if text.is_empty() { NestedScript::None } else { script(text, Dialect::Bash, ScriptFolder::Same) };
         }
         if arg == "-s" {
             return NestedScript::Unreadable(UNREADABLE_STDIN);
@@ -170,7 +229,8 @@ fn posix_shell_script(args: &[String]) -> NestedScript {
             continue;
         }
         if !arg.starts_with('-') && !arg.starts_with('+') {
-            return NestedScript::None;
+            // `bash /dev/stdin <<EOF`, `bash <(cat …)`: the "file" is the shell's input or a command's output.
+            return if script_from_input(arg) { NestedScript::Unreadable(UNREADABLE_BUILT) } else { NestedScript::None };
         }
         at += 1;
     }
@@ -239,7 +299,24 @@ mod tests {
         assert!(unreadable("iex", "$code", Dialect::PowerShell));
         assert_eq!(text("eval", "rm x", Dialect::Bash).as_deref(), Some("rm x"));
         match nested_script("forfiles", &w("/p C:\\x /c cmd"), Dialect::Cmd) {
-            NestedScript::Script { script, unknown_folder, .. } => assert!(script == "cmd" && unknown_folder),
+            NestedScript::Script { script, folder, .. } => assert!(script == "cmd" && folder == ScriptFolder::Unknown),
+            other => panic!("{other:?}"),
+        }
+        // `forfiles /c"cmd /c echo"` reaches here as one word, its quotes gone.
+        match nested_script("forfiles", &["/ccmd /c echo".to_owned()], Dialect::Cmd) {
+            NestedScript::Script { script, .. } => assert_eq!(script, "cmd /c echo"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(text("iex", "-c Remove-Item x", Dialect::PowerShell).as_deref(), Some("Remove-Item x"));
+        assert_eq!(text("iex", "-Command:Remove-Item x", Dialect::PowerShell).as_deref(), Some("Remove-Item x"));
+        assert_eq!(text("eval", "-- rm x", Dialect::Bash).as_deref(), Some("rm x"));
+        // A script known only when it runs, or a script "file" that is the shell's input, cannot be read.
+        assert!(unreadable("bash", "-c $()", Dialect::Bash) && unreadable("eval", "$()", Dialect::Bash));
+        assert!(unreadable("bash", "/dev/stdin", Dialect::Bash) && unreadable("bash", "$()", Dialect::Bash));
+        assert!(unreadable("source", "/dev/stdin", Dialect::Bash) && unreadable(".", "$()", Dialect::Bash));
+        assert_eq!(nested_script("source", &w("venv/bin/activate"), Dialect::Bash), NestedScript::None);
+        match nested_script("pwsh", &w("-wd C:\\Users\\bob -c Remove-Item x"), Dialect::PowerShell) {
+            NestedScript::Script { folder, .. } => assert_eq!(folder, ScriptFolder::At("C:\\Users\\bob".into())),
             other => panic!("{other:?}"),
         }
         assert_eq!(nested_script("git", &w("status"), Dialect::Bash), NestedScript::None);
