@@ -77,12 +77,13 @@ fn decision_with(payload: Value) -> Rig {
 fn decision() -> Rig {
     decision_with(json!({"options":[{"id":"a","label":"First"},{"id":"b","label":"Second"}]}))
 }
-/// The user's typed reply on the card: it answers the card, whatever its kind, and the manager owes a card back.
+/// The user's typed reply on the card: it answers the card, whatever its kind, and the manager owes a card back. (Words
+/// that answer it; a question keeps a decision card waiting, `a_question_on_a_waiting_decision_card_*` below.)
 async fn reply(rig: &Rig, channel: &str) {
     let actor = actor_of(&json!({"channel":channel,"telegramChatId":"42"}));
     let sent = reply_to_card(
         "c",
-        &json!({"text":"Why this option?"}),
+        &json!({"text":"Take the first one, it is cheaper."}),
         actor,
         rig,
         rig,
@@ -100,7 +101,7 @@ async fn reply(rig: &Rig, channel: &str) {
         "r",
         "mgr-1",
         &json!({"channel":channel}),
-        "Why this option?",
+        "Take the first one, it is cheaper.",
         1000,
     )
     .unwrap();
@@ -206,7 +207,7 @@ async fn a_reply_answers_every_kind_of_card_and_only_a_reply_owes_an_answer() {
     for kind in ["needs_decision", "urgent", "done", "failed"] {
         let rig = decision_with(json!({}));
         rig.db.lock().unwrap().execute("UPDATE assistant_cards SET kind=?1 WHERE id='c'", [kind]).unwrap();
-        let sent = reply_to_card("c", &json!({"text":"Why?"}), Actor::ppm(), &rig, &rig, &rig).await.unwrap();
+        let sent = reply_to_card("c", &json!({"text":"Go with the cheaper one."}), Actor::ppm(), &rig, &rig, &rig).await.unwrap();
         assert_eq!(sent.card["status"], "answered", "{kind}");
         let call = rig.forwards.lock().unwrap().calls.last().unwrap().clone();
         assert_eq!(call["how"]["followUp"]["channel"], "ppm", "{kind}: the words are followed until the manager answers");
@@ -335,4 +336,74 @@ async fn closed_decisions_and_reports_can_be_cleared_without_overwriting_answers
     assert_eq!(crate::assistant::waiting_summary::summarize(&cards)["reports"], 1);
     dismiss_card("c", &rig, &rig).await.unwrap();
     assert_closed(&rig);
+}
+
+/// A question typed on a decision card still waiting (ppm/343, ppm/478 §5.2): the card stays in "Waiting on you" with its
+/// buttons, the words go to the manager followed like any reply, and the manager's answer is kept under the question on
+/// this card. PPM files no answer card, and a press still decides.
+#[tokio::test]
+async fn a_question_on_a_waiting_decision_card_is_answered_on_that_card() {
+    for channel in ["ppm", "telegram"] {
+        let rig = decision();
+        let actor = actor_of(&json!({"channel":channel,"telegramChatId":"42"}));
+        let sent = reply_to_card("c", &json!({"text":"Cách A là gì?"}), actor, &rig, &rig, &rig).await.unwrap();
+        assert_eq!(sent.card["status"], "open", "{channel}: the card still waits");
+        assert_eq!(sent.card["payload"]["askOnCard"], true);
+        assert!(sent.card["answer"].is_null(), "nothing answered it");
+        let call = rig.forwards.lock().unwrap().calls.last().unwrap().clone();
+        assert_eq!((call["text"].as_str(), call["how"]["followUp"]["channel"].as_str()), (Some("Cách A là gì?"), Some(channel)));
+        assert_eq!(call["how"]["supersede"], false);
+        // The manager's answer: kept under the question on this card, no card filed for it.
+        requests::create(&rig.db.lock().unwrap(), "c", "r", "mgr-1", &json!({"channel":channel}), "Cách A là gì?", 1000).unwrap();
+        requests::answer(&rig.db.lock().unwrap(), "c", "r", "A là bản 1.4, chạy ổn từ tháng 11.", "result", None, 1001).unwrap();
+        let filed = {
+            let db = rig.db.lock().unwrap();
+            let request = requests::get(&db, "c", "r").unwrap().unwrap();
+            let why = Why::Text { text: "A là bản 1.4, chạy ổn từ tháng 11.".into(), cut: false };
+            settle_in(&db, &request, &[], Some(&why), "turn", &|t: &str| t.to_owned(), 1002).unwrap().filed
+        };
+        assert!(filed.is_none(), "{channel}: no answer card: the answer is on the card");
+        let round = json!({"id":"r","reply":"Cách A là gì?","repliedAt":1000,"text":"A là bản 1.4, chạy ổn từ tháng 11.","truncated":false,"at":1002});
+        assert!(crate::assistant::card_store::set_follow_up(&rig.db.lock().unwrap(), "c", &round, 1002).unwrap(), "a waiting card asked about keeps its rounds");
+        let card = rig.get("c").await.unwrap();
+        assert_eq!(card["status"], "open");
+        assert_eq!(card["followUps"][0]["reply"], "Cách A là gì?");
+        assert_eq!(card["followUps"][0]["text"], "A là bản 1.4, chạy ổn từ tháng 11.");
+        assert_eq!(card["payload"]["options"].as_array().unwrap().len(), 2, "the buttons stay");
+        // Still decided by a press, as any waiting card.
+        choose_card_option("c", &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.unwrap();
+        assert_eq!(rig.get("c").await.unwrap()["status"], "answered");
+    }
+}
+
+/// Words that answer the card ("OK") close it as before, and the manager's answer still comes back as a card.
+#[tokio::test]
+async fn an_answer_on_a_waiting_decision_card_closes_it_as_before() {
+    let rig = decision();
+    let sent = reply_to_card("c", &json!({"text":"OK"}), Actor::ppm(), &rig, &rig, &rig).await.unwrap();
+    assert_eq!(sent.card["status"], "answered");
+    assert!(sent.card["payload"]["askOnCard"].is_null());
+    requests::create(&rig.db.lock().unwrap(), "c", "r", "mgr-1", &json!({"channel":"ppm"}), "OK", 1000).unwrap();
+    let filed = filed_for_reply(&rig, "Done, merged.");
+    assert_ne!(filed, "c", "an answer card, as before");
+    // A card no one asked about while it waited keeps no rounds while it waits.
+    let open = decision();
+    let round = json!({"id":"x","text":"t","truncated":false,"at":1});
+    assert!(!crate::assistant::card_store::set_follow_up(&open.db.lock().unwrap(), "c", &round, 2).unwrap());
+}
+
+/// A question on a card its manager withdrew is not kept waiting: it asks to confirm as any reply to a closed card, and
+/// sent anyway it leaves the card withdrawn and the answer comes back as a card, as before.
+#[tokio::test]
+async fn a_question_on_a_withdrawn_card_keeps_the_old_way() {
+    let rig = decision();
+    let withdrawal = json!({"by":"manager","channel":"chat","at":1001,"withdrawn":{"reason":"Replaced"}});
+    assert!(rig.transition("c", "dismissed", Some(withdrawal)).await.ok);
+    let refused = reply_to_card("c", &json!({"text":"Why was it withdrawn?"}), Actor::ppm(), &rig, &rig, &rig).await.err().unwrap();
+    assert_eq!((refused.status, refused.error.as_str()), (409, "confirm"));
+    let sent = reply_to_card("c", &json!({"text":"Why was it withdrawn?","force":true}), Actor::ppm(), &rig, &rig, &rig).await.unwrap();
+    assert_eq!(sent.card["status"], "dismissed");
+    assert!(sent.card["payload"]["askOnCard"].is_null());
+    requests::create(&rig.db.lock().unwrap(), "c", "r", "mgr-1", &json!({"channel":"ppm"}), "Why was it withdrawn?", 1002).unwrap();
+    assert_ne!(filed_for_reply(&rig, "A newer card replaced it."), "c");
 }

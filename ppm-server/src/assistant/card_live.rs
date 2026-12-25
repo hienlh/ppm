@@ -97,6 +97,22 @@ impl Cards for Live {
         })
     }
 
+    fn mark_asked(&self, id: &str) -> BoxFut<bool> {
+        let (s, id) = (self.s.clone(), id.to_owned());
+        Box::pin(async move {
+            let now = now_ms();
+            let card_id = id.clone();
+            let marked = api::db(s.clone(), move |db| Ok(super::card_question_reply::mark_asked(db, &id, now)?)).await.unwrap_or(false);
+            if marked {
+                // Screens only: nothing about the card changed for the phone, which gets the answer under it.
+                if let Some(card) = api::db(s.clone(), move |db| Ok(card_store::read(db, &card_id)?)).await.ok().flatten() {
+                    card_store::announce_screens(&s, &card, false).await;
+                }
+            }
+            marked
+        })
+    }
+
     fn restore(&self, id: &str) -> BoxFut<Transition> {
         let (s, id) = (self.s.clone(), id.to_owned());
         Box::pin(async move {

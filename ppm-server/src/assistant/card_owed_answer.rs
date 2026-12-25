@@ -197,8 +197,11 @@ pub fn settle_in(db: &Connection, request: &Value, linked: &[String], why: Optio
         }
     }
     let answered_by_card = !manager_cards.is_empty();
+    // A question the user asked on a card that still waits is answered under it, on that card: no card is filed for it
+    // (`card_question_reply`).
+    let answered_on_card = super::card_question_reply::asked_and_waiting(&original);
     // A request the user closed (or ended by deciding or dismissing) is not resurrected by a late answer.
-    if answered_by_card || why.is_none() || request["state"] == "closed" || already_answered(&tx, reply, event)? {
+    if answered_by_card || answered_on_card || why.is_none() || request["state"] == "closed" || already_answered(&tx, reply, event)? {
         tx.commit()?;
         return Ok(settled);
     }
