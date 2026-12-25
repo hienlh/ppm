@@ -33,8 +33,24 @@ The user signs, in advance, one exact action a later turn may run without a card
    it as allowed on a card with the paper named in its note, and the paper's book gets `spent` then `done` or `failed`.
 3. Without `paper_use`, or with any other call, the turn is refused as before.
 
+## Where a paper is signed
+
+- On the `paper_propose` card in the PPM Assistant's own chat (`ws`), or on Telegram. Every Telegram button press
+  passes `check_access` first (`assistant/telegram/inbound.rs` `press_action`): only a private chat, connected and
+  pressed by the person who connected it. A press by anyone else, or in a group, answers nothing and is only logged.
+- The card's facts say so ("Sign it"). The card is the Assistant's own, so it is not mirrored into the "Waiting on you"
+  bar (`waiting_cards.rs`: the Assistant's own sessions are left out); the card-answer route the bar uses
+  (`assistant_card`) never signs, since any PPM token holder can call it.
+
+## Known limits
+
+- A reset that fails after its paper was spent still uses up that use: sign a second use if a retry should be possible.
+- A held paper lapses after 30 minutes even when PPM never saw the turn end.
+
 ## Later waves
 
-Chat tool cards (Claude and Codex, `chat/socket.rs` `approval_with`/`refuse_unattended_card`), `collab/approvals.rs`,
-`collab/deferred_live.rs`, group C papers (drafts, merge with CI, DEV deploys), the second confirmation on signing, a
-Settings page and Telegram list, and `paper_use` on `ppm-sessions` for every chat.
+- Wave 2: tell a person's press in PPM from a call made with the PPM token, so the "Waiting on you" bar can sign too.
+- Chat tool cards (Claude and Codex, `chat/socket.rs` `approval_with`/`refuse_unattended_card`), `collab/approvals.rs`,
+  `collab/deferred_live.rs`, group C papers (drafts, merge with CI, DEV deploys), the second confirmation on signing, a
+  Settings page and Telegram list, a refund when the call a paper stood for fails, and `paper_use` on `ppm-sessions` for
+  every chat.

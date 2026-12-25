@@ -92,6 +92,7 @@ fn summary(t: &Terms, chat: &str) -> Value {
             {"label": "Until", "value": store::iso(t.until)},
             {"label": "Uses", "value": t.uses.to_string()},
             {"label": "Why", "value": t.reason},
+            {"label": "Sign it", "value": "On this card in the PPM Assistant's chat, or on Telegram. An answer from anywhere else signs nothing."},
             {"label": "Asks because", "value": "A signed paper lets a later turn do exactly this without asking you, even one PPM opened on its own — asks even in Full mode", "tone": "warning"},
         ],
     })

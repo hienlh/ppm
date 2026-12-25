@@ -53,4 +53,5 @@ fn the_card_says_what_is_signed_for_whom_and_why_it_asks() {
     assert!(fact("Only for").contains("miu-main"));
     assert_eq!(fact("Uses"), "1");
     assert!(fact("Asks because").contains("even in Full mode"));
+    assert!(fact("Sign it").contains("on Telegram"), "the card says where a press signs");
 }
