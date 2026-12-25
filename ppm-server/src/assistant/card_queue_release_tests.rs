@@ -26,7 +26,7 @@ fn rig() -> (tempfile::TempDir, crate::Server) {
     (dir, s)
 }
 
-fn db(s: &crate::Server) -> Connection {
+fn db(s: &crate::Server) -> crate::storage::Db {
     crate::storage::open_db_file(&s.home, &s.db_file, Some(s.db_id)).unwrap()
 }
 
