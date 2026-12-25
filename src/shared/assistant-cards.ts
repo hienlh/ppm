@@ -465,6 +465,8 @@ export interface AssistantCardPayload {
   supersedes?: Array<{ id: string; title: string }>;
   /** Report cards: the PPM task the manager said the card is about (`report_to_assistant` `task`). */
   aboutTask?: { taskId: string; ref: string; title?: string };
+  /** Report cards about a task: what the user said or chose on earlier cards about it (newest first, at most 3). */
+  userSaid?: Array<{ at: number; text: string }>;
   /**
    * needs_decision and urgent reports: the chat of the project, other than the manager itself, the
    * report named as what the decision is about (`report_to_assistant` `chat`). Kept so the card can

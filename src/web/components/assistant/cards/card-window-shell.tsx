@@ -6,6 +6,7 @@ import { CardFollowUpThread } from "./card-followup-thread";
 import { PreviousCardSection } from "./previous-card-section";
 import { CardHandedToChip } from "./card-handed-to-chip";
 import { CardReplacesLine, CardTaskClosedLine } from "./card-withdrawal-parts";
+import { CardUserSaidLine } from "./card-user-said-line";
 
 /**
  * A card inside the "Waiting on you" window: its body scrolls, its answers stay pinned under it.
@@ -22,7 +23,7 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
         {context?.head}
         <CardHandedToChip card={card} />
         {children}
-        <CardReplacesLine card={card} /><CardTaskClosedLine card={card} />
+        <CardReplacesLine card={card} /><CardTaskClosedLine card={card} /><CardUserSaidLine card={card} />
         <PreviousCardSection card={card} />
         <CardFollowUpThread card={card} />
         {card.answer?.note && <p className="text-xs text-error-ink" role="status">{card.answer.note}</p>}

@@ -1872,6 +1872,32 @@ async fn call_report_inner(
         None
     };
 
+    // What the user already said about the card's task: on the card, folded, and in the manager's answer.
+    let mut args = args;
+    let user_said = match args.get("task").and_then(Value::as_str) {
+        Some(task) => {
+            let (project_key, task) = (caller.project_key.clone(), task.to_owned());
+            let now = jiff::Timestamp::now().as_millisecond();
+            api::db(s.clone(), move |db| {
+                use super::card_user_said as said;
+                Ok(match said::task_id(db, &project_key, &task)? {
+                    Some(id) => said::lookup(db, &project_key, &id, now, said::MANAGER_MAX)?,
+                    None => Vec::new(),
+                })
+            })
+            .await
+            .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    if let Some(shown) = super::card_user_said::card_payload(&user_said) {
+        args.insert(super::card_user_said::PAYLOAD_KEY.into(), shown);
+    }
+    let user_said_note = args
+        .get("task")
+        .and_then(Value::as_str)
+        .and_then(|task| super::card_user_said::manager_note(&user_said, task, jiff::Timestamp::now().as_millisecond()));
+
     let withdraw_enabled = withdraw_on(&ai);
     let turn_id = s
         .chats
@@ -1910,7 +1936,7 @@ async fn call_report_inner(
     let ok = outcome.ok;
     let mut body = outcome.body;
     if ok {
-        for note in [check_note.as_deref(), lint_note.as_deref()].into_iter().flatten() {
+        for note in [check_note.as_deref(), lint_note.as_deref(), user_said_note.as_deref()].into_iter().flatten() {
             body = with_note(&body, note);
         }
     }
@@ -2350,6 +2376,9 @@ fn execute_report_tx(
     }
     if kind != requested {
         payload.insert("urgentCapped".into(), json!(true));
+    }
+    if let Some(said) = args.get(super::card_user_said::PAYLOAD_KEY) {
+        payload.insert(super::card_user_said::PAYLOAD_KEY.into(), said.clone());
     }
     if let Some(task) = about_task {
         payload.insert("aboutTask".into(), task);
