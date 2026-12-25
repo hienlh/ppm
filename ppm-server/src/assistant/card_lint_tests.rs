@@ -235,6 +235,28 @@ fn old_refusals_stop_counting() {
 }
 
 #[test]
+fn an_urgent_card_is_filed_at_once_with_what_to_fix() {
+    let session = "lint-gate-urgent";
+    let mut urgent = args("Prod DB đang chậm, em đang xem");
+    urgent.insert("kind".into(), json!("urgent"));
+    for at in [1_000, 2_000, 3_000] {
+        match gate(&urgent, session, &json!({}), at) {
+            Gate::File(Some(note)) => {
+                assert!(note.starts_with("Shown to the user at once (an urgent card is never held back)"), "{note}");
+                assert!(note.contains("The title does not say"), "{note}");
+                assert!(note.contains("`report_update`"));
+            }
+            other => panic!("an urgent card must be filed, got {other:?}"),
+        }
+    }
+    // It never counts towards a decision card's refusals.
+    assert!(matches!(gate(&args("Pex: cửa sổ WireGuard đang chặn team bấm chuột thử game"), session, &json!({}), 4_000), Gate::Refuse(_)));
+    let mut fine = args("Rollback bản 0.28.1 ngay?");
+    fine.insert("kind".into(), json!("urgent"));
+    assert_eq!(gate(&fine, session, &json!({}), 5_000), Gate::File(None));
+}
+
+#[test]
 fn turning_the_setting_off_files_everything() {
     let bad = args("Pex: cửa sổ WireGuard đang chặn team bấm chuột thử game");
     assert_eq!(gate(&bad, "lint-gate-off", &json!({"card_lint": false}), 1_000), Gate::File(None));

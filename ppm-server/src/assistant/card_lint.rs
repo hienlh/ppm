@@ -6,7 +6,9 @@
 //!
 //! The rules are plain text checks, so they run in microseconds and never time out the way an AI check can. A card
 //! that breaks one is refused back to the manager with the exact fix; after `PASS_AFTER_REFUSALS` refusals in a row
-//! the next try is filed anyway, so a manager that cannot satisfy a rule never keeps a decision from the user. Off when
+//! the next try is filed anyway, so a manager that cannot satisfy a rule never keeps a decision from the user. An urgent
+//! card is never sent back: an alarm must not wait a round trip, so it is filed at once and the manager is told what to
+//! fix in place with `report_update`. Off when
 //! the user turns off Settings → PPM Assistant → "Check that cards say what I need to do" (`assistant.card_lint`).
 use super::telegram::card_format::units;
 use regex::Regex;
@@ -273,6 +275,14 @@ pub fn gate(args: &Map<String, Value>, session_id: &str, assistant_settings: &Va
     if found.refuse.is_empty() {
         forget_refusals(session_id);
         return Gate::File(advice);
+    }
+    if card.kind == "urgent" {
+        let mut lines = found.refuse;
+        lines.extend(found.advise);
+        return Gate::File(Some(format!(
+            "Shown to the user at once (an urgent card is never held back), but PPM's card check found what makes it hard to answer without asking back:\n{}\nFix it in place now with `report_update`.",
+            bullets(&lines)
+        )));
     }
     if refusals_now(session_id, now) >= PASS_AFTER_REFUSALS {
         forget_refusals(session_id);
