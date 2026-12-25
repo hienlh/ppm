@@ -16,7 +16,8 @@ import { Button } from "@/components/ui/button";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { usageLimitReached } from "../../../../shared/usage-extra.ts";
 import type { LimitBucket, ResetCredits } from "../../../../types/chat";
-import { ResetRow, ResetsSection, ResetsSheet, resetWhen } from "./account-resets";
+import { ResetRow, ResetsSection, ResetsSheet } from "./account-resets";
+import { expiryMoment, formatResetExpiry } from "./reset-expiry-format";
 
 type Outcome = "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed";
 type Credit = { id?: string; title?: string; expiresAt?: string };
@@ -67,7 +68,7 @@ export function CodexResetCreditButton({ account, usage, onDone }: {
     }
   }
 
-  const weeklyNow = usage.weekly?.resetsAt ? resetWhen(usage.weekly.resetsAt) : null;
+  const weeklyNow = usage.weekly?.resetsAt ? expiryMoment(usage.weekly.resetsAt) : null;
   const confirmBody = confirm && (
     <div className="space-y-3" data-testid="codex-reset-credit-confirm">
       <p className="text-sm">Use 1 of <span className="font-medium">{account.label}</span>'s {credits.available} free reset{credits.available === 1 ? "" : "s"}?</p>
@@ -77,7 +78,7 @@ export function CodexResetCreditButton({ account, usage, onDone }: {
           The weekly reset date moves: the next one is about 7 days after you continue using Codex
           {weeklyNow ? `, not ${weeklyNow} as now` : ""}. You do not also get that one.
         </li>
-        {confirm.expiresAt && <li>This reset expires {resetWhen(confirm.expiresAt)}.</li>}
+        {confirm.expiresAt && <li>This reset {formatResetExpiry(confirm.expiresAt)}.</li>}
       </ul>
       <div className="flex flex-col-reverse md:flex-row gap-2 md:justify-end pt-1">
         <Button variant="outline" onClick={() => setConfirm(null)} disabled={busy} className={TEXT_CONTROL_HEIGHT}>Keep it</Button>
@@ -93,7 +94,7 @@ export function CodexResetCreditButton({ account, usage, onDone }: {
     <>
       <ResetsSection
         count={credits.available}
-        lines={list.map((c, i) => ({ key: c.id ?? String(i), title: c.title ?? "Full reset", expiresAt: c.expiresAt }))}
+        lines={list.map((c, i) => ({ key: c.id ?? String(i), title: c.title ?? "Full reset", expiresAt: c.expiresAt, expiryUnknown: !c.expiresAt }))}
         usable={atLimit}
         onOpen={() => setOpen(true)}
       />
@@ -108,6 +109,7 @@ export function CodexResetCreditButton({ account, usage, onDone }: {
                   title={c.title ?? "Full reset"}
                   detail="Resets the 5-hour and weekly usage to 0%. The weekly reset date then counts from your next use."
                   expiresAt={c.expiresAt}
+                  expiryUnknown={!c.expiresAt}
                   action="Use reset"
                   blockedReason={atLimit ? null : true}
                   onUse={() => setConfirm(c)}

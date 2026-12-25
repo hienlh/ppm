@@ -14,46 +14,26 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { useMinuteClock } from "@/hooks/use-minute-clock";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
-
-/** "Dec 11, 5:00 AM", with the year when it is not this one. */
-export function resetWhen(iso: string): string {
-  const d = new Date(iso);
-  const sameYear = d.getFullYear() === new Date().getFullYear();
-  return d.toLocaleString(undefined, {
-    month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }), hour: "numeric", minute: "2-digit",
-  });
-}
+import { expiresSoon, formatResetExpiry } from "./reset-expiry-format";
 
 /** The earliest of these ISO times, if any. */
 export function soonest(times: Array<string | undefined>): string | undefined {
   return times.filter((t): t is string => !!t).sort((a, b) => Date.parse(a) - Date.parse(b))[0];
 }
 
-/** "Dec 11", with the year when it is not this one. */
-export function resetDay(iso: string): string {
-  const d = new Date(iso);
-  const sameYear = d.getFullYear() === new Date().getFullYear();
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
-}
-
-/** Whole days until `iso`, at least 1 while it has not passed. */
-export function daysLeft(iso: string, now = Date.now()): number {
-  return Math.max(1, Math.ceil((Date.parse(iso) - now) / 86_400_000));
-}
-
-/** Within this many days an expiry is drawn as a warning. */
-export const EXPIRES_SOON_DAYS = 7;
-
 export interface ResetLine {
   key: string;
   title: ReactNode;
   expiresAt?: string;
+  /** It has an expiry the reading did not carry: "expiry unknown", not "No expiry". */
+  expiryUnknown?: boolean;
 }
 
 /**
  * The card's "Free resets" section: how many, and one line per reset (or kind of reset) with its
- * expiry and the days left. Always drawn, "None right now" included, and pushed to the bottom of
+ * expiry and the time left. Always drawn, "None right now" included, and pushed to the bottom of
  * the card, so cards side by side line up whether or not they hold a reset. "Use" opens the sheet
  * where one is picked; the card itself spends nothing.
  */
@@ -64,6 +44,8 @@ export function ResetsSection({ count, lines, usable, onOpen }: {
   usable: boolean;
   onOpen: () => void;
 }) {
+  // The time left is counted in hours and minutes, so it has to keep moving while the card is open.
+  const now = useMinuteClock();
   return (
     <div className="w-full space-y-1 border-t border-dashed border-border/60 pt-2 text-[11px]" data-testid="resets-section">
       <div className="flex items-center justify-between gap-2">
@@ -81,28 +63,28 @@ export function ResetsSection({ count, lines, usable, onOpen }: {
       </div>
       {lines.length === 0 ? (
         <p className="text-text-subtle">None right now</p>
-      ) : lines.map((l) => {
-        const days = l.expiresAt ? daysLeft(l.expiresAt) : null;
-        const soon = days != null && days <= EXPIRES_SOON_DAYS;
-        return (
-          <div key={l.key} className="flex items-baseline gap-2" data-testid="reset-line">
-            <span className="shrink-0 text-text-secondary">{l.title}</span>
-            <span className="min-w-3 flex-1 border-b border-dotted border-border" aria-hidden />
-            <span className={`shrink-0 tabular-nums ${soon ? "text-warning" : "text-text-subtle"}`}>
-              {l.expiresAt ? `${resetDay(l.expiresAt)} · ${days} day${days === 1 ? "" : "s"}` : "No expiry"}
-            </span>
-          </div>
-        );
-      })}
+      ) : lines.map((l) => (
+        <div key={l.key} className="flex items-baseline gap-2" data-testid="reset-line">
+          <span className="shrink-0 text-text-secondary">{l.title}</span>
+          <span className="min-w-3 flex-1 border-b border-dotted border-border" aria-hidden />
+          <span
+            data-testid="reset-line-expiry"
+            className={`text-right tabular-nums ${l.expiresAt && expiresSoon(l.expiresAt, now) ? "text-warning" : "text-text-subtle"}`}
+          >
+            {formatResetExpiry(l.expiresAt, { now, compact: true, unknown: l.expiryUnknown })}
+          </span>
+        </div>
+      ))}
     </div>
   );
 }
 
 /** One reset in the sheet: what it is, when it expires, its button or why it has none. */
-export function ResetRow({ title, detail, expiresAt, action, blockedReason, onUse, testId }: {
+export function ResetRow({ title, detail, expiresAt, expiryUnknown, action, blockedReason, onUse, testId }: {
   title: ReactNode;
   detail?: string;
   expiresAt?: string;
+  expiryUnknown?: boolean;
   /** The button's label ("Reset for free", "Use reset"). */
   action: string;
   /** Why it cannot be spent now; the button is then disabled. `true` disables it without a line
@@ -111,12 +93,18 @@ export function ResetRow({ title, detail, expiresAt, action, blockedReason, onUs
   onUse: () => void;
   testId?: string;
 }) {
+  const now = useMinuteClock();
   return (
     <div className="rounded-md border border-border/60 p-3 space-y-1" data-testid={testId}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <p className="text-sm font-medium">{title}</p>
-          <p className="text-[11px] text-text-subtle">{expiresAt ? `Expires ${resetWhen(expiresAt)}` : "No expiry"}</p>
+          <p
+            data-testid="reset-row-expiry"
+            className={`text-[11px] ${expiresAt && expiresSoon(expiresAt, now) ? "text-warning" : "text-text-subtle"}`}
+          >
+            {formatResetExpiry(expiresAt, { now, unknown: expiryUnknown }).replace(/^./, (c) => c.toUpperCase())}
+          </p>
         </div>
         <Button
           size="sm"

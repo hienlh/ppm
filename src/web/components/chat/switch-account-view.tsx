@@ -21,7 +21,8 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { matchesAccountQuery, orderSwitchAccounts, type SwitchAccount } from "@/lib/chat-account-switch";
 import { UsageTrack } from "./usage-meters";
 import { formatResetLine } from "@/components/settings/accounts/account-usage-format";
-import { resetDay } from "@/components/settings/accounts/account-resets";
+import { useMinuteClock } from "@/hooks/use-minute-clock";
+import { expiresSoon, formatResetExpiry } from "@/components/settings/accounts/reset-expiry-format";
 import { FooterButton, FooterPopoverFooter, FooterPopoverHeader } from "./footer-popover";
 
 /** From this many accounts on, the view searches and folds the unusable ones away. */
@@ -253,11 +254,12 @@ function AccountCard({ account: a, active, picking, onPick, onOpenResets }: {
 }
 
 /**
- * "⟲ 3 resets · next expires Dec 11" under the bars. Drawn on every card, "No free resets"
+ * "⟲ 3 resets · next expires Dec 25, 07:59 · 12h left" under the bars. Drawn on every card, "No free resets"
  * included, so the cards stay one height. A tap opens Settings on this account, where the resets
  * are listed one by one and spent; nothing is spent from the chat.
  */
 function ResetsLine({ resets, onOpen }: { resets: NonNullable<SwitchAccount["resets"]>; onOpen?: () => void }) {
+  const now = useMinuteClock();
   const box = `-mt-1 mx-1 mb-1 flex ${TEXT_CONTROL_HEIGHT} items-center gap-1 self-start rounded-md px-1.5 text-[11px]`;
   if (resets.count === 0 || !onOpen) {
     return (
@@ -276,8 +278,8 @@ function ResetsLine({ resets, onOpen }: { resets: NonNullable<SwitchAccount["res
       className={cn(box, "text-text-3 can-hover:hover:bg-surface-hover")}
     >
       <RotateCcw className="size-3 shrink-0 text-primary" aria-hidden />
-      <span className="text-primary">{resets.count} reset{resets.count === 1 ? "" : "s"}</span>
-      {resets.nextExpiresAt && <span>· next expires {resetDay(resets.nextExpiresAt)}</span>}
+      <span className="shrink-0 whitespace-nowrap text-primary">{resets.count} reset{resets.count === 1 ? "" : "s"}</span>
+      {resets.nextExpiresAt && <span className={cn("truncate", expiresSoon(resets.nextExpiresAt, now) && "text-warning")}>· next {formatResetExpiry(resets.nextExpiresAt, { now, compact: true })}</span>}
     </button>
   );
 }
