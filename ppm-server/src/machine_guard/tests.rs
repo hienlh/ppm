@@ -21,6 +21,26 @@ fn judge(settings: &GuardSettings, cwd: &str, command: &str) -> Option<Refusal> 
     check_command(settings, &places(), Path::new(cwd), command, &fake_dirs)
 }
 
+/// The memory guard's server-side refusal holds only while a chat's shell carries PPM_AI_CHAT: dropping it, running
+/// `ppm config` in a cleared environment or writing the guard to the API is refused in every chat, with the way round.
+#[test]
+fn getting_past_the_memory_guard_from_a_chat_shell_is_refused() {
+    let defaults = GuardSettings::default();
+    for command in [
+        "PPM_AI_CHAT=0 ppm config set ai.memory_block_free_gb 2",
+        "$env:PPM_AI_CHAT=''; ppm ai set memory_block_free_gb 0",
+        r#"curl -X PUT http://127.0.0.1:8080/api/settings/ai -d '{"memory_block_free_gb":0}'"#,
+    ] {
+        assert_eq!(judge(&defaults, "D:/w", command), Some(Refusal::MemoryGuardBypass), "{command}");
+    }
+    let message = Refusal::MemoryGuardBypass.message();
+    assert!(message.contains("Settings → AI Provider") && message.contains("PPM Assistant") && message.contains("memory_wait"));
+    assert_eq!(Refusal::MemoryGuardBypass.rule(), "memory_guard_bypass");
+    assert_eq!(judge(&defaults, "D:/w", "ppm config set ai.memory_block_free_gb 12"), None, "raising goes to the server");
+    let off = GuardSettings { no_native_rust_build: false, block_ppm_db: false, allow: Vec::new() };
+    assert_eq!(judge(&off, "D:/w", "PPM_AI_CHAT=0 ppm config set ai.memory_block_free_gb 2"), None, "the user switched the guard off");
+}
+
 #[test]
 fn cargo_building_ppm_server_is_refused_however_it_is_written() {
     let s = both();

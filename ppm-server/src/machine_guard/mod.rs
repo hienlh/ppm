@@ -14,6 +14,7 @@
 //! CLI (`ppm …`) is always exempt from the database rule: it goes through the running server. Listing programs (`ls`,
 //! `dir`, `Get-ChildItem`, `stat`) only name files and are exempt too.
 mod command;
+mod memory_bypass;
 mod paths;
 
 use serde_json::Value;
@@ -166,6 +167,8 @@ fn glob_could_name_database(pattern: &str) -> bool {
 pub(crate) enum Refusal {
     NativeRustBuild,
     LiveDatabase,
+    /// Dropping the shell's AI-chat mark, or writing the memory guard's settings straight to the API (`memory_bypass`).
+    MemoryGuardBypass,
 }
 
 impl Refusal {
@@ -173,6 +176,7 @@ impl Refusal {
         match self {
             Self::NativeRustBuild => "PPM refused this command: this machine is set to never build ppm-server natively (cargo build/check/test/clippy on ppm-server takes ~14 GB, which this machine's live chats need). Build and test ppm-server on the build Mac instead: ssh to it, in your own worktree and target dir. If it truly has to run here, ask your manager chat; the user can allow it in Settings (ai.machine_guard).",
             Self::LiveDatabase => "PPM refused this: it opens PPM's live database (ppm.db, ppm-rs.db) or its backups, which no chat may open. One stray write there once wiped every project. Use PPM's own tools or the `ppm` CLI, or a scratch copy under a temporary PPM_RS_HOME and HOME. If you need something from the live database, ask your manager chat.",
+            Self::MemoryGuardBypass => "PPM refused this: it would get past PPM's memory guard (it drops or changes the PPM_AI_CHAT mark this shell carries, or writes the memory floor or the heavy-job limit straight to PPM's settings API). A chat may raise ai.memory_block_free_gb with `ppm config set`, never lower it; lowering it, or letting more heavy jobs run at once, is the user's, in Settings → AI Provider or through the PPM Assistant's card. When a heavy job is held, call memory_wait with the free_gb the refusal names and end your turn.",
         }
     }
 
@@ -180,6 +184,7 @@ impl Refusal {
         match self {
             Self::NativeRustBuild => "no_native_rust_build",
             Self::LiveDatabase => "block_ppm_db",
+            Self::MemoryGuardBypass => "memory_guard_bypass",
         }
     }
 }
@@ -313,6 +318,10 @@ pub(crate) fn check_command(
 ) -> Option<Refusal> {
     if !settings.any_on() || command.trim().is_empty() {
         return None;
+    }
+    // Whatever the rules: no chat gets past the memory guard from its own shell.
+    if memory_bypass::bypasses(command) {
+        return Some(Refusal::MemoryGuardBypass);
     }
     let home = places.home.as_deref();
     let ppm_data = if sets_ppm_home(command) { None } else { places.live_data.as_deref() };

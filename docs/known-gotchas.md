@@ -53,7 +53,11 @@ has one line per gotcha; the details follow under "Gotchas".
     (`SessionLeases`) or after 2 hours.
   - An AI chat cannot lower `ai.memory_block_free_gb` through `ppm ai set` or `ppm config set` (raising is fine), and
     no command line sets `ai.heavy_max_parallel`: the Settings pane or the Assistant's card do
-    (`memory_guard::config::lowered_floor_refusal`).
+    (`memory_guard::config::lowered_floor_refusal`). That refusal rests on the `PPM_AI_CHAT=1` mark PPM puts in every
+    chat's environment (`Server::chat_child_env`), which the CLI turns into `X-PPM-AI-Chat: 1`. A chat could drop the
+    mark, so the machine guard (`machine_guard/memory_bypass.rs`) refuses commands that change or unset
+    `PPM_AI_CHAT`, run `ppm config|ai` under `env -i`/`sudo`, or write the guard's keys straight to `/api/settings`.
+    Text-based: a script that hides all of this is not seen.
   - Each release writes `heavy-gate released … estimate=… lowest …` to ppm.log: tune the estimates from those lines.
   - A lease claims every heavy process of its family (JS tools, Python, cargo, JVM/.NET, docker) first seen since it
     was given, so a job's shell wrapper, `.cmd` shim or the jest a package script starts is not counted again. The
