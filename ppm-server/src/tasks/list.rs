@@ -85,8 +85,7 @@ pub(super) fn decorate(
             json!({"sessionId":live_id,"title":null,"providerId":null,"state":"gone","check":null});
         if let Some(info) = chat.as_ref() {
             if let Some(project) = info.project.as_deref() {
-                let phase = session_phase(chats, project, &info.row_id, &info.live_id);
-                state["state"] = json!(session_state_label(&phase));
+                state["state"] = json!(session_state(chats, project, &info.row_id, &info.live_id));
                 state["title"] = json!(info.title);
                 state["providerId"] = json!(info.provider_id);
             }

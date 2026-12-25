@@ -656,8 +656,7 @@ fn working_session_state_text(
     let Some(proj) = info.project.as_deref() else {
         return Ok("gone".into());
     };
-    let phase = super::session_phase(chats, proj, &info.row_id, &info.live_id);
-    let state = super::session_state_label(&phase);
+    let state = super::session_state(chats, proj, &info.row_id, &info.live_id);
     let trimmed = info.title.as_deref().unwrap_or("").trim();
     if trimmed.is_empty() {
         Ok(state.to_owned())
@@ -2899,7 +2898,7 @@ mod tests {
         seed_project(&server, "alpha", &path, Some("mgr-1"));
         let db = super::super::store::open_db(&server).unwrap();
         let status: String = db.query_row("SELECT id FROM task_statuses WHERE project_key=? AND base_group='active' LIMIT 1", [&path], |r| r.get(0)).unwrap();
-        for (number, chat, parent) in [(1, "quiet-chat", None), (2, "busy-chat", Some("t1"))] {
+        for (number, chat, parent) in [(1, "quiet-chat", None), (2, "busy-chat", Some("t1")), (3, "card-chat", None)] {
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'alpha',?1,'2026-12-01T00:00:00Z')", [chat]).unwrap();
             db.execute(
                 "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,parent_id,working_session_id,handed_off_at,created_at,updated_at)
@@ -2911,6 +2910,9 @@ mod tests {
         }
         drop(db);
         server.chats.set_test_origin("alpha", "busy-chat", None);
+        server.chats.set_test_origin("alpha", "card-chat", None);
+        let card = json!({"type":"approval_request","requestId":"r1","tool":"Bash","input":{"command":"ls"}});
+        assert!(matches!(server.chats.try_offer_card("alpha", "card-chat", card), crate::chat::socket::Offer::Shown));
         server.sessions_tokens.insert_test("tok-mgr", "alpha", "mgr-1");
         let app = tasks::routes().route("/api/sessions-mcp", post(mcp::sessions)).with_state(server.clone());
 
@@ -2920,13 +2922,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{list}");
         let mut shown: Vec<_> = list["data"]["tasks"].as_array().unwrap().iter().map(|t| (t["number"].clone(), t["workingSession"]["session"]["state"].clone(), t["check"].clone())).collect();
         shown.sort_by_key(|(n, ..)| n.as_i64());
-        assert_eq!(shown, [(json!(1), json!("idle"), Value::Null), (json!(2), json!("running"), Value::Null)]);
+        assert_eq!(shown, [(json!(1), json!("idle"), Value::Null), (json!(2), json!("running"), Value::Null), (json!(3), json!("waiting_card"), Value::Null)]);
 
         let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
         let text = |v: &Value| v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_owned();
         let (_, list) = post_mcp(&app, "tok-mgr", call(PPM_TASK_LIST_TOOL, json!({}))).await;
         let list = text(&list);
         assert!(list.contains("working chat busy-chat (running)"), "{list}");
+        assert!(list.contains("working chat card-chat (waiting on a card)"), "{list}");
         assert!(list.contains("working chat quiet-chat") && !list.contains("working chat quiet-chat ("), "{list}");
         // Its child task is one line, and says what the chat doing it does.
         let (_, one) = post_mcp(&app, "tok-mgr", call(PPM_TASK_GET_TOOL, json!({"task": "1"}))).await;

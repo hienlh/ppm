@@ -238,23 +238,13 @@ pub(super) fn resolve_chat_session(
     .optional()
 }
 
-pub(super) fn session_phase(
-    chats: &crate::chat::socket::Chats,
-    project: &str,
-    row_id: &str,
-    live_id: &str,
-) -> Value {
-    let phase = chats.phase(project, live_id);
-    if phase["running"] == true || phase["phase"] == "waiting_approval" || row_id == live_id {
-        return phase;
-    }
-    chats.phase(project, row_id)
-}
-
-pub(super) fn session_state_label(phase: &Value) -> &'static str {
-    if phase["phase"] == "waiting_approval" {
+/// What a chat does now, for the tasks that show it. A card waits in the chat's state beside its phase, which stays the
+/// running turn's.
+pub(super) fn session_state(chats: &crate::chat::socket::Chats, project: &str, row_id: &str, live_id: &str) -> &'static str {
+    let is = |test: &dyn Fn(&str) -> bool| test(live_id) || (row_id != live_id && test(row_id));
+    if is(&|id| chats.live(project, id).is_some_and(|chat| chat.card)) {
         "waiting_card"
-    } else if phase["running"] == true {
+    } else if is(&|id| chats.phase(project, id)["running"] == true) {
         "running"
     } else {
         "idle"
