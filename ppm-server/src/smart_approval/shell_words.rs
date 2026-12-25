@@ -191,6 +191,8 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
         let ch = chars[i];
         if let Some(end) = comment {
             if end == '>' && ch == '#' && chars.get(i + 1) == Some(&'>') {
+                // The comment's words stand alone: they never join the command after it.
+                end_command(out, &mut words, &mut word, &mut in_word);
                 comment = None;
                 i += 2;
                 continue;
@@ -248,6 +250,8 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
             continue;
         }
         if !cmd && !in_word && ch == '#' {
+            // The comment's words stand alone: they never join the command before it.
+            end_command(out, &mut words, &mut word, &mut in_word);
             comment = Some('\n');
             word.push(ch);
             in_word = true;
@@ -255,6 +259,7 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
             continue;
         }
         if ps && !in_word && ch == '<' && chars.get(i + 1) == Some(&'#') {
+            end_command(out, &mut words, &mut word, &mut in_word);
             comment = Some('>');
             i += 2;
             continue;

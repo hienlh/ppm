@@ -131,13 +131,13 @@ m""#, false),
         ]
     );
     // PowerShell: the commands inside a script block `{ … }` or a hashtable `@{ … }` are judged on their own, and the
-    // group stands as one unknown word (`$()`) in the command around it; `try`/`catch`/… lead to the next word;
+    // group stands as one unknown word (`${}` for a block, `$()` otherwise) in the command around it; `try`/`catch`/… lead to the next word;
     // `${…}` stays one word; an assignment leads to its right side.
     assert_eq!(
         simple_commands(r"try { Remove-Item -Recurse C:\x } catch {}; Remove-Item ${env:TEMP}\a; $h = @{a=1}", true),
         vec![
             vec!["remove-item", "-Recurse", r"C:\x"],
-            vec!["$()", "catch", "$()"],
+            vec!["${}", "catch", "${}"],
             vec!["remove-item", r"${env:TEMP}\a"],
             vec!["$()"],
         ]
