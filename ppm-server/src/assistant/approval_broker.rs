@@ -204,9 +204,10 @@ pub(crate) async fn try_full_mode(
     let canon = s.chats.assistant_canonical(session);
     let sid = session.to_owned();
     let canon_db = canon.clone();
-    let (full, db_writable, provider) = api::db(s.clone(), move |db| {
+    let (full, uncapped, db_writable, provider) = api::db(s.clone(), move |db| {
         let settings = super::settings::current(db).unwrap_or(Value::Null);
         let full = super::save_listeners::full_mode(&settings);
+        let uncapped = super::full_mode_options::on(&settings, super::full_mode_options::UNCAPPED);
         let writable = db_write_connections(&settings);
         let provider: Option<String> = db
             .query_row(
@@ -215,11 +216,11 @@ pub(crate) async fn try_full_mode(
                 |r| r.get(0),
             )
             .optional()?;
-        Ok((full, writable, provider))
+        Ok((full, uncapped, writable, provider))
     })
     .await
     .unwrap_or_default();
-    if s.full_mode.verdict(&canon, full, origin, action, &db_writable, crate::notifications::now_ms()) == FullVerdict::Run {
+    if s.full_mode.verdict_with(&canon, full, origin, action, &db_writable, crate::notifications::now_ms(), uncapped) == FullVerdict::Run {
         let origin_str = origin.map_or("ws", TurnOrigin::channel);
         crate::session_trace::record_server_event(
             s,
