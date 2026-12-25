@@ -127,3 +127,38 @@ async fn a_chat_that_can_no_longer_be_reached_pauses_its_schedules_and_tells_the
     let (_, body) = paused_card(&server, "Schedule paused: Evening digest").await.expect("a card tells the project");
     assert!(body.contains("no longer on this machine"), "{body}");
 }
+
+#[tokio::test]
+async fn a_wait_on_the_account_past_six_hours_goes_hourly_tells_the_manager_once_and_never_pauses() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = crate::test_server(dir.path());
+    let id = insert_schedule(&server, "watch");
+    failed(&server, CHAT, row(&server, id), chat(), CAPPED.into(), false).await;
+    {
+        let g = server.schedules.dispatch().0.lock().unwrap();
+        let b = g.backoff.get(CHAT).unwrap();
+        assert!(!b.account_long_told, "not long yet");
+        assert!(b.until_ms.unwrap() <= now_ms() + 15 * 60_000, "every 15 minutes at first");
+    }
+    // Seven hours on: hourly, and the manager hears it (here as a card: the project has no manager chat).
+    server.schedules.dispatch().0.lock().unwrap().backoff.get_mut(CHAT).unwrap().account_since = Some(now_ms() - 7 * 3_600_000);
+    for _ in 0..3 {
+        failed(&server, CHAT, row(&server, id), chat(), CAPPED.into(), false).await;
+    }
+    {
+        let g = server.schedules.dispatch().0.lock().unwrap();
+        let b = g.backoff.get(CHAT).unwrap();
+        assert!(b.account_long_told);
+        assert_eq!(b.failures, 0);
+        let at = b.until_ms.unwrap();
+        assert!(at > now_ms() + 59 * 60_000 && at <= now_ms() + 60 * 60_000, "tried again in an hour");
+    }
+    assert!(row(&server, id)["paused_reason"].is_null(), "never paused for the account");
+    let (_, body) = paused_card(&server, "Schedule waiting on its account: watch").await.expect("the manager side is told");
+    assert!(body.contains(&format!("#{id}")) && body.contains("6 hours"), "{body}");
+    // Three long failures, one notice.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cards: i64 = open(&server).query_row("SELECT COUNT(*) FROM assistant_cards WHERE title='Schedule waiting on its account: watch'", [], |r| r.get(0)).unwrap();
+    assert_eq!(cards, 1);
+    stop_timer(&server);
+}

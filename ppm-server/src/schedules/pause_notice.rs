@@ -26,6 +26,8 @@ use std::collections::BTreeMap;
 const REASON_KEEP: usize = 300;
 const NAME_KEEP: usize = 80;
 
+// TODO: match the provider's error code (`usage_caps::STOP_SUBTYPE`, `accounts::retry::Failure`) instead of the wording,
+// so a text that changes or a language that differs is still told apart.
 /// Lower-cased fragments of the texts a turn ends with when the account behind the chat is the problem (`usage_caps`,
 /// `accounts::retry`, the CLI's own sign-in request). Each of them tells the user to act on an account, not on the
 /// schedule, so none of them says anything about whether the schedule is healthy.
@@ -84,6 +86,24 @@ fn card_text(paused: &[Value], lines: &[String], project: &str, why: &str) -> (S
         many => format!("{} schedules paused in {project}", many.len()),
     };
     (title, format!("PPM paused these schedules in {project} by itself. {why}\n{}", lines.join("\n")))
+}
+
+/// Tells the project's manager, once, that a schedule has waited on its account for hours (not paused: it is retried
+/// hourly). A card stands in when the manager cannot be woken or the project has none.
+pub(super) async fn tell_long_wait<E: Env + ?Sized>(env: &E, schedule: &Value, reason: &str) {
+    let key = project_key(schedule["project_path"].as_str().unwrap_or(""));
+    let id = schedule["id"].as_i64().unwrap_or(0);
+    let name = tame(schedule["name"].as_str().unwrap_or(""), NAME_KEEP);
+    let line = format!(
+        "- Schedule #{id} \"{name}\" has waited on its account for 6 hours. It is not paused: PPM keeps its fire and now tries again every hour. Last error: {}. The account needs attention (Settings → Accounts).",
+        tame(reason, REASON_KEEP).trim_end_matches('.'),
+    );
+    let manager = env.manager_of(&key);
+    if env.wake_manager(&key, vec![line.clone()]).await == WakeOutcome::Sent {
+        return;
+    }
+    let project = env.project_name(&key);
+    env.post_card(&key, &project, manager, format!("Schedule waiting on its account: {name}"), format!("PPM could not wake the manager of {project}, or it has none. {line}"));
 }
 
 /// The chat a paused schedule belonged to, as a note can reach it.

@@ -7,7 +7,7 @@
 //! pending schedules until a later turn ends or a fire comes due. A failure that may pass is tried
 //! again after 1, 5 and 15 minutes, and then the chat's schedules pause together, and the chat and the project's
 //! manager are told (`pause_notice`). A failure that is the account's (usage cap, signed out) is not counted: the fire
-//! waits and the chat is tried again every `ACCOUNT_RETRY`. The hold, the
+//! waits and the chat is tried again every `ACCOUNT_RETRY` (hourly after six hours, with one more word to the manager). The hold, the
 //! backoff and the waiting list live in memory; the database (`pending_since`) is the truth, and a
 //! restart hands every pending fire over again. No chat is ever created.
 use super::{pause_notice, run_block, session, store};
@@ -27,6 +27,9 @@ const BACKOFF: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(300
 /// How long a chat waits before it is tried again after a failure that is its account's (capped, signed out): not the
 /// schedule's fault, so no count and no pause, and no point in trying sooner than the account can change.
 const ACCOUNT_RETRY: Duration = Duration::from_secs(900);
+/// After this long on the account, the chat is tried only every `ACCOUNT_RETRY_LONG`, and the manager is told once.
+const ACCOUNT_LONG_AFTER: Duration = Duration::from_secs(6 * 3600);
+const ACCOUNT_RETRY_LONG: Duration = Duration::from_secs(3600);
 /// Idle looks a message still said to be queued survives before it is taken as lost.
 const QUEUED_IDLE_CHECKS: u32 = 3;
 const OUTPUT_KEEP: usize = 2000;
@@ -89,6 +92,10 @@ struct Backoff {
     busy: usize,
     /// The user was already told the chat waits on its account, so a retry that meets the same trouble stays quiet.
     account_told: bool,
+    /// When the chat first waited on its account in this streak (epoch ms).
+    account_since: Option<i64>,
+    /// The manager was told the wait has gone past `ACCOUNT_LONG_AFTER`.
+    account_long_told: bool,
 }
 
 #[derive(Default)]
@@ -871,20 +878,29 @@ fn arm_retry(s: &Server, session: &str, delay: Duration) {
 
 /// The turn failed because of the account behind the chat (capped, signed out, rate limited): nothing is wrong with the
 /// schedule, so the failure is not counted toward a pause. The fire stays pending, the chat is tried again after
-/// `ACCOUNT_RETRY`, and the user is told once that it waits on the account.
+/// `ACCOUNT_RETRY` (hourly once the wait passes `ACCOUNT_LONG_AFTER`), the user is told once that it waits on the
+/// account, and the manager once more when the wait turns long. Never paused.
 async fn wait_for_account(s: &Server, session: &str, schedule: &Value, chat: &Chat, reason: &str) {
-    let first = {
+    let now = now_ms();
+    let (first, long_first, delay) = {
         let mut g = s.schedules.dispatch().0.lock().unwrap();
         g.waiting.entry(session.to_owned()).or_default().insert(schedule["id"].as_i64().unwrap_or(0));
         let b = g.backoff.entry(session.to_owned()).or_default();
         if let Some(t) = b.timer.take() {
             t.abort();
         }
-        b.until_ms = Some(now_ms() + ACCOUNT_RETRY.as_millis() as i64);
-        !std::mem::replace(&mut b.account_told, true)
+        let since = *b.account_since.get_or_insert(now);
+        let long = now - since >= ACCOUNT_LONG_AFTER.as_millis() as i64;
+        let delay = if long { ACCOUNT_RETRY_LONG } else { ACCOUNT_RETRY };
+        b.until_ms = Some(now + delay.as_millis() as i64);
+        (!std::mem::replace(&mut b.account_told, true), long && !std::mem::replace(&mut b.account_long_told, true), delay)
     };
-    plog!(Warn, "scheduler", "", "session={session} schedule {} ({}) waits on its account, not counted as a failure: {reason} Trying the chat again in {}", schedule["id"], schedule["name"].as_str().unwrap_or(""), describe_wait(ACCOUNT_RETRY));
-    arm_retry(s, session, ACCOUNT_RETRY);
+    plog!(Warn, "scheduler", "", "session={session} schedule {} ({}) waits on its account, not counted as a failure: {reason} Trying the chat again in {}", schedule["id"], schedule["name"].as_str().unwrap_or(""), describe_wait(delay));
+    arm_retry(s, session, delay);
+    if long_first {
+        let (server, schedule, reason) = (s.clone(), schedule.clone(), reason.to_owned());
+        tokio::spawn(async move { pause_notice::tell_long_wait(&pause_notice::LiveEnv(server), &schedule, &reason).await });
+    }
     if first {
         notify(
             s,
@@ -892,7 +908,7 @@ async fn wait_for_account(s: &Server, session: &str, schedule: &Value, chat: &Ch
             std::slice::from_ref(schedule),
             format!("account:{}", schedule["id"]),
             format!("Schedule is waiting on its account: {}", schedule["name"].as_str().unwrap_or("")),
-            format!("{reason} This is the account's problem, not the schedule's, so PPM keeps the schedule waiting and does not pause it. It tries again in {}.", describe_wait(ACCOUNT_RETRY)),
+            format!("{reason} This is the account's problem, not the schedule's, so PPM keeps the schedule waiting and does not pause it. It tries again in {}.", describe_wait(delay)),
             None,
         )
         .await;
