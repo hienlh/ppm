@@ -3,7 +3,9 @@
 //!
 //! Three doors lead here, each with its `Via`:
 //! - `route`: a chat's `send_to_session` names another project (`for_project`, or `about.task` of that project, or the
-//!   origin of the turn it runs in, `turn_routing`) and goes to its own manager or to no chat at all;
+//!   origin of the turn it runs in, `turn_routing`) and goes to its own manager or to no chat at all. A manager chat
+//!   names any project; any other chat only the project its turn was opened for, else it is told to go through its
+//!   own manager (a watch chat reading outside text never reaches another project's manager on its own);
 //! - `forward`: a manager's `message_manager` with `forward`, "not this project's, pass it on";
 //! - `auto`: a manager's turn that another chat opened ended saying it is another project's work, with nothing sent
 //!   (`turn_routing::pass_on`).
@@ -201,13 +203,17 @@ pub(crate) async fn plan_send(s: &Server, project: &str, caller: &str, args: &Va
         Some(_) => return Ok(SendPlan::Answer(text_result("`for_project` must be a project's name, as PPM lists it", true))),
     };
     let target = args["session_id"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
-    let origin = if is_assistant || for_project.is_some() || about.as_ref().is_some_and(|a| a.contains_key("task")) {
+    // The project the turn was opened for (another project's), whatever the chat names.
+    let turn_origin = if is_assistant {
         None
     } else {
         let ids = [caller.to_owned(), s.chats.canonical_of(caller)];
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         super::turn_routing::TRACKER.origin(&refs).filter(|o| !o.project.eq_ignore_ascii_case(project))
     };
+    // It routes by itself only when the chat names no project.
+    let origin = if for_project.is_some() || about.as_ref().is_some_and(|a| a.contains_key("task")) { None } else { turn_origin.clone() };
+    let allowed_for = turn_origin.map(|o| o.project);
     // Nothing names another project: an ordinary send, with no database call.
     if about.is_none() && for_project.is_none() && origin.is_none() {
         return Ok(SendPlan::Deliver(None));
@@ -219,7 +225,7 @@ pub(crate) async fn plan_send(s: &Server, project: &str, caller: &str, args: &Va
         let replying = [caller.to_owned(), s.chats.canonical_of(caller)];
         waiting.iter().any(|w| replying.iter().any(|r| s.collab_waits.is_waiting(w, r)))
     });
-    let (own, about_in, origin_in) = (project.to_owned(), about, origin);
+    let (own, about_in, origin_in, caller_id) = (project.to_owned(), about, origin, caller.to_owned());
     let decided = api::db(s.clone(), move |db| {
         let mut about = about_in;
         let task_ref: Option<String> = about.as_ref().and_then(|a| a.get("task")).and_then(Value::as_str).map(str::to_owned);
@@ -256,6 +262,13 @@ pub(crate) async fn plan_send(s: &Server, project: &str, caller: &str, args: &Va
                 _ => false,
             },
         };
+        // Only a manager reaches another project's manager of its own accord. Any other chat (a watch chat reading
+        // outside text, say) routes only to the project its turn was opened for; else its own manager decides.
+        if to_manager && !answers_a_wait && manager_for_session(db, &caller_id)?.is_none() && !allowed_for.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&dest)) {
+            return Ok(Err(format!(
+                "Refused: only a manager chat sends to another project's manager on its own. Tell your own project's manager what you found; it can pass it on with send_to_session {{\"for_project\": \"{dest}\"}}."
+            )));
+        }
         Ok(Ok((Some(dest), about, to_manager)))
     })
     .await?;

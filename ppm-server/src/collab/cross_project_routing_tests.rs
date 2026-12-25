@@ -157,6 +157,8 @@ async fn a_watch_chats_report_on_another_projects_task_reaches_that_projects_man
     let handed = inbox(&mut w.slack_in);
     assert_eq!(handed.len(), 1, "the watch chat got its task: {handed:?}");
     assert!(handed[0].contains("\"forProject\":\"ppm\""), "the task carries the project it is for: {}", handed[0]);
+    // That message opens the watch chat's turn.
+    heard(message_in(&w.slack, &handed[0]));
 
     let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({
         "session_id": w.mgr_nx,
@@ -318,6 +320,36 @@ async fn an_answer_a_manager_waits_for_is_never_routed_away() {
     assert!(inbox(&mut w.ppm_in).is_empty());
 }
 
+/// Only a manager reaches another project's manager of its own accord. A chat reading outside text (the Slack watch
+/// chat) routes only to the project its turn was opened for; naming another one, it is told to go through its manager.
+#[tokio::test]
+async fn an_ordinary_chat_routes_only_to_the_project_its_turn_was_opened_for() {
+    let mut w = world(true).await;
+
+    // No origin: refused, whether it names the project or a task of it, and nothing reaches either manager.
+    for args in [json!({"for_project": "ppm", "message": "Thang replied."}), json!({"session_id": w.mgr_nx, "message": "Thang replied.", "about": {"task": "ppm/396"}})] {
+        let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, args).await;
+        assert!(failed, "{out}");
+        let text = out.to_string();
+        assert!(text.contains("only a manager chat") && text.contains("for_project"), "it says to go through its manager: {text}");
+    }
+    assert!(inbox(&mut w.ppm_in).is_empty() && inbox(&mut w.nx_in).is_empty());
+
+    // With a turn opened for ppm (its manager handed the task down), it reaches ppm's manager.
+    send_to_session(&w.s, "nxsys", &w.mgr_nx, json!({"session_id": w.slack, "message": "Watch the DM.", "about": {"task": "ppm/396"}})).await;
+    let handed = inbox(&mut w.slack_in);
+    heard(message_in(&w.slack, &handed[0]));
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"for_project": "ppm", "message": "Thang replied."})).await;
+    assert!(!failed && out["routedTo"]["project"] == "ppm", "{out}");
+    assert_eq!(inbox(&mut w.ppm_in).len(), 1);
+    heard(turn_ends(&w.slack, "Reported."));
+
+    // A manager names any project of its own accord.
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.mgr_nx, json!({"for_project": "ppm", "message": "Our watch chat saw Thang's reply about ppm/396."})).await;
+    assert!(!failed && out["routedTo"]["project"] == "ppm", "{out}");
+    assert_eq!(inbox(&mut w.ppm_in).len(), 1);
+}
+
 /// A manager passes on only words that are its project's or that reached it, never any chat it names.
 #[tokio::test]
 async fn a_manager_can_only_pass_on_words_that_reached_it() {
@@ -333,6 +365,11 @@ async fn a_manager_can_only_pass_on_words_that_reached_it() {
 #[tokio::test]
 async fn a_message_that_cannot_reach_its_projects_manager_goes_to_the_assistant() {
     let mut w = world(false).await;
+    // The watch chat's turn works for ppm/396, handed down by its manager.
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.mgr_nx, json!({"session_id": w.slack, "message": "Watch the DM with Thang.", "about": {"task": "ppm/396"}})).await;
+    assert!(!failed, "{out}");
+    let handed = inbox(&mut w.slack_in);
+    heard(message_in(&w.slack, &handed[0]));
 
     let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({
         "session_id": w.mgr_nx,
@@ -345,6 +382,7 @@ async fn a_message_that_cannot_reach_its_projects_manager_goes_to_the_assistant(
     let queued = for_assistant(&w.s).await;
     assert!(queued.iter().any(|r| r.text.contains(THANG_REPLY) && r.about["forProject"] == "ppm"), "the Assistant has it: {queued:?}");
     assert!(inbox(&mut w.ppm_in).is_empty());
+    heard(turn_ends(&w.slack, "Reported."));
 
     // The fallback: the nxsys manager got a plain report and passes it on; ppm still has no manager chat.
     let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"session_id": w.mgr_nx, "message": "Thang: the branch is frozen until 09:00 UK."})).await;

@@ -57,7 +57,8 @@ Chưa chạy Rust: không cargo trên HIEN-PC; cần 1 lượt Mac (`cargo test 
 - L10: lời anh qua thẻ (`<ppm-user-words-v1>`) tính là anh có mặt.
 - L11: tin route tối đa 4000 ký tự như `message_manager`; tin auto cắt về 4000.
 - N5–N8: không gọi DB khi không có gì để route; ghi chú `ai_messages_read`; log; lỗi thiếu `session_id` nhắc `for_project`.
-- Không đổi (quyết định của QL): chat bất kỳ được route (L7), không báo QL của người gửi.
+- L7 (QL quyết 25/12 02:22 UK): chỉ chat QL tự `for_project`/route tới dự án khác. Chat thường chỉ route được tới dự án mà lượt của nó được mở cho (origin, tức `forProject`/`about.task` QL giao xuống); ngoài ra bị từ chối với lời "báo QL dự án mình; QL chuyển được bằng for_project". Vẫn không báo QL của người gửi, vì đường tin giờ đi qua QL. Test `an_ordinary_chat_routes_only_to_the_project_its_turn_was_opened_for`.
+- L3, phần đề nghị chỉ bắn theo task ref/origin: GIỮ như QL chốt (bắn khi chữ cuối nhắc đúng một dự án đăng ký khác). Lý do: ca 01:05 thật chỉ có chữ "PPM" và lượt không có origin, nên thu hẹp thì lưới không bắt được ca cần bắt. Các rào đã đủ: chỉ lượt QL do chat khác mở, không gọi tool hành động, anh không có mặt, đúng một dự án, so tên chặt (không trong URL/đường dẫn/tên gạch nối), chặn vòng lặp, và chỉ chuyển một lần.
 
 ## Rủi ro còn lại
 
