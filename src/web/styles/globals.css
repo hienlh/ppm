@@ -1146,14 +1146,29 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
 .tool-line .tl-what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The name stays quiet; what it was about is the bright part. */
 .tool-line .tl-what span { color: var(--text); }
-.tool-line .tl-what [data-ppm-tool-summary] { color: inherit; }
-.tool-line .tl-meta { flex: none; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.tool-line .tl-what :is([data-ppm-tool-summary], .tl-quiet) { color: inherit; }
+/* A logo in the line's text: centred on the letters, not sat on the baseline above them. */
+.tool-line .tl-what .tl-badge { vertical-align: -3px; margin: 0 2px; }
+.tool-line .tl-what .tl-chip {
+  margin-left: 4px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 15px;
+}
+/* One size on the whole line: name, what it was about, how it went and the buttons beside it. */
+.tool-line .tl-meta { flex: none; font-variant-numeric: tabular-nums; }
 .tool-line .tl-meta > * + *::before { content: " · "; }
 .tool-line .tl-st, .tool-line .tl-chev { display: flex; flex: none; }
+.tool-line .tl-st { width: 15px; justify-content: center; }
 .tool-line .tl-st > svg { width: 15px; height: 15px; }
 .tool-line .tl-chev { width: 12px; height: 12px; }
 .tool-line[data-open] > .tl-head .tl-chev:not(.lucide-arrow-up-right) { transform: rotate(90deg); }
-.tool-line[data-tool-status="running"] > .tl-head .tl-st { color: var(--accent); }
+/* Running: a small, fine, quiet spinner. At full size in the accent it outweighed every other mark on the line. */
+.tool-line[data-tool-status="running"] > .tl-head .tl-st { color: color-mix(in srgb, var(--accent) 65%, var(--text-2)); }
+.tool-line[data-tool-status="running"] > .tl-head .tl-st > svg { width: 12px; height: 12px; stroke-width: 1.75; }
 .tool-line[data-tool-status="error"] { background: color-mix(in srgb, var(--error) 7%, var(--panel-2)); }
 .tool-line[data-tool-status="error"] > .tl-head :is(.tl-st, .tl-meta) { color: var(--color-error-ink); font-weight: 500; }
 .tool-line[data-tool-status="stopped"] > .tl-head :is(.tl-st, .tl-meta),

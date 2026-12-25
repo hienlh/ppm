@@ -92,11 +92,11 @@ export function ProviderChoiceRow({ value, onChange, projectName }: {
 }
 
 /** Small provider badge for session lists. */
-export function ProviderBadge({ providerId, size = "md" }: { providerId: string | undefined; size?: "sm" | "md" }) {
+export function ProviderBadge({ providerId, size = "md", className }: { providerId: string | undefined; size?: "sm" | "md"; className?: string }) {
   // The tooltip sits on a wrapper on purpose: a `title` *attribute* on an `<svg>`
   // draws nothing (SVG wants a `<title>` child), so the name would be lost.
   return (
-    <span className="inline-flex shrink-0" title={providerId}>
+    <span className={className ? `inline-flex shrink-0 ${className}` : "inline-flex shrink-0"} title={providerId}>
       <ProviderIcon providerId={providerId} className={size === "sm" ? "size-3.5" : "size-4"} />
     </span>
   );
