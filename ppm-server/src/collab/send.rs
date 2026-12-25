@@ -227,15 +227,12 @@ pub(super) fn quote(value: &Value) -> String {
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
 }
-pub(super) fn envelope(project: &str, sender: &Session, message: &str) -> String {
-    envelope_for(project, sender, message, false)
-}
-
+#[cfg(test)]
 pub(super) fn envelope_for(project: &str, sender: &Session, message: &str, design: bool) -> String {
     envelope_with(project, sender, message, design, None)
 }
 
-/// [`envelope_for`] with `extra`'s keys added to the block's JSON (`forProject`, `about`: the project a message handed
+/// The from-session envelope, with `extra`'s keys added to the block's JSON (`forProject`, `about`: the project a message handed
 /// down is for, `route::plan_send`). The header line does not change, so the web still rebuilds it.
 pub(super) fn envelope_with(project: &str, sender: &Session, message: &str, design: bool, extra: Option<&Value>) -> String {
     let add = |meta: &mut Value| {
@@ -291,7 +288,8 @@ pub(super) fn envelope_with(project: &str, sender: &Session, message: &str, desi
 
 /// `send_to_session`, with one log line saying what came of it (delivered, held behind a card, refused).
 pub(crate) async fn call(s: Server, project: String, caller: String, args: Value) -> Result<Value, Failure> {
-    let target = args["session_id"].as_str().unwrap_or("").to_owned();
+    // With `for_project` alone there is no chat id: the message went to that project's manager (`route::plan_send`).
+    let target = args["session_id"].as_str().filter(|t| !t.is_empty()).unwrap_or("another project's manager").to_owned();
     let out = call_inner(s, project, caller.clone(), args).await;
     match &out {
         Ok(v) if v["isError"] == true => plog!(Info, "collab", &caller, "send_to_session to {target} refused: {}", crate::mcp_http::outcome_line(v)),
@@ -331,6 +329,9 @@ async fn call_inner(
     let (from, to, (limit, pair_limit, window), minutes, replying, allowed, is_manager) = api::db(s.clone(), move |db| {
         let ai = crate::chat::prepare::config(db)?;
         let from = resolve_caller(db, &scope, &caller, &ai)?;
+        if target_lookup.is_empty() {
+            return Err(api::bad("`session_id` is required, unless `for_project` names another project (then PPM takes the message to that project's manager chat)."));
+        }
         if !valid(&target_lookup) {
             return Err(api::bad("`session_id` is not a session id."));
         }

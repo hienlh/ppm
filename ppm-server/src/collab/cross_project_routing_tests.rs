@@ -284,6 +284,50 @@ async fn a_manager_whose_words_name_no_project_is_not_passed_on() {
     assert!(for_assistant(&w.s).await.is_empty(), "nobody is bothered");
 }
 
+/// The answer a manager blocked in `wait: true` is waiting for reaches that manager, even in a turn another project
+/// opened: routing it away would leave the manager waiting until its wait times out.
+#[tokio::test]
+async fn an_answer_a_manager_waits_for_is_never_routed_away() {
+    let mut w = world(true).await;
+    let (out, failed) = message_manager(&w.s, &w.mgr_ppm, json!({"project": "nxsys", "text": "Is Thang's branch frozen?", "about": {"task": "ppm/396"}})).await;
+    assert!(!failed, "{out}");
+    let asked = inbox(&mut w.nx_in);
+    heard(message_in(&w.mgr_nx, &asked[0]));
+
+    let (s, mgr_nx, slack) = (w.s.clone(), w.mgr_nx.clone(), w.slack.clone());
+    let waiting = tokio::spawn(async move {
+        send_to_session(&s, "nxsys", &mgr_nx, json!({"session_id": slack, "message": "Check the DM and answer me.", "wait": true})).await
+    });
+    let mut handed = Vec::new();
+    for _ in 0..500 {
+        handed = inbox(&mut w.slack_in);
+        if !handed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(handed.len(), 1, "the watch chat got the question");
+    heard(message_in(&w.slack, &handed[0]));
+
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"session_id": w.mgr_nx, "message": "Frozen until 09:00."})).await;
+    assert!(!failed, "{out}");
+    assert!(out.get("routedTo").is_none(), "the answer stays with the manager that waits for it: {out}");
+    let (answer, failed) = tokio::time::timeout(std::time::Duration::from_secs(20), waiting).await.expect("the wait ends").unwrap();
+    assert!(!failed, "{answer}");
+    assert_eq!((answer["reply"]["replied"].as_bool(), answer["reply"]["text"].as_str()), (Some(true), Some("Frozen until 09:00.")), "{answer}");
+    assert!(inbox(&mut w.ppm_in).is_empty());
+}
+
+/// A manager passes on only words that are its project's or that reached it, never any chat it names.
+#[tokio::test]
+async fn a_manager_can_only_pass_on_words_that_reached_it() {
+    let mut w = world(true).await;
+    let (out, failed) = message_manager(&w.s, &w.mgr_ppm, json!({"project": "nxsys", "text": "Slack said so.", "forward": {"from": w.slack}})).await;
+    assert!(failed, "{out}");
+    assert!(out["reason"].as_str().unwrap_or_default().contains("forward.from"), "{out}");
+    assert!(inbox(&mut w.nx_in).is_empty());
+}
+
 /// What PPM cannot take to the project it belongs to goes to the PPM Assistant: a routed report when that project has
 /// no manager chat, and a manager's forward that could not be delivered.
 #[tokio::test]
@@ -359,11 +403,12 @@ async fn two_managers_cannot_pass_a_message_back_and_forth() {
     assert!(failed, "{out}");
     assert!(inbox(&mut w.nx_in).is_empty());
 
-    // And PPM's own pass of the ppm manager's "it is Nxsys's" is held by the same rule.
+    // And PPM never passes on by itself what was already passed on once: the ppm manager's "it is Nxsys's" goes to the
+    // Assistant, not back to nxsys.
     heard(message_in(&w.mgr_ppm, &got[0]));
     let ended = heard(turn_ends(&w.mgr_ppm, "This belongs to Nxsys, not PPM.")).expect("looked at");
     let out = turn_routing::pass_on(&w.s, ended).await.expect("acted on");
-    assert_eq!(out["state"], "refused", "{out}");
+    assert_eq!(out["state"], "handed_to_assistant", "{out}");
     assert!(inbox(&mut w.nx_in).is_empty());
 
     let queued = for_assistant(&w.s).await;

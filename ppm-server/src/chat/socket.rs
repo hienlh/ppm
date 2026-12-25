@@ -4283,6 +4283,8 @@ pub(crate) async fn send_project_turn_with_mode(
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
     let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,OpenPolicy::ExistingProject { allow_design: true }).await?;
     s.collab_unread.add(sender,&id,delivery);
+    // The from-session block of what PPM delivers here is believed by the turn tracker; a block in any other message is not.
+    crate::collab::turn_routing::TRACKER.vouch(&body);
     let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"priority":"next","_collabExpectedMode":expected_mode,"_queuedBy":sender})).map_err(|e|api::bad(e.to_string()));
     if result.is_err(){s.collab_unread.taken(delivery)} else {
         let state=handle.state.lock().unwrap();

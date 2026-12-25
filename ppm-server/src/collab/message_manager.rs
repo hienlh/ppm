@@ -3,6 +3,8 @@
 //! chat, a design chat or the Assistant this way. The message runs in the target's own permission mode under its own
 //! project's rules; a target with more permissions than the sender asks the user first (as `send_to_session` does).
 //! The checks of `ai_messages::guard` apply (level `managers`, secret, duplicate, hourly cap, the pair's loop guard).
+//! `forward` passes on words that are another project's work (`route`, ppm/475); `send_as` is also the door PPM's own
+//! routing of a chat's message uses.
 use super::send::{quote, rank, resolve_caller, session};
 use crate::{
     ai_messages::{self, message_assistant::{chat_project, sender_title}, store::{self, NewMessage}, Outcome},

@@ -30,7 +30,7 @@ Nhánh `fix/ppm475-cross-project-routing` từ `5a367397c` (0.28.0). Bản 2 th�
 
 ## Test
 
-Rust `collab/cross_project_routing_tests.rs` (7 ca, dùng hàm thật, id riêng mỗi ca):
+Rust `collab/cross_project_routing_tests.rs` (9 ca, dùng hàm thật, id riêng mỗi ca; 2 ca thêm sau review: chờ trả lời không bị route, forward.from lạ bị từ chối):
 1. `a_watch_chats_report_on_another_projects_task_reaches_that_projects_manager_by_itself` — about.task / for_project.
 2. `the_origin_of_a_turn_follows_what_it_hands_down_and_what_comes_back_up` — (a): QL PPM hỏi nxsys về ppm/396 → QL Nxsys giao QL Slack không ghi gì → QL Slack báo lên không ghi gì → tới QL PPM; ghi `for_project: nxsys` thì ở nhà.
 3. `a_manager_that_says_it_is_another_projects_work_and_sends_nothing_is_passed_on` — (b) đúng chữ thật "Việc này thuộc chat quản lý dự án PPM, không phải Nxsys, nên em không làm gì" → tới QL PPM, kèm báo cáo của QL Slack.
@@ -42,6 +42,22 @@ Rust `collab/cross_project_routing_tests.rs` (7 ca, dùng hàm thật, id riêng
 Cộng unit test trong `route.rs`, `turn_routing.rs`, `message_manager.rs` (parse forward, about trong khối, header khớp web). Web: `tests/web/from-session-routed-kind.test.ts`, `tests/web/cross-project-routing-cards.test.tsx`.
 
 Chưa chạy Rust: không cargo trên HIEN-PC; cần 1 lượt Mac (`cargo test -p ppm-server collab:: ai_messages::`) + `cargo clippy`.
+
+## Sửa theo review (261225-ppm475-code-review.md)
+
+- C1 clippy: bỏ `send::envelope`, `envelope_for` chỉ còn cho test.
+- L1: trả lời cho chat đang `wait: true` chờ mình không bao giờ bị route (`route::plan_send`, `collab_waits.is_waiting`). Test `an_answer_a_manager_waits_for_is_never_routed_away`.
+- L2: origin chỉ lấy từ tin **mở** lượt; tin chen vào lượt do anh hay lịch mở không đặt origin.
+- L3: so tên chặt hơn: không khớp trong `ppm-rs`, URL, đường dẫn, `ppm.db`; `ppm/396`, "PPM.", "PPM's" vẫn khớp. Vẫn so tên như QL chốt (không giới hạn vào origin/task ref).
+- L4: `for_project` của QL cũng qua kiểm vòng lặp; tin đã được chuyển một lần (forward/auto) không bao giờ được PPM tự chuyển tiếp lần hai, mà đưa Miu.
+- L5: chỉ tin khối from-session do PPM giao (`deliver_collab` bảo chứng bằng sha256, dùng một lần); khối giả trong prompt thô bị bỏ qua.
+- L6: `forward.from` phải là chat của dự án mình, hoặc chat có tin tới mình trong 24 giờ.
+- L8: header route đổi thành "because the work it is about is this project's" (Rust + TS + test).
+- L9: mọi tool `ppm-sessions` không phải chỉ đọc đều tính là đã hành động (ppm_task_create, report_update…).
+- L10: lời anh qua thẻ (`<ppm-user-words-v1>`) tính là anh có mặt.
+- L11: tin route tối đa 4000 ký tự như `message_manager`; tin auto cắt về 4000.
+- N5–N8: không gọi DB khi không có gì để route; ghi chú `ai_messages_read`; log; lỗi thiếu `session_id` nhắc `for_project`.
+- Không đổi (quyết định của QL): chat bất kỳ được route (L7), không báo QL của người gửi.
 
 ## Rủi ro còn lại
 
