@@ -2367,6 +2367,21 @@ impl Drop for CodexModeSlot {
     }
 }
 
+/// The mode a Claude CLI runs in for a chat asked to run in `mode`: the PPM Assistant's CLI always runs in `default`
+/// (its own policy decides each call), and a chat an extension bound with a tool policy in `acceptEdits` unless
+/// `default` was asked for. A message joins a running CLI when it would run in the mode that CLI is in, so it is
+/// compared through this, never by the chat's mode alone: an Assistant message asking for `bypassPermissions` still
+/// joins its `default` CLI.
+fn cli_permission_mode(restricted: bool, policy_bound: bool, mode: &str) -> &str {
+    if restricted {
+        "default"
+    } else if policy_bound && mode != "default" {
+        "acceptEdits"
+    } else {
+        mode
+    }
+}
+
 /// The mode the chat's Claude CLI is in now, which its hooks and approval answers follow (`LivePermissionMode.mode`).
 fn cli_mode_now(preview: &Mutex<Preview>, started_in: &'static str) -> &'static str {
     preview.lock().unwrap().judged_mode(started_in)
@@ -7090,7 +7105,8 @@ impl Turn {
         // Whether this chat's mode can change while its CLI runs (`follow_mode_live`): not the Assistant's, nor a chat an
         // extension bound with a tool policy.
         let mode_switchable=self.project!="__assistant__" && policy.is_none();
-        let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else { mode };
+        let policy_bound=policy.is_some();
+        let mode = cli_permission_mode(restricted, policy_bound, mode);
         // The CLI's own turn (`Idle::OwnTurn`) has no message: nothing of one is traced, and an earlier stop is set aside by
         // that turn once it shows it is a turn.
         let opened_run=if own_turn {false} else {
@@ -8059,7 +8075,9 @@ impl Turn {
                             // A `later` message waits for the running turn to end, never for its background tasks.
                             if !ended && MessagePriority::of_message(candidate) == Some(MessagePriority::Later) { break; }
                             // A native push inherits this CLI's permission mode. Start a fresh
-                            // turn for a mode change instead of running it with the old grant.
+                            // turn for a mode change instead of running it with the old grant. Compared as the CLI would
+                            // run it (`cli_permission_mode`): an Assistant's or a tool-policy chat's CLI is never in the
+                            // chat's own mode, and a typed message must still join it.
                             let requested=candidate["permissionMode"].as_str().unwrap_or(mode);
                             // While a turn runs, nothing joins it across owners (TS: behind a running turn that is not the
                             // extension's own, its message waits). Once the turn is over the CLI is idle and the message opens a
@@ -8067,7 +8085,7 @@ impl Turn {
                             let owners_differ = is_extension_turn || candidate["_extension"].is_string();
                             // Other picks than the chat's were let in only with nothing left in this CLI: it goes first.
                             let own_picks = candidate["_picksDiffer"] == true;
-                            if requested!=mode || capped_cli || (!ended && owners_differ) || (ended && own_picks) {break;}
+                            if cli_permission_mode(restricted,policy_bound,requested)!=mode || capped_cli || (!ended && owners_differ) || (ended && own_picks) {break;}
                             let next=candidate.clone();
                             self.trace_message(&next);
                             let steer_ctx = self.prepare_shared_context(&next, design, ext_bound, self.live_ppm_servers()).await;
@@ -17249,6 +17267,24 @@ mod refused_attempt_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_prompt_cache_tests.rs"]
 mod prompt_cache_tests;
+
+#[cfg(test)]
+mod cli_permission_mode_tests {
+    use super::cli_permission_mode;
+
+    /// A typed message joins the running CLI when it would run in the mode that CLI is in: the Assistant's CLI is always
+    /// in `default`, a tool-policy chat's in `acceptEdits` unless `default` is asked for, any other chat's in its own.
+    #[test]
+    fn a_message_is_matched_to_the_cli_by_the_mode_it_would_run_in() {
+        for asked in ["default", "acceptEdits", "plan", "bypassPermissions"] {
+            assert_eq!(cli_permission_mode(true, false, asked), "default", "Assistant, {asked}");
+            assert_eq!(cli_permission_mode(false, false, asked), asked, "ordinary chat, {asked}");
+        }
+        assert_eq!(cli_permission_mode(false, true, "bypassPermissions"), "acceptEdits");
+        assert_eq!(cli_permission_mode(false, true, "plan"), "acceptEdits");
+        assert_eq!(cli_permission_mode(false, true, "default"), "default");
+    }
+}
 
 #[cfg(test)]
 mod worktree_fingerprint_tests {
