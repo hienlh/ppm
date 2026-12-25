@@ -24,6 +24,8 @@ import { CHAT_MESSAGE_TEXT } from "@/lib/chat-message-text";
 import { cardWithdrawal, dismissedInBulk, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardMenu } from "./card-menu";
 import { CardReplacesLine, CardTaskClosedLine, WithdrawnCardActions } from "./card-withdrawal-parts";
+import { CardUserSaidLine } from "./card-user-said-line";
+import { CardHeldBehindLine } from "./card-held-behind-line";
 import { CardFollowUpThread } from "./card-followup-thread";
 import { PreviousCardSection } from "./previous-card-section";
 import { CardWorkingChat } from "./card-working-chat";
@@ -240,6 +242,8 @@ export function CardShell({ card, look, children, actions, secondary, error, met
           <CardWorkingChat card={card} />
           <CardReplacesLine card={card} />
           <CardTaskClosedLine card={card} />
+          <CardUserSaidLine card={card} />
+          <CardHeldBehindLine card={card} />
         </div>
       )}
       {/* A card that answers a reply typed on an older card: that card, one press away. */}

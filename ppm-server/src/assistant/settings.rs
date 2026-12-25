@@ -131,7 +131,7 @@ pub(crate) fn save(db: &mut Connection, input: &Value) -> Result<(), Vec<String>
     if let Some(main) = saved.get("main_session") {
         fields.insert("main_session".into(), main.clone());
     }
-    for key in ["manager_default_mode", "manager_template", "quiet_hours", "digest", "persona", "restart_news", "waiting_task_reminders", "rule_changes_need_approval", "auto_readonly_commands", "act_on_own", "db_write_connections", "report_file_dirs", "card_button_ai", "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget", "ai_messaging_level", "ai_messaging_per_hour", "full_mode_uncapped", "full_mode_escalation", "telegram_script_approval"] {
+    for key in ["manager_default_mode", "manager_template", "quiet_hours", "digest", "persona", "restart_news", "waiting_task_reminders", "rule_changes_need_approval", "auto_readonly_commands", "act_on_own", "db_write_connections", "report_file_dirs", "card_button_ai", "card_weekly_stats", "card_queue", "card_lint", "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget", "ai_messaging_level", "ai_messaging_per_hour", "full_mode_uncapped", "full_mode_escalation", "telegram_script_approval"] {
         if !sent(key) {
             fields.insert(key.into(), saved[key].clone());
         }

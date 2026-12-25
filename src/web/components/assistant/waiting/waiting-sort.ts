@@ -1,6 +1,7 @@
 /**
- * How the inbox orders its list. "Priority" is the groups as ever (Urgent, Needs your answer, To
- * read, then the manager's results; oldest first inside each). "Newest first" and "Oldest first" are
+ * How the inbox orders its list. "Priority" is the groups (Reminders, the cards back from a snooze, the
+ * latest back first; then Urgent, Needs your answer, To read and the manager's results, each ordered by the
+ * card's task and then age: `waiting-card-priority-order.ts`). "Newest first" and "Oldest first" are
  * one flat list by how long each request has waited, with no groups (each row keeps its kind tile).
  * The choice is remembered per device, never sent anywhere.
  */

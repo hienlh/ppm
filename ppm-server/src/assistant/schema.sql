@@ -184,3 +184,12 @@ CREATE TABLE IF NOT EXISTS ai_message_pairs (
  pair_key TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, consecutive INTEGER NOT NULL DEFAULT 0,
  last_at INTEGER, closed_at INTEGER, card_id TEXT
 );
+-- Decision cards PPM holds back so the user sees one card of a series (a task, or a numbered "3/8" run) at a time
+-- (`card_queue.rs`). A row is the manager's checked report; it becomes a card when the series' open card is answered,
+-- withdrawn, replaced, expired, snoozed or asked about, or after 6 hours at the latest.
+CREATE TABLE IF NOT EXISTS assistant_card_queue (
+ id TEXT PRIMARY KEY, project_key TEXT NOT NULL, session_id TEXT NOT NULL, series TEXT NOT NULL,
+ task_id TEXT, title TEXT NOT NULL, args_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+ released_at INTEGER, released_card TEXT, outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS assistant_card_queue_pending ON assistant_card_queue(series, released_at, created_at);

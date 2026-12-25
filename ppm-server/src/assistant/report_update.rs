@@ -217,6 +217,12 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
     if let Some(err) = field_error(&merged) {
         return Ok(text_result(&format!("Not updated: {err}"), true));
     }
+    // The fixed-rule card check a new card gets, on the card as it will read after the rewrite: a decision card can be
+    // sent back, an urgent one is rewritten at once and the manager told what to fix.
+    let lint_note = match super::card_lint::gate(&merged, &session_id, &assistant, jiff::Timestamp::now().as_millisecond()) {
+        super::card_lint::Gate::Refuse(refusal) => return Ok(text_result(&refusal.replacen("Not filed:", "Not updated:", 1), true)),
+        super::card_lint::Gate::File(note) => note,
+    };
     let buttons_changed = ["options", "does", "irreversible", "title", "multiple", "min", "max"].iter().any(|k| update.contains_key(*k));
     let mut check_note = None;
     if buttons_changed {
@@ -272,10 +278,10 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
     if after["okOffered"] != true && (after["payload"]["options"].is_array() || after["payload"]["draft"].is_object()) {
         out["note"] = json!(format!("{} {}", out["note"].as_str().unwrap_or(""), super::report_tools::CHOICES_NOT_PRESSABLE_NOTE));
     }
-    let body = match check_note {
-        Some(note) => with_note(&out.to_string(), &note),
-        None => out.to_string(),
-    };
+    let mut body = out.to_string();
+    for note in [check_note.as_deref(), lint_note.as_deref()].into_iter().flatten() {
+        body = with_note(&body, note);
+    }
     Ok(text_result(&body, false))
 }
 
@@ -296,6 +302,21 @@ mod tests {
         assert!(a(json!({"card":"c1","reason":"x"})).unwrap().contains("at least one"));
         assert!(a(json!({"card":"c1","reason":"x","kind":"done"})).unwrap().contains("Unknown field `kind`"));
         assert_eq!(a(json!({"card":"c1","reason":"Status at 19:10","body":"New"})), None);
+    }
+
+    #[test]
+    fn the_rewritten_card_is_checked_like_a_new_one() {
+        use crate::assistant::card_lint::{gate, Gate};
+        let decision = json!({"id":"c2","kind":"needs_decision","title":"Pex: bản Mac","body":"Old","status":"open","payload":{"rev":1}});
+        // A decision card rewritten to a title that says nothing to do and has no buttons is sent back.
+        let bad = merged_report(&decision, json!({"title":"Pex: cửa sổ WireGuard đang chặn team bấm chuột thử game"}).as_object().unwrap());
+        assert!(matches!(gate(&bad, "update-lint-decision", &json!({}), 1_000), Gate::Refuse(_)));
+        let good = merged_report(&decision, json!({"title":"Anh mở khoá màn hình máy test giúp em?"}).as_object().unwrap());
+        assert_eq!(gate(&good, "update-lint-decision", &json!({}), 2_000), Gate::File(None));
+        // An urgent card is rewritten at once, with what to fix.
+        let urgent = json!({"id":"c3","kind":"urgent","title":"Prod chậm","body":"Old","status":"open","payload":{"rev":1}});
+        let merged = merged_report(&urgent, json!({"title":"Prod DB đang chậm, em đang xem tiếp"}).as_object().unwrap());
+        assert!(matches!(gate(&merged, "update-lint-urgent", &json!({}), 3_000), Gate::File(Some(note)) if note.contains("`report_update`")));
     }
 
     #[test]

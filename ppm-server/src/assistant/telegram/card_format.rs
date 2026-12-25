@@ -392,6 +392,10 @@ fn digest_lines(payload: &Value, hidden: &mut usize) -> Vec<String> {
     if let Some(n) = payload["learning"]["waiting"].as_u64().filter(|n| *n > 0) {
         out.push(format!("\n<b>💡 Learning:</b> {n} lesson{} waiting — decide in PPM.", if n == 1 { "" } else { "s" }));
     }
+    // Monday's figure for last week's decision cards: a line of PPM's own, not a project.
+    if let Some(line) = payload["cardStats"]["line"].as_str().filter(|l| !l.is_empty()) {
+        out.push(format!("\n📊 {}", escape_html(line)));
+    }
     out
 }
 
@@ -806,6 +810,14 @@ mod tests {
 
     fn view(card: &Value, ok: bool) -> CardView<'_> {
         CardView { card, ok_offered: ok, file_link_base: None, no_manager: false }
+    }
+
+    #[test]
+    fn the_weekly_card_figures_are_a_line_of_their_own() {
+        let mut hidden = 0;
+        let lines = digest_lines(&json!({"projects": [], "cardStats": {"line": "Cards last week: re-asks 19/100 <b>"}}), &mut hidden);
+        assert!(lines.iter().any(|l| l == "\n📊 Cards last week: re-asks 19/100 &lt;b&gt;"), "{lines:?}");
+        assert!(!digest_lines(&json!({"projects": []}), &mut hidden).iter().any(|l| l.contains("📊")));
     }
 
     #[test]

@@ -39,7 +39,7 @@ fn open_card(db: &Connection, id: &str, kind: &str, title: &str, payload: Value)
 }
 
 fn request<'a>(kind: &'a str, title: &'a str) -> Request<'a> {
-    Request { kind, title, task: None, chat: None, supersedes: &[], distinct_reason: None, now: now_ms() }
+    Request { except: None, kind, title, task: None, chat: None, supersedes: &[], distinct_reason: None, now: now_ms() }
 }
 
 fn refused(v: Verdict) -> String {

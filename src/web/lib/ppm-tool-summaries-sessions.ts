@@ -96,10 +96,13 @@ function report(ctx: PpmToolContext): PpmToolSummary {
   // Files the manager attached, from what was asked: the answer does not list them.
   const files = Array.isArray(ctx.args.files) ? ctx.args.files.filter((f) => typeof f === "string").length : 0;
   const settings = settingsNamed(ctx.args);
+  // Held behind another card of the same matter: shown once that card is answered.
+  const position = answer?.queued === true && typeof answer.position === "number" ? answer.position : null;
   return {
     label: labelFor(ctx, "Report to Assistant", "Reported to Assistant"),
     detail: joinParts(kindLabel, title && oneLine(title, 80), files > 0 ? plural(files, "file") : undefined, replaced > 0 ? `replaces ${replaced}` : undefined,
-      settings > 0 ? `a press changes ${plural(settings, "setting")}` : undefined),
+      settings > 0 ? `a press changes ${plural(settings, "setting")}` : undefined,
+      position !== null ? `waits in line (${position === 1 ? "next" : `#${position}`})` : undefined),
   };
 }
 

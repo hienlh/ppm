@@ -111,6 +111,12 @@ export interface AssistantSettings {
    * the manager), and at a Telegram reply in words, to offer the card's button it picks. On by default.
    */
   card_button_ai?: boolean;
+  /** Before a manager's decision card reaches you, PPM checks a few plain rules: the title says what you are to do and fits in 90 characters, the card explains any "step 2" or "option B" it mentions, and a numbered card (3/8) can be read on its own. On by default. */
+  card_lint?: boolean;
+  /** Every Monday PPM counts last week's decision cards: how many you had to ask back about, how many you decided within 15 minutes, matters that took 3 cards or more, cards nobody answered. One Claude Haiku call reads your typed replies; the figures go in the morning digest. Uses your Claude account. Off by default. */
+  card_weekly_stats?: boolean;
+  /** When a manager sends several decision cards about one task, or a numbered run (1/8, 2/8…), you see one at a time: the next appears as soon as you answer, or the one before is withdrawn, replaced or expires. Your answer reaches the manager at once. When several matters free up together, the card of the most pressing task comes first. Urgent cards are never held, and a card waits 6 hours at most. Off by default. */
+  card_queue?: boolean;
   /**
    * Days before a done or failed report the user never dismissed leaves the waiting counts, the
    * chips and the default "Waiting on you" list (it stays in the history). 0 = never; default 3.
@@ -213,6 +219,9 @@ export const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = {
   restart_news: true,
   waiting_task_reminders: true,
   card_button_ai: true,
+  card_lint: true,
+  card_weekly_stats: false,
+  card_queue: false,
   report_expiry_days: 3,
   rule_changes_need_approval: true,
   auto_readonly_commands: true,
@@ -384,6 +393,9 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
   const restartNews = readSwitch(raw, "restart_news", errors);
   const waitingTaskReminders = readSwitch(raw, "waiting_task_reminders", errors);
   const cardButtonAi = readSwitch(raw, "card_button_ai", errors);
+  const cardLint = readSwitch(raw, "card_lint", errors);
+  const cardWeeklyStats = readSwitch(raw, "card_weekly_stats", errors);
+  const cardQueue = readSwitch(raw, "card_queue", errors);
   const reportExpiryDays = readReportExpiryDays(raw.report_expiry_days, errors);
   const ruleChangesNeedApproval = readSwitch(raw, "rule_changes_need_approval", errors);
   const autoReadonlyCommands = readSwitch(raw, "auto_readonly_commands", errors);
@@ -413,6 +425,9 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
       restart_news: restartNews,
       waiting_task_reminders: waitingTaskReminders,
       card_button_ai: cardButtonAi,
+      card_lint: cardLint,
+      card_weekly_stats: cardWeeklyStats,
+      card_queue: cardQueue,
       report_expiry_days: reportExpiryDays,
       rule_changes_need_approval: ruleChangesNeedApproval,
       auto_readonly_commands: autoReadonlyCommands,
@@ -482,6 +497,9 @@ type SwitchKey =
   | "restart_news"
   | "waiting_task_reminders"
   | "card_button_ai"
+  | "card_lint"
+  | "card_weekly_stats"
+  | "card_queue"
   | "rule_changes_need_approval"
   | "auto_readonly_commands"
   | "act_on_own";

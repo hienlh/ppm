@@ -339,6 +339,8 @@ export interface AssistantCardPayload {
   journalSuggestions?: DigestJournalSuggestion[];
   /** Digest cards (ppm/154, ppm-rs only): lessons waiting on the person. */
   learning?: { waiting: number };
+  /** Digest cards, Mondays: last week's figures for decision cards, one line of PPM's own (not a project). */
+  cardStats?: { line: string };
   /**
    * Report cards: design screenshots the manager attached (`design_screenshot` ids), shown on the
    * card and sent to Telegram with it as pictures.
@@ -465,6 +467,8 @@ export interface AssistantCardPayload {
   supersedes?: Array<{ id: string; title: string }>;
   /** Report cards: the PPM task the manager said the card is about (`report_to_assistant` `task`). */
   aboutTask?: { taskId: string; ref: string; title?: string };
+  /** Report cards about a task: what the user said or chose on earlier cards about it (newest first, at most 3). */
+  userSaid?: Array<{ at: number; text: string }>;
   /**
    * needs_decision and urgent reports: the chat of the project, other than the manager itself, the
    * report named as what the decision is about (`report_to_assistant` `chat`). Kept so the card can
@@ -522,6 +526,8 @@ export interface AssistantCard {
    */
   followUps?: CardFollowUp[];
   replyRequests?: CardReplyRequest[];
+  /** An open decision card: how many cards of the same matter PPM holds behind it (series queue), when any. */
+  heldBehind?: number;
   /**
    * Snoozed until this time (ms): the card is still open (the chat that asked keeps waiting) but out of Waiting on you
    * and its counts, under "Snoozed". Absent when not snoozed.
