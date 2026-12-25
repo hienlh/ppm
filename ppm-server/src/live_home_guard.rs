@@ -84,7 +84,7 @@ pub(crate) fn live_holders_with(
 
 /// Whether a supervisor runs in `home`, whichever database it serves.
 pub(crate) fn supervisor_runs(home: &Path, db_file: &str) -> bool {
-    !live_holders_with(home, db_file, std::process::id(), recorded_pid_is_live).supervisors.is_empty()
+    !live_holders_with(home, db_file, std::process::id(), crate::supervisor::watchdog::is_live_recorded_pid).supervisors.is_empty()
 }
 
 /// Whether a server may open a database with these holders: nobody else holds it, or our parent is the folder's own
@@ -121,49 +121,6 @@ pub(crate) fn same(a: &Path, b: &Path) -> bool {
     real(a) == real(b)
 }
 
-/// Whether `pid`, recorded in a file last written at `recorded_at` (ms), is still the process that wrote it.
-///
-/// On Linux `watchdog::is_live_recorded_pid` knows no start time, so any live pid counts: after a crash the endpoint
-/// file stays behind, its pid goes to another program (on 17/12/2026 pid 1270 of a dead server was a thread of
-/// rustdesk after the reboot), and every server start would be refused for good. Here the pid must be a process (not
-/// another process's thread) that started no later than the file was written.
-pub(crate) fn recorded_pid_is_live(pid: u32, recorded_at: Option<i64>) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        linux_recorded_pid_is_live(pid, recorded_at)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        crate::supervisor::watchdog::is_live_recorded_pid(pid, recorded_at)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_recorded_pid_is_live(pid: u32, recorded_at: Option<i64>) -> bool {
-    if !crate::supervisor::is_pid_running(pid) {
-        return false;
-    }
-    // `/proc/<tid>` answers for a thread too: its Tgid names the process it belongs to.
-    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else { return false };
-    let tgid = status.lines().find_map(|l| l.strip_prefix("Tgid:")).and_then(|v| v.trim().parse::<u32>().ok());
-    if tgid != Some(pid) {
-        return false;
-    }
-    crate::supervisor::watchdog::is_recorded_process(true, linux_started_at_ms(pid), recorded_at)
-}
-
-/// When `pid` started, in ms since the epoch: `/proc/<pid>/stat` field 22 (clock ticks since boot) plus `btime`.
-#[cfg(target_os = "linux")]
-fn linux_started_at_ms(pid: u32) -> Option<i64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Fields after the `)` that closes the command name start at field 3, so field 22 is the 20th.
-    let ticks: i64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
-    let btime: i64 = fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
-    // SAFETY: sysconf has no preconditions.
-    let hz = i64::from(i32::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?);
-    (hz > 0).then(|| btime * 1000 + ticks * 1000 / hz)
-}
-
 /// How long a refused server waits for the holder to go away before giving up: `ppm restart` without a supervisor
 /// starts the new server after waiting 5 s for the old one, which may still be shutting down.
 const HOLDER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -174,7 +131,7 @@ pub(crate) fn check_server_start(home: &Path, db_file: &str) -> Result<(), Strin
         return Ok(());
     }
     let parent = crate::platform::parent_pid().and_then(|p| u32::try_from(p).ok());
-    let read = || live_holders_with(home, db_file, std::process::id(), recorded_pid_is_live);
+    let read = || live_holders_with(home, db_file, std::process::id(), crate::supervisor::watchdog::is_live_recorded_pid);
     let deadline = std::time::Instant::now() + HOLDER_EXIT_WAIT;
     let mut holders = read();
     while !server_may_open(&holders, parent) && std::time::Instant::now() < deadline {
@@ -395,7 +352,7 @@ mod tests {
     }
 
     fn holders(home: &Path) -> LiveHolders {
-        live_holders_with(home, "ppm-rs.db", std::process::id(), recorded_pid_is_live)
+        live_holders_with(home, "ppm-rs.db", std::process::id(), crate::supervisor::watchdog::is_live_recorded_pid)
     }
 
     /// (a) After a crash a server's endpoint file stays behind, and its pid goes to a process started later (on 17/12

@@ -503,14 +503,36 @@ fn inspect_process_image_and_start(pid: u32) -> ProcessLookup {
     }
 }
 
+/// Whether `pid`, recorded in a file last written at `status_written` (ms), is still the process that wrote it. After a
+/// crash that file stays behind and its pid goes to another program, which must not count as PPM: `ppm start` would
+/// not start, a server would refuse its own data folder, and `ppm stop` or `ppm restart` would stop that program.
 pub(crate) fn is_live_recorded_pid(pid: u32, status_written: Option<i64>) -> bool {
     if !is_pid_running(pid) {
         return false;
     }
+    #[cfg(target_os = "linux")]
+    {
+        is_a_process(pid) && is_recorded_process(true, super::ts_upgrade::process_started_at_ms(pid), status_written)
+    }
+    #[cfg(not(target_os = "linux"))]
     match inspect_process_image_and_start(pid) {
         ProcessLookup::Found { started_at, .. } => is_recorded_process(true, started_at, status_written),
         ProcessLookup::NotFound => false,
         ProcessLookup::Unavailable => true,
+    }
+}
+
+/// False for a thread of another process: Linux answers `kill(tid, 0)` and has a `/proc/<tid>` for it too (on
+/// 17/12/2026 the pid of a dead server was a thread of rustdesk after the reboot), and its `Tgid` names its process.
+/// Also false once `pid` is gone; anything else unreadable says nothing against it.
+#[cfg(target_os = "linux")]
+fn is_a_process(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(status) => {
+            let tgid = status.lines().find_map(|l| l.strip_prefix("Tgid:")).and_then(|v| v.trim().parse::<u32>().ok());
+            tgid.is_none_or(|tgid| tgid == pid)
+        }
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -1554,5 +1576,75 @@ mod tests {
             let mode = fs::metadata(&work).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "recreated work dir must be private (0700), got {mode:o}");
         }
+    }
+
+    /// A process of this test's own, stopped when dropped. These tests signal nothing else.
+    #[cfg(unix)]
+    struct Child(std::process::Child);
+    #[cfg(unix)]
+    impl Child {
+        fn sleep() -> Self {
+            Self(std::process::Command::new("sleep").arg("30").spawn().unwrap())
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// After a crash `status.json` stays behind and its pids go to programs started later: none of them is ours.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_live_pid_that_started_after_the_record_is_not_the_recorded_process() {
+        let child = Child::sleep();
+        assert!(!is_live_recorded_pid(child.0.id(), Some(now_ms() - 3_600_000)));
+        assert!(!is_live_recorded_pid(child.0.id(), Some(now_ms() - START_GRACE_MS - 5_000)));
+    }
+
+    /// Linux answers `kill(tid, 0)` and has a `/proc/<tid>`: on 17/12/2026 a dead server's pid was a thread of
+    /// another program after the reboot. The thread is older than the record here, so only its being a thread tells.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pid_that_is_now_a_thread_is_not_the_recorded_process() {
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: gettid has no preconditions.
+            tid_tx.send(unsafe { libc::gettid() } as u32).unwrap();
+            let _ = stop_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        assert_ne!(tid, std::process::id());
+        let (recorded, unrecorded) = (is_live_recorded_pid(tid, Some(now_ms())), is_live_recorded_pid(tid, None));
+        stop_tx.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(!recorded && !unrecorded, "{tid} is a thread of this test process");
+    }
+
+    /// Never the other way round: a wrong "not running" would start a second PPM, or leave one alive on `ppm stop`.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_still_running_since_the_record_is_the_recorded_process() {
+        // Written in the very moment the process starts: the boot time is whole seconds and the start whole ticks, so
+        // the computed start may fall a little after the record. The grace covers it.
+        let before = now_ms();
+        let child = Child::sleep();
+        assert!(is_live_recorded_pid(child.0.id(), Some(before)));
+        assert!(is_live_recorded_pid(child.0.id(), Some(now_ms())));
+        assert!(is_live_recorded_pid(child.0.id(), Some(now_ms() + 3_600_000)));
+        assert!(is_live_recorded_pid(child.0.id(), None), "no record time: liveness decides, as before");
+        assert!(is_live_recorded_pid(std::process::id(), Some(now_ms())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_ended_is_not_the_recorded_process() {
+        let mut child = Child::sleep();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(!is_live_recorded_pid(child.0.id(), Some(now_ms())));
     }
 }
