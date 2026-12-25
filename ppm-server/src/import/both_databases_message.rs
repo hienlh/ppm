@@ -269,11 +269,20 @@ mod tests {
         fs::create_dir_all(h.join("vault-files")).unwrap();
         fs::create_dir_all(h.join("vault-files.after-0.28")).unwrap();
         let c = Conflict::TsUnchangedSinceImport;
-        for windows in [false, true] {
-            let msg = render(&facts(h, &c), windows);
-            let last_check = msg.rfind("already exists").or_else(|| msg.rfind("[ ! -e")).unwrap();
-            let first_move = msg.find("mv ppm.db").or_else(|| msg.find("Rename-Item -LiteralPath 'ppm.db'")).unwrap();
-            assert!(last_check < first_move, "{msg}");
+        // sh: one step per line; the checks are the lines that start with a test, the moves the lines that start with mv
+        // (a move's own `[ ! -e x-wal ] ||` sits inside its line, after the mv).
+        let sh = render(&facts(h, &c), false);
+        let lines: Vec<&str> = sh.lines().map(str::trim).collect();
+        let first_move = lines.iter().position(|l| l.starts_with("mv ")).unwrap_or_else(|| panic!("{sh}"));
+        let checks: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].starts_with("[ ! -e")).collect();
+        assert_eq!(checks.len(), 2, "the backup name and the vault backup name are checked: {sh}");
+        assert!(checks.iter().all(|&i| i < first_move), "{sh}");
+        // PowerShell: one line; only the checks say "already exists".
+        let ps = render(&facts(h, &c), true);
+        let last_check = ps.rfind("already exists").unwrap_or_else(|| panic!("{ps}"));
+        let first_move = ps.find("Rename-Item").unwrap_or_else(|| panic!("{ps}"));
+        assert!(last_check < first_move, "{ps}");
+        for msg in [&sh, &ps] {
             assert!(msg.contains("vault-files.bak-v90-20261222") && msg.contains("vault-files.after-0.28"), "{msg}");
         }
     }
