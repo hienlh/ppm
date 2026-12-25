@@ -4,32 +4,41 @@
  * a row, the header's summary line and the keys the list answers to. Nothing here reads a store, so
  * every rule can be tested on its own.
  */
-import type { AssistantCard } from "../../../../shared/assistant-cards";
+import { reminderSince, type AssistantCard } from "../../../../shared/assistant-cards";
 import { hasReplyRequest, isReportCard, waitingSplit } from "@/stores/assistant-open-cards-store";
 import { waitingView, type WaitingKind } from "./window-model";
 
 /** `all`: the single flat run a time sort draws (no group heading). */
-export type WaitingGroupId = "urgent" | "answer" | "read" | "result" | "all";
+export type WaitingGroupId = "reminder" | "urgent" | "answer" | "read" | "result" | "all";
 
 /** In the order the list draws them. */
 export const WAITING_GROUPS: ReadonlyArray<readonly [WaitingGroupId, string]> = [
-  ["urgent", "Urgent"], ["answer", "Needs your answer"], ["read", "To read"], ["result", "Waiting for result"],
+  ["reminder", "Reminders"], ["urgent", "Urgent"], ["answer", "Needs your answer"], ["read", "To read"], ["result", "Waiting for result"],
 ];
+
+/** When an open card came back from a snooze, while it still sits on top; else null. */
+export const resurfacedAt = (card: AssistantCard): number | null => reminderSince(card);
 
 export function waitingGroupOf(card: AssistantCard): WaitingGroupId {
   // A card already answered that is only waiting for the manager's result is not waiting on the user.
   if (card.status !== "open" && hasReplyRequest(card)) return "result";
+  // Back from a snooze the user set: on top, whatever its kind.
+  if (resurfacedAt(card) !== null) return "reminder";
   if (isReportCard(card)) return "read";
   return card.kind === "urgent" ? "urgent" : "answer";
 }
 
 export interface WaitingGroup { id: WaitingGroupId; label: string; rows: AssistantCard[] }
 
-/** `rows` (already oldest first) split into the groups that have something in them. */
+/** `rows` split into the groups that have something in them: oldest first, reminders the latest back first. */
 export function groupWaitingRows(rows: readonly AssistantCard[]): WaitingGroup[] {
   const sorted = [...rows].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   return WAITING_GROUPS
-    .map(([id, label]) => ({ id, label, rows: sorted.filter(c => waitingGroupOf(c) === id) }))
+    .map(([id, label]) => {
+      const mine = sorted.filter(c => waitingGroupOf(c) === id);
+      if (id === "reminder") mine.sort((a, b) => (resurfacedAt(b) ?? 0) - (resurfacedAt(a) ?? 0));
+      return { id, label, rows: mine };
+    })
     .filter(g => g.rows.length > 0);
 }
 
@@ -93,7 +102,7 @@ export const isSendChord = (e: { key: string; ctrlKey?: boolean; metaKey?: boole
   e.key === "Enter" && Boolean(e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !e.isComposing;
 
 /** A button the keys press, named by its `data-waiting-act`: approve/Allow, decline/Deny/Reject, changes, dismiss, chat. */
-export type KeyedAct = "approve" | "decline" | "changes" | "dismiss" | "chat";
+export type KeyedAct = "approve" | "decline" | "changes" | "dismiss" | "chat" | "snooze";
 
 export type ShortcutAction =
   | { type: "move"; by: 1 | -1 }
@@ -102,8 +111,8 @@ export type ShortcutAction =
   | { type: "reply" }
   | { type: "act"; act: KeyedAct };
 
-/** One letter per button, none of them ↑↓ j k, E, R, a digit or Esc: A approve/allow, D decline, C ask for changes, X dismiss, O open chat. */
-export const ACT_KEYS: Record<string, KeyedAct> = { a: "approve", d: "decline", c: "changes", x: "dismiss", o: "chat" };
+/** One letter per button, none of them ↑↓ j k, E, R, a digit or Esc: A approve/allow, D decline, C ask for changes, X dismiss, O open chat, Z snooze. */
+export const ACT_KEYS: Record<string, KeyedAct> = { a: "approve", d: "decline", c: "changes", x: "dismiss", o: "chat", z: "snooze" };
 
 /** The key that marks a report read, and the key that goes to the reply field. */
 export const READ_KEY = "e";

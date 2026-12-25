@@ -12,7 +12,7 @@ import { actCap, isExtraKind, keyCap, READ_KEY, REPLY_KEY, sendModifier, TYPE_FI
 
 const CHIP = `${TEXT_CONTROL_HEIGHT} inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors`;
 /** The keys the inbox answers to, as the foot of the list shows them (the mapping is `waitingShortcut`'s). */
-export const WAITING_HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "choose"], [[actCap("approve")], "approve"], [[actCap("decline")], "deny"], [["↵"], "send it"], [["Esc"], "cancel"], [[keyCap(READ_KEY)], "read"], [[keyCap(REPLY_KEY)], "reply"], [[actCap("changes")], "changes"], [[actCap("dismiss")], "dismiss"], [[actCap("chat")], "chat"], [[`${sendModifier()}`, "↵"], "send answers"]];
+export const WAITING_HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "choose"], [[actCap("approve")], "approve"], [[actCap("decline")], "deny"], [["↵"], "send it"], [["Esc"], "cancel"], [[keyCap(READ_KEY)], "read"], [[keyCap(REPLY_KEY)], "reply"], [[actCap("changes")], "changes"], [[actCap("dismiss")], "dismiss"], [[actCap("snooze")], "snooze"], [[actCap("chat")], "chat"], [[`${sendModifier()}`, "↵"], "send answers"]];
 const COUNT = "text-[10.5px] font-medium tabular-nums text-text-secondary";
 
 /**
@@ -30,7 +30,9 @@ const PANE: Record<WaitingLayout, string> = {
   medium: "absolute inset-y-0 left-0 z-30 w-[min(340px,100%)] border-r border-border-soft shadow-xl",
 };
 
-export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, onSort, total, project, kind, projects, projectCounts, typeCounts, currentId, unread, now, hidden, onType, onProject, onKind, onSelect, onReset, onRetry }: {
+export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, onSort, total, project, kind, projects, projectCounts, typeCounts, currentId, unread, now, hidden, onType, onProject, onKind, onSelect, onReset, onRetry, footer }: {
+  /** Drawn under the requests, inside the scrolling list: the "Snoozed" section. */
+  footer?: React.ReactNode;
   layout?: WaitingLayout;
   loaded: boolean; error?: string | null; groups: WaitingGroup[]; sort: WaitingSort; onSort: (sort: WaitingSort) => void; total: number;
   project: string | null; kind: WaitingKind | null; projects: string[];
@@ -93,6 +95,7 @@ export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, 
             {filtered && <button type="button" className={`${TEXT_BUTTON} border border-border bg-panel text-text`} onClick={onReset}>Show everything</button>}
           </div>
         )}
+        {footer}
       </div>
       <p className="hidden shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t border-border-soft px-3.5 py-2 text-[11px] text-text-secondary @[40rem]/win:flex" data-waiting-hint="">
         {WAITING_HINTS.map(([keys, label]) => <span key={label} className="inline-flex items-center gap-1 whitespace-nowrap">{keys.map((k, i) => <span key={k} className="inline-flex items-center gap-1">{i > 0 && keys[0] === "1" && "–"}<Kbd readable>{k}</Kbd></span>)}{label}</span>)}

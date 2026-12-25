@@ -15,7 +15,7 @@ import { create } from "zustand";
 import {
   ASSISTANT_CARD_EVENT, ASSISTANT_WAITING_EVENT, cardFromEvent, fetchOpenAssistantCards,
 } from "@/lib/assistant-cards-api";
-import { REPORT_CARD_KINDS, SHOWN_WAITING_CARD_KINDS, type AssistantCard } from "../../shared/assistant-cards";
+import { REPORT_CARD_KINDS, SHOWN_WAITING_CARD_KINDS, reminderSince, type AssistantCard } from "../../shared/assistant-cards";
 import { announceWithdrawal } from "@/lib/card-withdrawal-toast";
 
 /** A press on a red count: show that project's (or every) waiting card. `nonce` makes each press new. */
@@ -44,7 +44,8 @@ let departures = 0;
 /** Whether a card is one the waiting counts include: a decision, or a report not seen yet. */
 export const hasReplyRequest = (card: AssistantCard): boolean => !!card.replyRequests?.some(r => r.state !== "closed");
 export function isWaitingCard(card: AssistantCard): boolean {
-  return card.status === "open" && SHOWN_WAITING_CARD_KINDS.includes(card.kind);
+  // A snoozed card is still open (its chat keeps waiting) but out of the list and the counts until it comes back.
+  return card.status === "open" && SHOWN_WAITING_CARD_KINDS.includes(card.kind) && typeof card.snoozedUntil !== "number";
 }
 
 /** A done or failed report rather than a decision. */
@@ -68,12 +69,13 @@ export function applyOpenCard(cards: readonly AssistantCard[], card: AssistantCa
 }
 
 /**
- * The order the user steps through them: urgent first, then the decisions, then the reports, each
- * the one that has waited longest first.
+ * The order the user steps through them: a card back from a snooze first (the latest back first: the user asked to see
+ * it now), then urgent, then the decisions, then the reports, each the one that has waited longest first.
  */
 export function orderWaitingCards(cards: readonly AssistantCard[]): AssistantCard[] {
-  const rank = (c: AssistantCard) => (c.kind === "urgent" ? 0 : isReportCard(c) ? 2 : 1);
-  return [...cards].sort((a, b) => rank(a) - rank(b) || byAge(a, b));
+  const back = (c: AssistantCard) => reminderSince(c);
+  const rank = (c: AssistantCard) => (back(c) !== null ? -1 : c.kind === "urgent" ? 0 : isReportCard(c) ? 2 : 1);
+  return [...cards].sort((a, b) => rank(a) - rank(b) || (back(b) ?? 0) - (back(a) ?? 0) || byAge(a, b));
 }
 
 /** Whether counts announced by the server describe the list held here. */

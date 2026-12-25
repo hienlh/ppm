@@ -32,6 +32,21 @@ pub trait Sink: Send + Sync {
     /// A card waiting on the user was held for the end of quiet hours: listed on the pinned desk now,
     /// which an edit does without a sound, so it is not out of sight until the window ends.
     fn list_held(&self, _card: &Value) {}
+    /// The user snoozed a card: its copies keep their text, lose the buttons that answer, say until when, and offer
+    /// Show now; it leaves the pinned desk. Nothing rings.
+    fn snoozed(&self, _card: &Value) {}
+    /// A snoozed card came back: the copies already on the phone point at the new message about to ring.
+    fn resurfaced(&self, _card: &Value) {}
+    /// The user brought a snoozed card back themselves: its copies get their buttons back, edited without a sound.
+    fn unsnoozed(&self, _card: &Value) {}
+}
+
+/// The line a card back from a snooze rings under.
+pub const REMINDER_HEADER: &str = "⏰ Reminder you set";
+
+/// A snoozed card: it rings for nothing until it comes back (`card_snooze.rs`).
+fn is_snoozed(card: &Value) -> bool {
+    card["snoozedUntil"].is_number()
 }
 
 pub type Listener = Arc<dyn Fn(&Value, &str) + Send + Sync>;
@@ -135,6 +150,11 @@ impl CardOutbound {
     }
 
     fn on_created(self: &Arc<Self>, card: &Value) {
+        self.deliver(card, None);
+    }
+
+    /// Sends a card now, under `header` when there is one, unless quiet hours hold it for their end.
+    fn deliver(self: &Arc<Self>, card: &Value, header: Option<&str>) {
         // A card waiting behind another of its chat has no buttons yet: it goes out once in front.
         if truthy(&card["payload"]["queued"]) {
             return;
@@ -156,11 +176,22 @@ impl CardOutbound {
             return;
         }
         self.deps.set_outbound(id, "sent", now);
-        sink.send(std::slice::from_ref(card), None);
+        sink.send(std::slice::from_ref(card), header);
+    }
+
+    /// The card as it is stored now, when it still waits and is not snoozed: an event read before a later answer or
+    /// snooze must not ring for a card that no longer waits.
+    fn still_back(&self, card: &Value) -> bool {
+        let row = self.deps.row(card["id"].as_str().unwrap_or(""));
+        let row = row.as_ref().unwrap_or(card);
+        shown(&row["status"]) && !is_snoozed(row)
     }
 
     /// A queued card reached the front of its chat: it goes out now, as a new card would.
     fn on_shown(self: &Arc<Self>, card: &Value) {
+        if is_snoozed(card) {
+            return;
+        }
         if matches!(self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref(), Some("sent" | "held")) {
             return;
         }
@@ -169,7 +200,7 @@ impl CardOutbound {
 
     /// A card left unanswered too long: rung once more, or sent now if it never went out.
     fn on_overdue(self: &Arc<Self>, card: &Value) {
-        if !shown(&card["status"]) {
+        if !shown(&card["status"]) || is_snoozed(card) {
             return;
         }
         let Some(sink) = self.ready_sink() else { return };
@@ -203,9 +234,48 @@ impl CardOutbound {
         self.on_created(card);
     }
 
+    /// The user snoozed a card. Copies on the phone say so; one held for quiet hours is no longer owed (it is owed again
+    /// when it comes back), so the end of the window does not send it.
+    fn on_snoozed(self: &Arc<Self>, card: &Value) {
+        let id = card["id"].as_str().unwrap_or("");
+        let outbound = self.outbound_of(id);
+        if outbound.as_deref() == Some("held") {
+            self.deps.set_outbound(id, "skipped", self.deps.clock().now());
+        }
+        if matches!(outbound.as_deref(), Some("sent" | "held")) {
+            if let Some(sink) = self.sink() {
+                sink.snoozed(card);
+            }
+        }
+    }
+
+    /// A snoozed card came back: a new message rings under "⏰ Reminder you set", as a new card would (quiet hours hold
+    /// it, an urgent card rings).
+    fn on_resurfaced(self: &Arc<Self>, card: &Value) {
+        if shown(&card["status"]) && !is_snoozed(card) && self.still_back(card) {
+            if let Some(sink) = self.sink() {
+                sink.resurfaced(card);
+            }
+            self.deliver(card, Some(REMINDER_HEADER));
+        }
+    }
+
+    /// The user's own Show now: the copies get their buttons back, silently; nothing new is sent.
+    fn on_unsnoozed(self: &Arc<Self>, card: &Value) {
+        if self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref() != Some("sent") || !self.still_back(card) {
+            return;
+        }
+        if let Some(sink) = self.ready_sink() {
+            sink.unsnoozed(card);
+        }
+    }
+
     fn on_changed(self: &Arc<Self>, card: &Value) {
         let outbound = self.outbound_of(card["id"].as_str().unwrap_or(""));
         let sent = outbound.as_deref() == Some("sent");
+        if is_snoozed(card) && shown(&card["status"]) {
+            return;
+        }
         // Answered on the phone, then opened again because the words never arrived: the copy there has lost its buttons, so
         // the card goes out once more, saying why.
         if card["status"] == "open" && truthy(&card["answer"]["note"]) {
@@ -237,7 +307,12 @@ impl CardOutbound {
             return;
         }
         if let Some(sink) = self.ready_sink() {
-            sink.updated(card);
+            // A snoozed card rewritten by its manager stays snoozed: its copies keep saying so, without answer buttons.
+            if is_snoozed(card) {
+                sink.snoozed(card);
+            } else {
+                sink.updated(card);
+            }
         }
     }
 
@@ -321,6 +396,9 @@ impl CardOutbound {
                 "overdue" => gate.on_overdue(card),
                 "restored" => gate.on_restored(card),
                 "updated" => gate.on_updated(card),
+                "snoozed" => gate.on_snoozed(card),
+                "resurfaced" => gate.on_resurfaced(card),
+                "unsnoozed" => gate.on_unsnoozed(card),
                 _ => gate.on_changed(card),
             }));
             self.st.lock().unwrap().off = Some(off);
@@ -434,7 +512,12 @@ mod card_outbound_trace {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|r| matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && r["kind"].as_str().is_some_and(|k| super::super::card_store::WAITING_CARD_KINDS.contains(&k)) && !truthy(&r["payload"]["queued"]))
+                .filter(|r| {
+                    let kind = r["kind"].as_str().unwrap_or("");
+                    let owed = super::super::card_store::WAITING_CARD_KINDS.contains(&kind)
+                        || (r["resurfacedAt"].is_number() && super::super::card_store::REPORT_CARD_KINDS.contains(&kind));
+                    matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && r["snoozedUntil"].is_null() && owed && !truthy(&r["payload"]["queued"])
+                })
                 .cloned()
                 .collect();
             rows.sort_by_key(|r| (r["createdAt"].as_i64(), r["order"].as_i64()));
@@ -474,6 +557,12 @@ mod card_outbound_trace {
         }
         fn list_held(&self, card: &Value) {
             self.0.calls.lock().unwrap().push(json!({"listHeld":card["id"]}));
+        }
+        fn snoozed(&self, card: &Value) {
+            self.0.calls.lock().unwrap().push(json!({"snoozed":card["id"]}));
+        }
+        fn unsnoozed(&self, card: &Value) {
+            self.0.calls.lock().unwrap().push(json!({"unsnoozed":card["id"]}));
         }
     }
 
@@ -601,4 +690,88 @@ mod card_outbound_trace {
     scenario!(card_outbound_trace_gate, "gate");
     scenario!(card_outbound_trace_no_catch_up, "no-catch-up");
     scenario!(card_outbound_trace_held_desk, "held-desk");
+
+    // ── Snooze (written before the implementation) ──────────────────────────────────────────────────────────────
+    // `snoozed` rewrites the copies already on the phone (no buttons to answer, "Snoozed until …", Show now): the sink
+    // records it as `{"snoozed": id}` once `Sink` has that method. `resurfaced` rings a new message, under quiet hours
+    // like a new card. `unsnoozed` (the user's own Show now) sends nothing new.
+
+    fn sends(step: &Value) -> Vec<Value> {
+        step["calls"].as_array().unwrap().iter().filter_map(|c| c.get("send").cloned()).collect()
+    }
+
+    #[test]
+    fn a_snoozed_card_loses_its_buttons_on_the_phone_and_rings_anew_when_it_comes_back() {
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"A","kind":"needs_decision","outbound":"sent"},
+                {"op":"attach"},
+                {"op":"event","card":"A","change":"snoozed","fields":{"snoozedUntil":5000}},
+                {"op":"event","card":"A","change":"resurfaced","fields":{"snoozedUntil":null,"resurfacedAt":5000,"outbound":"pending"}}
+            ]}"#,
+        );
+        assert_eq!(got[2]["calls"], json!([{"snoozed":"A"}]), "the copies say it is snoozed; nothing new is sent");
+        assert_eq!(sends(&got[3]), vec![json!(["A"])], "back: a new message rings");
+        assert!(got[3]["calls"].as_array().unwrap().iter().any(|c| c["header"] == REMINDER_HEADER), "under its reminder line");
+        assert_eq!(got[3]["outbound"]["A"], "sent");
+    }
+
+    #[test]
+    fn a_card_answered_before_its_reminder_went_out_rings_for_nothing() {
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"A","kind":"needs_decision","outbound":"sent"},
+                {"op":"attach"},
+                {"op":"event","card":"A","change":"resurfaced","fields":{"status":"answered","resurfacedAt":5000,"outbound":"pending"}}
+            ]}"#,
+        );
+        assert!(sends(&got[2]).is_empty());
+    }
+
+    #[test]
+    fn a_card_back_in_quiet_hours_waits_for_them_to_end_unless_it_is_urgent() {
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"A","kind":"done","outbound":"sent"},
+                {"op":"card","label":"U","kind":"urgent","outbound":"sent"},
+                {"op":"attach"},
+                {"op":"quiet","end":90000},
+                {"op":"event","card":"A","change":"resurfaced","fields":{"resurfacedAt":5000,"outbound":"pending"}},
+                {"op":"event","card":"U","change":"resurfaced","fields":{"resurfacedAt":5000,"outbound":"pending"}},
+                {"op":"quiet","end":null},
+                {"op":"advance","ms":100000}
+            ]}"#,
+        );
+        assert!(sends(&got[4]).is_empty(), "held for the end of quiet hours");
+        assert_eq!(got[4]["outbound"]["A"], "held");
+        assert_eq!(sends(&got[5]), vec![json!(["U"])], "an urgent card rings at once");
+        assert!(sends(&got[7]).iter().any(|s| s.as_array().unwrap().contains(&json!("A"))), "sent once quiet hours end");
+    }
+
+    #[test]
+    fn show_now_sends_nothing_new() {
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"A","kind":"needs_decision","outbound":"sent"},
+                {"op":"attach"},
+                {"op":"event","card":"A","change":"unsnoozed","fields":{"snoozedUntil":null,"resurfacedAt":2000}}
+            ]}"#,
+        );
+        assert_eq!(got[2]["calls"], json!([{"unsnoozed":"A"}]), "the copies get their buttons back, silently; nothing new");
+        assert_eq!(got[2]["outbound"]["A"], "sent");
+    }
+
+    #[test]
+    fn a_reminder_owed_while_nothing_could_reach_the_phone_goes_out_once_it_can() {
+        // The card came back while the bridge was down: `outbound='pending'` keeps the reminder owed, done reports included.
+        // `FakeDeps::unsent_waiting` mirrors the live query (`LiveDeps::unsent_waiting` in `telegram/card_relay.rs`): widen both.
+        let got = replay(
+            r#"{"start":1000,"steps":[
+                {"op":"card","label":"R","kind":"done","outbound":"pending"},
+                {"op":"set","card":"R","fields":{"resurfacedAt":900}},
+                {"op":"attach"}
+            ]}"#,
+        );
+        assert!(sends(&got[2]).iter().any(|s| s.as_array().unwrap().contains(&json!("R"))));
+    }
 }

@@ -21,7 +21,8 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // 21: the learn and overnight tables (`run_outcomes`, `learn_*`, `overnight_*`, ppm/154, ppm/162).
 // 22: `antigravity_accounts.usage_caps` (per-account usage caps for Antigravity, ppm/227) and
 //     `antigravity_accounts.daily_guard_enabled` (the Daily guard for Antigravity, ppm/232).
-pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST + 2;
+// 23: `assistant_cards` snooze columns and their index (ppm/468).
+pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST + 3;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -640,6 +641,14 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
         db.execute("ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT", [])?;
     }
     crate::learn::schema::ensure(&db)?;
+    // A card's snooze (`assistant/card_snooze.rs`). The index goes after the columns: in `schema.sql` it would fail on a
+    // database that does not have them yet.
+    for (column, definition) in crate::assistant::card_snooze::SNOOZE_COLUMNS {
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name=?1)", [column], |r| r.get::<_, bool>(0))? {
+            db.execute(&format!("ALTER TABLE assistant_cards ADD COLUMN {column} {definition}"), [])?;
+        }
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_assistant_cards_snoozed ON assistant_cards(snoozed_until) WHERE snoozed_until IS NOT NULL;")?;
     db.execute_batch(include_str!("vault/schema.sql"))?;
     db.execute_batch(include_str!("proxy/schema.sql"))?;
     db.execute_batch(include_str!("jira/schema.sql"))?;

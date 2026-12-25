@@ -485,6 +485,15 @@ export interface AssistantCardPayload {
   daily?: DailyLessonsData;
 }
 
+/** How long a card back from a snooze stays on top ("Reminders"); after that it takes its usual place (server: `card_snooze.rs`). */
+export const REMINDER_ON_TOP_MS = 12 * 60 * 60_000;
+
+/** When an open card came back from a snooze, while it is still on top (within `REMINDER_ON_TOP_MS`); else null. */
+export function reminderSince(card: Pick<AssistantCard, "status" | "resurfacedAt">, now = Date.now()): number | null {
+  const at = card.resurfacedAt;
+  return card.status === "open" && typeof at === "number" && at >= now - REMINDER_ON_TOP_MS ? at : null;
+}
+
 export interface AssistantCard {
   id: string;
   kind: AssistantCardKind;
@@ -513,6 +522,16 @@ export interface AssistantCard {
    */
   followUps?: CardFollowUp[];
   replyRequests?: CardReplyRequest[];
+  /**
+   * Snoozed until this time (ms): the card is still open (the chat that asked keeps waiting) but out of Waiting on you
+   * and its counts, under "Snoozed". Absent when not snoozed.
+   */
+  snoozedUntil?: number | null;
+  snoozedAt?: number | null;
+  snoozeBy?: "user" | "assistant" | null;
+  snoozeChannel?: "ppm" | "telegram" | "chat" | null;
+  /** When it came back from a snooze (on time, or by Show now): such a card is listed first. */
+  resurfacedAt?: number | null;
   /** Server-written line separating a manager's own words from PPM's ("Written by the X manager AI"). */
   provenance: string | null;
   /**

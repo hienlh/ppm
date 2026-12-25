@@ -243,17 +243,31 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
             "UPDATE assistant_cards SET title=?1, body=?2, payload_json=?3, updated_at=?4 WHERE id=?5 AND status='open'",
             params![title, body, Value::Object(payload).to_string(), now, id_db],
         )?;
-        Ok(Ok(if changed == 1 { card_store::read(db, &id_db)? } else { None }))
+        if changed != 1 {
+            return Ok(Ok(None));
+        }
+        // An urgent card the user snoozed comes back with its new version: it rings again rather than staying hidden.
+        let after = card_store::read(db, &id_db)?;
+        if after.as_ref().is_some_and(super::card_snooze::wakes_on_update) {
+            if let Some(back) = super::card_snooze::resurface_now(db, &id_db, now)? {
+                return Ok(Ok(Some((back, true))));
+            }
+        }
+        Ok(Ok(after.map(|a| (a, false))))
     })
     .await?;
     let after = match after {
         Ok(after) => after,
         Err(refusal) => return Ok(text_result(&format!("Not updated: {refusal}"), true)),
     };
-    let Some(after) = after else {
+    let Some((after, woke)) = after else {
         return Ok(text_result("Not updated: the user answered that card a moment ago. Read their answer before anything else.", true));
     };
-    card_store::announce(&s, &after, false, "updated").await;
+    if woke {
+        card_store::announce(&s, &after, true, "resurfaced").await;
+    } else {
+        card_store::announce(&s, &after, false, "updated").await;
+    }
     let mut out = json!({"cardId": id, "rev": rev, "note": "Updated in place: the user sees one card for this matter, in its new version, and was told once. A press on the old buttons is refused."});
     if after["okOffered"] != true && (after["payload"]["options"].is_array() || after["payload"]["draft"].is_object()) {
         out["note"] = json!(format!("{} {}", out["note"].as_str().unwrap_or(""), super::report_tools::CHOICES_NOT_PRESSABLE_NOTE));

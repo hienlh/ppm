@@ -22,7 +22,15 @@ CREATE TABLE IF NOT EXISTS assistant_cards (
   wake TEXT NOT NULL DEFAULT 'none' CHECK (wake IN ('none','pending','delivered')),
   telegram_refs_json TEXT,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  -- A snooze (`card_snooze.rs`): the card stays open and leaves Waiting on you until `snoozed_until`, then comes back
+  -- on top (`resurfaced_at`). A database from before these columns gets them in `storage.rs` (`SNOOZE_COLUMNS`).
+  snoozed_until INTEGER,
+  snoozed_at INTEGER,
+  snooze_by TEXT,
+  snooze_channel TEXT,
+  resurfaced_at INTEGER,
+  snooze_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_cards_open ON assistant_cards(status, kind);
 CREATE INDEX IF NOT EXISTS idx_assistant_cards_created ON assistant_cards(created_at);

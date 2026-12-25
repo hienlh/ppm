@@ -39,6 +39,28 @@ export function answerAssistantCard(id: string, body: { decision?: "allow" | "de
 export const dismissAssistantCard = (id: string, rev = 0) =>
   api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/dismiss`, { rev });
 
+/** One time a card can be snoozed to, as the server offers it in the user's zone. */
+export interface SnoozeChoice { id: string; at: number; label: string; detail: string; afterDeadline: boolean }
+
+/** The times a card can be snoozed to now, its deadline (an approval that expires) and the zone they are read in. */
+export const fetchSnoozeChoices = (id: string): Promise<{ choices: SnoozeChoice[]; expiresAt?: number | null; zone: string }> =>
+  api.get(`/api/assistant/cards/snooze-choices?card=${encodeURIComponent(id)}`);
+
+/** The snoozed cards, the soonest back first: the "Snoozed" section. */
+export const fetchSnoozedCards = (): Promise<{ cards: AssistantCard[]; zone?: string }> =>
+  api.get<{ cards: AssistantCard[]; zone?: string }>("/api/assistant/cards/open?snoozed=1");
+
+/**
+ * Snoozes a card to one of the offered times (`choice`) or a time picked by hand (`until`, ms). It answers nothing: the
+ * chat that asked keeps waiting. A time after the card's deadline is refused unless `confirmPastDeadline`.
+ */
+export const snoozeAssistantCard = (id: string, body: { choice?: string; until?: number; rev?: number; confirmPastDeadline?: boolean }) =>
+  api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/snooze`, body);
+
+/** Show now / Undo: a snoozed card waits again, on top. */
+export const unsnoozeAssistantCard = (id: string) =>
+  api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/unsnooze`);
+
 /** Brings back a card its author withdrew: it waits on the user again. */
 export const restoreAssistantCard = (id: string) =>
   api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/restore`);

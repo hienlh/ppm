@@ -8,6 +8,9 @@ pub(crate) fn routes() -> Router<Server> {
         .route("/api/assistant/cards/mcp-sign-in",get(super::mcp_sign_in_notice::list_route))
         .route("/api/assistant/cards/dismiss-reports",post(dismiss_reports_route))
         .route("/api/assistant/cards/restore-reports",post(restore_reports_route))
+        .route("/api/assistant/cards/snooze-choices",get(snooze_choices_route))
+        .route("/api/assistant/cards/{id}/snooze",post(snooze_route))
+        .route("/api/assistant/cards/{id}/unsnooze",post(unsnooze_route))
         .route("/api/assistant/cards/{id}",get(single_card))
         .route("/api/assistant/cards/{id}/rules-change",get(rules_change))
         .route("/api/assistant/cards/{id}/answer",post(answer))
@@ -98,6 +101,45 @@ async fn restore(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
     let live=card_live::Live::open(s.clone()).await;
     Ok(shown(&s,changed(card_actions::restore_card(&id,&live).await)).await)
 }
+/// A refused snooze as the screen reads it: the card as it is now and, past a deadline, when it expires.
+fn snooze_refused(r:super::card_snooze_service::Refusal)->(StatusCode,axum::Json<Value>){
+    let mut body=json!({"ok":false,"error":r.error});
+    let mut data=serde_json::Map::new();
+    if let Some(card)=r.card{data.insert("card".into(),card);}
+    if let Some(at)=r.expires_at{data.insert("expiresAt".into(),json!(at));}
+    if !data.is_empty(){body["data"]=Value::Object(data);}
+    (StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),axum::Json(body))
+}
+
+/// Snooze from Waiting on you: `{choice | until, rev?, confirmPastDeadline?}` (`card_snooze_service`).
+async fn snooze_route(State(s):State<Server>,Path(id):Path<String>,raw:Bytes)->ActionReply{
+    card_id(&id)?;
+    let ask=super::card_snooze_service::Ask::from_body(&json_body(&raw)?,"user","ppm").map_err(api::bad)?;
+    Ok(shown(&s,match super::card_snooze_service::snooze_card(&s,&id,ask).await{
+        Ok(card)=>(StatusCode::OK,api::ok(json!({"card":card}))),
+        Err(r)=>snooze_refused(r),
+    }).await)
+}
+
+/// Show now / Undo: the card waits again, on top.
+async fn unsnooze_route(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
+    card_id(&id)?;
+    Ok(shown(&s,match super::card_snooze_service::unsnooze_card(&s,&id).await{
+        Ok(card)=>(StatusCode::OK,api::ok(json!({"card":card}))),
+        Err(r)=>snooze_refused(r),
+    }).await)
+}
+
+/// The times one card can be snoozed to now, in the user's zone, with its deadline: `?card=<id>`.
+async fn snooze_choices_route(State(s):State<Server>,Query(q):Query<Filters>)->Reply{
+    let id=q.get("card").cloned().unwrap_or_default();
+    card_id(&id)?;
+    match super::card_snooze_service::choices_for(&s,&id).await{
+        Ok((choices,deadline,zone))=>Ok(api::ok(json!({"choices":choices.iter().map(|c|c.to_json()).collect::<Vec<_>>(),"expiresAt":deadline,"zone":zone}))),
+        Err(r)=>Err(Failure(StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),r.error)),
+    }
+}
+
 /// "Dismiss reports older than N days" from "Waiting on you": `{olderThan, project?, kinds?, dryRun?}`. Only done and
 /// failed reports are ever dismissed (`report_cleanup`); a dry run answers the count the pane confirms before acting.
 async fn dismiss_reports_route(State(s):State<Server>,raw:Bytes)->Reply{
@@ -235,6 +277,7 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
     if let Some(f)=follow{result["followUp"]=f;}
     if !rounds.is_empty(){result["followUps"]=Value::Array(rounds);}
     if super::card_ok::card_ok_shown(&result){result["okOffered"]=json!(true);}
+    super::card_snooze::render_snooze(row,&mut result);
     Ok(result)
 }
 
@@ -262,14 +305,18 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
     }
     let project=q.get("project").cloned();
     let include_expired=open && q.get("expired").is_some_and(|v|v=="1"||v=="true");
+    // `?snoozed=1`: the snoozed cards instead, the soonest back first (the "Snoozed" section).
+    let snoozed=open && q.get("snoozed").is_some_and(|v|v=="1"||v=="true");
     if project.as_ref().is_some_and(|s|s.is_empty()||s.encode_utf16().count()>200){return Err(api::bad("project is a project's name"));}
     api::db(s,move|db|{
         let select=crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key");
         let mut cards=if open{
             // Reports the user left past `report_expiry_days` are not in the default list; `?expired=1` keeps them.
-            let mut cards=super::report_cleanup::list_waiting(db,jiff::Timestamp::now().as_millisecond(),include_expired)?;
+            let mut cards=if snoozed{super::card_snooze::list_snoozed(db)?}else{super::report_cleanup::list_waiting(db,jiff::Timestamp::now().as_millisecond(),include_expired)?};
             if let Some(project)=project{cards.retain(|c|c["projectName"]==project);}
             for card in &mut cards{super::card_open_chat::attach(db,card);super::card_reply_requests::attach(db,card)?;}
+            // The snoozed list says when each card comes back, in the user's zone.
+            if snoozed{return Ok(api::ok(json!({"cards":cards,"zone":super::card_snooze_service::user_zone(db)})));}
             return Ok(api::ok(json!({"cards":cards})));
         }else{
             let mut stmt=db.prepare(&format!("{select} WHERE (?1 IS NULL OR c.created_at<?1) AND (?2 IS NULL OR p.name=?2) ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?3"))?;

@@ -16,6 +16,7 @@ import { DEFERRED_APPROVALS_CHANGED_EVENT } from "../../shared/deferred-approval
 import { resyncManagerChats } from "./use-manager-chats";
 import { resyncAssistantCards } from "@/stores/assistant-cards-store";
 import { resyncOpenCards } from "@/stores/assistant-open-cards-store";
+import { resyncSnoozedCards } from "@/stores/assistant-snoozed-cards-store";
 import { resyncMcpSignInNotices } from "@/stores/mcp-sign-in-notices-store";
 import { resyncAssistantWaiting } from "@/stores/assistant-waiting-store";
 import { resyncPpmTasks } from "@/stores/ppm-tasks-store";
@@ -161,6 +162,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         resyncManagerChats();
         resyncAssistantCards();
         resyncOpenCards();
+        resyncSnoozedCards();
         resyncMcpSignInNotices();
         resyncAssistantWaiting();
         resyncPpmTasks();

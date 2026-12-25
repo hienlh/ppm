@@ -750,6 +750,13 @@ impl Relay {
                 project: card["projectName"].as_str().map(str::to_owned), page: 0, dismiss: Some(id.to_owned()),
             })}));
         }
+        // Snooze: the times replace these buttons in place (`card_snooze_buttons.rs`); a snoozed card shows none of them,
+        // and a title-only copy (a project that sends titles only) shows no buttons at all.
+        if detail == Detail::Full && card["status"] == "open" && !card["snoozedUntil"].is_number() && crate::assistant::card_snooze::snoozable(card) {
+            others.push(json!({"text":super::card_snooze_buttons::LATER,"callback_data":codes.mint(chat, &group, Action::Card(CardPress {
+                card_id:id.into(), op:"snooze_menu".into(), rev:Some(card["payload"]["rev"].as_i64().unwrap_or(0)), ..CardPress::default()
+            }))}));
+        }
         // One choice per row, so a long label is read whole; any other buttons share a row.
         let mut rows = choices;
         if !others.is_empty() {
@@ -1436,6 +1443,96 @@ impl Sink for Relay {
         }
     }
 
+    /// The user snoozed the card: every copy keeps its text, loses the buttons that answer, says until when, and gets one
+    /// Show now button; it leaves the pinned desk. Edited silently. The relay's own approval and question copies are left
+    /// as they are (they are answered there, and snoozed from PPM).
+    fn snoozed(&self, card: &Value) {
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        if let Some(ref desk) = self.desk {
+            desk.remove_everywhere(&mcard_desk_key(&id));
+        }
+        let kind = card["kind"].as_str().unwrap_or_default();
+        if (kind == "approval" || kind == "question") && !is_link_only_card(card) {
+            return;
+        }
+        let Some(until) = card["snoozedUntil"].as_i64() else { return };
+        let base = self.base_for(card);
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
+        let body = format_manager_card(Self::view(shown, base.as_deref()), (self.detail_of)(card)).html;
+        let zone = self.zone.as_ref().and_then(|f| f());
+        let html = format!("{body}\n\n{}", super::card_snooze_buttons::snoozed_line(until, self.clock.now(), zone.as_deref()));
+        let reachable = (self.recipients)();
+        let refs = self.store.refs(&id);
+        let chats: std::collections::BTreeSet<&String> = refs.iter().map(|(chat, _)| chat).collect();
+        for chat in chats {
+            self.codes.drop_group(&group_of(&id, chat));
+        }
+        for (chat, message_id) in refs.iter().cloned() {
+            if !reachable.contains(&chat) {
+                continue;
+            }
+            let show = self.codes.mint(&chat, &group_of(&id, &chat), Action::Card(CardPress { card_id: id.clone(), op: "unsnooze".into(), ..CardPress::default() }));
+            let markup = json!({"inline_keyboard": [[{"text": super::card_snooze_buttons::SHOW_NOW, "callback_data": show}]]});
+            self.queue.enqueue(&chat, edit_message_task(&chat, message_id, html.clone(), Some(markup), SendTaskOptions::new("card snoozed"), false));
+        }
+    }
+
+    /// The user brought a snoozed card back with Show now: every copy gets its answer buttons back, edited in place with
+    /// no line under it and no sound (unlike a manager's rewrite, nothing new is said).
+    fn unsnoozed(&self, card: &Value) {
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        let kind = card["kind"].as_str().unwrap_or_default();
+        if (kind == "approval" || kind == "question") && !is_link_only_card(card) {
+            return;
+        }
+        let reachable = (self.recipients)();
+        let detail = (self.detail_of)(card);
+        let base = self.base_for(card);
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
+        let extras = self.task_extras.as_ref().and_then(|f| f(card));
+        let refs = self.store.refs(&id);
+        let chats: std::collections::BTreeSet<&String> = refs.iter().map(|(chat, _)| chat).collect();
+        for chat in chats {
+            self.codes.drop_group(&group_of(&id, chat));
+        }
+        for (chat, message_id) in refs.iter().cloned() {
+            if !reachable.contains(&chat) {
+                continue;
+            }
+            let (html, rows, _) = self.message(&chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
+            let markup = (!rows.is_empty()).then(|| json!({"inline_keyboard": rows}));
+            self.queue.enqueue(&chat, edit_message_task(&chat, message_id, html, markup, SendTaskOptions::new("card back"), false));
+        }
+    }
+
+    /// A snoozed card is back: its old copies point at the new message about to ring, with no buttons left.
+    fn resurfaced(&self, card: &Value) {
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        let kind = card["kind"].as_str().unwrap_or_default();
+        if (kind == "approval" || kind == "question") && !is_link_only_card(card) {
+            return;
+        }
+        let base = self.base_for(card);
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
+        let body = format_manager_card(Self::view(shown, base.as_deref()), (self.detail_of)(card)).html;
+        let html = format!("{body}\n\n{}", super::card_snooze_buttons::REMINDED_BELOW);
+        let reachable = (self.recipients)();
+        let refs = self.store.refs(&id);
+        let chats: std::collections::BTreeSet<&String> = refs.iter().map(|(chat, _)| chat).collect();
+        for chat in chats {
+            self.codes.drop_group(&group_of(&id, chat));
+        }
+        for (chat, message_id) in refs.iter().cloned() {
+            if reachable.contains(&chat) {
+                self.queue.enqueue(&chat, edit_message_task(&chat, message_id, html.clone(), None, SendTaskOptions::new("card back"), false));
+            }
+        }
+    }
+
     fn overdue(&self, card: &Value) {
         let chats = (self.recipients)();
         if chats.is_empty() {
@@ -1660,11 +1757,13 @@ impl Deps for LiveDeps {
     }
 
     fn held(&self) -> Vec<Value> {
-        open(&self.s).and_then(|db| cards_where(&db, "c.outbound='held' ORDER BY c.created_at, c.rowid").map_err(|e| e.to_string())).unwrap_or_default()
+        open(&self.s).and_then(|db| cards_where(&db, "c.outbound='held' AND c.snoozed_until IS NULL ORDER BY c.created_at, c.rowid").map_err(|e| e.to_string())).unwrap_or_default()
     }
 
     fn unsent_waiting(&self) -> Option<Result<Vec<Value>, String>> {
-        let clause = "c.outbound IN ('pending','skipped') AND c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') AND COALESCE(json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.queued'),0)=0 ORDER BY c.created_at, c.rowid";
+        // A card back from a snooze is owed too, a done or failed report included: the user asked to be reminded. A card
+        // still snoozed is not sent.
+        let clause = "c.outbound IN ('pending','skipped') AND c.status='open' AND c.snoozed_until IS NULL AND (c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') OR (c.resurfaced_at IS NOT NULL AND c.kind IN ('done','failed'))) AND COALESCE(json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.queued'),0)=0 ORDER BY c.created_at, c.rowid";
         Some(open(&self.s).and_then(|db| cards_where(&db, clause).map_err(|e| e.to_string())))
     }
 
@@ -2423,9 +2522,11 @@ mod tests {
         assert_eq!(sent.len(), 2);
 
         let row0 = sent[0]["reply_markup"]["inline_keyboard"][0].as_array().unwrap();
-        assert_eq!(row0.len(), 2);
+        // Approve, Revert, then "⏰ Later" (a held rules change can be snoozed like any card that waits).
+        assert_eq!(row0.len(), 3);
         assert_eq!(row0[0]["text"], "Approve change");
         assert_eq!(row0[1]["text"], "Revert");
+        assert_eq!(row0[2]["text"], super::super::card_snooze_buttons::LATER);
         let app_code = row0[0]["callback_data"].as_str().unwrap();
         let rev_code = row0[1]["callback_data"].as_str().unwrap();
         assert!(matches!(

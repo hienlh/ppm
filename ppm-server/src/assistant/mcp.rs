@@ -245,6 +245,12 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(error) => text_result(&error, true),
             }
         }
+        Some("tools/call") if p["name"] == super::card_snooze_tool::TOOL => {
+            match super::card_snooze_tool::call(&s, &caller, &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(error) => text_result(&error, true),
+            }
+        }
         Some("tools/call") if p["name"] == super::card_offer::TOOL => {
             match super::card_offer::call(&s, &caller, &p["arguments"]).await {
                 Ok(value) => text_result(&bounded_json(value, None), false),

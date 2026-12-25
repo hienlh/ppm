@@ -55,7 +55,9 @@ pub fn cutoff(db: &Connection, now: i64) -> Option<i64> {
 /// nothing expires. The number is ours, never a caller's, so it is written into the text.
 pub fn not_expired_sql(cutoff: Option<i64>) -> String {
     match cutoff {
-        Some(at) => format!(" AND NOT (c.kind IN ('done','failed') AND c.created_at<{at} AND coalesce(json_extract(c.payload_json,'$.wakeStatus'),'')!='exhausted')"),
+        // A report the user snoozed counts from when it came back, not from when it was filed: a reminder set for next
+        // week must not come back already expired.
+        Some(at) => format!(" AND NOT (c.kind IN ('done','failed') AND coalesce(c.resurfaced_at,c.created_at)<{at} AND coalesce(json_extract(c.payload_json,'$.wakeStatus'),'')!='exhausted')"),
         None => String::new(),
     }
 }
@@ -66,18 +68,21 @@ pub fn is_expired(card: &Value, cutoff: Option<i64>) -> bool {
     card["status"] == "open"
         && card["payload"]["wakeStatus"] != "exhausted"
         && card["kind"].as_str().is_some_and(|k| REPORT_CARD_KINDS.contains(&k))
-        && card["createdAt"].as_i64().is_some_and(|c| c < at)
+        && card["resurfacedAt"].as_i64().or(card["createdAt"].as_i64()).is_some_and(|c| c < at)
 }
 
-/// Every card still waiting on the user, oldest first, as "Waiting on you" lists them; `include_expired` keeps the
-/// reports that expired too.
+/// Every card still waiting on the user, as "Waiting on you" lists them: the cards back from a snooze first (the latest
+/// back first), then the rest oldest first; `include_expired` keeps the reports that expired too. A snoozed card is not
+/// listed (`card_snooze::list_snoozed` lists those).
 pub fn list_waiting(db: &Connection, now: i64, include_expired: bool) -> rusqlite::Result<Vec<Value>> {
     let expiry = if include_expired { String::new() } else { not_expired_sql(cutoff(db, now)) };
+    // Back from a snooze within the last hours: on top, the latest back first. Older ones take their usual place.
+    let back = now - super::card_snooze::REMINDER_ON_TOP_MS;
     let select = crate::chat::remembered_approvals::key_join(
         "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key",
     );
     let mut stmt = db.prepare(&format!(
-        "{select} WHERE c.status='open' AND c.kind IN ({}){expiry} ORDER BY c.created_at,c.kind,c.rowid",
+        "{select} WHERE c.status='open' AND c.kind IN ({}) AND c.snoozed_until IS NULL{expiry} ORDER BY CASE WHEN c.resurfaced_at>={back} THEN 0 ELSE 1 END,CASE WHEN c.resurfaced_at>={back} THEN -c.resurfaced_at END,c.created_at,c.kind,c.rowid",
         super::cards::WAITING_KINDS_SQL
     ))?;
     let mut cards = stmt.query_map([], super::cards::render)?.collect::<rusqlite::Result<Vec<_>>>()?;

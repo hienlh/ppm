@@ -146,6 +146,10 @@ pub fn promote_queued(card: &Value, session_id: &str, ops: &dyn CardOps) -> bool
 /// once more each time. A round already told is not told twice (TS `markOverdueCard`).
 pub fn mark_overdue(session_id: &str, request_id: &str, shown_at: i64, scheduled: bool, round: u32, ops: &dyn CardOps) {
     let Some(row) = ops.open_request_card(Some(session_id), request_id) else { return };
+    // The user snoozed it: nothing rings until it comes back (`card_snooze.rs`).
+    if row["snoozedUntil"].is_number() {
+        return;
+    }
     // A later reminder (20 minutes, an hour) rings again; a round already told is not told twice.
     if !row["payload"]["waitingSince"].is_null() && u64::from(round) <= row["payload"]["overdueRound"].as_u64().unwrap_or(0) {
         return;
@@ -372,6 +376,17 @@ pub(crate) mod tests {
         assert_eq!((c["kind"].as_str(), c["title"].as_str()), (Some("question"), Some("Which branch?")));
         assert_eq!(c["payload"]["questions"][0]["id"], "q1");
         assert!(c["payload"].get("chat").is_none() && c["payload"].get("deciding").is_none());
+    }
+
+    /// Written before the implementation: a card the user snoozed is not rung as overdue while snoozed.
+    #[test]
+    fn a_snoozed_card_is_not_rung_as_overdue() {
+        let store = Store::default();
+        store.create(mirror_card_input(&owner(true), &bash("r1"), "s1", &store, Map::new()));
+        store.cards.lock().unwrap()[0]["snoozedUntil"] = json!(99_000);
+        mark_overdue("s1", "r1", 5_000, false, 0, &store);
+        assert_eq!(store.changes.lock().unwrap().iter().filter(|(_, c)| *c == "overdue").count(), 0);
+        assert!(store.cards.lock().unwrap()[0]["payload"].get("waitingSince").is_none());
     }
 
     #[test]

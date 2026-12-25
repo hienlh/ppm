@@ -30,6 +30,19 @@ pub trait Backend: Send + Sync {
     fn dismiss_report(&self, _id: &str) -> BoxFut<Result<(), String>> {
         Box::pin(async { Err("Reports are unavailable".into()) })
     }
+    /// The times a card can be snoozed to now ("⏰ Later"), as `card_snooze_choices` offers them.
+    fn snooze_choices(&self, _id: &str) -> BoxFut<Result<Vec<Value>, String>> {
+        Box::pin(async { Err("Snooze is unavailable".into()) })
+    }
+    /// Snoozes a card to one of those times. `past_deadline` is set only by a button drawn as "after expiry": pressing it
+    /// is the confirmation; any other time that now falls after the deadline is refused.
+    fn snooze_card(&self, _id: &str, _choice: &str, _rev: Option<i64>, _past_deadline: bool) -> BoxFut<Result<Value, String>> {
+        Box::pin(async { Err("Snooze is unavailable".into()) })
+    }
+    /// Show now: the card waits again at once.
+    fn unsnooze_card(&self, _id: &str) -> BoxFut<Result<Value, String>> {
+        Box::pin(async { Err("Snooze is unavailable".into()) })
+    }
     /// A tapped connect link connects the chat itself, so it is asked before any access check.
     fn connect(&self, token: &str, message: &Value) -> BoxFut<bool>;
     fn check_access(&self, chat: &Value, from: &Value) -> Result<(), access::Refusal>;
@@ -135,6 +148,24 @@ impl Backend for ServerBackend {
             if !crate::assistant::cards::is_report_kind(card["kind"].as_str().unwrap_or_default()) { return Err("Not a report".into()); }
             crate::assistant::card_actions::dismiss_card(&id, &live, &live).await.map(|_| ()).map_err(|e| e.error)
         })
+    }
+    fn snooze_choices(&self, id: &str) -> BoxFut<Result<Vec<Value>, String>> {
+        let (s, id) = (self.0.clone(), id.to_owned());
+        Box::pin(async move {
+            let (choices, _, _) = crate::assistant::card_snooze_service::choices_for(&s, &id).await.map_err(|r| r.error)?;
+            Ok(choices.iter().map(|c| c.to_json()).collect())
+        })
+    }
+    fn snooze_card(&self, id: &str, choice: &str, rev: Option<i64>, past_deadline: bool) -> BoxFut<Result<Value, String>> {
+        let (s, id, choice) = (self.0.clone(), id.to_owned(), choice.to_owned());
+        Box::pin(async move {
+            let ask = crate::assistant::card_snooze_service::Ask { choice: Some(choice), until: None, rev, confirm_past_deadline: past_deadline, by: "user", channel: "telegram" };
+            crate::assistant::card_snooze_service::snooze_card(&s, &id, ask).await.map_err(|r| r.error)
+        })
+    }
+    fn unsnooze_card(&self, id: &str) -> BoxFut<Result<Value, String>> {
+        let (s, id) = (self.0.clone(), id.to_owned());
+        Box::pin(async move { crate::assistant::card_snooze_service::unsnooze_card(&s, &id).await.map_err(|r| r.error) })
     }
     fn connect(&self, token: &str, message: &Value) -> BoxFut<bool> {
         let (s, token, message) = (self.0.clone(), token.to_owned(), message.clone());
