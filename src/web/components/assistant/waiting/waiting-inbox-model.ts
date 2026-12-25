@@ -5,11 +5,16 @@
  * every rule can be tested on its own.
  */
 import { reminderSince, type AssistantCard } from "../../../../shared/assistant-cards";
-import { hasReplyRequest, isReportCard, waitingSplit } from "@/stores/assistant-open-cards-store";
+import { waitingSplit } from "@/stores/assistant-open-cards-store";
+import { ownTier, rankWaitingCards, WAITING_TIER, type WaitingTier } from "@/lib/waiting-card-priority-order";
 import { waitingView, type WaitingKind } from "./window-model";
 
 /** `all`: the single flat run a time sort draws (no group heading). */
 export type WaitingGroupId = "reminder" | "urgent" | "answer" | "read" | "result" | "all";
+
+const GROUP_OF_TIER: Record<WaitingTier, WaitingGroupId> = {
+  [WAITING_TIER.reminder]: "reminder", [WAITING_TIER.urgent]: "urgent", [WAITING_TIER.answer]: "answer", [WAITING_TIER.read]: "read", [WAITING_TIER.result]: "result",
+};
 
 /** In the order the list draws them. */
 export const WAITING_GROUPS: ReadonlyArray<readonly [WaitingGroupId, string]> = [
@@ -19,26 +24,22 @@ export const WAITING_GROUPS: ReadonlyArray<readonly [WaitingGroupId, string]> = 
 /** When an open card came back from a snooze, while it still sits on top; else null. */
 export const resurfacedAt = (card: AssistantCard): number | null => reminderSince(card);
 
+/** The group a card's own kind and state put it in; {@link groupWaitingRows} may list it higher (see there). */
 export function waitingGroupOf(card: AssistantCard): WaitingGroupId {
-  // A card already answered that is only waiting for the manager's result is not waiting on the user.
-  if (card.status !== "open" && hasReplyRequest(card)) return "result";
-  // Back from a snooze the user set: on top, whatever its kind.
-  if (resurfacedAt(card) !== null) return "reminder";
-  if (isReportCard(card)) return "read";
-  return card.kind === "urgent" ? "urgent" : "answer";
+  return GROUP_OF_TIER[ownTier(card)];
 }
 
 export interface WaitingGroup { id: WaitingGroupId; label: string; rows: AssistantCard[] }
 
-/** `rows` split into the groups that have something in them: oldest first, reminders the latest back first. */
+/**
+ * `rows` split into the groups that have something in them, each in priority order: reminders the latest back first,
+ * then by the task's urgency and importance. A decision whose task has a later urgent card is listed under Urgent, in
+ * front of it.
+ */
 export function groupWaitingRows(rows: readonly AssistantCard[]): WaitingGroup[] {
-  const sorted = [...rows].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  const ranked = rankWaitingCards(rows);
   return WAITING_GROUPS
-    .map(([id, label]) => {
-      const mine = sorted.filter(c => waitingGroupOf(c) === id);
-      if (id === "reminder") mine.sort((a, b) => (resurfacedAt(b) ?? 0) - (resurfacedAt(a) ?? 0));
-      return { id, label, rows: mine };
-    })
+    .map(([id, label]) => ({ id, label, rows: ranked.filter(r => GROUP_OF_TIER[r.tier] === id).map(r => r.card) }))
     .filter(g => g.rows.length > 0);
 }
 

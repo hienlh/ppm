@@ -17,6 +17,7 @@ pub(crate) mod standing_instruction;
 pub(crate) mod rule_source;
 mod agent_rules_tools;
 mod report_wake;
+mod card_priority;
 pub(crate) mod org_tools;
 pub(crate) mod manager_tools;
 pub(crate) mod terminal_type_tool;

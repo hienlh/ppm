@@ -15,8 +15,9 @@ import { create } from "zustand";
 import {
   ASSISTANT_CARD_EVENT, ASSISTANT_WAITING_EVENT, cardFromEvent, fetchOpenAssistantCards,
 } from "@/lib/assistant-cards-api";
-import { REPORT_CARD_KINDS, SHOWN_WAITING_CARD_KINDS, reminderSince, type AssistantCard } from "../../shared/assistant-cards";
+import { REPORT_CARD_KINDS, SHOWN_WAITING_CARD_KINDS, type AssistantCard } from "../../shared/assistant-cards";
 import { announceWithdrawal } from "@/lib/card-withdrawal-toast";
+import { sortByPriority, type PrioritisedCard } from "@/lib/waiting-card-priority-order";
 
 /** A press on a red count: show that project's (or every) waiting card. `nonce` makes each press new. */
 export interface WaitingFocus {
@@ -65,17 +66,28 @@ const byAge = (a: AssistantCard, b: AssistantCard) => a.createdAt - b.createdAt;
 /** `cards` after `card` changed: kept (oldest first) while it waits, dropped once it does not. */
 export function applyOpenCard(cards: readonly AssistantCard[], card: AssistantCard): AssistantCard[] {
   const rest = cards.filter((c) => c.id !== card.id);
-  return isWaitingCard(card) ? [...rest, card].sort(byAge) : rest;
+  return isWaitingCard(card) ? [...rest, keepPriority(cards, card)].sort(byAge) : rest;
+}
+
+/** Only the open list carries `priority`: a card as an event or an action sends it keeps the one already read. */
+function keepPriority(cards: readonly PrioritisedCard[], card: PrioritisedCard): PrioritisedCard {
+  const held = cards.find((c) => c.id === card.id);
+  const sameTask = held?.payload.aboutTask?.taskId === card.payload.aboutTask?.taskId;
+  return !card.priority && held?.priority && sameTask ? { ...card, priority: held.priority } : card;
+}
+
+/** Whether the held card `id` is about a task whose priority nothing here knows, so only the list can tell it. */
+export function lacksPriority(cards: readonly PrioritisedCard[], id: string): boolean {
+  const task = cards.find((c) => c.id === id)?.payload.aboutTask?.taskId;
+  return task !== undefined && !cards.some((c) => c.priority && c.payload.aboutTask?.taskId === task);
 }
 
 /**
- * The order the user steps through them: a card back from a snooze first (the latest back first: the user asked to see
- * it now), then urgent, then the decisions, then the reports, each the one that has waited longest first.
+ * The order the user steps through them, the same as the inbox's "Priority": a card back from a snooze first (the latest
+ * back first), then urgent, the decisions and the reports, each by its task's priority.
  */
 export function orderWaitingCards(cards: readonly AssistantCard[]): AssistantCard[] {
-  const back = (c: AssistantCard) => reminderSince(c);
-  const rank = (c: AssistantCard) => (back(c) !== null ? -1 : c.kind === "urgent" ? 0 : isReportCard(c) ? 2 : 1);
-  return [...cards].sort((a, b) => rank(a) - rank(b) || (back(b) ?? 0) - (back(a) ?? 0) || byAge(a, b));
+  return sortByPriority(cards);
 }
 
 /** Whether counts announced by the server describe the list held here. */
@@ -125,6 +137,7 @@ export function ensureOpenCards(): void {
     // A card this tab showed as waiting that its author just withdrew: said once, with Undo.
     const wasWaiting = (useOpenCardsStore.getState().cards ?? []).some((c) => c.id === card.id);
     applyOpenCardResult(card);
+    if (lacksPriority(useOpenCardsStore.getState().cards ?? [], card.id)) void refresh();
     if (wasWaiting) announceWithdrawal(card);
   });
   window.addEventListener(ASSISTANT_WAITING_EVENT, (event) => {
