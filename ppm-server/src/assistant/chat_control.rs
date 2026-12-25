@@ -320,7 +320,9 @@ pub(crate) async fn answer_approval_on_server(
     // A chat's deferred script schedule, pressed away from PPM: only when the user chose to allow script schedules from
     // Telegram (`full_mode_options::TELEGRAM_SCRIPTS`); it is answered as in PPM, and the chat is told.
     if crate::collab::deferred::is_deferred_id(request_id) {
-        if !super::full_mode_options::on_now(server, super::full_mode_options::TELEGRAM_SCRIPTS).await {
+        if !super::full_mode_options::on_now(server, super::full_mode_options::TELEGRAM_SCRIPTS).await
+            || !crate::collab::deferred_live::may_answer_away(server, session_id, request_id, approved)
+        {
             return Some("stale".into());
         }
         let body = json!({"answer": if approved { "allow_once" } else { "deny" }});

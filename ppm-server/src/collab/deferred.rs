@@ -521,6 +521,10 @@ impl Deferred {
             None => Ok(state.records.iter().find(|r| r.id == id).map(|r| r.status == Status::Waiting)),
         })
     }
+    /// The waiting card's record, or None once it no longer waits.
+    pub(crate) fn waiting_record(&self, env: &dyn Env, id: &str) -> Option<Record> {
+        self.with(env, |state| state.records.iter().find(|r| r.id == id && r.status == Status::Waiting).cloned())
+    }
     /// The waiting card, or None once it no longer waits.
     #[cfg(test)]
     pub(crate) fn waiting(&self, env: &dyn Env, id: &str) -> Option<Value> {
