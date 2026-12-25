@@ -20,6 +20,19 @@ const p = (urgency: CardPriority["urgency"], importance: CardPriority["importanc
 const ids = (cards: readonly PrioritisedCard[]) => sortByPriority(cards).map((c) => c.id);
 
 describe("waiting cards by priority", () => {
+  it("keeps a card back from a snooze on top, the latest back first, whatever its task", () => {
+    const now = Date.now();
+    const back = (id: string, at: number, extra: Parameters<typeof card>[2] = {}) => ({ ...card(id, 1, extra), resurfacedAt: at } as PrioritisedCard);
+    const ranked = rankWaitingCards([
+      card("urgent", 5, { kind: "urgent", task: "u", priority: p("now", "must") }),
+      back("old-back", now - 60_000, { task: "x", priority: p("later", "nice") }),
+      back("new-back", now, { kind: "done" }),
+      card("decide", 2, { task: "x", priority: p("later", "nice") }),
+    ]);
+    expect(ranked.map((r) => r.card.id)).toEqual(["new-back", "old-back", "urgent", "decide"]);
+    expect(ranked.map((r) => r.tier)).toEqual([WAITING_TIER.reminder, WAITING_TIER.reminder, WAITING_TIER.urgent, WAITING_TIER.answer]);
+  });
+
   it("puts an urgent card before a decision about a more pressing task", () => {
     expect(ids([
       card("decide", 1, { task: "a", priority: p("now", "must") }),
