@@ -240,7 +240,7 @@ pub(crate) async fn try_full_mode(
 /// Asks the session's user; resolves once they answer or the request ends without an answer. In a turn PPM started on
 /// its own it asks nobody and refuses (checked when the tool asks, so a message the user types into that turn makes it
 /// theirs again); in Full mode a card PPM may answer itself is approved without being shown, after that check.
-pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) -> Verdict {
+pub(crate) async fn request(s: &Server, project: &str, session: &str, mut ask: Ask) -> Verdict {
     let origin = s.chats.turn_origin(project, session);
     if origin.is_some_and(TurnOrigin::is_unattended) {
         return Verdict::Unavailable(UNATTENDED_REFUSAL.into());
@@ -254,6 +254,13 @@ pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) 
     };
     if try_full_mode(s, session, origin, &action).await {
         return Verdict::Approved { auto: true };
+    }
+    // A script schedule is allowed only in PPM, unless the user chose to allow them from Telegram too
+    // (`full_mode_options::TELEGRAM_SCRIPTS`, off by default): then its card is an ordinary one, whole summary included.
+    if ask.summary.get("reviewInPpm").is_some() && super::full_mode_options::on_now(s, super::full_mode_options::TELEGRAM_SCRIPTS).await {
+        if let Some(summary) = ask.summary.as_object_mut() {
+            summary.remove("reviewInPpm");
+        }
     }
     let review_in_ppm = ask.summary["reviewInPpm"].as_str().is_some_and(|r| !r.is_empty());
     let (id, mut rx) = match s.assistant_approvals.admit(session, review_in_ppm, crate::notifications::now_ms()) {

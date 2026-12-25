@@ -45,6 +45,16 @@ fn broadcast(s: &Server, r: &Record) {
     );
 }
 
+/// A deferred card as an ordinary approval card of its chat: the server's own summary without `reviewInPpm`, so it can
+/// be allowed away from PPM (only when the user chose that).
+fn approval_card(r: &Record) -> Value {
+    let mut summary = r.input["summary"].clone();
+    if let Some(map) = summary.as_object_mut() {
+        map.remove("reviewInPpm");
+    }
+    json!({"requestId": r.id, "tool": "ppm:schedule_script", "input": {}, "summary": summary})
+}
+
 /// What the card asked for, as the chat is reminded of it.
 fn what(r: &Record) -> String {
     match (r.kind.as_str(), r.payload["proposal"]["name"].as_str()) {
@@ -81,6 +91,17 @@ impl Env for LiveEnv {
     fn shown(&self, r: &Record) {
         broadcast(&self.s, r);
         if let Some(p) = ports::get() {
+            // The user chose to allow script schedules from Telegram too (`full_mode_options::TELEGRAM_SCRIPTS`, off by
+            // default): the card goes out as an ordinary approval with its whole summary, so Telegram offers Allow.
+            use crate::assistant::full_mode_options::{on_now_blocking, TELEGRAM_SCRIPTS};
+            if on_now_blocking(&self.s, TELEGRAM_SCRIPTS) {
+                let _ = p.lifecycle.send(Lifecycle::ApprovalShown {
+                    session_id: r.session_id.clone(),
+                    request_id: r.id.clone(),
+                    card: approval_card(r),
+                });
+                return;
+            }
             let title = r.input["summary"]["headline"].as_str().map(str::to_owned);
             let _ = p.lifecycle.send(Lifecycle::PpmOnlyCardShown {
                 session_id: r.session_id.clone(),
@@ -377,6 +398,28 @@ fn close_stale_mirrors_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With "Allow script schedules from Telegram" on, a deferred card goes out as an ordinary approval: the server's own
+    /// summary, whole script included, without `reviewInPpm`, under the card's own id, so a press can answer it.
+    #[test]
+    fn a_deferred_card_offered_off_ppm_carries_its_whole_summary_without_review_in_ppm() {
+        let record: Record = serde_json::from_value(json!({
+            "id": "deferred-1", "sessionId": "chat-1", "projectName": "web", "kind": "create_script",
+            "input": {"summary": {"headline": "Create the script schedule \"Watch\"", "body": {"format": "code", "text": "echo hi"},
+                "facts": [{"label": "Runs", "value": "every hour"}], "reviewInPpm": "only in PPM"}},
+            "status": "waiting", "createdAt": 1, "expiresAt": 2
+        }))
+        .unwrap();
+        let card = approval_card(&record);
+        assert_eq!(card["requestId"], "deferred-1");
+        assert!(card["summary"].get("reviewInPpm").is_none());
+        assert_eq!(card["summary"]["body"]["text"], "echo hi");
+        let deciding = crate::assistant::telegram::deciding_input::deciding_input(&card);
+        assert!(deciding.complete, "nothing left that only PPM may allow");
+        assert_eq!(deciding.text, "echo hi");
+        // The record itself is untouched: PPM's own card still says it is allowed only in PPM.
+        assert_eq!(record.input["summary"]["reviewInPpm"], "only in PPM");
+    }
 
     fn mirror(db: &rusqlite::Connection, id: &str, request: &str, session: &str) {
         mirror_at(db, id, request, session, crate::notifications::now_ms() - 60_000);
