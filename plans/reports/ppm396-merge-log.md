@@ -1201,3 +1201,21 @@ Không chắc (chỉ lộ khi chạy):
 ### Chuẩn bị heavy_gate (25/12 07:58)
 - Thử gộp `feat/ppm467-heavy-queue` @dc4beb13c (8 commit trên b2d536b9a, 21 file) vào nhánh gộp @667de9c4d bằng `git merge-tree`: **sạch, không xung đột**. Kế hoạch QL: lượt test lại của 467 xanh → merge --no-ff 467 vào nhánh gộp → đợt 5 phần 2 → lượt full; 467 hỏng → lượt full trên e5db4773f.
 - Đợt 5 phần 2 (commit rr vùng memory_guard): **bỏ** 34120f517 (nhiều việc nặng cùng lúc) và 9521aaaad (công tắc Settings, mặc định tắt) theo QL #2; **xét** 591fe9055 (nhận lệnh nặng sau quoting, node options, PowerShell, cmd — port TS), a8bd6b479 (đi ngược tổ tiên kiểm giờ bắt đầu, bỏ lần quét cũ), f03507c83 (xếp lần quét theo đồng hồ đơn điệu): lấy phần sửa lỗi nếu áp được lên heavy_gate bên mình + ppm467, không lấy hành vi chạy song song.
+
+## Đợt 5 phần 2 (heavy_gate) — nhánh `merge/ppm396-w5d`, gốc `da8e60588` (nhánh gộp đã có ppm467), không cargo
+
+Kết quả: **không lấy commit nào**, không sửa code. Đã đọc `memory_guard/heavy_gate.rs` (1221 dòng), `heavy_queue.rs`, `heavy_kind.rs` của nhánh gộp trước khi xét.
+
+| Commit rr | Quyết định | Lý do |
+|---|---|---|
+| `34120f5176f4ecd697421e9b8873a86cbbb935ce` feat: chạy nhiều việc nặng cùng lúc khi còn bộ nhớ (ppm/157) | **Bỏ** | QL #2: luôn bật, một việc nặng mỗi lúc. Hàng đợi ppm467 (`heavy_queue.rs`, `Ledger::decide`) đã thay cổng cũ. |
+| `9521aaaad6e53aa1a525fe33b03d7c1f9545f7d5` feat: hàng đợi việc nặng thành công tắc Settings, mặc định tắt (ppm/157) | **Bỏ** | QL #2: cổng luôn bật, không có công tắc tắt. |
+| `591fe9055cd0ecb0258bbc8be8ae80b4a1b98a20` fix: nhận lệnh nặng sau quoting, node options, PowerShell, cmd (port TS 091232d52, 6c1c26157, 493c42e88) | **Bỏ — đã có ở ppm467 / bên mình (`7f000c000f96a1c743f7eaa7f88b552c986ff927` "hold tsc however a chat starts it")** | `heavy_gate.rs` nhánh gộp đã có `split_command`, `runtime_script`, `powershell_command_at`, `cmd_command_at`, regex `node_script_*`, cùng các test `knows_tsc_however_a_chat_starts_it`, `looks_past_runtime_options_and_into_powershell_and_cmd`, `command_detection_matches_ts_for_bash_and_powershell`. So 137 chuỗi (≥6 ký tự) trong test của rr: chỉ 7 chuỗi không có bên mình, đều là câu chữ của cổng cũ (thông báo "5.0 GB of memory free", "Call memory_wait", "pid 123: bun test", "after 5 min", "expected deny…"), không phải ca nhận lệnh. |
+| `a8bd6b479379add969af3f0c222dae2890b28186` fix: đi ngược tổ tiên có kiểm giờ bắt đầu; bỏ lần quét cũ hơn | **Bỏ — không áp được** | W1 (giờ bắt đầu khi đi ngược cha): bên mình `ProcLine` chỉ có `pid` + `cmdline`, không có `ppid` và không có hàm đi ngược tổ tiên; ppm467 gộp tiến trình của một việc theo *họ* (`family`) + lúc thấy lần đầu (`CLAIM_MARGIN_MS`), không theo cây cha–con. Lấy W1 nghĩa là mang cả cách gom theo dòng dõi (tính năng mới), ngoài phạm vi. N1 (bỏ lần quét cũ): lỗi của rr nằm ở `LeaseBook` đếm `last_running` — quét cũ làm số lùi, quét sau tưởng việc mới bắt đầu và kết thúc lease sớm. `Ledger` ppm467 không có bộ đếm đó: lease chỉ hết khi có kết quả lệnh, hết lượt, hết chat hoặc quá `LEASE_MAX_MS`, không bao giờ theo số đếm quét. Quét cũ áp sau quét mới chỉ làm "lúc thấy lần đầu" của một pid muộn hơn → nhiều nhất là tính lại bộ nhớ đang khởi động (thận trọng hơn); với một việc mỗi lúc, lease đang giữ đã làm `active ≥ 1` nên không đổi kết quả cho/giữ. N2/N3 + ghi chú release 0.28 là tài liệu của nhánh rr (`docs/deviations.md`, `docs/release-0.28-checklist.md`), không có bên mình. |
+| `f03507c83485a021bae5929aaa0721eb2a32295d` refactor: xếp lần quét theo đồng hồ đơn điệu | **Bỏ — không áp được** | Chỉ đổi đồng hồ cho phép so "quét cũ/mới" của N1 (`LeaseBook::observe`); N1 không lấy nên không có gì để đổi. |
+
+Ghi chú cho QL (không sửa, ngoài phạm vi đợt này):
+- `heavy_queue.rs:9` + `settings_ai_more.rs:83`: ppm467 vẫn có `ai.heavy_max_parallel` (mặc định 1, Assistant nâng được tới 8 qua `settings_set`; dòng lệnh không nâng được). Mặc định đúng QL #2; có giữ đường nâng hay không là quyết định của QL.
+- `Ledger` dùng đồng hồ tường (`now_ms`) cho `admitted_at`/lúc thấy lần đầu/`LEASE_MAX_MS`; đồng hồ lùi (NTP, VM resume) có thể làm lệch so sánh này. rr cũng giữ đồng hồ tường cho hạn lease. Chưa thấy hậu quả thật với một việc mỗi lúc.
+
+braces.py: không chạy vì không sửa file `.rs` nào.
