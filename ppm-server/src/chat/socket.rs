@@ -8617,7 +8617,7 @@ impl Turn {
                             // approved (`GateComplete::UserApproved`), not here: a lease taken now would hold the
                             // machine's slot while the user decides, and the second check would wait behind it.
                             let to_card = mode == "bypassPermissions"
-                                && super::smart::limits_in_bypass(&self.server)
+                                && super::smart::limits_in_bypass(&self.server, design)
                                 && !super::smart::fixed_hard_limits(&self.server, tool_name, &tool["tool_input"], &cwd_str, tool["cwd"].as_str()).is_empty();
                             if mode == "bypassPermissions" && !to_card && crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
                                 if let Some(cmd_str) = crate::memory_guard::heavy_queue::shell_request(&tool["tool_input"], tool["tool_use_id"].as_str(), &self.cwd, tool["cwd"].as_str(), &self.id, &self.project, "claude")
