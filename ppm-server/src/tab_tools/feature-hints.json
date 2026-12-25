@@ -59,6 +59,7 @@
     "memory_forget": "The memory guide in the shared context covers it.",
     "ppm_logs_search": "Diagnostics; its description is enough.",
     "usage_breakdown": "Rare; its description is enough.",
+    "find_references": "A code-reading step, not something the user asks PPM for: its description says when to use it instead of rg (who calls a TypeScript symbol, what a rename touches).",
     "browser_snapshot": "Follows the browser line.",
     "browser_click": "Follows the browser line.",
     "browser_type": "Follows the browser line.",
