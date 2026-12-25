@@ -27,7 +27,8 @@ export interface NotificationSettings {
 }
 
 export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
-  events: { done: true, approval_request: true, question: true, collab_approval: true, schedule: true, schedule_created: true, jira: true, design_review: true, spec_review: true, extension: true, memory: true },
+  // "AI scheduled a prompt" and "Low memory" are off until turned on: the two most frequent notifications, asking nothing.
+  events: { done: true, approval_request: true, question: true, collab_approval: true, schedule: true, schedule_created: false, jira: true, design_review: true, spec_review: true, extension: true, memory: false },
   delay_seconds: 60,
   telegram: true,
   ntfy: true,
@@ -54,7 +55,7 @@ export const NOTIFICATION_EVENT_COPY: Record<NotificationEvent, { label: string;
   design_review: { label: "Reviewer comments", note: "Someone commented on a design you shared." },
   spec_review: { label: "Spec waiting for your approval", note: "A spec chat submitted requirements, a design or tasks for you to approve. When the project's manager chat manages its specs, it gets 5 minutes to review the document first." },
   extension: { label: "Extensions", note: "An extension asked to tell you something." },
-  memory: { label: "Low memory", note: "The machine is running out of memory (which chat is growing fastest), or PPM went down and could not be brought back." },
+  memory: { label: "Low memory", note: "The machine is running out of memory (which chat is growing fastest). Off by default; \"PPM is down\" is still sent unless you switch this off." },
 };
 
 function isValidDelay(value: unknown): value is number {

@@ -15,6 +15,20 @@ pub const EVENTS: [&str; 11] = [
 ];
 const MAX_DELAY: f64 = 3600.0;
 
+/// Events off until the user turns them on (ppm/343): a chat setting up its own schedule and each low-memory warning
+/// were the two most frequent notifications (566 and 214 in two weeks) and asked nothing of the user.
+pub const OFF_BY_DEFAULT: [&str; 2] = ["schedule_created", "memory"];
+
+/// An event's setting when the user has not set it.
+pub fn default_on(event: &str) -> bool {
+    !OFF_BY_DEFAULT.contains(&event)
+}
+
+/// Whether the user switched `event` off themselves (the stored row says `false`), not just left it at its default.
+pub fn switched_off(raw: Option<&Value>, event: &str) -> bool {
+    raw.and_then(|r| r["events"].get(event)).and_then(Value::as_bool) == Some(false)
+}
+
 fn valid_delay(v: &Value) -> bool {
     v.as_f64()
         .is_some_and(|n| n.fract() == 0.0 && (0.0..=MAX_DELAY).contains(&n))
@@ -25,7 +39,7 @@ pub fn resolve(raw: Option<&Value>) -> Value {
     let src = raw.filter(|v| v.is_object()).unwrap_or(&Value::Null);
     let mut events = Map::new();
     for key in EVENTS {
-        let on = src["events"].get(key).and_then(Value::as_bool).unwrap_or(true);
+        let on = src["events"].get(key).and_then(Value::as_bool).unwrap_or_else(|| default_on(key));
         events.insert(key.into(), json!(on));
     }
     json!({
@@ -99,6 +113,20 @@ mod tests {
         assert_eq!(v["delay_seconds"], 60);
         assert_eq!(v["telegram"], true);
         assert_eq!(resolve(None)["events"].as_object().unwrap().len(), 11);
+    }
+
+    #[test]
+    fn a_schedule_set_up_by_a_chat_and_low_memory_are_off_until_turned_on() {
+        let v = resolve(None);
+        assert_eq!((v["events"]["schedule_created"].as_bool(), v["events"]["memory"].as_bool()), (Some(false), Some(false)));
+        for on in ["done", "approval_request", "question", "collab_approval", "schedule", "jira", "design_review", "spec_review", "extension"] {
+            assert_eq!(v["events"][on], true, "{on} stays on");
+        }
+        let chosen = resolve(Some(&json!({"events": {"memory": true, "schedule_created": true}})));
+        assert_eq!((chosen["events"]["schedule_created"].as_bool(), chosen["events"]["memory"].as_bool()), (Some(true), Some(true)));
+        assert!(!switched_off(None, "memory"), "left at its default is not switched off");
+        assert!(switched_off(Some(&json!({"events": {"memory": false}})), "memory"));
+        assert!(!switched_off(Some(&json!({"events": {"memory": true}})), "memory"));
     }
     #[test]
     fn a_patch_is_strict_and_partial() {
