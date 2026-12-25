@@ -31,13 +31,12 @@ pub(crate) enum ScriptFolder {
 const UNREADABLE_STDIN: &str = "it runs a shell that reads its commands from its input";
 const UNREADABLE_BUILT: &str = "it runs a script built at run time";
 
-/// A script file operand that is really the shell's input or a command's output (`/dev/stdin`, `<(…)`, `-`).
+const UNREADABLE_OPTIONS: &str = "it runs a shell with options that cannot be checked";
+
+/// A script file operand that may really be the shell's input or a command's output (`/dev/stdin`, `/dev/./stdin`,
+/// `/proc/$$/fd/0`, `<(…)`, `-`): not read.
 fn script_from_input(operand: &str) -> bool {
-    operand == "-"
-        || operand.contains(GROUP_WORD)
-        || operand.starts_with("/dev/stdin")
-        || operand.starts_with("/dev/fd/")
-        || operand.starts_with("/proc/self/fd/")
+    operand == "-" || operand.contains(GROUP_WORD) || operand.contains("/dev/") || operand.contains("/proc/")
 }
 
 /// The script `prog` (a base name) runs with `args`, in a command split by `dialect`.
@@ -45,12 +44,13 @@ pub(crate) fn nested_script(prog: &str, args: &[String], dialect: Dialect) -> Ne
     match prog {
         "cmd" => cmd_script(args),
         "pwsh" | "powershell" => powershell_script(args),
-        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => posix_shell_script(args),
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => posix_shell_script(prog == "fish", args),
         "eval" if dialect == Dialect::Bash && !args.is_empty() => {
             let skip = usize::from(args[0] == "--");
             script(args[skip..].join(" "), Dialect::Bash, ScriptFolder::Same)
         }
         "source" | "." if dialect == Dialect::Bash => match args.first() {
+            Some(first) if first.starts_with('-') => NestedScript::Unreadable(UNREADABLE_OPTIONS),
             Some(file) if script_from_input(file) => NestedScript::Unreadable(UNREADABLE_BUILT),
             _ => NestedScript::None,
         },
@@ -105,7 +105,9 @@ fn script(text: String, dialect: Dialect, folder: ScriptFolder) -> NestedScript 
 
 /// Asking a shell only for its version or help reads no commands.
 fn only_asks_for_help(args: &[String]) -> bool {
-    args.iter().any(|a| {
+    // Alone only: `bash -v -c '…'` is verbose, not a version question.
+    args.len() == 1
+        && args.iter().any(|a| {
         matches!(a.to_ascii_lowercase().as_str(), "--version" | "-version" | "-v" | "--help" | "-help" | "-h" | "-?" | "/?")
     })
 }
@@ -131,11 +133,22 @@ fn cmd_script(args: &[String]) -> NestedScript {
         if !arg.starts_with('/') {
             break;
         }
+        if !cmd_known_switch(arg) {
+            return NestedScript::Unreadable(UNREADABLE_OPTIONS);
+        }
     }
     if args.iter().all(|a| a.starts_with('/') || separator(a)) && !only_asks_for_help(args) {
         return NestedScript::Unreadable(UNREADABLE_STDIN);
     }
     NestedScript::None
+}
+
+/// cmd's switches before its run switch: `/a /u /q /d /s`, `/e:on|off`, `/f:on|off`, `/v:on|off`, `/t:fg` (Git Bash
+/// doubles the slash).
+fn cmd_known_switch(arg: &str) -> bool {
+    static KNOWN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^//?([aqusd]|[efv]:(on|off)|t:[0-9a-f]{1,2}|\?)$").unwrap());
+    KNOWN.is_match(arg)
 }
 
 /// The text after cmd's run switch in one argument, if it holds one.
@@ -165,6 +178,9 @@ fn powershell_script(args: &[String]) -> NestedScript {
         "-executionpolicy", "-windowstyle", "-version", "-psconsolefile", "-outputformat", "-inputformat",
         "-configurationname", "-workingdirectory", "-settingsfile", "-custompipename",
     ];
+    if only_asks_for_help(args) {
+        return NestedScript::None;
+    }
     let prefix_of = |full: &str, name: &str| name.len() >= 2 && full.starts_with(name);
     // `-WorkingDirectory dir` (`-wd`) runs the script in `dir`.
     let mut folder = ScriptFolder::Same;
@@ -201,6 +217,12 @@ fn powershell_script(args: &[String]) -> NestedScript {
         }
         let takes_value = matches!(name.as_str(), "-ep" | "-ex" | "-w" | "-wd" | "-o" | "-i")
             || VALUE_PARAMS.iter().any(|p| name.len() >= 3 && p.starts_with(name.as_str()));
+        const FLAGS: [&str; 8] = ["-noprofile", "-noninteractive", "-nologo", "-noexit", "-sta", "-mta", "-login", "-help"];
+        let flag = matches!(name.as_str(), "-nop" | "-noni" | "-nol" | "-noe" | "-l" | "-h" | "-?")
+            || FLAGS.iter().any(|p| name.len() >= 3 && p.starts_with(name.as_str()));
+        if !takes_value && !flag {
+            return NestedScript::Unreadable(UNREADABLE_OPTIONS);
+        }
         at += if takes_value && glued.is_none() { 2 } else { 1 };
     }
     if only_asks_for_help(args) {
@@ -211,13 +233,27 @@ fn powershell_script(args: &[String]) -> NestedScript {
 
 /// A POSIX shell's `-c` may sit in a cluster of short options (`-ec`, `-lc`, `-xc`); without it the first operand is a
 /// script file, and with no operand it reads its input. `-o`/`-O` (and `+o`/`+O`) and the rc-file options take a value.
-fn posix_shell_script(args: &[String]) -> NestedScript {
-    static CLUSTER_WITH_C: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-[a-zA-Z]*c[a-zA-Z]*$").unwrap());
+fn posix_shell_script(fish: bool, args: &[String]) -> NestedScript {
+    // Short options a POSIX shell takes (`-c` among them, alone or in a cluster such as `-ec`); fish's `-C` runs a
+    // command, bash's is noclobber.
+    static CLUSTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[-+][abceEfhHiklmnpPtTuvxBC]+$").unwrap());
+    static FISH_SHORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-[cCilnNP]+$").unwrap());
+    const LONG_FLAGS: [&str; 10] = [
+        "--login", "--norc", "--noprofile", "--posix", "--restricted", "--verbose", "--noediting", "--interactive",
+        "--no-config", "--private",
+    ];
+    if only_asks_for_help(args) {
+        return NestedScript::None;
+    }
     let mut at = 0usize;
     while at < args.len() {
         let arg = args[at].as_str();
-        // fish's `-C` / `--init-command` runs a command too.
-        if CLUSTER_WITH_C.is_match(arg) || matches!(arg, "--command" | "-C" | "--init-command") {
+        let runs_command = if fish {
+            matches!(arg, "--command" | "--init-command") || (FISH_SHORT.is_match(arg) && arg.contains(['c', 'C']))
+        } else {
+            arg == "--command" || (arg.starts_with('-') && CLUSTER.is_match(arg) && arg.contains('c'))
+        };
+        if runs_command {
             let text = args[at + 1..].join(" ");
             return if text.is_empty() { NestedScript::None } else { script(text, Dialect::Bash, ScriptFolder::Same) };
         }
@@ -228,11 +264,22 @@ fn posix_shell_script(args: &[String]) -> NestedScript {
             at += 2;
             continue;
         }
+        if arg == "--" {
+            at += 1;
+            break;
+        }
         if !arg.starts_with('-') && !arg.starts_with('+') {
-            // `bash /dev/stdin <<EOF`, `bash <(cat …)`: the "file" is the shell's input or a command's output.
-            return if script_from_input(arg) { NestedScript::Unreadable(UNREADABLE_BUILT) } else { NestedScript::None };
+            break;
+        }
+        let known = if fish { FISH_SHORT.is_match(arg) } else { CLUSTER.is_match(arg) } || LONG_FLAGS.contains(&arg);
+        if !known {
+            return NestedScript::Unreadable(UNREADABLE_OPTIONS);
         }
         at += 1;
+    }
+    if let Some(operand) = args.get(at) {
+        // `bash /dev/stdin <<EOF`, `bash <(cat …)`: the "file" may be the shell's input or a command's output.
+        return if script_from_input(operand) { NestedScript::Unreadable(UNREADABLE_BUILT) } else { NestedScript::None };
     }
     if only_asks_for_help(args) {
         return NestedScript::None;
@@ -291,6 +338,11 @@ mod tests {
         assert_eq!(nested_script("bash", &w("script.sh"), b), NestedScript::None);
         assert!(unreadable("bash", "", b) && unreadable("bash", "-s", b) && unreadable("bash", "-e", b));
         assert!(!unreadable("bash", "--version", b));
+        assert_eq!(text("bash", "-v -c rm x", b).as_deref(), Some("rm x"), "-v with -c is verbose");
+        assert_eq!(text("bash", "-C -c rm x", b).as_deref(), Some("rm x"), "bash -C is noclobber");
+        assert!(unreadable("bash", "--debugger -c rm", b) && unreadable("bash", "/dev/./stdin", b));
+        assert!(unreadable("source", "-- /dev/stdin", b) && unreadable("cmd", "/x /c rd", ps));
+        assert!(unreadable("powershell", "-Foo -c x", ps));
     }
 
     #[test]

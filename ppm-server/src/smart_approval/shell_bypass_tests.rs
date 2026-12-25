@@ -40,7 +40,6 @@ fn assignments_and_groups_never_hide_a_program_or_a_target() {
         r"$sb.Append('x') | Out-Null",
         r"$h = @{ name = 'x'; path = 'build' }",
         r"if (Test-Path build) { Remove-Item -Recurse build }",
-        r"& $python scripts\build.py",
     ] {
         assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
     }

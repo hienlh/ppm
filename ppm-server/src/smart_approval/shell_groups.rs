@@ -19,6 +19,12 @@ pub(crate) const MARK_OPEN_INLINE: &str = "\u{1}{";
 pub(crate) const MARK_CLOSE: &str = "\u{1})";
 /// Groups nested deeper than [`MAX_GROUP_DEPTH`]: not split further, so the command fails closed.
 pub(crate) const MARK_TOO_DEEP: &str = "\u{1}!";
+/// Syntax the splitter is not sure of (an odd heredoc, `${ … }` holding blanks or quotes, `$'…'` with escapes, a
+/// PowerShell here-string that runs `$( … )`): the command fails closed rather than be read further.
+pub(crate) const MARK_UNREADABLE: &str = "\u{1}?";
+/// A PowerShell script block `{ … }` standing where an argument would: unknown as a target, but a block run by `&`
+/// is judged by its commands, not as an unknown program.
+pub(crate) const BLOCK_WORD: &str = "${}";
 pub(crate) const MAX_GROUP_DEPTH: usize = 16;
 
 /// Whether a one-word command is one of the splitter's markers.
@@ -49,51 +55,62 @@ fn find_close_at(chars: &[char], open: usize, dialect: Dialect, nesting: usize) 
     let ps = dialect == Dialect::PowerShell;
     let mut depth = 1usize;
     let mut heredocs: Vec<(String, bool)> = Vec::new();
-    // Inside bash's `$[ … ]`, `<<` is a shift, not a heredoc.
-    let mut arithmetic = 0usize;
+    // Inside bash's `$[ … ]` or `${ … }`, `<<` is no heredoc.
+    let mut expansion = 0usize;
     let mut word_start = true;
+    // In a comment, quotes and `<<` are plain characters; brackets still count (a group closed early only leaves
+    // more text to the splitter).
+    let mut comment: Option<char> = None;
     let mut i = open + 1;
     while i < chars.len() {
         let ch = chars[i];
-        if escape_at(chars, i, dialect, None) {
-            i += 2;
-            word_start = false;
-            continue;
-        }
-        if (bash || ps) && ch == '#' && word_start {
-            i = line_end(chars, i);
-            continue;
-        }
-        if ps && ch == '<' && chars.get(i + 1) == Some(&'#') {
-            i = block_comment_end(chars, i);
-            continue;
-        }
-        if bash && arithmetic == 0 {
-            if let Some((delim, strip, next)) = heredoc_at(chars, i) {
-                heredocs.push((delim, strip));
-                i = next;
+        if let Some(end) = comment {
+            if (end == '\n' && ch == '\n') || (end == '>' && ch == '#' && chars.get(i + 1) == Some(&'>')) {
+                comment = None;
+            }
+        } else {
+            if escape_at(chars, i, dialect, None) {
+                i += 2;
+                word_start = false;
                 continue;
             }
-        }
-        if bash && ch == '\n' && !heredocs.is_empty() {
-            for (delim, strip) in std::mem::take(&mut heredocs) {
-                i = skip_heredoc(chars, i, &delim, strip);
+            if (bash || ps) && ch == '#' && word_start {
+                comment = Some('\n');
+                i += 1;
+                continue;
             }
-            continue;
-        }
-        if bash && ch == '$' && chars.get(i + 1) == Some(&'[') {
-            arithmetic += 1;
-            i += 2;
-            word_start = false;
-            continue;
-        }
-        if bash && ch == ']' && arithmetic > 0 {
-            arithmetic -= 1;
-        }
-        if let Some(next) = skip_quoted(chars, i, dialect, nesting) {
-            i = next;
-            word_start = false;
-            continue;
+            if ps && word_start && ch == '<' && chars.get(i + 1) == Some(&'#') {
+                comment = Some('>');
+                i += 2;
+                continue;
+            }
+            if bash && expansion == 0 {
+                if let Some(start) = heredoc_at(chars, i) {
+                    heredocs.push((start.delim, start.strip));
+                    i = start.next;
+                    continue;
+                }
+            }
+            if bash && ch == '\n' && !heredocs.is_empty() {
+                for (delim, strip) in std::mem::take(&mut heredocs) {
+                    i = skip_heredoc(chars, i, &delim, strip).0;
+                }
+                continue;
+            }
+            if bash && ch == '$' && matches!(chars.get(i + 1), Some('[' | '{')) {
+                expansion += 1;
+                i += 2;
+                word_start = false;
+                continue;
+            }
+            if bash && matches!(ch, ']' | '}') && expansion > 0 {
+                expansion -= 1;
+            }
+            if let Some(next) = skip_quoted(chars, i, dialect, nesting, word_start) {
+                i = next;
+                word_start = false;
+                continue;
+            }
         }
         if ch == opener {
             depth += 1;
@@ -110,15 +127,16 @@ fn find_close_at(chars: &[char], open: usize, dialect: Dialect, nesting: usize) 
 }
 
 /// When a quoted run starts at `i` (`'…'`, `"…"` with its substitutions, bash's `` `…` `` and `$'…'`, PowerShell's
-/// here-strings `@" … "@` / `@' … '@`), the index just after it (the end of the text when it never closes).
-pub(crate) fn skip_quoted(chars: &[char], i: usize, dialect: Dialect, nesting: usize) -> Option<usize> {
+/// here-strings `@" … "@` / `@' … '@` at the start of a word), the index just after it (the end of the text when it
+/// never closes).
+pub(crate) fn skip_quoted(chars: &[char], i: usize, dialect: Dialect, nesting: usize, word_start: bool) -> Option<usize> {
     let ch = chars[i];
     let bash = dialect == Dialect::Bash;
     let ps = dialect == Dialect::PowerShell;
     if dialect == Dialect::Cmd {
         return (ch == '"').then(|| (i + 1..chars.len()).find(|&k| chars[k] == '"').map_or(chars.len(), |k| k + 1));
     }
-    if ps && ch == '@' && matches!(chars.get(i + 1), Some('"' | '\'')) {
+    if ps && word_start && ch == '@' && matches!(chars.get(i + 1), Some('"' | '\'')) {
         if let Some(end) = here_string_end(chars, i) {
             return Some(end);
         }
@@ -185,8 +203,12 @@ pub(crate) fn ansi_c_end(chars: &[char], quote: usize) -> usize {
 /// starts a later line (the end of the text when it never closes). `None` when `@"` does not end its line.
 pub(crate) fn here_string_end(chars: &[char], i: usize) -> Option<usize> {
     let q = *chars.get(i + 1)?;
-    let newline = line_end(chars, i + 2);
-    if newline >= chars.len() || !chars[i + 2..newline].iter().all(|c| c.is_whitespace()) {
+    // Only blanks may follow `@"` on its line: stop at the first other character, so this stays linear.
+    let mut newline = i + 2;
+    while newline < chars.len() && chars[newline] != '\n' && chars[newline].is_whitespace() {
+        newline += 1;
+    }
+    if newline >= chars.len() || chars[newline] != '\n' {
         return None;
     }
     let mut start = newline + 1;
@@ -200,7 +222,18 @@ pub(crate) fn here_string_end(chars: &[char], i: usize) -> Option<usize> {
 }
 /// Bash's `<<WORD`, `<<-WORD`, `<<'WORD'` or `<<"WORD"` at `i` (its first `<`): the delimiter, whether the body's
 /// leading tabs are stripped, and the index after the delimiter word. Not `<<<` (a here-string).
-pub(crate) fn heredoc_at(chars: &[char], i: usize) -> Option<(String, bool, usize)> {
+/// Where a bash heredoc starts: its delimiter, whether the body's leading tabs are stripped, the index after the
+/// delimiter word, whether the delimiter was quoted (the body is then literal), and whether it is a plain word
+/// (`[A-Za-z0-9_]+`, no `$` or `\`): any other delimiter is not read.
+pub(crate) struct HeredocStart {
+    pub(crate) delim: String,
+    pub(crate) strip: bool,
+    pub(crate) next: usize,
+    pub(crate) quoted: bool,
+    pub(crate) plain: bool,
+}
+
+pub(crate) fn heredoc_at(chars: &[char], i: usize) -> Option<HeredocStart> {
     if chars.get(i) != Some(&'<') || chars.get(i + 1) != Some(&'<') || chars.get(i + 2) == Some(&'<') {
         return None;
     }
@@ -216,11 +249,17 @@ pub(crate) fn heredoc_at(chars: &[char], i: usize) -> Option<(String, bool, usiz
         j += 1;
     }
     let mut delim = String::new();
+    let mut quoted = false;
+    let mut odd = false;
     while let Some(&c) = chars.get(j) {
         if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>') {
             break;
         }
+        if matches!(c, '$' | '\\' | '`') {
+            odd = true;
+        }
         if c == '\'' || c == '"' {
+            quoted = true;
             j += 1;
             while let Some(&d) = chars.get(j) {
                 if d == c {
@@ -240,12 +279,13 @@ pub(crate) fn heredoc_at(chars: &[char], i: usize) -> Option<(String, bool, usiz
         }
         j += 1;
     }
-    (!delim.is_empty()).then_some((delim, strip, j.min(chars.len())))
+    let plain = !odd && !delim.is_empty() && delim.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (!delim.is_empty()).then(|| HeredocStart { delim, strip, next: j.min(chars.len()), quoted, plain })
 }
 
 /// Where the heredoc body that starts after the newline at `newline` ends: the index of the newline after its
-/// delimiter line (or the end). The body is text, never commands.
-pub(crate) fn skip_heredoc(chars: &[char], newline: usize, delim: &str, strip: bool) -> usize {
+/// delimiter line (or the end), and whether that delimiter line was found.
+pub(crate) fn skip_heredoc(chars: &[char], newline: usize, delim: &str, strip: bool) -> (usize, bool) {
     let mut start = newline + 1;
     while start < chars.len() {
         let end = (start..chars.len()).find(|&k| chars[k] == '\n').unwrap_or(chars.len());
@@ -253,11 +293,11 @@ pub(crate) fn skip_heredoc(chars: &[char], newline: usize, delim: &str, strip: b
         let line = line.trim_end_matches('\r');
         let line = if strip { line.trim_start_matches('\t') } else { line };
         if line == delim {
-            return end;
+            return (end, true);
         }
         start = end + 1;
     }
-    chars.len()
+    (chars.len(), false)
 }
 
 /// The index of the backtick that closes bash's `` `…` `` opened at `open`; `None` when it is never closed.
@@ -312,10 +352,15 @@ mod tests {
 
     #[test]
     fn heredoc_delimiters() {
-        let at = |s: &str| heredoc_at(&s.chars().collect::<Vec<_>>(), 0).map(|(d, strip, _)| (d, strip));
+        let at = |s: &str| heredoc_at(&s.chars().collect::<Vec<_>>(), 0).map(|h| (h.delim, h.strip));
         assert_eq!(at("<<EOF x"), Some(("EOF".into(), false)));
         assert_eq!(at("<<-'END'"), Some(("END".into(), true)));
         assert_eq!(at("<< \"A B\""), Some(("A B".into(), false)));
         assert_eq!(at("<<< x"), None);
+        let plain = |s: &str| heredoc_at(&s.chars().collect::<Vec<_>>(), 0).map(|h| (h.quoted, h.plain));
+        assert_eq!(plain("<<EOF"), Some((false, true)));
+        assert_eq!(plain("<<'EOF'"), Some((true, true)));
+        assert_eq!(plain("<<$'EOF'"), Some((true, false)), "an ANSI-C delimiter is not read");
+        assert_eq!(plain("<<EOF}"), Some((false, false)));
     }
 }

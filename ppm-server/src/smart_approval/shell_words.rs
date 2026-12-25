@@ -2,7 +2,7 @@
 //! Exact port of `src/services/smart-approval/shell-words.ts` (TS `76b70b9d1`).
 
 use super::shell_groups::{
-    ansi_c_end, block_comment_end, find_backtick_close, find_close, here_string_end, heredoc_at, is_marker, line_end, skip_heredoc, GROUP_WORD, MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL,
+    ansi_c_end, find_backtick_close, find_close, here_string_end, heredoc_at, is_marker, skip_heredoc, BLOCK_WORD, MARK_UNREADABLE, GROUP_WORD, MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL,
     MARK_TOO_DEEP, MAX_GROUP_DEPTH,
 };
 use regex::Regex;
@@ -16,20 +16,37 @@ static WRAPPERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     ])
 });
 
-/// A wrapper's options that take a value, and how many operands it takes before the command it runs
-/// (`timeout 5 cmd`, `flock /tmp/l cmd`, `taskset 0x1 cmd`, `chrt 10 cmd`).
-fn wrapper_shape(wrapper: &str) -> (&'static [&'static str], usize) {
+/// What a wrapper accepts before the command it runs: options that take a value, options that take none, and how
+/// many operands come first (`timeout 5 cmd`, `flock /tmp/l cmd`, `taskset 0x1 cmd`, `chrt 10 cmd`). Any other option
+/// is not read: the command fails closed.
+struct WrapperShape {
+    values: &'static [&'static str],
+    flags: &'static [&'static str],
+    operands: usize,
+}
+
+fn shape(values: &'static [&'static str], flags: &'static [&'static str], operands: usize) -> WrapperShape {
+    WrapperShape { values, flags, operands }
+}
+
+fn wrapper_shape(wrapper: &str) -> WrapperShape {
     match wrapper {
-        "timeout" => (&["-s", "-k", "--signal", "--kill-after"], 1),
-        "flock" => (&["-w", "-E", "--timeout", "--conflict-exit-code"], 1),
-        "taskset" => (&[], 1),
-        "chrt" => (&[], 1),
-        "ionice" => (&["-c", "-n", "-p", "-t"], 0),
-        "stdbuf" => (&["-i", "-o", "-e"], 0),
-        "exec" => (&["-a"], 0),
-        "wsl" => (&["-d", "--distribution", "-u", "--user", "--cd", "--shell-type"], 0),
-        "env" => (&["-u", "--unset", "-C", "--chdir", "-S", "--split-string"], 0),
-        _ => (&["-u", "-n", "-g"], 0),
+        "sudo" => shape(&["-u", "-g"], &["-E", "-H", "-n", "-S", "-k", "-b"], 0),
+        "doas" => shape(&["-u"], &["-n", "-s"], 0),
+        "env" => shape(&["-u", "--unset", "-C", "--chdir", "-S", "--split-string"], &["-i", "-0", "--ignore-environment"], 0),
+        "time" => shape(&[], &["-p"], 0),
+        "nice" => shape(&["-n", "--adjustment"], &[], 0),
+        "nohup" | "setsid" | "builtin" | "busybox" | "conhost" => shape(&[], &[], 0),
+        "exec" => shape(&["-a"], &["-c", "-l"], 0),
+        "command" => shape(&[], &["-p"], 0),
+        "npx" | "bunx" | "pnpx" => shape(&[], &["--yes", "-y", "--no", "--quiet", "-q"], 0),
+        "stdbuf" => shape(&["-i", "-o", "-e"], &[], 0),
+        "timeout" => shape(&["-s", "-k", "--signal", "--kill-after"], &["--preserve-status", "--foreground", "-v", "--verbose"], 1),
+        "flock" => shape(&["-w", "-E", "--timeout", "--conflict-exit-code"], &["-s", "-x", "-n", "-o", "--shared", "--exclusive", "--nonblock"], 1),
+        "taskset" | "chrt" => shape(&[], &[], 1),
+        "ionice" => shape(&["-c", "-n", "-t"], &[], 0),
+        "wsl" => shape(&["-d", "--distribution", "-u", "--user", "--cd", "--shell-type"], &["-e", "--exec"], 0),
+        _ => shape(&[], &[], 0),
     }
 }
 
@@ -96,6 +113,8 @@ struct Mode {
 }
 
 /// Splits `chars` into `out`. `depth`: how many groups deep this text is.
+///
+/// Syntax it is not sure of is not read further: it leaves [`MARK_UNREADABLE`] so the command fails closed.
 fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &mut Vec<Vec<String>>) {
     if depth > MAX_GROUP_DEPTH {
         out.push(vec![MARK_TOO_DEEP.to_owned()]);
@@ -110,9 +129,15 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
     let mut word = String::new();
     let mut in_word = false;
     let mut quote: Option<char> = None;
-    // Bash heredocs opened on the current line; their bodies follow the line and are text, not commands.
-    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    // A comment, and what ends it (`\n` for `#`, `>` for PowerShell's `<# … #>`). Inside one, quotes, groups and `<<`
+    // are plain characters, but `; | & ( )` and line ends still cut commands: a comment hides nothing.
+    let mut comment: Option<char> = None;
+    // Bash `${` and `$[` still open: `<<` inside them is no heredoc.
+    let mut expansion = 0usize;
+    // Bash heredocs opened on the current line: (delimiter, strip tabs, quoted).
+    let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
 
+    let unreadable = |out: &mut Vec<Vec<String>>| out.push(vec![MARK_UNREADABLE.to_owned()]);
     let end_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
         if *in_word {
             words.push(std::mem::take(word));
@@ -131,7 +156,10 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
             out.push(std::mem::take(words));
             return;
         }
-        let (unwrapped, folder) = unwrap_with(std::mem::take(words), dialect, mode.hashtable);
+        let (unwrapped, folder, unknown) = unwrap_with(std::mem::take(words), dialect, mode.hashtable);
+        if unknown {
+            unreadable(out);
+        }
         if unwrapped.is_empty() {
             return;
         }
@@ -152,10 +180,36 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
         split_into(&chars[from..to], dialect, Mode { hashtable: table, raw: mode.raw }, depth + 1, out);
         out.push(vec![MARK_CLOSE.to_owned()]);
     };
+    // `${ … }` holding a blank, a quote or `#` is not read (`${x:- #}`, `${x:- <<EOF}`).
+    let odd_braced = |from: usize| -> bool {
+        let end = (from..chars.len()).find(|&k| chars[k] == '}').unwrap_or(chars.len());
+        chars[from..end].iter().any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '#' | '`'))
+    };
 
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
+        if let Some(end) = comment {
+            if end == '>' && ch == '#' && chars.get(i + 1) == Some(&'>') {
+                comment = None;
+                i += 2;
+                continue;
+            }
+            if end == '\n' && ch == '\n' {
+                comment = None;
+            } else {
+                if matches!(ch, ';' | '|' | '&' | '(' | ')' | '\r' | '\n') {
+                    end_command(out, &mut words, &mut word, &mut in_word);
+                } else if ch.is_whitespace() {
+                    end_word(&mut words, &mut word, &mut in_word);
+                } else {
+                    word.push(ch);
+                    in_word = true;
+                }
+                i += 1;
+                continue;
+            }
+        }
         if let Some(q) = quote {
             if q == '"' && !cmd && ((ch == '$' && chars.get(i + 1) == Some(&'(')) || (escapes && ch == '`')) {
                 // `"…$(cmd)…"` and bash's `"…`cmd`…"` run the command inside the quotes.
@@ -194,28 +248,22 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
             continue;
         }
         if !cmd && !in_word && ch == '#' {
-            // A comment runs to the end of its line: `# don't …` opens no quote and hides no command.
-            i = line_end(chars, i);
+            comment = Some('\n');
+            word.push(ch);
+            in_word = true;
+            i += 1;
             continue;
         }
-        if ps && ch == '<' && chars.get(i + 1) == Some(&'#') {
-            i = block_comment_end(chars, i);
+        if ps && !in_word && ch == '<' && chars.get(i + 1) == Some(&'#') {
+            comment = Some('>');
+            i += 2;
             continue;
         }
-        if ps && ch == '@' && matches!(chars.get(i + 1), Some('"' | '\'')) {
+        if ps && !in_word && ch == '@' && matches!(chars.get(i + 1), Some('"' | '\'')) {
             if let Some(end) = here_string_end(chars, i) {
-                // A here-string is one word; an expandable one (`@" … "@`) runs the `$( … )` inside it.
-                if chars[i + 1] == '"' {
-                    let mut k = i + 2;
-                    while k < end {
-                        if chars[k] == '$' && chars.get(k + 1) == Some(&'(') {
-                            let close = find_close(chars, k + 1, dialect).unwrap_or(end).min(end);
-                            group(out, k + 2, close, false, false);
-                            k = close + 1;
-                        } else {
-                            k += 1;
-                        }
-                    }
+                // A here-string is one word. An expandable one that runs `$( … )` is not read.
+                if chars[i + 1] == '"' && (i + 2..end).any(|k| chars[k] == '$' && chars.get(k + 1) == Some(&'(')) {
+                    unreadable(out);
                 }
                 word.push_str(GROUP_WORD);
                 in_word = true;
@@ -224,19 +272,31 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
             }
         }
         if escapes && ch == '$' && chars.get(i + 1) == Some(&'\'') {
-            // Bash's `$'…'`: `\` escapes inside it, so `$'\''` is one quote character.
+            // Bash's `$'…'`: read only when it holds no escape; with one (`$'\x2f'`) it is unknown.
             let end = ansi_c_end(chars, i + 1);
-            let mut k = i + 2;
-            while k < end.saturating_sub(1) {
-                if chars[k] == '\\' && k + 1 < end - 1 {
-                    k += 1;
-                }
-                word.push(chars[k]);
-                k += 1;
+            let body = &chars[(i + 2).min(end)..end.saturating_sub(1).max((i + 2).min(end))];
+            if body.contains(&'\\') {
+                word.push_str(GROUP_WORD);
+            } else {
+                word.extend(body.iter());
             }
             in_word = true;
             i = end;
             continue;
+        }
+        if escapes && ch == '$' && matches!(chars.get(i + 1), Some('{' | '[')) {
+            if chars[i + 1] == '{' && odd_braced(i + 2) {
+                unreadable(out);
+            }
+            expansion += 1;
+            word.push(ch);
+            word.push(chars[i + 1]);
+            in_word = true;
+            i += 2;
+            continue;
+        }
+        if escapes && matches!(ch, '}' | ']') && expansion > 0 {
+            expansion -= 1;
         }
         if ch == '"' || (ch == '\'' && !cmd) {
             quote = Some(ch);
@@ -269,17 +329,31 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
             }
             continue;
         }
-        if escapes && !word.contains("$[") {
-            if let Some((delim, strip, next)) = heredoc_at(chars, i) {
+        if escapes {
+            if let Some(start) = heredoc_at(chars, i) {
+                if expansion > 0 || !start.plain {
+                    // `<<` inside `${ }`/`$[ ]`, or a delimiter that is not a plain word: not read as a heredoc.
+                    unreadable(out);
+                    word.push(ch);
+                    in_word = true;
+                    i += 1;
+                    continue;
+                }
                 end_word(&mut words, &mut word, &mut in_word);
-                heredocs.push((delim, strip));
-                i = next;
+                heredocs.push((start.delim, start.strip, start.quoted));
+                i = start.next;
                 continue;
             }
             if ch == '\n' && !heredocs.is_empty() {
                 end_command(out, &mut words, &mut word, &mut in_word);
-                for (delim, strip) in std::mem::take(&mut heredocs) {
-                    i = skip_heredoc(chars, i, &delim, strip);
+                for (delim, strip, quoted) in std::mem::take(&mut heredocs) {
+                    let (end, found) = skip_heredoc(chars, i, &delim, strip);
+                    // An unquoted body runs `$( … )` and backticks; a body never closed hides the rest.
+                    let runs = !quoted && chars[(i + 1).min(end)..end].iter().any(|c| matches!(c, '$' | '`'));
+                    if runs || !found {
+                        unreadable(out);
+                    }
+                    i = end;
                 }
                 continue;
             }
@@ -294,14 +368,23 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
             continue;
         }
         if escapes && ch == '\\' && i + 1 < chars.len() {
-            i += 1;
-            word.push(chars[i]);
-            in_word = true;
-            i += 1;
+            // `\` and a line end join the lines (`r\⏎m` is `rm`).
+            match chars[i + 1] {
+                '\n' => i += 2,
+                '\r' if chars.get(i + 2) == Some(&'\n') => i += 3,
+                next => {
+                    word.push(next);
+                    in_word = true;
+                    i += 2;
+                }
+            }
             continue;
         }
         if ps && ch == '{' && word.ends_with('$') {
-            // `${env:X}` stays one word.
+            // `${env:X}` stays one word; holding a blank, a quote or `#` it is not read.
+            if odd_braced(i + 1) {
+                unreadable(out);
+            }
             word.push(ch);
             word_braces += 1;
             i += 1;
@@ -310,6 +393,12 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
         if ps && ch == '}' && word_braces > 0 {
             word.push(ch);
             word_braces -= 1;
+            i += 1;
+            continue;
+        }
+        if ps && ch == '&' && words.is_empty() && !in_word && chars.get(i + 1) != Some(&'&') {
+            // PowerShell's call operator: `& <program>` runs what follows; kept so a program it cannot read is seen.
+            words.push("&".to_owned());
             i += 1;
             continue;
         }
@@ -330,12 +419,13 @@ fn split_into(chars: &[char], dialect: Dialect, mode: Mode, depth: usize, out: &
                 i = end + 1;
                 continue;
             }
-            group(out, i + 1, end, escapes, ps && ch == '{' && prefix == Some('@'));
+            let table = ps && ch == '{' && prefix == Some('@');
+            group(out, i + 1, end, escapes, table);
             // A bash subshell or a PowerShell block where a program would stand runs on its own; a value there
             // (`$(…)`, PowerShell's `( … )`) is the program, unknown.
             let block = ch == '{' || (escapes && prefix.is_none());
             if !(at_program && block) {
-                word.push_str(GROUP_WORD);
+                word.push_str(if ps && ch == '{' && !table { BLOCK_WORD } else { GROUP_WORD });
                 in_word = true;
             }
             i = end + 1;
@@ -378,13 +468,36 @@ pub(crate) fn unwrap_in(words: Vec<String>, dialect: Dialect) -> Vec<String> {
     unwrap_with(words, dialect, false).0
 }
 
+/// What PowerShell's `&` or `.` run when the next word is not a plain name (a variable, `$(…)`): kept as the
+/// program `&`, which the hard limits cannot read.
+pub(crate) const PS_UNREAD_CALL: &str = "&";
+
 /// [`unwrap_in`], and the folder a wrapper runs the command in (`env -C dir`, `env --chdir=dir`, `wsl --cd dir`).
 /// `hashtable`: the words are an entry of a PowerShell hashtable, where any `key = value` runs the command on the
 /// right. Outside one, a bare name before `=` is a program (`cmd = /c …` runs cmd).
-fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> (Vec<String>, Option<String>) {
+fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> (Vec<String>, Option<String>, bool) {
     let mut folder: Option<String> = None;
+    let mut unknown = false;
     let mut i = 0usize;
     while i < words.len() {
+        if dialect == Dialect::PowerShell && matches!(words[i].as_str(), "&" | ".") {
+            // `& 'C:\x\tool.exe' …` runs that file; `& { … }` runs a block whose commands are judged; `& $x …` and
+            // `& (…)` run something not spelled out.
+            match words.get(i + 1).map(String::as_str) {
+                Some(BLOCK_WORD) => {
+                    i += 2;
+                    continue;
+                }
+                Some(next) if next.contains('$') => {
+                    words[i] = PS_UNREAD_CALL.to_owned();
+                    break;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
         if dialect == Dialect::Cmd {
             // `@` only hides the command's echo.
             let bare = words[i].trim_start_matches('@').to_owned();
@@ -429,7 +542,7 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> (Ve
         if dialect == Dialect::PowerShell
             && matches!(
                 words[i].to_ascii_lowercase().as_str(),
-                "try" | "finally" | "else" | "elseif" | "do" | "catch" | "." | "return" | "throw"
+                "try" | "finally" | "else" | "elseif" | "do" | "catch" | "return" | "throw"
             )
         {
             i += 1;
@@ -442,7 +555,8 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> (Ve
         }
         if WRAPPERS.contains(base_name(w).as_str()) {
             let wrapper = base_name(w);
-            let (value_options, operands) = wrapper_shape(&wrapper);
+            let shape = wrapper_shape(&wrapper);
+            let (value_options, operands) = (shape.values, shape.operands);
             i += 1;
             while i < words.len() && words[i].starts_with('-') && words[i] != "--" {
                 let option = words[i].clone();
@@ -451,6 +565,10 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> (Ve
                     _ => (option.clone(), None),
                 };
                 let takes_val = value_options.contains(&name.as_str());
+                if !takes_val && !shape.flags.contains(&name.as_str()) {
+                    // An option this wrapper is not known to take (`env -S'…'`, `env -C/`, `sudo -D dir`): not read.
+                    unknown = true;
+                }
                 let value = if takes_val && glued.is_none() { words.get(i + 1).cloned() } else { glued };
                 if matches!(name.as_str(), "-C" | "--chdir" | "--cd") {
                     folder = value.clone();
@@ -473,6 +591,10 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> (Ve
                 i += 1;
             }
             i += operands.min(words.len().saturating_sub(i));
+            // An option after the operands (`flock /tmp/l -c '…'`) is not read either.
+            if words.get(i).is_some_and(|w| w.starts_with('-')) {
+                unknown = true;
+            }
             continue;
         }
         break;
@@ -486,7 +608,7 @@ fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> (Ve
         split_glued_cd(&mut rest);
     }
     let words = rest.into_iter().enumerate().map(|(n, w)| if n == 0 { base_name(&w) } else { w }).collect();
-    (words, folder)
+    (words, folder, unknown)
 }
 
 /// `--opt=value` carries its value in the same word.

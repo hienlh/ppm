@@ -2,7 +2,7 @@
 //! Exact port of `src/services/smart-approval/pr-discussion.ts` (TS `76b70b9d1`).
 
 use super::{
-    shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP},
+    shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP, MARK_UNREADABLE},
     shell_words::{split_commands, split_commands_raw, Dialect},
     smart_call::{mcp_parts, SmartCall},
 };
@@ -25,11 +25,13 @@ pub(crate) fn is_pr_discussion_command(command: &str) -> bool {
     // was given: `cat` of a heredoc (no file), `echo`, `printf`, read as written (no wrapper such as `npx`) and with no
     // redirection.
     let mut depth = 0usize;
+    let mut raw_top: Vec<Vec<String>> = Vec::new();
     for words in split_commands_raw(command, Dialect::Bash) {
         match words.first().map(String::as_str) {
             Some(MARK_OPEN_SUBSHELL | MARK_OPEN_INLINE) => depth += 1,
             Some(MARK_CLOSE) => depth = depth.saturating_sub(1),
-            Some(MARK_TOO_DEEP) => return false,
+            Some(MARK_TOO_DEEP | MARK_UNREADABLE) => return false,
+            _ if depth == 0 => raw_top.push(words),
             Some(prog) if depth > 0 => {
                 let prints = match prog {
                     "cat" => words.len() == 1,
@@ -57,6 +59,22 @@ pub(crate) fn is_pr_discussion_command(command: &str) -> bool {
         .flatten()
         .collect();
     if top.len() != 1 {
+        return false;
+    }
+    // As written, the command is `gh` itself (no assignment, wrapper or path such as `./gh`), and it posts no file:
+    // `-F`/`--body-file`/`--input` and `@file` read one.
+    let Some(raw) = raw_top.first().filter(|_| raw_top.len() == 1) else {
+        return false;
+    };
+    if raw.first().map(String::as_str) != Some("gh")
+        || raw.iter().any(|w| {
+            matches!(w.as_str(), "-F" | "--body-file" | "--input" | "--field")
+                || w.starts_with("--body-file=")
+                || w.starts_with("--input=")
+                || w.starts_with('@')
+                || w.contains("=@")
+        })
+    {
         return false;
     }
     let words = &top[0];

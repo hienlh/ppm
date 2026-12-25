@@ -4,7 +4,7 @@
 
 use super::{
     pr_discussion::PR_API_COMMENT_PATH,
-    shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP},
+    shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP, MARK_UNREADABLE},
     shell_launchers::{cmd_inner_commands, is_cmd_variable_program, is_comspec, started_process, WorkingDir},
     shell_nested_script::{nested_script, NestedScript, ScriptFolder},
     shell_path_anchor::{anchor, drive_of},
@@ -12,7 +12,7 @@ use super::{
         expand_word, inside_temp, is_abs_like, lexical_resolve, shell_variables, ExpandedWord,
         ShellVar,
     },
-    shell_words::{base_name, split_commands, Dialect},
+    shell_words::{base_name, split_commands, Dialect, PS_UNREAD_CALL},
     js_re::{DOT, NOT_WS, WS, WS_CHARS},
     types::{has_secret_env_ref, is_secret_path, HardLimitCategory, HardLimitHit},
 };
@@ -329,18 +329,10 @@ fn path_basename(p: &str) -> String {
     norm.rsplit('/').next().unwrap_or("").to_owned()
 }
 
-/// `~`, `~/x`, and also `~-` (the previous folder), `~+` and `~user`: never a name inside the project. cmd has no `~`
-/// expansion (`del ~tmp.txt` is a file here).
-fn is_home_tilde(target: &str, dialect: Dialect) -> bool {
-    target.starts_with('~') && dialect != Dialect::Cmd
-}
-
-/// A word naming the user's home or profile folders through a variable (`$HOME`, `$env:USERPROFILE`, `%APPDATA%`).
-fn names_home_folder(word: &str) -> bool {
-    static HOME_VAR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(\$\{?|\$env:|%)(home|userprofile|homepath|homedrive|appdata|localappdata|onedrive)\b").unwrap()
-    });
-    HOME_VAR.is_match(word)
+/// `~`, `~/x`, and also `~-` (the previous folder), `~+` and `~user`: never a name inside the project, in every shell
+/// (Git's tools started from cmd expand `~` themselves).
+fn is_home_tilde(target: &str, _dialect: Dialect) -> bool {
+    target.starts_with('~')
 }
 
 /// Bash's brace expansion of one `{a,b}` group (repeated for further groups), at most 32 words; `None` when a
@@ -531,13 +523,27 @@ fn shell_hard_limits_inner(
     if MESSAGE_HOSTS.is_match(command) {
         add(HardLimitCategory::Message, "it calls a messaging service".into());
     }
-    // PowerShell deleting through .NET (`[IO.Directory]::Delete(…)`, `(Get-Item x).Delete()`): no path to judge.
-    static DOTNET_DELETE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)::Delete(Directory|File)?\s*\(|\.Delete\s*\(").unwrap());
-    if dialect == Dialect::PowerShell && DOTNET_DELETE.is_match(command) {
+    // Commands longer than this are not split: they fail closed.
+    const MAX_COMMAND_LEN: usize = 256 * 1024;
+    if command.len() > MAX_COMMAND_LEN {
+        add(HardLimitCategory::Destructive, "it is too long to check".into());
+        return hits;
+    }
+    // PowerShell deleting or running code through .NET, a member named by a string or a variable, or a script block
+    // built from text: no command name or path to judge.
+    static DOTNET_CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)delete|\.\s*invoke\s*\(|invokescript|addscript|\[scriptblock\]|::\s*(create|invoke\w*|move\w*|replace)\s*\(|\.\s*\$\w+\s*\(|\.\s*['"][^'"]*['"]\s*\("#,
+        )
+        .unwrap()
+    });
+    // PowerShell reads the curly quotes ‘ ’ ‚ ‛ “ ” „ as quotes; the splitter does not.
+    if dialect == Dialect::PowerShell
+        && (DOTNET_CALL.is_match(command) || command.contains(['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}', '\u{201d}', '\u{201e}']))
+    {
         add(
             HardLimitCategory::Destructive,
-            "it deletes through .NET, which names no path to check".into(),
+            "it runs .NET code or uses quoting that cannot be checked".into(),
         );
     }
     if SQL_DESTRUCTIVE.is_match(command) {
@@ -622,6 +628,13 @@ fn shell_hard_limits_inner(
                 );
                 continue;
             }
+            Some(MARK_UNREADABLE) => {
+                add(
+                    HardLimitCategory::Destructive,
+                    "it uses shell syntax that cannot be checked".into(),
+                );
+                continue;
+            }
             _ => {}
         }
         if words.first().is_some_and(|p| is_comspec(p, dialect)) {
@@ -657,22 +670,32 @@ fn shell_hard_limits_inner(
 
         // A program the command does not name (`$R`, `$(…)`, `` `…` ``, `& ('Remove'+'-Item')`) run on a path written
         // out that lies outside the project is judged like a delete there.
-        let unnamed_program = prog.starts_with('$') || (dialect == Dialect::Bash && prog.contains('`'));
-        let outside_word = |a: &String| {
-            if names_home_folder(a) {
-                return true;
-            }
-            match expand_word(a, &vars) {
-                Some(ExpandedWord::Text(text)) if !text.contains(['$', '`']) => {
-                    deletes_outside(&text, base.as_deref(), project_root, dialect)
-                }
-                _ => false,
-            }
+        // A program the command does not spell out (bash's `$R`, `$(…)`, `` `…` ``, a leftover option such as `-c`;
+        // PowerShell's `& $x`, `& (…)`) cannot be judged, whatever its arguments.
+        let unnamed_program = match dialect {
+            Dialect::Bash => prog.starts_with(['$', '-']) || prog.contains(['`', '\\']),
+            Dialect::PowerShell => prog == PS_UNREAD_CALL,
+            Dialect::Cmd => false,
         };
-        if unnamed_program && args.iter().filter(|a| !a.starts_with('-')).any(outside_word) {
+        if unnamed_program {
             add(
                 HardLimitCategory::Destructive,
-                "it runs a program it cannot read on a path outside the project".into(),
+                "it runs a program it cannot read".into(),
+            );
+        }
+        // Programs that run a command given as text or as their arguments: what they run cannot be read when it is a
+        // shell (`xargs sh -c …`, `find … -exec sh -c …`), and `watch`, `su -c`, `script -c` always run text.
+        let runs_shell = |w: &String| NESTED_SHELLS.is_match(&base_name(w)) || matches!(base_name(w).as_str(), "eval" | "xargs");
+        let runner_runs_shell = (prog == "xargs" && args.iter().any(runs_shell))
+            || (prog == "find"
+                && args.iter().enumerate().any(|(i, a)| {
+                    matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") && args.get(i + 1).is_some_and(runs_shell)
+                }))
+            || (matches!(prog, "watch" | "su" | "script") && !args.is_empty());
+        if runner_runs_shell {
+            add(
+                HardLimitCategory::Destructive,
+                "it runs a shell command that cannot be read".into(),
             );
         }
         // Bash expands a program written as a pattern (`{rm,-rf,/x}`, `r?`): what runs cannot be read.
