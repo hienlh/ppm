@@ -364,7 +364,12 @@ fn expand_braces(word: &str) -> Option<Vec<String>> {
 }
 
 fn scratch_path(target: &str, base: Option<&str>, project_root: Option<&str>, dialect: Dialect) -> bool {
-    if is_home_tilde(target, dialect) {
+    // Only a plain path can be a scratch delete: a pattern, a brace or `..` (`x{,/../../..}`) may reach past the temp
+    // folder once the shell expands it.
+    if is_home_tilde(target, dialect)
+        || target.contains(['*', '?', '[', '{', '}'])
+        || target.split(['/', '\\']).any(|seg| seg == "..")
+    {
         return false;
     }
     // Git Bash's `/tmp` is a mount of the user's temp folder, not a folder on the shell's drive, so bash's rooted

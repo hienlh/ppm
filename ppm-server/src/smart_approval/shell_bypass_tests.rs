@@ -112,6 +112,9 @@ fn patterns_that_climb_out_of_the_project() {
     for cmd in ["rm -rf src/*/../../..", "rm -rf x{,/../../..}", "{rm,-rf,/c/Users/bob}", "rm -rf dist/{1..3}"] {
         assert!(destructive(&cats(cmd, &root, &root, &prod)), "bash cmd={cmd}");
     }
+    // The fixture sits in the temp folder: an expanded pattern there is still judged, never taken as a scratch delete.
+    let tmp_child = format!("{}/x{{,/../../..}}", std::env::temp_dir().to_string_lossy().replace('\\', "/").trim_end_matches('/'));
+    assert!(destructive(&cats(&format!("rm -rf {tmp_child}"), &root, &root, &prod)), "{tmp_child}");
     for cmd in ["rm -rf dist/{a,b}", "rm -rf src/*.tmp", "[ -d dist ] && rm -rf dist"] {
         assert!(cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
     }
