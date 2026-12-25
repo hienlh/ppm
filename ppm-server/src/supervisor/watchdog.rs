@@ -1434,8 +1434,7 @@ mod tests {
                 &db,
                 "notifications",
                 &json!({
-                    // "Low memory" off (its default since ppm/343): "PPM is down" goes out all the same.
-                    "events": { "memory": false },
+                    "events": { "memory": true },
                     "delay_seconds": 0,
                     "telegram": false,
                     "ntfy": true
