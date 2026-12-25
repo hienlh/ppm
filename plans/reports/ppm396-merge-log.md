@@ -1156,3 +1156,26 @@ Rủi ro biên dịch (mốc 3): `model_change::claude_offers` đổi chữ ký 
 | 25/12 07:00 | Gộp sửa ngoặc của đợt 5 (8b77cfb6f) | merge `977c2622a`; quét cân ngoặc 457 file .rs đổi kể từ 0.28.0: 0 lỗi. Xin lượt check |
 | 25/12 07:20 | Mac `ppm396-977c2622a-check4` (cargo check) | **FAILED** sau 80 s, 8 lỗi (4 nguồn): `claude_host.rs` gọi `tasks::child_check::strip_ansi` (child_check không đăng ký) → `chat::background_wake::strip_ansi`; `codex/cli.rs` gọi `platform::hide_console` (của rr) → `hidden_spawn::hide` (4 lỗi theo sau là hệ quả); `claude.rs::cancel_confirmed` (đợt 5 viết) `link.close().await.is_err()` nhưng `HostLink::close` đồng bộ → `link.close()` rồi `wait_for_confirmed_close`; `schedules/run.rs` `limits_in_bypass(s)` → `(s, false)`. Sửa một lần, xin lượt lại |
 | 25/12 07:43 | Mac `ppm396-4c17ae009-check5` (cargo check; swap chờ 3 lần 8,47→8,07→8,00→7,77 GiB) | **XANH** (90 s, exit 0). Nhánh gộp biên dịch được với mọi đợt (0–4, 4b, 4c, 6, 1b, 7a, 5 trừ heavy_gate). Chưa biên dịch code test của đợt 5/4b/4c |
+
+## Soát test trước lượt full (phần Assistant) — nhánh `merge/ppm396-w4d`, gốc `8fd9f17d6`, không cargo
+
+Phạm vi: 28 file `.rs` đổi từ `f166ef94e` (lần cuối test biên dịch xanh) ngoài phần chat đợt 5: `assistant/**`, `card_files*`, `learn/scorecard.rs`, `next_step/*`, `ops/upgrade.rs`, `overnight/settings.rs`; mọi khối `#[cfg(test)]`, `*_tests.rs`, `tests.rs`. Soát thêm chiều ngược: hàm, struct, enum, trait của vùng đợt 5 đổi sau `f166ef94e` mà test vùng này gọi hoặc dựng literal.
+
+### Sửa (2 commit, 3 chỗ)
+| Loại | Chỗ | Commit |
+|---|---|---|
+| Helper test sai kiểu trả về | `settings_overnight_raise_tests.rs` `open()` khai `-> Connection` nhưng `storage::open_db_file` trả `storage::Db` → đổi sang `crate::storage::Db` (deref sang `Connection` cho mọi chỗ gọi) | `17e8d4b28` |
+| Mượn ở tail expression (edition 2021) | cùng file, `raise_cards`: `st.query_map(..)...collect()` ở cuối hàm mượn `st` sống hơn nó → gán vào biến rồi trả | `17e8d4b28` |
+| Move một phần rồi `async move` | `card_forward.rs` test p205, `CaptureCtx::deliver`: move `w.card_context` rồi dùng `w.client_message_id` trong `async move` → lấy `client_message_id` ra trước | `6451230ce` |
+`braces.py` trên 2 file: cân.
+
+### Đã soát, không phải sửa
+- Chữ ký: `send_voice` (6 tham số, `duration_sec: Option<f64>`), `rig(chats, detail)`, `relay.home`, `fake.sent`, `turn_usage::record(c, session, result, &TurnFacts)`, `codex_events::item_event` (giờ `<server>:<tool>`), `card_files::routes`, `stage::sniff_card_file`, `report_tools::clean_card_title`, `encode_user_words`/`encode_forwarded`/`encode_card_context`, `ForwardEnv` (đủ 11 method bắt buộc), `ForwardTarget`, `Delivered`, `How`/`Actor::telegram`, `plan_set`/`apply_set`/`ToolContext`, `CallRoute` gọi trực tiếp, `store::save_settings` (8 tham số), `crate::test_server(impl AsRef<Path>)`.
+- Literal struct/enum: `CardContext.filed_by` (chỉ `forward_blocks.rs`, đã có), `Spec::PlaceMap`, `MediaAs::Voice`, `ComponentId::VoiceReply` (match chỉ ở code không phải test, cargo check đã xanh). Vùng đợt 5: `LiveSessionState{own_turn, background_tasks}`, `Msg.peer`, `Parked{account, origin, own_turn}`, `Idle::OwnTurn` không có literal hay match nào trong test vùng này.
+- Hàm đổi chữ ký ở vùng đợt 5 (`limits_in_bypass`, `claude_offers`, `list_provider_models`, `schedule_turn_ended`, `pick_mode`, `claude_host::close`): không test nào trong vùng này gọi.
+- Runtime đã nghĩ qua: nhóm Ogg/Opus nhiều file vẫn là document (`ogg_opus_clips_go_as_one_document_group`), không test nào còn coi M4A là `other`.
+
+### Chỗ không chắc (Mac sẽ trả lời)
+1. `let cards = ...; cards` có thể bị clippy `let_and_return` (clippy thường bỏ qua khi biến cần cho thứ tự drop).
+2. Bắt biến của `async move` với struct đã move một phần: đã né, nhưng nếu Mac vẫn báo E0382 ở `card_forward.rs` thì xem lại.
+3. Test chạy thật (không phải biên dịch) của 4b/4c chưa từng chạy: `settings_overnight_raise_tests` (server thật, route Overnight, thẻ `raise.rs`), `settings_autostart` (đọc HOME thật, chỉ đọc), `card_files::tests::audio_is_served_inline_as_its_type`, `card_relay` voice.
