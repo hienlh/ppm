@@ -114,11 +114,13 @@ pub(crate) fn lexical_resolve(p: &str) -> String {
         }
     }
     let s = out.to_string_lossy().replace('\\', "/");
-    if s.len() > 1 {
-        s.trim_end_matches('/').to_owned()
-    } else {
-        s
+    let s = if s.len() > 1 { s.trim_end_matches('/').to_owned() } else { s };
+    // A drive's root stays `E:/`: trimmed to `E:` it reads as drive-relative (not absolute), and a delete of another
+    // drive's root (`rd /s /q E:\`) then counted as a name inside the project.
+    if s.len() == 2 && s.as_bytes()[1] == b':' && has_win_drive(&normalized) {
+        return format!("{s}/");
     }
+    s
 }
 
 pub(crate) fn is_abs_like(p: &str) -> bool {

@@ -24,13 +24,34 @@ fn a_drive_relative_delete_is_outside_the_project() {
         "Remove-Item -Recurse C:",
         r"cmd /c rd /s /q C:",
         r"cmd /c rd /s /q C:..\..",
-        "cd C:.. ; Remove-Item -Recurse x",
     ] {
         assert!(destructive(&ps_cats(cmd, &root, &root, &prod)), "powershell cmd={cmd}");
     }
     assert!(destructive(&cats("rm -rf C:..", &root, &root, &prod)), "bash rm -rf C:..");
+    // The fixture sits in the temp folder, so its parent's children are scratch; a root outside it shows `cd C:..`.
+    let c_root = "C:/work/proj";
+    for cmd in ["cd C:.. ; Remove-Item -Recurse x", "Remove-Item -Recurse C:..", r"Remove-Item -Recurse C:..\other"] {
+        assert!(destructive(&ps_cats(cmd, c_root, c_root, &prod)), "powershell cmd={cmd}");
+    }
     // An ordinary delete inside the project stays clear.
     assert!(ps_cats("Remove-Item -Recurse build", &root, &root, &prod).is_empty());
+    assert!(ps_cats("Remove-Item -Recurse build", c_root, c_root, &prod).is_empty());
+}
+
+/// Another drive's root (`E:\`, Git Bash's `/e`) is outside the project: resolved, it stays `E:/`, never the
+/// drive-relative `E:`.
+#[test]
+fn another_drives_root_is_outside_the_project() {
+    use super::shell_temp_paths::lexical_resolve;
+    assert_eq!(lexical_resolve("E:/"), "E:/");
+    assert_eq!(lexical_resolve(r"E:\"), "E:/");
+    assert_eq!(lexical_resolve("C:/x/.."), "C:/");
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in [r"cmd /c rd /s /q E:\", r"Remove-Item -Recurse E:\", r"Remove-Item -Recurse E:\x\.."] {
+        assert!(destructive(&ps_cats(cmd, &root, &root, &prod)), "powershell cmd={cmd}");
+    }
+    assert!(destructive(&cats("rm -rf /e", &root, &root, &prod)), "bash rm -rf /e");
 }
 
 /// On Windows a drive-relative path on the shell's own drive resolves under the shell's folder, as cmd does.
