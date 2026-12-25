@@ -1201,3 +1201,29 @@ Không chắc (chỉ lộ khi chạy):
 ### Chuẩn bị heavy_gate (25/12 07:58)
 - Thử gộp `feat/ppm467-heavy-queue` @dc4beb13c (8 commit trên b2d536b9a, 21 file) vào nhánh gộp @667de9c4d bằng `git merge-tree`: **sạch, không xung đột**. Kế hoạch QL: lượt test lại của 467 xanh → merge --no-ff 467 vào nhánh gộp → đợt 5 phần 2 → lượt full; 467 hỏng → lượt full trên e5db4773f.
 - Đợt 5 phần 2 (commit rr vùng memory_guard): **bỏ** 34120f517 (nhiều việc nặng cùng lúc) và 9521aaaad (công tắc Settings, mặc định tắt) theo QL #2; **xét** 591fe9055 (nhận lệnh nặng sau quoting, node options, PowerShell, cmd — port TS), a8bd6b479 (đi ngược tổ tiên kiểm giờ bắt đầu, bỏ lần quét cũ), f03507c83 (xếp lần quét theo đồng hồ đơn điệu): lấy phần sửa lỗi nếu áp được lên heavy_gate bên mình + ppm467, không lấy hành vi chạy song song.
+
+## So từng file rr với cây gộp (điều kiện trước merge ghi lịch sử; 25/12 08:30, cây @667de9c4d, rr @47c59f516)
+1273 file rr đổi kể từ 617b2da05: **753 giống hệt** bản rr; **454 khác** (cả hai bên cùng sửa, hoặc chọn bên — xem từng đợt); **5** rr xoá và cây gộp cũng không còn; **2** rr xoá mà bên mình giữ; **59** rr có mà cây gộp không có. Danh sách đầy đủ: `D:\ppm-wt\ppm396-rr-compare.txt`.
+
+59 file vắng + 2 file giữ, đều đã có quyết định:
+| Nhóm | File | Quyết định |
+|---|---|---|
+| child_check (15 file) | `tasks/child_check/**` | Bỏ: giữ child_alerts, không chạy hai bộ (QL); V0 bỏ (QL 25/12) |
+| Gợi ý kiến trúc rr | `suggestions/{live,buffer,rules_tests}.rs`, `assistant/telegram/suggestion_button_tests.rs` | Bỏ: gợi ý bên mình làm gốc (QL #7); ca ppm/153 + person_text đã đưa vào |
+| Side panel Assistant (5a1357403) | `files/card_view.rs`, `tests/web/{assistant-dock-window,assistant-dock-window-cap,assistant-tab-on-visible-grid,assistant-window-chrome,terminal-fit-floor,window-panel-popout}.test.ts*`; giữ `card_files/smooth.rs` mà rr xoá | Bỏ: một lối vào Assistant (đợt 4) |
+| Assistant bản rr trùng bên mình | `assistant/{card_followup_rounds_tests,card_open_chat_tests,open_for_user_tests,report_args,mcp_sign_in_card,mcp_sign_in_sweep}.rs`, `chat/mcp_blocked_calls.rs` (4fd1a18a5), `chat/shared_context/{delegated_tests,reply_language_tests}.rs`, `tests/web/{assistant-waiting-cards,mcp-sign-in-card}.test.*` | Bỏ: bên mình làm gốc (đợt 4) |
+| Thẻ file web rr (404bb4c31, 5a1357403) | `tests/web/card-files.test.tsx`, `tests/web/card-file-view.test.ts` | Web thẻ file giữ bên mình (đợt 4b lấy nửa server) |
+| Trình phát video (#8) | `video-player/*` (3), `tests/web/video-*` (3); giữ `native-video.tsx` mà rr xoá | Bỏ theo QL #8 |
+| ppm/233 AccountCard chung | `tests/web/account-card-same-shape.test.tsx` | Bỏ (QL 25/12) |
+| ppm/157 nhiều việc nặng | `tests/web/heavy-jobs-max-setting.test.tsx` | Bỏ (QL #2) |
+| Console Host bản rr | `ops/console_host_{links,service}.rs` | Bỏ: bên mình đã port (đợt 6) |
+| live_mode test rr | `chat/live_mode_tests.rs` | Bỏ: live_mode bên mình làm gốc, ca của Thăng viết lại trong test bên mình (đợt 5) |
+| Đổi tên | `test_fake_script.rs` → `test_fakes.rs` | Đã có |
+| Ref TS | `scripts/build-ts-ref.sh`, `tests/contracts/test-build-ts-ref.sh` | Bỏ: ref TS không có ở đâu; 4 suite ghi deviation (QL 25/12) |
+| Mode-switch e2e (806c4cb9f) | `tests/e2e/fixtures/mode-switch-fake-codex.py` | Bỏ cùng commit (đợt 5) |
+| Báo cáo rr | `plans/reports/ppm-297-lowering-every-turn/*` | Bỏ: báo cáo nhánh rr (ea619307b) |
+
+Kết luận: không file rr nào vắng mà không có quyết định → được làm merge ghi lịch sử (`-s ours` về nội dung) tại `47c59f516` sau khi đợt 5 phần 2 xong.
+
+| 25/12 08:28 | Gộp ppm467 (`feat/ppm467-heavy-queue` @cff8c46e8, đã review, Mac 240/240) | merge --no-ff `da8e60588`, sạch; không đổi web; mọi file .rs cân ngoặc. Thêm tool Assistant `heavy_queue` (test phủ thẻ chưa chạy được: máy đang giữ một việc nặng khác) |
+| 25/12 08:33 | Giao đợt 5 phần 2 (chat d11d26e0, nhánh `merge/ppm396-w5d` gốc da8e60588) | bỏ 34120f517, 9521aaaad; xét 591fe9055, a8bd6b479, f03507c83 |
