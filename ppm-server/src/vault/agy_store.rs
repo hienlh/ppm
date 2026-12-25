@@ -1023,7 +1023,7 @@ mod tests {
         );
         fs::write(logs.join("transcript.jsonl"), &body).unwrap();
         fs::write(logs.join("transcript_full.jsonl"), &body).unwrap();
-        fs::write(logs.join("chunks").join("transcript").join("00000000.jsonl"), &body).unwrap();
+        fs::write(logs.join("chunks").join("transcript").join("00000000.jsonl"), body).unwrap();
         fs::create_dir_all(root.join("conversations")).unwrap();
         let db = root.join("conversations").join(format!("{id}.db"));
         let agy = Connection::open(&db).unwrap();
@@ -1292,7 +1292,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = "11111111-2222-4333-8444-555555555555";
         let (db, _agy) = fake_store(dir.path(), id);
-        let brain_dirs = vec![dir.path().join("brain")];
+        let brain_dirs = [dir.path().join("brain")];
         let redactor = TranscriptRedactor::default();
         redactor.note("ppm-chat-1", &both_vals());
         {
@@ -1587,7 +1587,7 @@ mod tests {
         let emoji_secret = "🔑🔐🔒ab7"; // 6 chars, 15 UTF-8 bytes
         let short8 = "S9K2M4P7"; // 8 bytes (< tag len -> "[vault]#")
         let short5 = "Q7W8Z"; // 5 bytes (< 7 -> "#####")
-        let secrets = vec![
+        let secrets = [
             ("Agy token".to_owned(), TOKEN_CANARY.to_owned()),
             ("Cafe".to_owned(), utf8_secret.to_owned()),
             ("Very long vault item name".to_owned(), short8.to_owned()),
@@ -1678,7 +1678,7 @@ mod tests {
     #[test]
     fn external_content_fts5_is_rebuilt_and_contentless_fts5_returns_incomplete() {
         let dir = tempfile::tempdir().unwrap();
-        let vals = vec![(TOKEN_NAME.to_owned(), TOKEN_CANARY.to_owned())];
+        let vals = [(TOKEN_NAME.to_owned(), TOKEN_CANARY.to_owned())];
 
         // 1. External-content FTS5 (`content='docs'`): scrub content table, then rebuild FTS5.
         let ext_db = dir.path().join("external_fts.db");
@@ -1719,7 +1719,7 @@ mod tests {
     #[test]
     fn wal_only_secret_skips_vacuum_when_rows_are_already_clean() {
         let dir = tempfile::tempdir().unwrap();
-        let vals = vec![(TOKEN_NAME.to_owned(), TOKEN_CANARY.to_owned())];
+        let vals = [(TOKEN_NAME.to_owned(), TOKEN_CANARY.to_owned())];
         let items = compile_items(&vals);
         let bytes = byte_items(&items);
 

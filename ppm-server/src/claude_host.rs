@@ -824,7 +824,7 @@ mod tests {
             (vec!["hook said: error: unknown option '--x'"], "Claude exited unsuccessfully (exit 1): hook said: error: unknown option '--x'"),
         ] {
             let (tx, mut conn, dir) = hand_fed();
-            crate::test_fake_script::write_fake_script(&dir.path().join("cli"), "#!/bin/sh\necho '2.1.92 (Claude Code)'\n");
+            crate::test_fakes::write_fake(&dir.path().join("cli"), "#!/bin/sh\necho '2.1.92 (Claude Code)'\n");
             lines.iter().for_each(|line| tx.send(QueryEvent::Stderr((*line).into())).unwrap());
             tx.send(QueryEvent::Exit { code: Some(1), signal: None }).unwrap();
             tx.send(QueryEvent::End { error: None }).unwrap();

@@ -1179,3 +1179,20 @@ Phạm vi: 28 file `.rs` đổi từ `f166ef94e` (lần cuối test biên dịch
 1. `let cards = ...; cards` có thể bị clippy `let_and_return` (clippy thường bỏ qua khi biến cần cho thứ tự drop).
 2. Bắt biến của `async move` với struct đã move một phần: đã né, nhưng nếu Mac vẫn báo E0382 ở `card_forward.rs` thì xem lại.
 3. Test chạy thật (không phải biên dịch) của 4b/4c chưa từng chạy: `settings_overnight_raise_tests` (server thật, route Overnight, thẻ `raise.rs`), `settings_autostart` (đọc HOME thật, chỉ đọc), `card_files::tests::audio_is_served_inline_as_its_type`, `card_relay` voice.
+
+## Soát test trước lượt full (đợt 5, nhánh `merge/ppm396-w5c`, gốc `8fd9f17d6`)
+
+Phạm vi: code test trong 72 file `.rs` đổi từ `f166ef94e` thuộc vùng đợt 5 (chat/**, claude.rs, claude_host.rs, codex*, vault/**, proxy/**, basic/**, schedules/**, specs/**, tab_tools/**, agent_transcript/**, accounts/**, collab/**). Không cargo; đọc lời gọi trong test với chữ ký hiện tại (5 người soát song song, kết quả kiểm lại trước khi sửa). Không đụng assistant/learn/overnight/ops/next_step.
+
+| Loại | Chỗ | Commit |
+|---|---|---|
+| Helper đổi tên | `claude.rs:1713`, `claude_host.rs:827`: `crate::test_fake_script::write_fake_script` → `crate::test_fakes::write_fake` | `10459d311` |
+| Thiếu thứ bên mình không có | `chat/socket_codex_vault_tests.rs`: import `super::live_mode_tests::{fixture_with, Fixture}` (fixture của rr) → fixture riêng trong file (`write_fake`) | `61ae90c11` |
+| Clippy | `vault/agy_store.rs` test: 4 `vec!` chỉ dùng như slice → mảng (`useless_vec`); `&body` ở lần dùng cuối → `body` | `c840946b8` |
+| Chữ ký / đường dẫn / field struct | không thấy lỗi: `pick_mode` 6 tham số, `LiveSessionState` 5 field, `Turn` 21 field, `Handle` 16 field, `SmartChat` 6 field, `SharedProviderContextOptions` 6 field, `TurnFacts`, `CodexCut`, `VaultRequestContext`… đều khớp | — |
+
+Không chắc (chỉ lộ khi chạy):
+- `socket_peer_turn_tests.rs`: 2 ca dựa vào cửa sổ 2 s của rr (đã biết; sửa theo hành vi bên mình nếu đỏ).
+- `tab_tools/work_stats` (ca range) cần `chat_provider` coi hàng `chat_sessions` trơn là claude; `basic/chat_fork` test Codex phụ thuộc `rollout::read` tìm file dưới home tài khoản.
+- Mọi module test `#[cfg(all(test, unix))]` (socket_*_tests, test_fakes) chỉ biên dịch trên Mac/Linux.
+- `tab_tools/codex_turns.rs`: `let lines = vec![..]; f(&lines)` có thể bị `useless_vec`, nhưng mẫu này có từ trước `f166ef94e` (không thuộc phần đổi).
