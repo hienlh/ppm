@@ -27,6 +27,8 @@ struct Fake {
     clock: Mutex<i64>,
     settings: Mutex<WakeSettings>,
     waker: Mutex<Option<&'static str>>,
+    /// The task every chat works on (In progress), when it has one.
+    task: Mutex<Option<String>>,
     /// Notes PPM put into chats: (chat, text).
     notes: Mutex<Vec<(String, String)>>,
     /// Lines of the manager's wakes.
@@ -84,6 +86,7 @@ impl Env for Fake {
             parent: (session_id != MANAGER).then(|| MANAGER.to_owned()),
             manager: Some(MANAGER.into()),
             waker: *self.waker.lock().unwrap(),
+            active_task: self.task.lock().unwrap().clone(),
             ..Default::default()
         })
     }
@@ -98,6 +101,7 @@ fn rig() -> (Arc<Fake>, Arc<Runner>) {
         clock: Mutex::new(T0),
         settings: Mutex::new(WakeSettings::default()),
         waker: Mutex::new(None),
+        task: Mutex::new(None),
         notes: Mutex::default(),
         manager_lines: Mutex::default(),
         manager_answer: Mutex::new(WakeOutcome::Sent),
@@ -116,6 +120,21 @@ fn ended(runner: &Runner, session: &str, text: &str) {
         turn_still_running: false,
         origin: Some("session".into()),
         stop: None,
+    });
+}
+
+/// A turn that stopped because the account it ran on is at its usage cap and no other could take it (ppm/481).
+fn held_at_a_cap(runner: &Runner, session: &str) {
+    let said = "lent reached its usage cap, so this chat stopped.";
+    runner.on_event(&Lifecycle::TurnEnded {
+        session_id: session.into(),
+        outcome: Outcome::Failed,
+        final_text: None,
+        error: Some(said.into()),
+        cancelled_by: None,
+        turn_still_running: false,
+        origin: Some("session".into()),
+        stop: Some(serde_json::json!({"subtype": crate::accounts::usage_caps::STOP_SUBTYPE, "message": said})),
     });
 }
 
@@ -245,4 +264,60 @@ async fn a_busy_manager_hears_of_it_at_a_later_tick() {
     runner.tick().await;
     assert_eq!(said(&fake), 2, "told: not again");
     assert_eq!(fake.notes.lock().unwrap().len(), 1, "and the child is not woken again");
+}
+/// ppm/481: the card for a chat held at an account's cap can be dismissed, and a dismissed card wakes nothing. The chat
+/// stays on the stall watch, so PPM wakes it after the quiet time (its turn then moves to an account under its caps).
+#[tokio::test]
+async fn a_chat_held_at_an_account_cap_is_woken_once_its_card_is_gone() {
+    let (fake, runner) = rig();
+    *fake.task.lock().unwrap() = Some("ppm/481".into());
+    message(&runner, CHILD, "Fix it.", "session");
+    held_at_a_cap(&runner, CHILD);
+    assert_eq!(runner.watch_snapshot().len(), 1, "a held chat stays on the list PPM watches");
+    advance(&fake, 9 * MIN);
+    runner.tick().await;
+    assert!(fake.notes.lock().unwrap().is_empty(), "not before the quiet time");
+    advance(&fake, MIN);
+    runner.tick().await;
+    let notes = fake.notes.lock().unwrap().clone();
+    let [(to, text)] = notes.as_slice() else { panic!("{notes:?}") };
+    assert_eq!(to, CHILD);
+    assert!(text.starts_with(STALL_WAKE_HEAD), "{text}");
+}
+
+/// ppm/481: a failed turn that is no account cap is still never stall-woken (the failed-turn alert is about those).
+#[tokio::test]
+async fn a_failed_turn_that_is_no_account_cap_stays_unwatched() {
+    let (fake, runner) = rig();
+    *fake.task.lock().unwrap() = Some("ppm/481".into());
+    message(&runner, CHILD, "Fix it.", "session");
+    runner.on_event(&Lifecycle::TurnEnded {
+        session_id: CHILD.into(),
+        outcome: Outcome::Failed,
+        final_text: None,
+        error: Some("API error".into()),
+        cancelled_by: None,
+        turn_still_running: false,
+        origin: Some("session".into()),
+        stop: Some(serde_json::json!({"subtype": "error_during_execution", "message": "API error"})),
+    });
+    assert!(runner.watch_snapshot().is_empty());
+    advance(&fake, 30 * MIN);
+    runner.tick().await;
+    assert!(fake.notes.lock().unwrap().is_empty());
+}
+
+/// ppm/481: the stop of a turn no lifecycle event carries (an internal turn's follow-up) is told to the manager by the
+/// chat itself, once.
+#[tokio::test]
+async fn the_manager_hears_of_a_cap_stop_the_lifecycle_did_not_carry() {
+    let (fake, runner) = rig();
+    runner.on_account_held(CHILD, "lent reached its usage cap, so this chat stopped.");
+    advance(&fake, MIN);
+    runner.tick().await;
+    let lines = fake.manager_lines.lock().unwrap().clone();
+    assert!(lines.iter().any(|l| l.contains(CHILD) && l.contains("usage cap")), "{lines:?}");
+    advance(&fake, MIN);
+    runner.tick().await;
+    assert_eq!(fake.manager_lines.lock().unwrap().iter().filter(|l| l.contains("usage cap")).count(), 1, "told once");
 }

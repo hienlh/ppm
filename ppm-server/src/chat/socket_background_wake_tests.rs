@@ -35,6 +35,7 @@ for _ in sys.stdin:
 
 struct Rig {
     _tmp: tempfile::TempDir,
+    server: Server,
     preview: Arc<Mutex<Preview>>,
     /// The command the chat actor took next with its CLI parked.
     task: tokio::task::JoinHandle<Option<Value>>,
@@ -54,6 +55,12 @@ async fn run_turn(turn: &str) -> Rig {
 /// `run_turn`, where `host_ended` makes the fake CLI's exit read as the SDK host PPM ended on purpose; the turn then
 /// leaves no CLI parked, so nothing is waited for after it.
 async fn run_turn_with(turn: &str, host_ended: bool) -> Rig {
+    start_rig(turn, host_ended, false).await
+}
+
+/// `run_turn_with`; `accounts` seeds two Claude accounts, `lent` (the one the chat's first turn runs on) and `spare`,
+/// both with room, and leaves the CLI unchecked after the turn: a test that caps `lent` closes it.
+async fn start_rig(turn: &str, host_ended: bool, accounts: bool) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("demo");
     std::fs::create_dir_all(&proj).unwrap();
@@ -65,6 +72,16 @@ async fn run_turn_with(turn: &str, host_ended: bool) -> Rig {
     let server = crate::test_server(home);
     let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
     db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy()]).unwrap();
+    if accounts {
+        for id in ["lent", "spare"] {
+            crate::accounts::seed_claude_account(&server, id, &format!("sk-ant-oat-{id}"));
+            crate::accounts::seed_claude_usage(&server, id, 0.10, 0.50);
+        }
+        // The higher priority is taken first while it has room: the chat's first turn runs on `lent`.
+        let mut lent = crate::accounts::store::account(&db, "claude", "lent").unwrap().unwrap();
+        lent["priority"] = json!(1);
+        crate::accounts::store::update(&db, "claude", &lent).unwrap();
+    }
     let output = tmp.path().join("bg1.output");
     std::fs::write(&output, "running waiting-window-e2e.mjs\r\n\u{1b}[31mcode: 'ERR_UNSUPPORTED_ESM_URL_SCHEME'\u{1b}[0m\r\n").unwrap();
     let dir = tmp.path().join("cli");
@@ -141,10 +158,10 @@ async fn run_turn_with(turn: &str, host_ended: bool) -> Rig {
         if host_ended {
             return None;
         }
-        assert!(turn.claude_warm.is_some(), "the CLI is parked after the turn");
+        assert!(accounts || turn.claude_warm.is_some(), "the CLI is parked after the turn");
         turn.next_idle_command(&mut inbox).await
     });
-    Rig { _tmp: tmp, preview, task, _commands: cmd_tx, sid, output, events: events_rx }
+    Rig { _tmp: tmp, server, preview, task, _commands: cmd_tx, sid, output, events: events_rx }
 }
 
 /// The task fails before the turn's last message; the CLI then opens its own turn to answer it.
@@ -334,4 +351,83 @@ send({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1', 'tool_
     let done = frames.iter().position(|f| f["type"] == "done").unwrap_or_else(|| panic!("the first turn ended: {frames:?}"));
     assert!(frames.iter().any(|f| f["type"] == "subagent_status"), "the task's end was heard: {frames:?}");
     assert_eq!(phases(&frames[done..]), vec!["idle"], "the chat stays idle: {frames:?}");
+}
+
+/// A task that ends after the turn's result; the parked CLI then opens a turn of its own (its `init`) to answer it, on the
+/// account it is signed in to.
+const LATE_END: &str = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
+assistant('a-1', 'started it')\n\
+result()\n\
+time.sleep(3.0)\n\
+send({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'status': 'completed', 'output_file': 'OUT', 'summary': 'done (exit code 0)', 'session_id': sid})\n\
+send({'type': 'system', 'subtype': 'init', 'session_id': sid, 'mcp_servers': []})";
+
+/// `lent` crosses the weekly cap its lender set (96% used of 95%) while the task still runs.
+fn cap_lent(rig: &Rig) {
+    crate::accounts::seed_claude_usage(&rig.server, "lent", 0.10, 0.96);
+    let db = crate::storage::open_known(&rig.server.home, Some(rig.server.db_id)).unwrap();
+    let mut a = crate::accounts::store::account(&db, "claude", "lent").unwrap().unwrap();
+    a["usageCaps"] = json!({"weekly": 95});
+    crate::accounts::store::update(&db, "claude", &a).unwrap();
+}
+
+fn count(rig: &Rig, sql: &str) -> i64 {
+    let db = crate::storage::open_known(&rig.server.home, Some(rig.server.db_id)).unwrap();
+    db.query_row(sql, [&rig.sid], |r| r.get(0)).unwrap()
+}
+
+/// ppm/481: the CLI's follow-up for a finished task would run on an account now at its usage cap. Another account can take
+/// it, so PPM closes that CLI before it spends and tells the chat what ended in a turn of its own: no error, no stop, no card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followup_on_an_account_at_its_cap_goes_on_with_another_account() {
+    let mut rig = start_rig(LATE_END, false, true).await;
+    let seen = frames_until(&mut rig.events, |seen| seen.iter().any(|f| f["type"] == "done")).await;
+    assert!(seen.iter().any(|f| f["type"] == "done"), "the first turn ended: {seen:?}");
+    cap_lent(&rig);
+    let task = std::mem::replace(&mut rig.task, tokio::spawn(async { None }));
+    let next = tokio::time::timeout(std::time::Duration::from_secs(30), task).await.expect("a command came").unwrap().expect("not closed");
+    assert_eq!(next["type"], "message", "{next}");
+    assert_eq!(next["_systemTurn"], true, "{next}");
+    let text = next["content"].as_str().unwrap();
+    assert!(text.contains("reached its usage cap") && text.contains("goes on with another account"), "{text}");
+    assert!(text.contains("(task bg1"), "the chat is told what ended: {text}");
+    assert_eq!(count(&rig, "SELECT count(*) FROM chat_turn_stops WHERE id=?1"), 0, "no stop is kept");
+    assert_eq!(count(&rig, "SELECT count(*) FROM assistant_cards WHERE session_id=?1 AND status='open'"), 0, "no card");
+    assert!(!rig.preview.lock().unwrap().warm, "the CLI on the capped account is closed");
+    // That note opens a turn that picks its account as any new turn does: not the one at its cap.
+    let (account, _) = crate::accounts::session_login_for(rig.server.clone(), rig.sid.clone(), "claude", None).await.unwrap().expect("an account");
+    assert_eq!(account, "spare");
+    let mut rest = Vec::new();
+    while let Ok(frame) = rig.events.try_recv() {
+        rest.push(frame);
+    }
+    assert!(!rest.iter().any(|f| f["resultSubtype"] == "error_accounts_capped" || f["type"] == "error"), "no error is shown: {rest:?}");
+}
+
+/// ppm/481: with the chat's hourly budget of notes spent, PPM cannot tell the chat what ended on another account, so the
+/// turn is stopped with its card as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followup_on_an_account_at_its_cap_stops_when_the_chat_cannot_be_told() {
+    let mut rig = start_rig(LATE_END, false, true).await;
+    let seen = frames_until(&mut rig.events, |seen| seen.iter().any(|f| f["type"] == "done")).await;
+    assert!(seen.iter().any(|f| f["type"] == "done"), "the first turn ended: {seen:?}");
+    let now = jiff::Timestamp::now().as_millisecond();
+    for _ in 0..crate::chat::background_wake::MAX_BACKGROUND_WAKES_PER_HOUR {
+        crate::chat::background_wake::record(crate::chat::background_wake::WakeRecord { at: now, session_id: rig.sid.clone(), kind: "background", reason: "earlier".into(), outcome: "delivered".into() });
+    }
+    cap_lent(&rig);
+    let mut stops = 0;
+    for _ in 0..200 {
+        stops = count(&rig, "SELECT count(*) FROM chat_turn_stops WHERE id=?1");
+        if stops > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(stops, 1, "the turn was stopped with a stop the chat keeps");
+    let stop: String = {
+        let db = crate::storage::open_known(&rig.server.home, Some(rig.server.db_id)).unwrap();
+        db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?1", [&rig.sid], |r| r.get(0)).unwrap()
+    };
+    assert!(stop.contains("error_accounts_capped"), "{stop}");
 }

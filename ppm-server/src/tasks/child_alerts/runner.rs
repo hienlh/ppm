@@ -112,11 +112,17 @@ impl Runner {
         let env = &*self.env;
         let mut w = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
         match event {
-            Lifecycle::TurnEnded { session_id, outcome, cancelled_by, turn_still_running, final_text, origin, .. } => {
+            Lifecycle::TurnEnded { session_id, outcome, cancelled_by, turn_still_running, final_text, origin, stop, .. } => {
                 let id = env.resolve(session_id);
                 let stopped = cancelled_by.is_some() || *outcome == Outcome::Stopped;
                 let failed = *outcome == Outcome::Failed;
-                w.stalls.turn_ended(&id, now, *turn_still_running, stopped, failed, final_text.as_deref(), origin.as_deref());
+                // A turn stopped for want of an account under its caps waits for one: held, not failed (ppm/481).
+                let held = failed && stop.as_ref().is_some_and(|s| s["subtype"] == crate::accounts::usage_caps::STOP_SUBTYPE);
+                if held {
+                    w.stalls.turn_held(&id, now, *turn_still_running);
+                } else {
+                    w.stalls.turn_ended(&id, now, *turn_still_running, stopped, failed, final_text.as_deref(), origin.as_deref());
+                }
                 w.chains.turn_ended(&id, now, *turn_still_running, stopped || failed);
             }
             Lifecycle::UserMessage { session_id, text, origin, .. } => {
@@ -131,6 +137,15 @@ impl Runner {
             }
             _ => {}
         }
+    }
+
+    /// A chat stopped at an account's usage cap that no other account could take (ppm/481), said directly because the
+    /// lifecycle does not carry every such stop: its manager is told, and the chat stays on the stall watch.
+    pub(crate) fn on_account_held(&self, session_id: &str, reason: &str) {
+        let env = &*self.env;
+        let (id, now) = (env.resolve(session_id), env.now());
+        self.wakes.lock().unwrap_or_else(|e| e.into_inner()).stalls.turn_held(&id, now, false);
+        self.alerts.lock().unwrap_or_else(|e| e.into_inner()).held_by_account(env, now, session_id, reason);
     }
 
     /// One chat wrote to another through `send_to_session` (`wait`: it blocks for the answer).

@@ -181,6 +181,14 @@ pub(crate) fn chat_message_sent(from: &str, to: &str, text: &str, wait: bool) {
     }
 }
 
+/// A chat stopped at an account's usage cap that no other account could take (ppm/481): its manager is told and the chat
+/// stays on the stall watch, so a dismissed card does not leave it standing still unseen.
+pub(crate) fn chat_held_by_account(session_id: &str, reason: &str) {
+    if let Some(runner) = RUNNER.get() {
+        runner.on_account_held(session_id, reason);
+    }
+}
+
 /// The chats PPM will wake if they stay quiet (stall wakes, wait chains), for the Assistant's `background_work`.
 pub(crate) fn watch_snapshot() -> Vec<Value> {
     RUNNER.get().map(|r| r.watch_snapshot()).unwrap_or_default()

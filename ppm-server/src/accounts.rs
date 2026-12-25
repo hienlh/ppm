@@ -526,6 +526,13 @@ pub(crate) async fn claude_cold_refusal(s: &Server, session: &str) -> Result<Opt
     Ok(Some(usage_caps::refusal_of("Claude", &capped, now, true).1))
 }
 
+/// Whether a Claude turn started now would find an account to run on (one under its caps, signed in, not held), asked
+/// without moving the rotation. A turn the CLI opened by itself on an account at its cap cannot move, so PPM closes that
+/// CLI and starts a turn of its own instead; it does so only when this says another account can take it (ppm/481).
+pub(crate) async fn claude_account_can_take_turn(s: Server, fable: bool) -> bool {
+    claude_accounts::can_pick(s, fable).await
+}
+
 /// What the next message to the existing chat `session` would be refused with, for a chat on any provider that has
 /// accounts (ppm/232): the provider's name and the reason, `None` when the turn would start. Warm Codex chats are held
 /// to their own account, every other by the cold rule of its provider.

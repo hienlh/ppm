@@ -139,6 +139,17 @@ impl StallWakes {
         };
     }
 
+    /// A turn ended because its account is at its usage cap and no other account could take it (ppm/481). The chat is
+    /// held, not failed, so it stays watched: a card says so, but one dismissed or left unread wakes nothing, and the
+    /// chat would stand still unseen. After the quiet time PPM wakes it as any chat on duty; that turn moves to an
+    /// account under its caps, or is held again.
+    pub(crate) fn turn_held(&mut self, id: &str, now: i64, still_running: bool) {
+        if still_running {
+            return;
+        }
+        self.state(id).watch = Some(Watch { ended_at: now, promise: None, origin: None });
+    }
+
     /// A message reached the chat. PPM's own stall wake keeps the count; anything else is someone else's turn and
     /// starts it again. Only the user's own message lifts the hold after the owner was told.
     pub(crate) fn message(&mut self, id: &str, text: &str, origin: &str, now: i64) {
