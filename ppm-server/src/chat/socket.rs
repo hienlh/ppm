@@ -6532,7 +6532,7 @@ impl Turn {
         self.close_capped_cli(conn, nested_spy).await?;
         self.emit(json!({"type":"phase_changed","phase":"idle"}));
         self.emit(json!({"type":"status_update","phase":"notice","message":format!("{label} reached its usage cap; the chat goes on with another account")}));
-        self.wake_for_task_ends("account_capped");
+        self.wake_for_task_ends("account_capped", Some(label));
         Ok(())
     }
     /// Drops `stop` from the chat and the store, and only it: one recorded since stays.
@@ -7931,7 +7931,7 @@ impl Turn {
                             let session=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
                             self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":"error_during_execution"}));
                             // The CLI was answering a background task's end: PPM tells the chat what it cut (ppm/371).
-                            if notification_turn {self.wake_for_task_ends("released");}
+                            if notification_turn {self.wake_for_task_ends("released", None);}
                         }
                         return Ok(());
                     }
@@ -9765,7 +9765,8 @@ impl Turn {
     /// itself, with what ended and the last lines of its output, behind any running turn. At most
     /// `MAX_BACKGROUND_WAKES_PER_HOUR` a chat; past it the wake is only logged and the chat's manager hears of the
     /// unanswered end through the chat alerts.
-    fn wake_for_task_ends(&self, why: &str) {
+    /// `capped_account`: the label of the account at its usage cap that `why == "account_capped"` moved the chat off.
+    fn wake_for_task_ends(&self, why: &str, capped_account: Option<&str>) {
         use super::background_wake as bw;
         let (ends, session) = {
             let mut p = self.preview.lock().unwrap();
@@ -9777,10 +9778,13 @@ impl Turn {
             return;
         }
         let now = jiff::Timestamp::now().as_millisecond();
-        let reason_text = match why {
-            "idle_output" => "your CLI could not answer it: PPM had already set your CLI aside between turns and closed it when it started a turn of its own",
-            "account_capped" => "the account your CLI ran on reached its usage cap, so PPM closed that CLI before it answered and this turn goes on with another account",
-            _ => "PPM had to close your CLI while it was opening a turn to answer it",
+        let reason_text: String = match why {
+            "idle_output" => "your CLI could not answer it: PPM had already set your CLI aside between turns and closed it when it started a turn of its own".into(),
+            "account_capped" => format!(
+                "the account your CLI ran on ({}) reached its usage cap, so PPM closed that CLI before it answered it, and any other background task of that CLI stopped with it; this turn runs on another account",
+                capped_account.unwrap_or("its account")
+            ),
+            _ => "PPM had to close your CLI while it was opening a turn to answer it".into(),
         };
         let what: Vec<String> = ends.iter().map(|e| format!("{} {}", e.task_id, e.status)).collect();
         let reason = if what.is_empty() { format!("background task ended ({why})") } else { format!("background task ended ({why}): {}", what.join(", ")) };
@@ -9792,7 +9796,7 @@ impl Turn {
             }
             return;
         }
-        let text = bw::background_message(&ends, reason_text, bw::read_tail);
+        let text = bw::background_message(&ends, &reason_text, bw::read_tail);
         let (server, project, id) = (self.server.clone(), self.project.clone(), self.id.clone());
         tokio::spawn(async move {
             let sent = deliver_system_note(server, project, id, "claude".into(), text).await;
@@ -9871,7 +9875,7 @@ impl Turn {
                         // A parked CLI writes turn output only when it opened a turn of its own: the answer to a
                         // background task's end. It went with the CLI, so PPM tells the chat instead (ppm/371).
                         if why == "idle_output" {
-                            self.wake_for_task_ends(why);
+                            self.wake_for_task_ends(why, None);
                         }
                     }
                     Idle::Tick => self.check_warm_claude(),

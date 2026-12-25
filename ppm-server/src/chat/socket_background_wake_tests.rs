@@ -389,7 +389,8 @@ async fn a_followup_on_an_account_at_its_cap_goes_on_with_another_account() {
     assert_eq!(next["type"], "message", "{next}");
     assert_eq!(next["_systemTurn"], true, "{next}");
     let text = next["content"].as_str().unwrap();
-    assert!(text.contains("reached its usage cap") && text.contains("goes on with another account"), "{text}");
+    assert!(text.contains("the account your CLI ran on (lent) reached its usage cap"), "the note names the account: {text}");
+    assert!(text.contains("this turn runs on another account"), "{text}");
     assert!(text.contains("(task bg1"), "the chat is told what ended: {text}");
     assert_eq!(count(&rig, "SELECT count(*) FROM chat_turn_stops WHERE id=?1"), 0, "no stop is kept");
     assert_eq!(count(&rig, "SELECT count(*) FROM assistant_cards WHERE session_id=?1 AND status='open'"), 0, "no card");
