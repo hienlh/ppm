@@ -22,8 +22,12 @@ const ML_CLIS: &[&str] = &[
     "stable-ts", "demucs", "spleeter", "torchrun", "deepspeed",
 ];
 
-/// Words in a script's file name that say it runs a model.
-const ML_SCRIPT_WORDS: &[&str] = &["whisper", "transcri", "train", "finetune", "fine_tune", "fine-tune", "infer", "diffus", "demucs"];
+/// Words of a script's file name (split at `_`, `-`, `.` and case changes are not split) that say it runs a model.
+/// Whole words only: `constraint_check.py` holds "train" and `parse_transcript.py` "transcri" without running one.
+const ML_SCRIPT_WORDS: &[&str] = &[
+    "whisper", "transcribe", "transcription", "train", "training", "finetune", "fine", "infer", "inference", "diffusion",
+    "demucs", "stt",
+];
 
 /// How much of a script is read for its imports.
 const SCRIPT_PEEK_BYTES: u64 = 64 * 1024;
@@ -83,7 +87,17 @@ pub(crate) fn imports_ml(source: &str) -> bool {
 /// Whether a script's file name says it runs a model.
 fn script_name_is_ml(script: &str) -> bool {
     let name = script.rsplit(['/', '\\']).next().unwrap_or(script).to_ascii_lowercase();
-    name.ends_with(".py") && ML_SCRIPT_WORDS.iter().any(|w| name.contains(w))
+    let Some(stem) = name.strip_suffix(".py") else {
+        return false;
+    };
+    let words: Vec<&str> = stem.split(['_', '-', '.', ' ']).filter(|w| !w.is_empty()).collect();
+    // "fine" counts only as "fine-tune" / "fine_tune".
+    words.iter().enumerate().any(|(i, w)| {
+        if *w == "fine" {
+            return words.get(i + 1) == Some(&"tune");
+        }
+        ML_SCRIPT_WORDS.contains(w) || w.starts_with("whisper")
+    })
 }
 
 /// Whether the script at `script` (relative to the probe's folder) imports a model library. False when the folder is
@@ -162,11 +176,12 @@ pub(crate) fn model_cli_hit(prog: &str, rest: &[String]) -> Option<Hit> {
 }
 
 /// Running processes that are a model job: a model module, a model tool, a script named for one.
+/// The model tool is the program itself (or the script Python runs), never a folder or file named in an argument.
 pub(crate) const PROCESS_PATTERNS: &[&str] = &[
     r#"python[0-9.]*w?(\.exe)?"?\s+(-\S+\s+)*-m\s*(whisper|faster_whisper|whisperx|stable_whisper|transformers|diffusers|demucs|spleeter|torch\.distributed\.(run|launch)|accelerate|vllm)\b"#,
-    r#"[\\/](whisper|whisperx|faster-whisper|insanely-fast-whisper|whisper-ctranslate2|demucs|torchrun|deepspeed)(\.exe)?("|\s|$)"#,
-    r#"^"?(whisper|whisperx|faster-whisper|insanely-fast-whisper|demucs|torchrun|deepspeed)(\.exe)?("|\s|$)"#,
-    r#"python[0-9.]*w?(\.exe)?"?\s+(-\S+\s+)*"?\S*(whisper|transcri|finetune|fine_tune)\S*\.py\b"#,
+    r#"^(?:"[^"]*[\\/]|[^"\s]*[\\/])?(whisper|whisperx|faster-whisper|insanely-fast-whisper|whisper-ctranslate2|demucs|torchrun|deepspeed)(\.exe)?"?(\s|$)"#,
+    r#"python[0-9.]*w?(\.exe)?"?\s+(-\S+\s+)*"?\S*[\\/](whisper|whisperx|faster-whisper|demucs|torchrun|deepspeed)"?(\s|$)"#,
+    r#"python[0-9.]*w?(\.exe)?"?\s+(-\S+\s+)*"?(\S*[\\/])?[^\s\\/"]*(whisper|transcribe|finetune|fine_tune|fine-tune)[^\s\\/"]*\.py\b"#,
 ];
 
 #[cfg(test)]
@@ -192,6 +207,8 @@ mod tests {
             "whisper audio.mp3 --model medium",
             "faster-whisper a.wav",
             "torchrun --nproc_per_node 4 main.py",
+            "python fine-tune-llm.py",
+            "python model_training.py",
             "accelerate launch train.py",
             r#"python -c "import whisper; whisper.load_model('large')""#,
             "cd D:\\Projects\\affiliate-video && python -m whisper a.mp3",
@@ -208,6 +225,10 @@ mod tests {
             "python -c \"print(1)\"",
             "whisper --help",
             "accelerate config",
+            "python constraint_check.py",
+            "python tools/parse_transcript.py",
+            "python retrain_notes_formatter.py --dry",
+            "python fine_print.py",
             "uv sync",
             "uv pip install torch",
             "pip install torch",
@@ -244,7 +265,12 @@ mod tests {
         assert!(is_heavy_process(r"C:\Users\PC\AppData\Roaming\Python\Scripts\whisper.exe a.mp3"));
         assert!(is_heavy_process("python transcribe_all.py --dir clips"));
         assert!(is_heavy_process("/opt/venv/bin/torchrun --nproc_per_node 2 train.py"));
+        assert!(is_heavy_process("/usr/bin/python3 /home/x/.local/bin/whisper a.mp3 --model large"));
+        assert!(is_heavy_process(r#""C:\Program Files\Whisper\whisper.exe" a.mp3"#));
         assert!(!is_heavy_process("python -m http.server"));
         assert!(!is_heavy_process("python scripts/hello.py"));
+        assert!(!is_heavy_process("python services/parse_transcript.py --serve-forever"), "a transcript parser is no model");
+        assert!(!is_heavy_process(r"code D:\Projects\whisper"), "a folder named whisper in an argument");
+        assert!(!is_heavy_process(r"C:\Windows\explorer.exe D:\models\whisper"));
     }
 }

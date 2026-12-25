@@ -187,10 +187,14 @@ fn rev_parse(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((top, hooks))
 }
 
+/// The first `MAX_HOOK_BYTES` of a regular file (a FIFO or device named like a hook is never opened for reading).
 fn read_capped(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let end = bytes.len().min(MAX_HOOK_BYTES);
-    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, MAX_HOOK_BYTES as u64), &mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn is_husky_dir(hooks_dir: &Path) -> bool {

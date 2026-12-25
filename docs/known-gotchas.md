@@ -50,3 +50,8 @@ has one line per gotcha; the details follow under "Gotchas".
   - Claude's `tool_result` of a `run_in_background` command comes at once: its lease waits for the task's end
     (`task_notification`). A lease nobody lets go goes with the chat loop (`SessionLeases`) or after 2 hours.
   - Each release writes `heavy-gate released … estimate=… lowest …` to ppm.log: tune the estimates from those lines.
+  - A lease claims every heavy process of its family (JS tools, Python, cargo, JVM/.NET, docker) first seen since it
+    was given, so a job's shell wrapper, `.cmd` shim or the jest a package script starts is not counted again. The
+    price: a terminal's job of the same family started while a lease is held is taken for that lease's.
+  - In Bypass, a call that Bypass's hard-limit hook stops on a card is not gated by the `heavy-gate` hook; the gate
+    runs once the card is approved, so a pending card never holds the machine's slot.

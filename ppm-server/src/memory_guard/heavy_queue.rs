@@ -110,6 +110,7 @@ pub struct Lease {
 #[derive(Debug, Clone)]
 pub struct Waiter {
     pub id: u64,
+    pub call_id: Option<String>,
     pub session_id: String,
     pub project: String,
     pub kind: HeavyKind,
@@ -159,7 +160,32 @@ pub struct Ledger {
     pub waiting: Vec<Waiter>,
     /// When each heavy pid was first seen.
     seen: HashMap<u32, i64>,
+    /// Calls whose result came back with no lease (the CLI gave up on them while their check waited, or they ran
+    /// before it answered): a check still waiting for one of them leaves the queue instead of taking a lease nothing
+    /// would let go. The newest `FINISHED_KEPT`.
+    finished: std::collections::VecDeque<(String, String)>,
     next_id: u64,
+}
+
+const FINISHED_KEPT: usize = 256;
+/// A heavy process first seen this long before a lease was given still counts as that lease's own (its start-up).
+const CLAIM_MARGIN_MS: i64 = 5_000;
+
+/// Jobs whose processes stand for one another: a package script runs jest or tsc, a shell or a `.cmd` shim wraps
+/// the tool, so a lease claims every process of its family that started with it.
+fn family(kind: HeavyKind) -> u8 {
+    match kind {
+        HeavyKind::TypeCheck
+        | HeavyKind::TestRunner
+        | HeavyKind::BunTest
+        | HeavyKind::BrowserTests
+        | HeavyKind::Bundler
+        | HeavyKind::ScriptGoal => 0,
+        HeavyKind::Pytest | HeavyKind::PythonMl => 1,
+        HeavyKind::Cargo => 2,
+        HeavyKind::JvmDotnet => 3,
+        HeavyKind::Docker => 4,
+    }
 }
 
 fn gb1(mb: i64) -> String {
@@ -232,25 +258,42 @@ impl Ledger {
         }
     }
 
-    /// The heavy processes no lease accounts for: each lease claims one running process of its own kind.
+    /// The heavy processes no lease accounts for. A lease claims every process of its family first seen since it was
+    /// given (less `CLAIM_MARGIN_MS`): the tool, the shell or shim around it, the runner a package script starts. A
+    /// process already running before any lease stays outside. The price: a terminal's job of the same family started
+    /// while a lease is held is taken for that lease's.
     pub fn outside(&self, procs: &[HeavyProc]) -> Vec<OutsideJob> {
-        let mut claims: HashMap<HeavyKind, usize> = HashMap::new();
-        for l in &self.leases {
-            *claims.entry(l.kind).or_default() += 1;
-        }
         let mut out = Vec::new();
         for p in procs {
-            match claims.get_mut(&p.kind) {
-                Some(n) if *n > 0 => *n -= 1,
-                _ => out.push(OutsideJob {
-                    pid: p.pid,
-                    kind: p.kind,
-                    cmdline: short(&p.cmdline, 160),
-                    first_seen: self.seen.get(&p.pid).copied().unwrap_or(0),
-                }),
+            let first_seen = self.seen.get(&p.pid).copied().unwrap_or(0);
+            let claimed = self
+                .leases
+                .iter()
+                .any(|l| family(l.kind) == family(p.kind) && first_seen >= l.admitted_at - CLAIM_MARGIN_MS);
+            if !claimed {
+                out.push(OutsideJob { pid: p.pid, kind: p.kind, cmdline: short(&p.cmdline, 160), first_seen });
             }
         }
         out
+    }
+
+    fn has_lease(&self, session: &str, call_id: &str) -> bool {
+        self.leases.iter().any(|l| l.session_id == session && l.call_id.as_deref() == Some(call_id))
+    }
+
+    /// Whether a call's result already came back with no lease to let go.
+    pub fn is_finished(&self, session: &str, call_id: &str) -> bool {
+        self.finished.iter().any(|(s, c)| s == session && c == call_id)
+    }
+
+    fn note_finished(&mut self, session: &str, call_id: &str) {
+        if self.is_finished(session, call_id) {
+            return;
+        }
+        if self.finished.len() >= FINISHED_KEPT {
+            self.finished.pop_front();
+        }
+        self.finished.push_back((session.to_owned(), call_id.to_owned()));
     }
 
     /// Memory (MB) the jobs still starting have not taken yet.
@@ -290,6 +333,7 @@ impl Ledger {
         let id = self.next_id;
         self.waiting.push(Waiter {
             id,
+            call_id: req.call_id.clone().filter(|c| !c.is_empty()),
             session_id: req.session_id.clone(),
             project: req.project.clone(),
             kind: job.kind,
@@ -384,9 +428,13 @@ impl Ledger {
         id
     }
 
-    /// A call's result came back: its lease goes, unless it is a background command that runs on.
+    /// A call's result came back: its lease goes, unless it is a background command that runs on. A result for a call
+    /// with no lease is remembered, so a check still waiting for it gives up instead of taking one.
     pub fn call_finished(&mut self, session: &str, call_id: &str) -> Option<Lease> {
-        let i = self.leases.iter().position(|l| l.session_id == session && l.call_id.as_deref() == Some(call_id))?;
+        let Some(i) = self.leases.iter().position(|l| l.session_id == session && l.call_id.as_deref() == Some(call_id)) else {
+            self.note_finished(session, call_id);
+            return None;
+        };
         if self.leases[i].background && !self.leases[i].detached {
             self.leases[i].detached = true;
             return None;
@@ -445,7 +493,20 @@ pub fn heavy_processes() -> Vec<HeavyProc> {
     list_command_lines()
         .into_iter()
         .filter(|p| p.pid != own)
-        .filter_map(|p| heavy_process_kind(&p.cmdline).map(|kind| HeavyProc { pid: p.pid, kind, cmdline: short(&p.cmdline, 300) }))
+        .filter_map(|p| heavy_process_kind(&p.cmdline).map(|kind| HeavyProc { pid: p.pid, kind, cmdline: p.cmdline }))
+        .collect()
+}
+
+/// Process command lines can carry what anyone typed (a token in an argument): through the vault's scrubber and
+/// PPM's command scrubber, whole, before they are shortened, as everything a chat or the Assistant is shown.
+pub fn scrub_procs(server: &Server, procs: Vec<HeavyProc>) -> Vec<HeavyProc> {
+    procs
+        .into_iter()
+        .map(|mut p| {
+            let scrubbed = crate::assistant::restart_scan::scrub_command(&p.cmdline);
+            p.cmdline = short(&server.vault.scrubber.scrub(&scrubbed, None), 300);
+            p
+        })
         .collect()
 }
 
@@ -475,9 +536,8 @@ struct InQueue<'a> {
 
 impl Drop for InQueue<'_> {
     fn drop(&mut self) {
-        if let Ok(mut l) = self.gate.0.ledger.lock() {
-            l.leave_queue(self.id);
-        }
+        // Even from a poisoned lock: a waiter left first in line would hold up everyone behind it.
+        self.gate.lock().leave_queue(self.id);
         self.gate.0.changed.notify_waiters();
     }
 }
@@ -508,7 +568,24 @@ impl HeavyCommandGate {
     /// Returns `None` at once if `cancel` fires while it waits.
     pub async fn check(&self, server: &Server, req: HeavyRequest, mut cancel: watch::Receiver<bool>) -> Option<String> {
         let (command, cwd) = (req.command.clone(), req.cwd.clone());
-        let job = tokio::task::spawn_blocking(move || heavy_job_for(&command, cwd.as_deref())).await.ok().flatten()?;
+        let job = match tokio::task::spawn_blocking(move || heavy_job_for(&command, cwd.as_deref())).await {
+            Ok(job) => job?,
+            // The classifier failed (a panic): held as a package script rather than let through unseen.
+            Err(e) => {
+                log_warn!("heavy-gate", "session={} could not classify a command ({e}): held as heavy", req.session_id);
+                HeavyJob::of(HeavyKind::ScriptGoal, &req.command, "command PPM could not classify")
+            }
+        };
+        let call = req.call_id.clone().filter(|c| !c.is_empty());
+        {
+            // The same call checked twice (two hooks, or a card approved after a hook already let it in) holds one lease.
+            let ledger = self.lock();
+            if let Some(c) = call.as_deref() {
+                if ledger.has_lease(&req.session_id, c) || ledger.is_finished(&req.session_id, c) {
+                    return None;
+                }
+            }
+        }
         let shown = {
             let scrubbed = crate::assistant::restart_scan::scrub_command(&req.command);
             short(&server.vault.scrubber.scrub(&scrubbed, Some(&req.session_id)), 160)
@@ -520,6 +597,10 @@ impl HeavyCommandGate {
             if *cancel.borrow() {
                 return None;
             }
+            // Listening before reading, so a lease let go while this one reads and decides still wakes it.
+            let notified = self.0.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let (block_gb, max_parallel) = api::db(server.clone(), |db| {
                 let raw: Option<String> =
                     db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0)).optional()?;
@@ -530,11 +611,16 @@ impl HeavyCommandGate {
             .unwrap_or((super::config::DEFAULT_MEMORY_BLOCK_FREE_GB, DEFAULT_HEAVY_MAX_PARALLEL));
             let reader = self.0.machine.unwrap_or(read_machine);
             let (free_mb, procs) = tokio::task::spawn_blocking(reader).await.unwrap_or((None, Vec::new()));
+            let procs = scrub_procs(server, procs);
             if *cancel.borrow() {
                 return None;
             }
             let verdict = {
                 let mut ledger = self.lock();
+                // Its result came back while it waited (the CLI gave up on the call): nothing to run, nothing to hold.
+                if call.as_deref().is_some_and(|c| ledger.is_finished(&req.session_id, c)) {
+                    return None;
+                }
                 let now = now_ms();
                 ledger.observe_processes(&procs, now);
                 ledger.observe_free(free_mb);
@@ -567,7 +653,7 @@ impl HeavyCommandGate {
                 Verdict::Hold(_) => {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(HEAVY_QUEUE_POLL_MS as u64)) => {}
-                        _ = self.0.changed.notified() => {}
+                        _ = &mut notified => {}
                         changed = cancel.changed() => {
                             // A dropped sender is the chat's loop gone: nothing is left to answer.
                             if changed.is_err() || *cancel.borrow() {
@@ -587,6 +673,8 @@ impl HeavyCommandGate {
         }
         let gone = self.lock().call_finished(session, call_id);
         self.released(gone.into_iter().collect(), "done");
+        // A check still waiting for this call wakes and leaves the queue.
+        self.0.changed.notify_waiters();
     }
 
     /// A background command's task ended.
@@ -789,6 +877,43 @@ mod tests {
         assert!(l.seen.is_empty());
     }
 
+    /// One job is one job: `npm test` (a package script) runs jest, a shell or a `.cmd` shim wraps it; all of them
+    /// started with the lease and are its own. A process running before the lease, or of another family, is not.
+    #[test]
+    fn a_lease_claims_the_processes_that_started_with_it() {
+        let mut l = Ledger::default();
+        let script = job(HeavyKind::ScriptGoal);
+        let older = HeavyProc { pid: 5, kind: HeavyKind::TypeCheck, cmdline: "node tsc --noEmit".into() };
+        l.observe_processes(std::slice::from_ref(&older), 0);
+        let w = l.enqueue(&req("pex", "a"), &script, String::new(), 10_000);
+        l.admit(w, &req("pex", "a"), &script, Some(30 * GB), 10_000);
+        let procs = vec![
+            older.clone(),
+            HeavyProc { pid: 6, kind: HeavyKind::BunTest, cmdline: "bash -c bun test".into() },
+            HeavyProc { pid: 7, kind: HeavyKind::TestRunner, cmdline: "node jest.js".into() },
+            HeavyProc { pid: 8, kind: HeavyKind::PythonMl, cmdline: "python -m whisper a.mp3".into() },
+        ];
+        l.observe_processes(&procs, 12_000);
+        assert_eq!(l.outside(&procs).iter().map(|o| o.pid).collect::<Vec<_>>(), vec![5, 8]);
+        // A process first seen a moment before the lease was given is still its start-up.
+        l.observe_processes(&[], 13_000);
+        l.observe_processes(&procs[1..2], 6_000);
+        assert!(l.outside(&procs[1..2]).is_empty());
+    }
+
+    #[test]
+    fn a_result_for_a_call_with_no_lease_is_remembered_for_its_waiting_check() {
+        let mut l = Ledger::default();
+        assert!(l.call_finished("pex", "gone").is_none());
+        assert!(l.is_finished("pex", "gone"));
+        assert!(!l.is_finished("other", "gone"), "per chat");
+        for i in 0..FINISHED_KEPT + 10 {
+            l.call_finished("pex", &format!("c{i}"));
+        }
+        assert_eq!(l.finished.len(), FINISHED_KEPT, "bounded");
+        assert!(!l.is_finished("pex", "gone"), "the oldest go first");
+    }
+
     #[test]
     fn first_come_first_served_and_refused_after_the_wait() {
         let mut l = Ledger::default();
@@ -917,6 +1042,34 @@ mod tests {
         // `SessionLeases` lets a chat's leases go when its loop ends.
         drop(SessionLeases { gate: gate.clone(), session_id: "s1".into() });
         assert!(gate.lock().leases.is_empty());
+    }
+
+    /// A call checked twice (Bypass's heavy-gate hook, then the check after a card) holds one lease, not a second wait
+    /// behind its own; a call whose result came back while it waited leaves the queue with no lease.
+    #[tokio::test]
+    async fn the_same_call_holds_one_lease_and_a_call_given_up_on_takes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let gate = HeavyCommandGate::with_machine(roomy);
+        let (_keep, rx) = watch::channel(false);
+        assert_eq!(gate.check(&server, ask("s1", "c1", "npx tsc"), rx.clone()).await, None);
+        let again = tokio::time::timeout(Duration::from_secs(2), gate.check(&server, ask("s1", "c1", "npx tsc"), rx.clone()))
+            .await
+            .expect("answered at once");
+        assert_eq!(again, None);
+        assert_eq!(gate.lock().leases.len(), 1);
+
+        let (g2, s2, rx2) = (gate.clone(), server.clone(), rx.clone());
+        let waiting = tokio::spawn(async move { g2.check(&s2, ask("s2", "c2", "npx jest"), rx2).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(gate.lock().waiting.len(), 1);
+        gate.call_finished("s2", "c2");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap(), None);
+        assert!(gate.lock().waiting.is_empty());
+        assert_eq!(gate.lock().leases.len(), 1, "only s1's");
+        // Asked again later, a finished call is not held.
+        assert_eq!(gate.check(&server, ask("s2", "c2", "npx jest"), rx).await, None);
+        assert_eq!(gate.lock().leases.len(), 1);
     }
 
     #[tokio::test]

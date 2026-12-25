@@ -7307,6 +7307,8 @@ impl Turn {
                     gate_cancel = GateCancelOnDrop(next_cancel_tx);
                     gate_cancel_rx = next_cancel_rx;
                     gate_gen = gate_gen.wrapping_add(1);
+                    // The old CLI's calls never run nor answer: the heavy-job leases they took go with them.
+                    self.server.memory_heavy_gate.release_session(&self.id, "CLI restarted");
                     conn=match &host_options{
                         Some(options)=>super::claude_spawn::open_turn_host(&self.server,&self.project,&self.id,&ai,restricted,login.token.as_deref(),
                             options,&hooks_init,Some(args.contains(&"--resume"))).await?,
@@ -8122,7 +8124,13 @@ impl Turn {
                             let tool_name = tool["tool_name"].as_str().unwrap_or("");
                             // Registered in every mode, since the mode can change while the CLI runs: outside Bypass the
                             // permission hook (`approve-write`) holds a heavy command itself, once the call is allowed.
-                            if mode == "bypassPermissions" && crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                            // A call Bypass's hard-limit hook stops on a card is held by the gate once that card is
+                            // approved (`GateComplete::UserApproved`), not here: a lease taken now would hold the
+                            // machine's slot while the user decides, and the second check would wait behind it.
+                            let to_card = mode == "bypassPermissions"
+                                && super::smart::limits_in_bypass(&self.server)
+                                && !super::smart::fixed_hard_limits(&self.server, tool_name, &tool["tool_input"], &cwd_str, tool["cwd"].as_str()).is_empty();
+                            if mode == "bypassPermissions" && !to_card && crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
                                 if let Some(cmd_str) = crate::memory_guard::heavy_queue::shell_request(&tool["tool_input"], tool["tool_use_id"].as_str(), &self.cwd, tool["cwd"].as_str(), &self.id, &self.project, "claude")
                                 {
                                     let srv = self.server.clone();
@@ -9631,6 +9639,8 @@ impl Turn {
                             }
                             account=Some((next,dir));
                             pending.clear();steer_calls.clear();name_calls.clear();smart_waiting.clear();heavy_waiting.clear();turn_error=None;
+                            // The replaced app-server's commands end with it: no `item/completed` will let their leases go.
+                            self.server.memory_heavy_gate.release_session(&self.id, "Codex app-server replaced");
                             params["threadId"]=json!(canonical);
                             rpc.request("thread/resume",params.clone()).await?;
                             let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});

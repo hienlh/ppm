@@ -43,14 +43,8 @@ pub(crate) async fn call(s: &Server, args: &Value) -> Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?;
-    // Process command lines can carry what a chat typed: through the vault's scrubber, as the leases' commands were.
-    let procs: Vec<_> = procs
-        .into_iter()
-        .map(|mut p| {
-            p.cmdline = s.vault.scrubber.scrub(&crate::assistant::restart_scan::scrub_command(&p.cmdline), None);
-            p
-        })
-        .collect();
+    // Process command lines can carry what a chat typed: scrubbed whole, then shortened.
+    let procs = crate::memory_guard::heavy_queue::scrub_procs(s, procs);
     let snapshot = s.memory_heavy_gate.snapshot(&procs, free_mb, block_gb, max_parallel);
     Ok(answer(snapshot, args))
 }
