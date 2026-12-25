@@ -545,7 +545,7 @@ impl Pump {
                     log_warn!("sdk-host", "a Claude message over 1 GiB was dropped (q {})", self.q);
                 }
                 QueryEvent::Stderr(line) => {
-                    let line = crate::claude::refusal_text(&crate::tasks::child_check::strip_ansi(&line));
+                    let line = crate::claude::refusal_text(&crate::chat::background_wake::strip_ansi(&line));
                     if !line.is_empty() && !crate::claude::is_suggestion(&line) {
                         last_stderr = Some(line);
                     }

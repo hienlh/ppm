@@ -930,10 +930,9 @@ impl Connection {
     /// so the session's close is asked (`claude_host::wait_for_confirmed_close`).
     pub(crate) async fn cancel_confirmed(self, session: &str) -> bool {
         match self.proc {
-            Proc::Host(link) => {
-                if link.close().await.is_err() {
-                    return false;
-                }
+            Proc::Host(mut link) => {
+                // `close` sends the Stop and does not wait; the host says when the CLI has gone.
+                link.close();
                 crate::claude_host::wait_for_confirmed_close(session).await
             }
             #[cfg(windows)]

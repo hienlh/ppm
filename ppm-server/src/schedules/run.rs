@@ -363,7 +363,7 @@ async fn drive_codex(
             schedule.get("permission_mode").filter(|v| !v.is_null()),
             None,
             false,
-            crate::chat::smart::limits_in_bypass(s),
+            crate::chat::smart::limits_in_bypass(s, false),
         )
         .map_err(|e| e.1)?;
 
