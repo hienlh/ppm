@@ -847,9 +847,10 @@ export function MessageList({
             <IdleCacheNotice promptCache={promptCache ?? null} />
           )}
           </div>
-          {/* pb-3: as tall as the scroll fade, so the last message at rest is never faded. */}
+          {/* pb-3: as tall as the scroll fade, so the last message at rest is never faded. A waiting card at the foot
+              gets room under it from md up: the scroll puck (hidden on a phone then) sat on its Submit button. */}
           {hasTrailing && (
-            <div className={cn("px-4 pt-4 pb-3 flex flex-col gap-4 select-none", dockApproval && "max-md:mt-auto")} data-chat-trailing="">
+            <div className={cn("px-4 pt-4 pb-3 flex flex-col gap-4 select-none", dockApproval && "max-md:mt-auto md:pb-12")} data-chat-trailing="">
               {liveApproval && (
                 <div className="max-md:order-last" data-live-approval="">
                   <PendingApprovalCard approval={liveApproval} onRespond={onApprovalResponse} projectName={projectName} />

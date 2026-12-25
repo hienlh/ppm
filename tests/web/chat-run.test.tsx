@@ -187,3 +187,23 @@ describe("a line in a list that changes", () => {
     expect(line("z").getAttribute("data-tool-status")).toBe("done");
   });
 });
+
+describe("a thinking line in a turn still running", () => {
+  const think = (content: string, end?: boolean) => ({ type: "thinking", content, ...(end ? { end } : {}) }) as ChatEvent;
+  const status = () => document.querySelector("[data-thinking-block]")!.getAttribute("data-tool-status");
+
+  it("spins while the block streams", async () => {
+    view = await mount(<InterleavedEvents events={[think("weighing "), think("it")]} isStreaming />);
+    expect(status()).toBe("running");
+  });
+
+  it("is done once the server says the block ended, though the turn waits on a card", async () => {
+    view = await mount(<InterleavedEvents events={[think("weighing it"), think("", true)]} isStreaming />);
+    expect(status()).toBe("done");
+    expect(groupEvents([think("weighing it"), think("", true)])).toEqual([{ kind: "thinking", content: "weighing it", ended: true }]);
+  });
+
+  it("spins again when a new block starts after one ended", () => {
+    expect(groupEvents([think("a"), think("", true), think("b")])).toEqual([{ kind: "thinking", content: "ab" }]);
+  });
+});

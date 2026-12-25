@@ -24,6 +24,8 @@ import { isAssistantProject } from "../../../shared/assistant-project";
 import { MarkdownContent } from "./message-markdown";
 import { ProviderBadge } from "./provider-selector";
 import { useAgentSessionContext } from "./agent-session-context";
+import { useIsMobile } from "@/hooks/use-is-mobile";
+import { modelDisplayName } from "@/lib/model-display-name";
 
 /** A session's title and provider as the session list knows them, for a target named by id only. */
 export function useKnownSession(sessionId: string | undefined): { title?: string; providerId?: string } {
@@ -50,6 +52,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
 }) {
   const [expanded, setExpanded] = useState(false);
   const classic = useClaudeCodeLook();
+  const isMobile = useIsMobile();
   const chat = useAgentSessionContext();
   const project = chat?.projectName || projectName || "";
   const result = output === undefined || isError ? null : sessionCollabToolResult(output);
@@ -63,8 +66,10 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const title = routedProject ? `${routedProject}'s manager` : result?.title ?? known.title ?? (call.tool === "create_session" ? call.title : undefined);
   const providerId = result?.providerId ?? known.providerId ?? (call.tool === "create_session" ? call.provider : undefined) ?? chat?.providerId;
   // A create shows the model and effort the new chat was given, so a pick made at creation is seen without a separate card.
+  // The model goes by its short name ("Opus 5.5", not "claude-opus-5-5"): the raw id is what got cut to "cla…" on the line.
+  const pickModel = call.tool === "create_session" ? result?.model ?? call.model : undefined;
   const pick = call.tool === "create_session"
-    ? [result?.model ?? call.model, result?.effort ?? call.effort].filter((v): v is string => !!v).join(" · ")
+    ? [pickModel ? modelDisplayName(pickModel) : undefined, result?.effort ?? call.effort].filter((v): v is string => !!v).join(" · ")
     : "";
   const kind = call.tool === "create_session" && (providerId === "codex" || result?.routed) ? result?.kind ?? call.kind : undefined;
   const state = sessionCollabCardState(call, { done, isError, hasOutput: output !== undefined });
@@ -92,7 +97,10 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
     reply && !reply.replied && !interrupted ? <span key="none" className="text-warning-ink max-md:hidden">no reply</span> : null,
     stopped ? <span key="stopped" className="max-md:hidden">{stoppedWait ? "wait cancelled" : "Stopped"}</span> : null,
   ].filter(Boolean);
-  const hasUnder = waiting || sent || !!result?.routed || (isError && !!rawText) || (!!reply && !reply.replied) || stopped || !!reply?.replied;
+  // "Sent · awaiting reply" sits beside the title from md up and only under it on a phone: counting it on a wide screen
+  // drew an empty block under the line that pushed the row off its centre.
+  const sentUnder = sent && isMobile;
+  const hasUnder = waiting || sentUnder || !!result?.routed || (isError && !!rawText) || (!!reply && !reply.replied) || stopped || !!reply?.replied;
 
   // What stays in sight under the header whether or not the card is open.
   const under = hasUnder && (
@@ -103,7 +111,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
           onStop={chat?.sessionId && project ? () => stopWaiting(project, chat.sessionId, call.tool === "send_to_session" ? call.sessionId : undefined) : undefined}
         />
       )}
-      {sent && <p className="md:hidden text-text-subtle">Sent · awaiting reply. Its answer comes in as a message.</p>}
+      {sentUnder && <p className="text-text-subtle">Sent · awaiting reply. Its answer comes in as a message.</p>}
       {result?.routed && (
         <p className="text-warning break-words select-text" data-collab-routed="">Asked for on Codex, started on Claude: the Codex week is down to its reserve for images, video and scripts. {result.routed.reason}</p>
       )}
@@ -211,10 +219,10 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
         <>
           {verb}{" "}
           {call.tool !== "session_status" && title && <span>{title} </span>}
-          {call.tool !== "session_status" && providerId && <ProviderBadge providerId={providerId} />}
-          {pick && <span data-collab-pick="" className="text-[10px] text-text-subtle"> {pick}</span>}
+          {call.tool !== "session_status" && providerId && <ProviderBadge providerId={providerId} size="sm" className="tl-badge" />}
+          {pick && <span data-collab-pick="" className="tl-quiet"> {pick}</span>}
           {kind && (
-            <span data-collab-kind={kind} className="ml-1 rounded-full border border-border px-1.5 text-[10px] leading-4 text-text-subtle">{kind}</span>
+            <span data-collab-kind={kind} className="tl-chip">{kind}</span>
           )}
           {call.tool === "session_status" && result?.sessions && (
             <>· {result.sessions.length} {result.sessions.length === 1 ? "session" : "sessions"}</>

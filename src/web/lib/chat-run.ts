@@ -18,7 +18,7 @@ export type ToolItem = {
 
 export type ChatItem =
   | { kind: "text"; content: string }
-  /** `ms`: how long it took, when known. `ended`: the server said it is over. Both only with `narration` on. */
+  /** `ms`: how long it took, when known (only with `narration` on). `ended`: the server said it is over. */
   | { kind: "thinking"; content: string; ms?: number; ended?: boolean }
   /** A sentence Claude wrote for the user, which reaches PPM as a thinking block. Only with `narration` on. */
   | { kind: "narration"; content: string }
@@ -78,8 +78,15 @@ export function groupEvents(events: readonly ChatEvent[], late?: ReadonlyMap<str
   const calls = new Map<string, ToolItem>();
   let text = "";
   let thinking = "";
+  // The last block of the run being read has ended. Without it a turn that stops to wait (a question card, an
+  // approval) kept its thinking line spinning: that line was still the last item of a turn still running.
+  let thinkingEnded = false;
   const flushText = () => { if (text) { items.push({ kind: "text", content: text }); text = ""; } };
-  const flushThinking = () => { if (thinking) { items.push({ kind: "thinking", content: thinking }); thinking = ""; } };
+  const flushThinking = () => {
+    if (thinking) items.push(thinkingEnded ? { kind: "thinking", content: thinking, ended: true } : { kind: "thinking", content: thinking });
+    thinking = "";
+    thinkingEnded = false;
+  };
   const endThinking = (end: { narration?: boolean; ms?: number }) => {
     if (!thinking) return;
     items.push(end.narration ? { kind: "narration", content: thinking } : { kind: "thinking", content: thinking, ms: end.ms, ended: true });
@@ -96,6 +103,7 @@ export function groupEvents(events: readonly ChatEvent[], late?: ReadonlyMap<str
       // An empty one marked `end` draws nothing: it only closes what was streamed just before it.
       if (!event.content && event.end) {
         if (narration) endThinking(event);
+        else if (thinking) thinkingEnded = true;
         continue;
       }
       flushText();
@@ -104,7 +112,10 @@ export function groupEvents(events: readonly ChatEvent[], late?: ReadonlyMap<str
         flushThinking();
         thinking = event.content;
         endThinking(event);
-      } else thinking += event.content;
+      } else {
+        thinking += event.content;
+        thinkingEnded = !!event.end;
+      }
       continue;
     }
     flushThinking();
