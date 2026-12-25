@@ -998,6 +998,8 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     // Snoozed cards come back when due; the first pass catches up what fell due while PPM was off.
     let snooze_wake = super::card_snooze_service::spawn_wake_loop(s.clone());
     let card_stats = super::card_weekly_stats::start(s.clone());
+    // A decision card held behind its series goes to the user as soon as the card ahead of it is answered.
+    let card_queue = super::card_queue::start(s.clone());
 
     let digest = Digest::new(digest_deps(&s, queue.clone()));
     digest.start();
@@ -1008,7 +1010,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         }
     });
 
-    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure, snooze_wake, card_stats]) });
+    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure, snooze_wake, card_stats, card_queue]) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
 }

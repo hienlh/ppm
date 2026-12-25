@@ -1,0 +1,218 @@
+//! The series queue on an in-memory database: one card of a matter waits at a time, the next goes the moment the one
+//! ahead leaves Waiting on you, the most pressing matter goes first, and urgent cards or a switched-off queue go
+//! straight through.
+use super::*;
+use crate::assistant::card_store::memory_db;
+
+const NOW: i64 = 1_800_000_000_000;
+const TODAY: &str = "2027-01-15";
+const PROJECT: &str = "/nxsys";
+const MANAGER: &str = "mgr-1";
+
+fn db() -> Connection {
+    let db = memory_db();
+    db.execute_batch(
+        "CREATE TABLE tasks(id TEXT PRIMARY KEY, project_key TEXT, number INTEGER, urgency TEXT, importance TEXT, due_date TEXT, deleted_at INTEGER);
+         INSERT INTO tasks VALUES('t-508','/nxsys',508,'later','nice',NULL,NULL),('t-621','/nxsys',621,'now','must',NULL,NULL),
+                                 ('t-700','/nxsys',700,'week','should',NULL,NULL);",
+    )
+    .unwrap();
+    db
+}
+
+fn report(title: &str) -> Map<String, Value> {
+    json!({"kind": "needs_decision", "title": title, "body": "b", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]})
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+/// What filing does to the database, as far as the queue reads it: an open decision card.
+fn file(db: &Connection, id: &str, title: &str, task: Option<&str>, at: i64) {
+    let payload = match task {
+        Some(t) => json!({"aboutTask": {"taskId": t, "ref": "#0", "title": "t"}}),
+        None => json!({}),
+    };
+    db.execute(
+        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at)
+         VALUES(?1,'needs_decision',?2,?3,?4,'',?5,'open',?6,?6)",
+        params![id, PROJECT, MANAGER, title, payload.to_string(), at],
+    )
+    .unwrap();
+}
+
+fn close(db: &Connection, id: &str, status: &str) {
+    db.execute("UPDATE assistant_cards SET status=?2 WHERE id=?1", params![id, status]).unwrap();
+}
+
+/// Sends a report through the queue the way `hold_if_series` does (without the duplicate guard): held, or filed.
+fn send(db: &Connection, settings: &Value, card_id: &str, title: &str, task: Option<&str>, at: i64) -> Decision {
+    let decision = decide(db, settings, PROJECT, MANAGER, &report(title), task).unwrap();
+    match &decision {
+        Decision::File => file(db, card_id, title, task, at),
+        Decision::Hold { key, .. } => {
+            enqueue(db, key, PROJECT, MANAGER, task, &report(title), at).unwrap();
+        }
+    }
+    decision
+}
+
+fn titles(released: &[Released]) -> Vec<String> {
+    released.iter().map(|r| r.args["title"].as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn three_cards_of_a_task_show_one_at_a_time() {
+    let db = db();
+    let on = json!({});
+    assert_eq!(send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW), Decision::File);
+    assert!(matches!(send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1),
+        Decision::Hold { position: 1, ref behind, .. } if behind == "HAL: máy pilot đặt ở đâu?"));
+    assert!(matches!(send(&db, &on, "c3", "HAL: code để repo nào?", Some("t-508"), NOW + 2), Decision::Hold { position: 2, .. }));
+
+    // Card 1 still waits: nothing goes.
+    assert!(claim_due(&db, true, NOW + 10, TODAY).unwrap().is_empty());
+
+    // The user answers card 1: card 2 goes at once, card 3 still waits behind it.
+    close(&db, "c1", "answered");
+    let released = claim_due(&db, true, NOW + 20, TODAY).unwrap();
+    assert_eq!(titles(&released), ["HAL: ai dựng máy pilot?"]);
+    assert_eq!(released[0].session_id, MANAGER);
+    file(&db, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 21);
+    assert!(claim_due(&db, true, NOW + 30, TODAY).unwrap().is_empty(), "card 3 waits for card 2");
+
+    close(&db, "c2", "answered");
+    assert_eq!(titles(&claim_due(&db, true, NOW + 40, TODAY).unwrap()), ["HAL: code để repo nào?"]);
+    // A report is let through once only.
+    assert!(claim_due(&db, true, NOW + 50, TODAY).unwrap().is_empty());
+}
+
+#[test]
+fn a_withdrawn_replaced_or_expired_card_lets_the_next_go() {
+    for status in ["dismissed", "gone", "resolved"] {
+        let db = db();
+        let on = json!({});
+        send(&db, &on, "c1", "Yoti: tạo key mới?", Some("t-621"), NOW);
+        send(&db, &on, "c2", "Yoti: tách sandbox?", Some("t-621"), NOW + 1);
+        close(&db, "c1", status);
+        assert_eq!(titles(&claim_due(&db, true, NOW + 10, TODAY).unwrap()), ["Yoti: tách sandbox?"], "{status}");
+    }
+}
+
+#[test]
+fn urgent_cards_and_cards_that_replace_one_go_straight() {
+    let db = db();
+    let on = json!({});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    let mut urgent = report("HAL đang ghi nhầm vào prod: tắt ngay?");
+    urgent["kind"] = json!("urgent");
+    assert_eq!(decide(&db, &on, PROJECT, MANAGER, &urgent, Some("t-508")).unwrap(), Decision::File);
+    let mut replacing = report("HAL: máy pilot đặt trên DR?");
+    replacing.insert("supersedes".into(), json!("c1"));
+    assert_eq!(decide(&db, &on, PROJECT, MANAGER, &replacing, Some("t-508")).unwrap(), Decision::File);
+}
+
+#[test]
+fn turned_off_it_files_everything_at_once() {
+    let db = db();
+    let off = json!({"card_queue": false});
+    assert!(!enabled(&off) && enabled(&json!({})));
+    assert_eq!(send(&db, &off, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW), Decision::File);
+    assert_eq!(send(&db, &off, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1), Decision::File);
+
+    // Cards held while it was on all go when it is turned off, though the card ahead still waits.
+    let db = db();
+    let on = json!({});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    send(&db, &on, "c3", "HAL: code để repo nào?", Some("t-508"), NOW + 2);
+    assert_eq!(titles(&claim_due(&db, false, NOW + 10, TODAY).unwrap()), ["HAL: ai dựng máy pilot?", "HAL: code để repo nào?"]);
+}
+
+#[test]
+fn the_most_pressing_matter_goes_first_and_a_series_keeps_its_order() {
+    let db = db();
+    let on = json!({});
+    // A later/nice task's card has waited longest; a now/must and a week/should task's cards came after.
+    send(&db, &on, "a1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "a2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    send(&db, &on, "b1", "Yoti: tạo key mới?", Some("t-621"), NOW + 2);
+    send(&db, &on, "b2", "Yoti: tách sandbox?", Some("t-621"), NOW + 3);
+    send(&db, &on, "c1", "Pentest: retest ngày nào?", Some("t-700"), NOW + 4);
+    send(&db, &on, "c2", "Pentest: ai làm báo cáo?", Some("t-700"), NOW + 5);
+    send(&db, &on, "n1", "Mua thêm RAM cho Mac?", None, NOW + 6);
+    for id in ["a1", "b1", "c1"] {
+        close(&db, id, "answered");
+    }
+    // One per series, now/must first, then week/should, then later/nice despite being the oldest.
+    assert_eq!(titles(&claim_due(&db, true, NOW + 10, TODAY).unwrap()), ["Yoti: tách sandbox?", "Pentest: ai làm báo cáo?", "HAL: ai dựng máy pilot?"]);
+}
+
+#[test]
+fn a_card_with_no_task_ranks_as_today_and_should() {
+    assert!(rank(&Value::Null) < rank(&json!({"urgency": "week", "importance": "must"})));
+    assert!(rank(&Value::Null) > rank(&json!({"urgency": "today", "importance": "must"})));
+    assert!(rank(&Value::Null) < rank(&json!({"urgency": "today", "importance": "nice"})));
+}
+
+#[test]
+fn a_numbered_run_is_a_series_and_a_date_is_not() {
+    let a = series_key(PROJECT, MANAGER, "#508 mục 1/8: máy pilot đặt ở đâu", None);
+    let b = series_key(PROJECT, MANAGER, "#508 mục 2/8: tách máy đọc ticket", None);
+    assert!(a.is_some());
+    assert_eq!(a, b);
+    assert_ne!(a, series_key(PROJECT, "mgr-2", "#508 mục 2/8: tách máy đọc ticket", None), "per manager chat");
+    assert_ne!(a, series_key(PROJECT, MANAGER, "#508 mục 2/5: khác", None), "another run");
+    assert_eq!(series_key(PROJECT, MANAGER, "EPS tháng 8: hạn HMRC 19/12, nháp nhắc", None), None);
+    assert_eq!(series_key(PROJECT, MANAGER, "Mua thêm RAM cho Mac?", None), None);
+
+    let db = db();
+    let on = json!({});
+    assert_eq!(send(&db, &on, "s1", "HAL (1/3): người duyệt plan T2/T3 bằng cách nào?", None, NOW), Decision::File);
+    assert!(matches!(send(&db, &on, "s2", "HAL (2/3): kết quả cuối mỗi ticket dùng mấy loại?", None, NOW + 1), Decision::Hold { .. }));
+    assert_eq!(send(&db, &on, "x1", "Mua thêm RAM cho Mac?", None, NOW + 2), Decision::File, "a card on its own is never held");
+}
+
+#[test]
+fn a_held_card_nobody_let_through_for_three_days_is_dropped() {
+    let db = db();
+    let on = json!({});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    close(&db, "c1", "answered");
+    assert!(claim_due(&db, true, NOW + STALE_MS + 10, TODAY).unwrap().is_empty());
+    let outcome: String = db.query_row("SELECT outcome FROM assistant_card_queue", [], |r| r.get(0)).unwrap();
+    assert_eq!(outcome, "dropped: stale");
+}
+
+#[test]
+fn the_manager_hears_where_its_card_waits_and_to_act_on_answers_at_once() {
+    let answer: Value = serde_json::from_str(&held_answer("q-1", 2, "HAL: máy pilot đặt ở đâu?")).unwrap();
+    assert_eq!(answer["queued"], true);
+    assert_eq!(answer["position"], 2);
+    let note = answer["note"].as_str().unwrap();
+    assert!(note.contains("number 2 in line behind \"HAL: máy pilot đặt ở đâu?\""), "{note}");
+    assert!(note.contains("act on it at once"), "{note}");
+    assert!(serde_json::from_str::<Value>(&held_answer("q-1", 1, "x")).unwrap()["note"].as_str().unwrap().contains("next in line"));
+}
+
+#[test]
+fn a_look_alike_card_is_left_to_the_duplicate_guard() {
+    let db = db();
+    file(&db, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    let second = report("HAL: ai dựng máy pilot?");
+    // Same task, no `distinct`: the guard will ask the manager what it is to card 1, so it is filed, not held.
+    assert!(guard_would_ask(&db, &json!({}), PROJECT, &second, Some("t-508"), true).unwrap());
+    let mut distinct = second.clone();
+    distinct.insert("distinct".into(), json!(true));
+    assert!(!guard_would_ask(&db, &json!({}), PROJECT, &distinct, Some("t-508"), true).unwrap(), "marked distinct: held");
+    assert!(!guard_would_ask(&db, &json!({}), PROJECT, &second, Some("t-508"), false).unwrap(), "no withdrawal: no guard");
+    assert!(!guard_would_ask(&db, &json!({"duplicate_card_guard": false}), PROJECT, &second, Some("t-508"), true).unwrap());
+}
+
+#[test]
+fn the_card_id_is_read_from_a_report_answer() {
+    let filed = crate::mcp_http::text_result(&json!({"cardId": "abc", "kind": "needs_decision"}).to_string(), false);
+    assert_eq!(text_card_id(&filed).as_deref(), Some("abc"));
+    assert_eq!(text_card_id(&crate::mcp_http::text_result("Not filed: …", true)), None);
+}

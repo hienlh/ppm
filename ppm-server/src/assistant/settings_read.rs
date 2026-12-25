@@ -595,6 +595,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let act_on_own = read_switch(raw, "act_on_own", false, &mut errors);
     let card_button_ai = read_switch(raw, "card_button_ai", true, &mut errors);
     let card_weekly_stats = read_switch(raw, "card_weekly_stats", false, &mut errors);
+    let card_queue = read_switch(raw, "card_queue", true, &mut errors);
     let card_lint = read_switch(raw, "card_lint", true, &mut errors);
     let report_expiry_days = read_report_expiry(raw.get("report_expiry_days"), &mut errors);
     let duplicate_card_guard = read_switch(raw, "duplicate_card_guard", true, &mut errors);
@@ -639,7 +640,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
         "quiet_hours": quiet_hours, "digest": digest, "restart_news": restart_news, "waiting_task_reminders": waiting_task_reminders,
         "rule_changes_need_approval": rule_changes_need_approval, "auto_readonly_commands": auto_readonly,
         "act_on_own": act_on_own, "db_write_connections": db_write, "report_file_dirs": report_dirs,
-        "card_button_ai": card_button_ai, "card_weekly_stats": card_weekly_stats, "card_lint": card_lint, "report_expiry_days": report_expiry_days,
+        "card_button_ai": card_button_ai, "card_weekly_stats": card_weekly_stats, "card_queue": card_queue, "card_lint": card_lint, "report_expiry_days": report_expiry_days,
         "duplicate_card_guard": duplicate_card_guard, "duplicate_title_percent": duplicate_title_percent,
         "unattended_budget": unattended_budget,
         "ai_messaging_level": ai_messaging_level, "ai_messaging_per_hour": ai_messaging_per_hour,

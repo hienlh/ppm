@@ -1732,7 +1732,7 @@ fn report_file_dirs(db: &Connection) -> Vec<String> {
 /// `report_to_assistant`, with one log line saying what came of it (filed, held, merged, refused).
 pub(crate) async fn call_report(s: Server, session_id: String, raw_args: Value) -> Result<Value, Failure> {
     let kind = raw_args["kind"].as_str().unwrap_or("?").to_owned();
-    let out = call_report_inner(s, session_id.clone(), raw_args).await;
+    let out = call_report_inner(s, session_id.clone(), raw_args, false).await;
     match &out {
         Ok(v) if v["isError"] == true => plog!(Info, "assistant-cards", &session_id, "report_to_assistant kind={kind} refused: {}", crate::mcp_http::outcome_line(v)),
         Ok(v) => plog!(Info, "assistant-cards", &session_id, "report_to_assistant kind={kind}: {}", crate::mcp_http::outcome_line(v)),
@@ -1741,10 +1741,17 @@ pub(crate) async fn call_report(s: Server, session_id: String, raw_args: Value) 
     out
 }
 
+/// Files a card PPM held in the series queue (`card_queue`) now that its turn came. The checks it passed when the manager
+/// sent it are not run again, and it is never held a second time.
+pub(crate) async fn file_queued(s: Server, session_id: String, raw_args: Value) -> Result<Value, Failure> {
+    call_report_inner(s, session_id, raw_args, true).await
+}
+
 async fn call_report_inner(
     s: Server,
     session_id: String,
     raw_args: Value,
+    queued: bool,
 ) -> Result<Value, Failure> {
     let args = raw_args.as_object().map(normalize_report_args).unwrap_or_default();
     let sid = session_id.clone();
@@ -1804,17 +1811,31 @@ async fn call_report_inner(
     }
 
     // The fixed-rule card check runs first: it costs nothing, and a card it sends back never reaches the AI check.
-    let lint_note = match super::card_lint::gate(&args, &caller.session_id, &assistant, jiff::Timestamp::now().as_millisecond()) {
-        super::card_lint::Gate::Refuse(refusal) => return Ok(text_result(&refusal, true)),
-        super::card_lint::Gate::File(note) => note,
+    let lint_note = match queued {
+        true => None,
+        false => match super::card_lint::gate(&args, &caller.session_id, &assistant, jiff::Timestamp::now().as_millisecond()) {
+            super::card_lint::Gate::Refuse(refusal) => return Ok(text_result(&refusal, true)),
+            super::card_lint::Gate::File(note) => note,
+        },
     };
 
     let check_key = super::card_button_check::report_key(&caller.session_id, args.get("title").and_then(Value::as_str).unwrap_or(""));
-    let check_note = match button_check(&s, &args, &caller.project_key, &check_key, &assistant).await {
-        ButtonCheck::Refuse(refusal) => return Ok(text_result(&refusal, true)),
-        ButtonCheck::FileWithNote(note) => Some(note),
-        ButtonCheck::File => None,
+    let check_note = match queued {
+        true => None,
+        false => match button_check(&s, &args, &caller.project_key, &check_key, &assistant).await {
+            ButtonCheck::Refuse(refusal) => return Ok(text_result(&refusal, true)),
+            ButtonCheck::FileWithNote(note) => Some(note),
+            ButtonCheck::File => None,
+        },
     };
+
+    // One card of a series in front of the user at a time: a decision card whose task or numbered run already has a
+    // card waiting is held, and filed when that card leaves Waiting on you.
+    if !queued {
+        if let Some(held) = super::card_queue::hold_if_series(&s, &caller.project_key, &caller.session_id, &args, withdraw_on(&ai), &assistant).await {
+            return Ok(text_result(&held, false));
+        }
+    }
 
     let requested = args.get("kind").and_then(Value::as_str).unwrap_or("").to_owned();
     if requested == "digest" {
