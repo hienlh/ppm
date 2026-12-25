@@ -1305,3 +1305,24 @@ Thứ tự QL giao: ppm470 → ppm468 → ppm462 → ppm475; mỗi nhánh một 
 ### Exe Windows (25/12, lane a)
 - Lần dựng đầu (`cross1` @50ea350b8) hỏng: `cargo build --locked` báo Cargo.lock cần cập nhật. Lock của nhánh gộp thiếu crate từ rr (ort, tokenizers, sea-g2p-rs và phụ thuộc) và minisign-verify; test không dùng `--locked` nên mỗi lần cargo tự bổ sung trên lane. Bổ sung offline bằng `cargo metadata --offline` (chỉ thêm; 5 dòng xoá là `"base64",` thành `"base64 0.22.1",`, cùng phiên bản; không dòng `version =` nào bị xoá). Phiên bản khớp lock của rr. `aa83654f9`.
 - `cross2` @aa83654f9: xanh, 880 s; sha có trong exe 3 lần. Stage `D:\ppm-rs-aa83654f9-stage\packages\packages\ppm-win32-x64`, sha256 `0fc1b0e9…0e810`, 220 653 392 byte. Chạy thử: health 200, `/` 200, dừng sạch.
+
+## Gộp tiếp cho 0.28.1 (25–26/12)
+
+| Nhánh | Commit gộp | Xung đột |
+|---|---|---|
+| origin/merge/ppm396-rust-rewrite (Thăng, 7 commit tới 145430ae2) | d1d132e59 | không |
+| ppm/343 (sửa review), ppm/478 | 70f4ef886, 6119b87ae | không (QL gộp) |
+| fix/ppm465-windows-path-holes | 29c8968fa | không (chat 465 gộp) |
+| fix/ppm494-toolline-alignment-0281 (e5e4ed25f) | 74ca7abdf | không |
+| ppm404/p2-live-state (657356054) | fce085dd8 | 3 file, xem dưới |
+| rust-beta4/ppm425-account-priority (d7e9647d2) | 5dd0056bd | không |
+| fix/ppm485-schedule-auto-pause-notice (7e38e7ebe) | 451c62304 | không |
+| feat/ppm482-presigned-paper-core (5869dedf0) | 2b03eeb2d | 1 file, xem dưới |
+
+Cách giải (đều lấy cả hai bên):
+- `assistant/settings_entries.rs` `KEPT_WHEN_UNNAMED`: giữ 3 khoá của 478 (`card_lint`, `card_weekly_stats`, `card_queue`) và thêm `watched_machines` của 404 sau `timezone_secondary`; mảng thành 31 phần tử (đếm lại: 31, không trùng).
+- `assistant/startup.rs` `Started.mirror`: `vec![mirror, announcer, task_closure, snooze_wake, card_stats, card_queue, live_refresher]` (cùng kiểu `JoinHandle<()>`).
+- `web/.../assistant-digest-quiet-section.tsx`: kiểu và giá trị đầu giữ `cardLint/cardWeeklyStats/cardQueue` (478) và thêm `watchedMachines` (404).
+- `web/lib/ppm-tool-call.ts`: import cả `machinesToolSummary` (404) lẫn `paperToolSummary` (482); hai chuỗi `??` thành `… memory ?? paper ?? spec ?? machines` và `… memory ?? paper ?? machines ?? generic`.
+
+Kiểm trên 6119b87ae (trước 465/494/404/425/485/482): Mac biên dịch test xanh 482 s; 8 filter 1763/0 (assistant:: 1321, ai_messages::blocked 1, smart_approval 27, machine_guard 21, notifications 76, supervisor::watchdog 12, tasks:: 133, collab:: 175); tsc 0; bun tests/web cả bộ 1670/14 hỏng/2 lỗi, 5 file hỏng chạy riêng đều xanh (38/38).
