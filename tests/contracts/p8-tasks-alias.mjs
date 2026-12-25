@@ -9,7 +9,11 @@ const AG_ORIG_TASK = "44444444-4444-4444-8444-444444444444";
 const MGR_TASK = "55555555-5555-4555-8555-555555555555";
 
 const refs = {};
-function recordOrCompare(key, port, value) {
+// What TS does not have (`dueAt`, `milestones`), and its checker's last verdict, which ppm-rs does not show
+// (docs/deviations.md, "State of the chat working on a task").
+const ONLY_ONE_SIDE = new Set(["dueAt", "milestones", "check"]);
+function recordOrCompare(key, port, both) {
+    const value = JSON.parse(JSON.stringify(both, (k, v) => (ONLY_ONE_SIDE.has(k) ? undefined : v)));
     if (port === 8305) refs[key] = value;
     else assert.deepEqual(value, refs[key], `TS vs Rust mismatch for ${key}`);
 }
@@ -87,7 +91,7 @@ for (const [port, home, file, query, isTs] of [
     insTask.run(CODEX_ORIG_TASK, key, 3, "Codex orig id task", "orig-codex-1");
     insTask.run(AG_ORIG_TASK, key, 4, "Antigravity orig id task", "orig-ag-1");
 
-    // Child check stored under pre-migration alias for AG_LIVE_TASK
+    // Child check stored under pre-migration alias for AG_LIVE_TASK: TS shows it, ppm-rs shows it on no task.
     db.query("INSERT INTO task_child_checks(task_id,session_id,state,checked_at,last_progress_at) VALUES(?,'orig-ag-1','running',2000,1500)").run(AG_LIVE_TASK);
 
     // Session links on AG_LIVE_TASK referencing migrated Codex and Antigravity sessions
@@ -119,7 +123,7 @@ for (const [port, home, file, query, isTs] of [
             title: "Antigravity migrated worker",
             providerId: "antigravity",
             state: "idle",
-            check: { state: "running", since: 1500, lastProgressAt: 1500 },
+            check: isTs ? { state: "running", since: 1500, lastProgressAt: 1500 } : null,
         },
     });
     assert.equal(listTasks[2].workingSessionId, "thread-codex-1");

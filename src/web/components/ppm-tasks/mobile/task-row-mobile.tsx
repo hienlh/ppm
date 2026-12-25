@@ -78,7 +78,7 @@ export function TaskRowMobile(p: TaskRowMobileProps) {
             {p.progress && p.progress.total > 0 && <span className="font-mono text-[11px]">{p.progress.done}/{p.progress.total}</span>}
             {/* Out of the daily list, its chat is one tap away on its page: the row keeps room for the rest. */}
             {!task.snoozed && (
-              <TaskWorkingSessionChip working={p.working ?? task.workingSession} check={task.check} className={waiting || snoozeShown ? "shrink-[8]" : "shrink-[3]"}
+              <TaskWorkingSessionChip working={p.working ?? task.workingSession} className={waiting || snoozeShown ? "shrink-[8]" : "shrink-[3]"}
                 onOpen={(sid) => p.onOpenChat(task, sid)} onStartChat={() => p.onStartChat(task)} />
             )}
             {task.snoozed && p.onUnsnooze && <UnsnoozeButton onClick={() => p.onUnsnooze!(task)} />}

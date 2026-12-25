@@ -615,33 +615,6 @@ fn js_val_str(v: &Value) -> String {
     }
 }
 
-fn child_check_for(db: &Connection, task: &Value) -> rusqlite::Result<Option<mcp_format::ChildCheck>> {
-    let Some(ws) = task["workingSessionId"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let task_id = task["id"].as_str().unwrap_or("");
-    let row: Option<(String, String, i64, Option<i64>)> = db
-        .query_row(
-            "SELECT session_id, state, checked_at, last_progress_at FROM task_child_checks WHERE task_id=?",
-            [task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((chk_sid, state, checked_at, last_progress_at)) = row else {
-        return Ok(None);
-    };
-    let live_chk = mcp_create::resolve_live_id(db, &chk_sid)?;
-    let live_ws = mcp_create::resolve_live_id(db, ws)?;
-    if live_chk != live_ws {
-        return Ok(None);
-    }
-    Ok(Some(mcp_format::ChildCheck {
-        state,
-        checked_at,
-        last_progress_at,
-    }))
-}
-
 fn count_snoozed_for_scope(db: &Connection, scope: &[ProjectRef], today: &str) -> rusqlite::Result<usize> {
     if scope.is_empty() {
         return Ok(0);
@@ -683,8 +656,7 @@ fn working_session_state_text(
     let Some(proj) = info.project.as_deref() else {
         return Ok("gone".into());
     };
-    let phase = super::session_phase(chats, proj, &info.row_id, &info.live_id);
-    let state = super::session_state_label(&phase);
+    let state = super::session_state(chats, proj, &info.row_id, &info.live_id);
     let trimmed = info.title.as_deref().unwrap_or("").trim();
     if trimmed.is_empty() {
         Ok(state.to_owned())
@@ -1081,7 +1053,7 @@ async fn call_list(
     a: Map<String, Value>,
 ) -> Result<Value, api::Failure> {
     let (is_assistant, canonical, _, _) = turn_provenance(&s, &project, &session);
-    let now = jiff::Timestamp::now().as_millisecond();
+    let chats = s.chats.clone();
     let today = jiff::Zoned::now().date().to_string();
     api::db(s, move |db| {
         let tx = db.transaction()?;
@@ -1222,7 +1194,11 @@ async fn call_list(
             None => DEFAULT_LIST_LIMIT,
         };
         let total = tasks.len();
-        let shown = &tasks[..total.min(limit)];
+        tasks.truncate(limit);
+        for t in &mut tasks {
+            list::decorate(&tx, &chats, t)?;
+        }
+        let shown = &tasks;
         let snoozed_out = if include_snoozed {
             0
         } else {
@@ -1262,8 +1238,7 @@ async fn call_list(
                     lookups.get(pkey).unwrap()
                 }
             };
-            let check = child_check_for(&tx, t)?;
-            lines.push(mcp_format::task_line(t, lookup, check.as_ref(), now));
+            lines.push(mcp_format::task_line(t, lookup));
         }
         let more = if total > shown.len() {
             format!(" ({} more: narrow the filter or raise limit)", total - shown.len())
@@ -1290,7 +1265,6 @@ async fn call_get(
 ) -> Result<Value, api::Failure> {
     let (is_assistant, canonical, _, _) = turn_provenance(&s, &project, &session);
     let chats = s.chats.clone();
-    let now = jiff::Timestamp::now().as_millisecond();
     api::db(s, move |db| {
         let tx = db.transaction()?;
         let ai = mcp_create::read_ai_settings_strict(&tx)?;
@@ -1319,7 +1293,6 @@ async fn call_get(
         };
         let pkey = task["projectKey"].as_str().unwrap_or("");
         let lookup = mcp_format::ProjectLookup::load(&tx, pkey)?;
-        let check = child_check_for(&tx, &task)?;
         let children = list::related(&tx, &chats, None, Some(&id), false)?;
         let hist = history::recent_for_task(&tx, &id, 20)?;
         let link_states = detail::link_states(&tx, &chats, &task)?;
@@ -1327,18 +1300,14 @@ async fn call_get(
             Some(ws) => Some(working_session_state_text(&tx, &chats, ws)?),
             None => None,
         };
-        let body = mcp_format::task_detail(
-            &mcp_format::TaskDetail {
-                task: &task,
-                lookup: &lookup,
-                check: check.as_ref(),
-                children: &children,
-                history: &hist,
-                link_states: &link_states,
-                session_state: session_state.as_deref(),
-            },
-            now,
-        );
+        let body = mcp_format::task_detail(&mcp_format::TaskDetail {
+            task: &task,
+            lookup: &lookup,
+            children: &children,
+            history: &hist,
+            link_states: &link_states,
+            session_state: session_state.as_deref(),
+        });
         Ok(text_result(&body, false))
     })
     .await
@@ -1370,11 +1339,7 @@ async fn call_project(
             Resolve::Refuse(msg) => return Ok(refuse_res(&msg)),
         };
         let proj = &scope[0];
-        let (enabled, interval): (bool, i64) = tx.query_row(
-            "SELECT enabled, check_interval_min FROM task_projects WHERE project_key=?",
-            [&proj.key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let enabled: bool = tx.query_row("SELECT enabled FROM task_projects WHERE project_key=?", [&proj.key], |r| r.get(0))?;
         let has_manager: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",
             [&proj.key],
@@ -1464,7 +1429,7 @@ async fn call_project(
         };
         let lines = vec![
             format!(
-                "project {}: Tasks {}; {}; handed-off work checked every {interval} min",
+                "project {}: Tasks {}; {}",
                 mcp_format::clean(&proj.name, 100),
                 if enabled { "on" } else { "off" },
                 if has_manager {
@@ -2450,16 +2415,6 @@ async fn call_project_update(
             }
         }
 
-        if let Some(interval) = a.get("check_interval_min") {
-            match run_step(&tx, |c| {
-                config::set_check_interval_with(c, &proj.key, interval, &actor)
-            }) {
-                Ok(()) => done.push(format!("check interval {} min", js_val_str(interval))),
-                Err(e) if e.0.is_client_error() => return fail_partial(tx, &done, &e.1),
-                Err(e) => return Err(e),
-            }
-        }
-
         if done.is_empty() {
             return Ok(refuse_res("Nothing to change: name at least one change."));
         }
@@ -2698,7 +2653,7 @@ mod tests {
                     "name":"ppm_task_project_update",
                     "arguments":{
                         "add_members":[{"name":"Alice","github_login":"alice"}],
-                        "check_interval_min":999
+                        "delete_fields":["no_such_field"]
                     }
                 }
             }),
@@ -2712,11 +2667,17 @@ mod tests {
         let count: i64 = db
             .query_row("SELECT count(*) FROM task_members WHERE name='Alice'", [], |r| r.get(0))
             .unwrap();
-        let interval: i64 = db
-            .query_row("SELECT check_interval_min FROM task_projects WHERE project_key=?", [&alpha_path], |r| r.get(0))
-            .unwrap();
         assert_eq!(count, 1);
-        assert_eq!(interval, 30);
+
+        // How often handed-off work is checked is no setting any more: nothing reads it.
+        let (_, res) = post_mcp(
+            &app,
+            "tok-mgr",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ppm_task_project_update","arguments":{"check_interval_min":15}}}),
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], true, "{res}");
+        assert!(res["result"]["content"][0]["text"].as_str().unwrap().contains("Nothing to change"), "{res}");
     }
 
     #[tokio::test]
@@ -2917,5 +2878,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(super::waiting_on_user_hint(&db, "t1", "ppm/7").unwrap(), None);
+    }
+
+    /// Nothing has written `task_child_checks` since `child_alerts` took over, and an install moved from TS still holds
+    /// its rows, some with fractional times: they once said "stalled N min" for good, or failed the whole list.
+    #[tokio::test]
+    async fn an_old_check_row_is_not_read_and_a_task_shows_its_chats_live_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let path = server.home.join("alpha").to_string_lossy().into_owned();
+        seed_project(&server, "alpha", &path, Some("mgr-1"));
+        let db = super::super::store::open_db(&server).unwrap();
+        let status: String = db.query_row("SELECT id FROM task_statuses WHERE project_key=? AND base_group='active' LIMIT 1", [&path], |r| r.get(0)).unwrap();
+        for (number, chat, parent) in [(1, "quiet-chat", None), (2, "busy-chat", Some("t1")), (3, "card-chat", None)] {
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'alpha',?1,'2026-12-01T00:00:00Z')", [chat]).unwrap();
+            db.execute(
+                "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,parent_id,working_session_id,handed_off_at,created_at,updated_at)
+                 VALUES('t'||?1,?2,?1,'T',?3,'later','should',?4,?5,1000,0,0)",
+                params![number, path, status, parent, chat],
+            )
+            .unwrap();
+            db.execute("INSERT INTO task_child_checks(task_id,session_id,state,checked_at,last_progress_at) VALUES('t'||?1,?2,'stalled',2000.75,1500.5)", params![number, chat]).unwrap();
+        }
+        drop(db);
+        server.chats.set_test_origin("alpha", "busy-chat", None);
+        server.chats.set_test_origin("alpha", "card-chat", None);
+        let card = json!({"type":"approval_request","requestId":"r1","tool":"Bash","input":{"command":"ls"}});
+        assert!(matches!(server.chats.try_offer_card("alpha", "card-chat", card), crate::chat::socket::Offer::Shown));
+        server.sessions_tokens.insert_test("tok-mgr", "alpha", "mgr-1");
+        let app = tasks::routes().route("/api/sessions-mcp", post(mcp::sessions)).with_state(server.clone());
+
+        let resp = app.clone().oneshot(Request::builder().uri("/api/tasks?project=alpha").body(Body::empty()).unwrap()).await.unwrap();
+        let status = resp.status();
+        let list: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let mut shown: Vec<_> = list["data"]["tasks"].as_array().unwrap().iter().map(|t| (t["number"].clone(), t["workingSession"]["session"]["state"].clone(), t["check"].clone())).collect();
+        shown.sort_by_key(|(n, ..)| n.as_i64());
+        assert_eq!(shown, [(json!(1), json!("idle"), Value::Null), (json!(2), json!("running"), Value::Null), (json!(3), json!("waiting_card"), Value::Null)]);
+
+        let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let text = |v: &Value| v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_owned();
+        let (_, list) = post_mcp(&app, "tok-mgr", call(PPM_TASK_LIST_TOOL, json!({}))).await;
+        let list = text(&list);
+        assert!(list.contains("working chat busy-chat (running)"), "{list}");
+        assert!(list.contains("working chat card-chat (waiting on a card)"), "{list}");
+        assert!(list.contains("working chat quiet-chat") && !list.contains("working chat quiet-chat ("), "{list}");
+        // Its child task is one line, and says what the chat doing it does.
+        let (_, one) = post_mcp(&app, "tok-mgr", call(PPM_TASK_GET_TOOL, json!({"task": "1"}))).await;
+        let one = text(&one);
+        let children = one.split_once("children:").unwrap_or_else(|| panic!("{one}")).1;
+        assert!(children.contains("working chat busy-chat (running)"), "{one}");
+        assert!(!one.contains("stalled") && !one.contains("last check"), "{one}");
     }
 }

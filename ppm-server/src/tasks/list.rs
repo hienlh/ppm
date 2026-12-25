@@ -49,7 +49,8 @@ pub(super) async fn list(
     }).await
 }
 
-fn decorate(
+/// Adds what a task row alone does not say: the chat working on it and that chat's live state.
+pub(super) fn decorate(
     db: &Connection,
     chats: &crate::chat::socket::Chats,
     t: &mut Value,
@@ -74,11 +75,9 @@ fn decorate(
         .optional()?;
     let assigned = t["workingSessionId"].as_str().map(str::to_owned);
     let mut resolved_working_id: Option<String> = None;
-    let mut check = Value::Null;
     let working = if let Some(session) = assigned.as_deref().or(manager.as_deref()) {
         let chat = resolve_chat_session(db, session)?;
         let live_id = chat.as_ref().map(|c| c.live_id.as_str()).unwrap_or(session);
-        let row_id = chat.as_ref().map(|c| c.row_id.as_str()).unwrap_or(session);
         if assigned.is_some() && live_id != session {
             resolved_working_id = Some(live_id.to_owned());
         }
@@ -86,15 +85,12 @@ fn decorate(
             json!({"sessionId":live_id,"title":null,"providerId":null,"state":"gone","check":null});
         if let Some(info) = chat.as_ref() {
             if let Some(project) = info.project.as_deref() {
-                let phase = session_phase(chats, project, &info.row_id, &info.live_id);
-                state["state"] = json!(session_state_label(&phase));
+                state["state"] = json!(session_state(chats, project, &info.row_id, &info.live_id));
                 state["title"] = json!(info.title);
                 state["providerId"] = json!(info.provider_id);
             }
         }
         if assigned.is_some() {
-            check=db.query_row("SELECT state,CASE WHEN state='waiting_card' THEN checked_at ELSE coalesce(last_progress_at,?4,checked_at) END,last_progress_at FROM task_child_checks WHERE task_id=?1 AND (session_id=?2 OR session_id=?3) ORDER BY checked_at DESC LIMIT 1",rusqlite::params![id,live_id,row_id,t["handedOffAt"].as_i64()],|r|Ok(json!({"state":r.get::<_,String>(0)?,"since":r.get::<_,i64>(1)?,"lastProgressAt":r.get::<_,Option<i64>>(2)?}))).optional()?.unwrap_or(Value::Null);
-            state["check"] = check.clone();
             json!({"kind":"session","session":state})
         } else {
             json!({"kind":"manager","label":"Manager","session":state})
@@ -107,7 +103,9 @@ fn decorate(
     }
     t["waitingStartedAt"] = json!(waiting);
     t["workingSession"] = working;
-    t["check"] = check;
+    // Always null: what `task_child_checks` holds is what the checker TS had last wrote, which nothing updates any
+    // more (`child_alerts` tells the manager instead). The field stays for the Android app, which reads it.
+    t["check"] = Value::Null;
     Ok(())
 }
 

@@ -1186,7 +1186,7 @@
   },
   {
     "name": "ppm_task_get",
-    "description": "One task of PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list. Every field (its snooze too), its links with their last known state, its children, its last 20 history rows (with ids ppm_task_undo takes), the check of the chat it was handed to, and the revision your next write must name.",
+    "description": "One task of PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list. Every field (its snooze too), its links with their last known state, its children, its last 20 history rows (with ids ppm_task_undo takes), what the chat it was handed to is doing now, and the revision your next write must name.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1207,7 +1207,7 @@
   },
   {
     "name": "ppm_task_project",
-    "description": "A project's set-up in PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list. Whether Tasks is on, its statuses (with their groups), members, custom field definitions, and how often handed-off work is checked.",
+    "description": "A project's set-up in PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list. Whether Tasks is on, its statuses (with their groups), members and custom field definitions.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1828,7 +1828,7 @@
   },
   {
     "name": "ppm_task_project_update",
-    "description": "Change a project's set-up in PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list.: members, statuses, custom fields, the check interval. Use it to move a hand-built board in (team roster → members, priority groups → a select field or tags). Recorded in the project's history. The manager chat's and the Assistant's to do, not another chat's.",
+    "description": "Change a project's set-up in PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list.: members, statuses, custom fields. Use it to move a hand-built board in (team roster → members, priority groups → a select field or tags). Recorded in the project's history. The manager chat's and the Assistant's to do, not another chat's.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2052,12 +2052,6 @@
           },
           "maxItems": 20,
           "description": "Field keys whose definition to remove; values tasks hold stay."
-        },
-        "check_interval_min": {
-          "type": "integer",
-          "minimum": 5,
-          "maximum": 240,
-          "description": "How often PPM checks chats that were handed a task and have not reported."
         }
       },
       "additionalProperties": false

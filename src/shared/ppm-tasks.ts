@@ -57,11 +57,6 @@ export const PPM_TASK_LIMITS = {
   reason: 500,
 } as const;
 
-/** Handed-off work is checked this often by default; a project may pick within the bounds. */
-export const CHECK_INTERVAL_DEFAULT_MIN = 30;
-export const CHECK_INTERVAL_MIN_MIN = 5;
-export const CHECK_INTERVAL_MAX_MIN = 240;
-
 export interface TaskLink {
   kind: LinkKind;
   /** Canonical: a Jira key, `owner/repo#n` for a PR, a session id, a URL. */
@@ -146,21 +141,6 @@ export interface Task {
   updatedAt: number;
   closedAt: number | null;
   deletedAt: number | null;
-}
-
-/** What the last check of a handed-off task's working session found (written by the checker). */
-export type ChildCheckState = "running" | "waiting_card" | "stalled" | "finished_no_report";
-export const CHILD_CHECK_STATES: readonly ChildCheckState[] = ["running", "waiting_card", "stalled", "finished_no_report"];
-
-export interface TaskChildCheck {
-  taskId: string;
-  sessionId: string;
-  state: ChildCheckState;
-  checkedAt: number;
-  lastProgressAt: number | null;
-  alerts: number;
-  lastAlertAt: number | null;
-  lastAlertState: ChildCheckState | null;
 }
 
 /** A task as lists and details show it: with its status group and the urgency its due date implies. */

@@ -4,7 +4,7 @@
  * every request and answer; the server resolves the name to the stored project key.
  */
 import type {
-  ChildCheckState, FieldDef, HistoryEntry, LinkState, TaskMember, TaskStatusDef, TaskView,
+  FieldDef, HistoryEntry, LinkState, TaskMember, TaskStatusDef, TaskView,
 } from "./ppm-tasks.ts";
 import type { SessionDelivery } from "./session-collab.ts";
 import type { TaskWakeWarning } from "./ppm-tasks-timed.ts";
@@ -18,16 +18,8 @@ export interface TaskSessionState {
   providerId?: string | null;
   /** When the running turn started (ms since the epoch), while one runs. */
   runningSince?: number;
-  /** The handed-off work checker's last finding; null when not handed off or not checked yet. */
-  check?: TaskCheckSummary | null;
-}
-
-/** The last check of a handed-off task's working chat ("stalled 40 min", "finished, no report"). */
-export interface TaskCheckSummary {
-  state: ChildCheckState;
-  /** When this state's episode began (stalled: the last progress), ms since the epoch. */
-  since: number;
-  lastProgressAt: number | null;
+  /** Always null: nothing checks handed-off work on a clock any more. Kept for the Android app. */
+  check?: null;
 }
 
 /**
@@ -52,8 +44,8 @@ export interface TaskDto extends TaskView {
    */
   waitingOnName?: string | null;
   workingSession: TaskWorkingSession;
-  /** The working chat's last check, lifted out of `workingSession` for rows that only show a chip. */
-  check: TaskCheckSummary | null;
+  /** Always null, as `workingSession.session.check`. */
+  check: null;
 }
 
 /** One project as the task views list it. */

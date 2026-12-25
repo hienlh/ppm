@@ -85,13 +85,12 @@ pub(crate) fn link_states(
             let info = resolve_chat_session(db, reference)?;
             state["state"] = match info.as_ref().and_then(|i| i.project.as_deref().map(|p| (i, p))) {
                 Some((info, project)) => {
-                    let phase = session_phase(chats, project, &info.row_id, &info.live_id);
                     json!({
                         "sessionId": info.live_id,
                         "title": info.title,
                         "providerId": info.provider_id,
                         "check": null,
-                        "state": session_state_label(&phase),
+                        "state": session_state(chats, project, &info.row_id, &info.live_id),
                     })
                 }
                 None => json!({"sessionId":reference,"title":null,"providerId":null,"state":"gone","check":null}),

@@ -3265,4 +3265,31 @@ mod tests {
         // Verify SIGINT was restored to its original handler 0x5678 after SIGTERM failed.
         assert_eq!(calls, vec![(2, 0x1234), (15, 0x1234), (2, 0x5678)]);
     }
+
+    /// `ppm stop` and `ppm restart` after a crash: `status.json` names a pid another program has now. The "other
+    /// program" is this test's own `sleep`, started an hour after the record.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_recorded_pid_another_program_has_now_is_left_alone_and_our_own_is_stopped() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let (pid, now) = (child.id(), now_ms());
+        let home = tempfile::tempdir().unwrap();
+        let status = json!({"supervisorPid": pid});
+        state::write_status(home.path(), &status).unwrap();
+        assert!(recorded_alive_set(home.path(), &status).contains(&pid), "written while it runs: ours");
+        let old = std::time::SystemTime::now() - Duration::from_secs(3_600);
+        fs::File::options().write(true).open(state::status_file(home.path())).unwrap().set_modified(old).unwrap();
+        let seen = recorded_alive_set(home.path(), &status).contains(&pid);
+        let stopped = kill_recorded_pid(pid, "server", Some(now - 3_600_000));
+        let survived = child.try_wait().unwrap().is_none();
+        // Ours again: the record is from while it ran.
+        let own_stopped = !survived || kill_recorded_pid(pid, "server", Some(now));
+        if !own_stopped {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        assert!(!seen, "a program started an hour after status.json is not a PPM process");
+        assert!(!stopped && survived, "it must not be signalled");
+        assert!(own_stopped, "a process running since before the record is stopped");
+    }
 }

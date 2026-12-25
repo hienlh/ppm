@@ -175,27 +175,14 @@ pub(crate) fn project_name_of(db: &Connection, project_key: &str) -> rusqlite::R
         }))
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ChildCheck {
-    pub(crate) state: String,
-    pub(crate) checked_at: i64,
-    pub(crate) last_progress_at: Option<i64>,
-}
-
-/// What the last check of a handed-off task's chat found, in words (`checkText`).
-pub(crate) fn check_text(check: Option<&ChildCheck>, now: i64) -> Option<String> {
-    let c = check?;
-    Some(match c.state.as_str() {
-        "running" => "running".into(),
-        "waiting_card" => "waiting on a card".into(),
-        "stalled" => {
-            let since = c.last_progress_at.unwrap_or(c.checked_at);
-            let mins = (((now - since) as f64) / 60_000.0).round().max(0.0) as i64;
-            format!("stalled {mins} min")
-        }
-        "finished_no_report" => "finished, no report".into(),
-        _ => return None,
-    })
+/// What the chat working on a task does now, in words; `None` when it is idle or gone, or no chat was handed the task.
+fn working_chat_state(t: &Value) -> Option<&'static str> {
+    let working = &t["workingSession"];
+    match working["session"]["state"].as_str().filter(|_| working["kind"] == "session")? {
+        "running" => Some("running"),
+        "waiting_card" => Some("waiting on a card"),
+        _ => None,
+    }
 }
 
 fn status_text(t: &Value, lookup: &ProjectLookup) -> String {
@@ -227,12 +214,7 @@ pub(crate) fn snooze_line(t: &Value) -> Option<String> {
 }
 
 /// One row of a list (`taskLine`).
-pub(crate) fn task_line(
-    t: &Value,
-    lookup: &ProjectLookup,
-    check: Option<&ChildCheck>,
-    now: i64,
-) -> String {
+pub(crate) fn task_line(t: &Value, lookup: &ProjectLookup) -> String {
     let number = t["number"].as_i64().unwrap_or(0);
     let eff = t["effectiveUrgency"].as_str().unwrap_or("later");
     let raised = if t["urgencyRaised"] == true {
@@ -265,8 +247,7 @@ pub(crate) fn task_line(
         parts.push(format!("waiting on {}", clean(waiting, 100)));
     }
     if let Some(ws) = t["workingSessionId"].as_str().filter(|s| !s.is_empty()) {
-        let state = check_text(check, now);
-        parts.push(match state {
+        parts.push(match working_chat_state(t) {
             Some(st) => format!("working chat {ws} ({st})"),
             None => format!("working chat {ws}"),
         });
@@ -363,7 +344,6 @@ fn js_field_string(v: &Value) -> String {
 pub(crate) struct TaskDetail<'a> {
     pub(crate) task: &'a Value,
     pub(crate) lookup: &'a ProjectLookup,
-    pub(crate) check: Option<&'a ChildCheck>,
     pub(crate) children: &'a [Value],
     pub(crate) history: &'a [Value],
     pub(crate) link_states: &'a [Value],
@@ -371,10 +351,10 @@ pub(crate) struct TaskDetail<'a> {
 }
 
 /// Everything about one task (`taskDetail`).
-pub(crate) fn task_detail(d: &TaskDetail<'_>, now: i64) -> String {
+pub(crate) fn task_detail(d: &TaskDetail<'_>) -> String {
     let t = d.task;
     let mut lines = vec![
-        task_line(t, d.lookup, d.check, now),
+        task_line(t, d.lookup),
         format!("id {}", t["id"].as_str().unwrap_or("")),
     ];
     if let Some(why) = t["why"].as_str().filter(|s| !s.is_empty()) {
@@ -401,10 +381,6 @@ pub(crate) fn task_detail(d: &TaskDetail<'_>, now: i64) -> String {
         lines.push(format!("working chat {ws}{ss}{ho}"));
     } else {
         lines.push("working chat: none (the project's manager does it)".into());
-    }
-    if let Some(check) = check_text(d.check, now) {
-        let at = format_iso_minute(d.check.unwrap().checked_at);
-        lines.push(format!("last check of the working chat: {check}, at {at}"));
     }
     if let Some(dec) = t["decision"].as_object() {
         let q_raw = dec.get("question").and_then(Value::as_str).unwrap_or("");
@@ -470,7 +446,7 @@ pub(crate) fn task_detail(d: &TaskDetail<'_>, now: i64) -> String {
     if !d.children.is_empty() {
         lines.push("children:".into());
         for c in d.children {
-            lines.push(format!("  {}", task_line(c, d.lookup, None, now)));
+            lines.push(format!("  {}", task_line(c, d.lookup)));
         }
     }
     if !d.history.is_empty() {
@@ -528,6 +504,7 @@ mod tests {
             "assigneeMemberId": "m1",
             "waitingOnMemberId": "me",
             "workingSessionId": "sess-1",
+            "workingSession": {"kind": "session", "session": {"sessionId": "sess-1", "state": "waiting_card"}},
             "decision": {"question": "Pick?", "options": [], "chosen": null},
             "snoozed": true,
             "snoozedUntil": "2027-01-01",
@@ -536,15 +513,10 @@ mod tests {
             "result": {"text": "Shipped", "at": 1_700_000_000_000i64, "by": "WorkerA"},
             "tags": ["auth", "p0"]
         });
-        let check = ChildCheck {
-            state: "stalled".into(),
-            checked_at: 1_700_000_000_000,
-            last_progress_at: Some(1_700_000_000_000 - 15 * 60_000),
-        };
-        let line = task_line(&t, &lookup, Some(&check), 1_700_000_000_000);
+        let line = task_line(&t, &lookup);
         assert!(line.starts_with("alpha/7 · now (raised by due date)/must · In progress · rev 3 · \"Fix `\u{200b}`\u{200b}`auth`\u{200b}`\u{200b}`\""), "{line}");
         assert!(line.contains(" · type decision · due 2026-12-01 · assignee Alice · waiting on the user"), "{line}");
-        assert!(line.contains(" · working chat sess-1 (stalled 15 min) · decision waiting on the user"), "{line}");
+        assert!(line.contains(" · working chat sess-1 (waiting on a card) · decision waiting on the user"), "{line}");
         assert!(line.contains(" · snoozed until 2027-01-01 or a link changes (hidden from the daily list)"), "{line}");
         assert!(line.contains(" · result: Shipped · tags auth, p0"), "{line}");
 

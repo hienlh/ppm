@@ -1,6 +1,6 @@
 /**
- * A task's recorded result: what the work came to, who recorded it and when. A handed-off task is
- * checked until it has one; nothing renders while there is none.
+ * A task's recorded result: what the work came to, who recorded it and when. Nothing renders while there is
+ * none.
  *
  * The header is one row: "Result", then who and when, then the optional action (the detail page's
  * Edit). Who and when is the only part that gives way: it is cut with "…" and carries the full text

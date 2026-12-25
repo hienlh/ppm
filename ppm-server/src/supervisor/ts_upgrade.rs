@@ -335,6 +335,12 @@ pub(crate) fn process_exe_created(pid: u32, created: u64) -> Option<PathBuf> {
     proc_info::exe_created(pid, created)
 }
 
+/// When a Linux process started, in ms since the epoch (`proc_info::started_at_ms`), for the watchdog's recorded pids.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_started_at_ms(pid: u32) -> Option<i64> {
+    proc_info::started_at_ms(pid).and_then(|ms| i64::try_from(ms).ok())
+}
+
 /// True when a process running `exe` is provably this build's own: this very binary, and not an older process in a
 /// folder this build has never run in (which, from the same path, is 0.27's compiled binary).
 fn own_build(exe: Option<&Path>, h: &Handover, started_before_self: bool) -> bool {

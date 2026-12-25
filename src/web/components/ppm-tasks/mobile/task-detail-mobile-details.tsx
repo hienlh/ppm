@@ -101,7 +101,6 @@ export function TaskDetailMobileDetails(p: TaskDetailMobileDetailsProps) {
   const waiting = memberName(task.waitingOnMemberId, members);
   const fieldText = (p.settings?.fieldDefs ?? []).map((d) => task.fields[d.key]).filter((v) => v !== null && v !== undefined && v !== "").map(String).join(" · ");
   const done = children.filter((c) => c.baseGroup === "closed").length;
-  const handedOff = task.workingSession.kind === "session" && !!task.handedOffAt;
 
   return (
     <div className={cn("space-y-3 px-4 pb-6 pt-3", THUMB_CARDS)}>
@@ -138,13 +137,13 @@ export function TaskDetailMobileDetails(p: TaskDetailMobileDetailsProps) {
       ) : (
         <button type="button" onClick={() => p.onSheet("result")} data-task-card="result"
           className="flex min-h-12 w-full items-center gap-2 rounded-lg border border-dashed border-border px-3 text-left text-sm text-text-3">
-          <span className="min-w-0 flex-1">No result yet{handedOff ? " · the working chat is checked until one is recorded" : ""}</span>
+          <span className="min-w-0 flex-1">No result yet</span>
           <span className="shrink-0 text-primary">Record</span>
         </button>
       )}
       <TaskNotesCard task={task} onSave={p.onPatch} />
       <TaskLinksCard task={task} linkStates={linkStates} jiraSite={p.detail.jiraSite} onOpenChat={p.onOpenChat} onAdd={p.onAddLink} onRemove={p.onRemoveLink} />
-      <TaskWorkingSessionBlock task={task} working={task.workingSession} check={task.check} onOpen={p.onOpenWorkingChat} onStartChat={p.onStartChat}
+      <TaskWorkingSessionBlock task={task} working={task.workingSession} onOpen={p.onOpenWorkingChat} onStartChat={p.onStartChat}
         {...(p.onAskManager ? { onAskManager: p.onAskManager } : {})} managerSessionId={p.managerSessionId ?? null} />
       <div className="divide-y divide-border-soft overflow-hidden rounded-lg border border-border-soft bg-panel" data-task-summary="">
         <Row icon={<Layers />} aside={children.length ? `${done} of ${children.length}` : "None"} onClick={() => p.onSheet("children")}>Child tasks</Row>

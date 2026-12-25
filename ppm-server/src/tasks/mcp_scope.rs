@@ -198,7 +198,7 @@ pub(crate) fn chat_reorder_refusal(has_manager: bool) -> String {
 /// Why an ordinary chat may not update project settings (`chatProjectUpdateRefusal`).
 pub(crate) fn chat_project_update_refusal(has_manager: bool) -> String {
     format!(
-        "This chat may not change the project's set-up (members, statuses, fields, how often handed-off work is checked). {}",
+        "This chat may not change the project's set-up (members, statuses, fields). {}",
         ask_whom(has_manager)
     )
 }

@@ -1,6 +1,5 @@
 /**
- * The task's result: what the work came to. A task handed to a chat is checked until it has one,
- * so recording it here also stops the checks. Empty: "No result yet" with a field to write it.
+ * The task's result: what the work came to. Empty: "No result yet" with a field to write it.
  */
 import { useState } from "react";
 import { CheckCircle2, Pencil } from "@/lib/icons";
@@ -24,7 +23,6 @@ export function TaskResultCard({ task, onSave }: { task: TaskDto; onSave(result:
       </div>
     );
   }
-  const handedOff = task.workingSession.kind === "session" && !!task.handedOffAt;
   return (
     <TaskCard title={<span className="inline-flex items-center gap-1.5"><CheckCircle2 aria-hidden className="size-3.5 text-text-3" />Result</span>} data-task-card="result">
       {editing ? (
@@ -32,7 +30,7 @@ export function TaskResultCard({ task, onSave }: { task: TaskDto; onSave(result:
           onSave={save} onCancel={() => setEditing(false)} />
       ) : (
         <div className="flex flex-wrap items-center gap-2 text-[13px] text-text-3">
-          <span>No result yet{handedOff ? " · the working chat is checked until one is recorded" : ""}</span>
+          <span>No result yet</span>
           <CardTextButton onClick={() => setEditing(true)}>Record result</CardTextButton>
         </div>
       )}

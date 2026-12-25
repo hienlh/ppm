@@ -87,6 +87,7 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 
 - ppm/125 (`accounts/oauth.rs` `post_refresh_grant`): the OAuth refresh grant is retried on 429, 5xx and no answer, as TS `postRefreshGrant`: three attempts of 15 s, 2 s then 6 s apart, the last answer returned; a rejection or another refusal is asked once. The code→token exchange is not retried (TS does not either).
 - ppm/125 (`accounts/oauth.rs` `is_rejection`): `invalid_request` is matched as a substring, as TS does, so it also matches `invalid_request_error`.
+- ppm/89 (`tasks/list.rs`, `tasks/mcp_format.rs`): `check` on a task is always `null` and its texts carry the working chat's live state, where TS shows its checker's last verdict. A TS change to the child check or to `task_child_checks` has nothing to port to; see `docs/deviations.md`.
 
 ## Known gaps shared with TS
 

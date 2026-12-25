@@ -189,6 +189,7 @@ pub(crate) fn check_test_home(resolved: &Path, rs_home: Option<&OsString>, ppm_h
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn os(p: &Path) -> Option<OsString> {
         Some(p.as_os_str().to_owned())
@@ -328,5 +329,82 @@ mod tests {
         } else {
             assert!(err.unwrap_err().contains("real PPM folder"));
         }
+    }
+
+    /// A real process for the tests below, stopped when dropped.
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The endpoint file `publish` wrote for `pid`, with its modification time moved to `at`.
+    fn backdate(home: &Path, pid: u32, at: std::time::SystemTime) {
+        let file = fs::read_dir(home)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("server-endpoint.") && n.ends_with(&format!(".{pid}.json"))))
+            .expect("the endpoint file");
+        fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+    }
+
+    fn holders(home: &Path) -> LiveHolders {
+        live_holders_with(home, "ppm-rs.db", std::process::id(), crate::supervisor::watchdog::is_live_recorded_pid)
+    }
+
+    /// (a) After a crash a server's endpoint file stays behind, and its pid goes to a process started later (on 17/12
+    /// pid 1270 of a server that died at 19:25 belonged to rustdesk after the 20:00 boot). That process started after
+    /// the file was written, so it holds nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_started_after_its_endpoint_file_was_written_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = Child(std::process::Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = child.0.id();
+        publish(dir.path(), "ppm-rs.db", pid);
+        backdate(dir.path(), pid, std::time::SystemTime::now() - Duration::from_secs(3600));
+        let h = holders(dir.path());
+        assert_eq!(h.servers, Vec::<u32>::new(), "pid {pid} started after its file was written");
+        assert!(server_may_open(&h, None));
+    }
+
+    /// (b) A file written after its process started is that process's own: a live server holds the database.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_running_since_before_its_endpoint_file_was_written_holds_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = Child(std::process::Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = child.0.id();
+        std::thread::sleep(Duration::from_millis(100));
+        publish(dir.path(), "ppm-rs.db", pid);
+        let h = holders(dir.path());
+        assert_eq!(h.servers, vec![pid]);
+        assert!(!server_may_open(&h, None));
+    }
+
+    /// (c) A recorded pid that is now a thread of another process (Linux answers `kill(tid, 0)` and has a
+    /// `/proc/<tid>`) is no server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pid_that_is_now_a_thread_of_another_process_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: gettid has no preconditions.
+            tid_tx.send(unsafe { libc::gettid() } as u32).unwrap();
+            let _ = stop_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        assert_ne!(tid, std::process::id());
+        publish(dir.path(), "ppm-rs.db", tid);
+        let h = holders(dir.path());
+        stop_tx.send(()).unwrap();
+        thread.join().unwrap();
+        assert_eq!(h.servers, Vec::<u32>::new(), "{tid} is a thread of this test process");
+        assert!(server_may_open(&h, None));
     }
 }
