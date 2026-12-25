@@ -22,7 +22,6 @@ const DAY_MS: i64 = 86_400_000;
 const FAST_MS: i64 = 15 * 60_000;
 /// Fewer answered cards than this and one re-ask would name a project the worst.
 const WORST_MIN_ANSWERED: u64 = 5;
-const SECTION: &str = "Decision cards";
 /// The account engine is up by then: a week labelled before it is would be stored as estimated for good.
 const FIRST_TICK: std::time::Duration = std::time::Duration::from_secs(90);
 const TICK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -358,9 +357,8 @@ fn digest_line(db: &Connection, date: &str) -> Option<String> {
 /// already draws sections. The card's title, counted before this, still names the managers' projects and items only.
 pub(crate) fn add_to_digest(db: &Connection, card: &mut Value) {
     let Some(line) = digest_line(db, card["payload"]["date"].as_str().unwrap_or("")) else { return };
-    if let Some(sections) = card["payload"]["projects"].as_array_mut() {
-        sections.push(json!({"name": SECTION, "state": "answered", "items": [line]}));
-    }
+    // A line of its own, not a project section: the digest's head counts projects, and this is PPM's figure.
+    card["payload"]["cardStats"] = json!({"line": line});
 }
 
 #[cfg(test)]

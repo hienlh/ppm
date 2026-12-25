@@ -173,6 +173,9 @@ export function DigestCard({ card }: { card: AssistantCard }) {
             {card.payload.learning.waiting} lesson{card.payload.learning.waiting === 1 ? "" : "s"} waiting
           </p>
         )}
+        {!!card.payload.cardStats?.line && (
+          <p className="text-sm text-text-secondary" data-digest-card-stats="">{card.payload.cardStats.line}</p>
+        )}
       </div>
     </CardShell>
   );

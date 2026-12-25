@@ -392,6 +392,10 @@ fn digest_lines(payload: &Value, hidden: &mut usize) -> Vec<String> {
     if let Some(n) = payload["learning"]["waiting"].as_u64().filter(|n| *n > 0) {
         out.push(format!("\n<b>💡 Learning:</b> {n} lesson{} waiting — decide in PPM.", if n == 1 { "" } else { "s" }));
     }
+    // Monday's figure for last week's decision cards: a line of PPM's own, not a project.
+    if let Some(line) = payload["cardStats"]["line"].as_str().filter(|l| !l.is_empty()) {
+        out.push(format!("\n📊 {}", escape_html(line)));
+    }
     out
 }
 

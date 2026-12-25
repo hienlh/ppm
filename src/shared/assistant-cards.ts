@@ -339,6 +339,8 @@ export interface AssistantCardPayload {
   journalSuggestions?: DigestJournalSuggestion[];
   /** Digest cards (ppm/154, ppm-rs only): lessons waiting on the person. */
   learning?: { waiting: number };
+  /** Digest cards, Mondays: last week's figures for decision cards, one line of PPM's own (not a project). */
+  cardStats?: { line: string };
   /**
    * Report cards: design screenshots the manager attached (`design_screenshot` ids), shown on the
    * card and sent to Telegram with it as pictures.

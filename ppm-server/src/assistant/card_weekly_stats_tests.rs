@@ -157,9 +157,10 @@ fn mondays_digest_carries_one_line() {
     let mut digest = json!({"payload": {"date": "2026-12-28", "projects": []}});
     add_to_digest(&db, &mut digest);
     assert_eq!(
-        digest["payload"]["projects"][0]["items"][0],
+        digest["payload"]["cardStats"]["line"],
         "Cards last week: re-asks 19/100 (was 24), decided within 15 min 52%, worst project: nxsys 25."
     );
+    assert_eq!(digest["payload"]["projects"], json!([]), "not counted as a project");
     assert_eq!(digest_line(&db, "2026-12-29"), None, "only Monday's digest");
     assert_eq!(digest_line(&db, "2027-01-04"), None, "a week not measured yet says nothing");
 }
