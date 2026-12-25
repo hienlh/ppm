@@ -14,10 +14,15 @@
 //!
 //! When several series free up at once, the card of the most pressing task goes first (task urgency, then importance,
 //! then age); within one series cards keep the order the manager sent them. Urgent cards, cards that replace an earlier
-//! one (`supersedes`), cards with files or images and reports with a hand-off (`needs`) are never held. A manager drops
-//! a held card with `report_withdraw` and its `q-…` id; a held card whose task closed is dropped. Off when the user turns
-//! off Settings → PPM Assistant → "Show me one card of a matter at a time" (`assistant.card_queue`); turning it off files
-//! everything held.
+//! one (`supersedes`), cards with files or images and reports with a hand-off (`needs`) are never held. A card of a series
+//! with a card waiting skips the duplicate guard's "what is this to the waiting card?" question and goes straight into
+//! line, unless its title is nearly the same as a waiting one: that is the same question asked again, and the guard asks.
+//!
+//! Nothing happens to a held card unseen. A manager drops one with `report_withdraw` and its `q-…` id. PPM tells the
+//! manager chat when a held card waited more than 72 hours (it keeps waiting: the manager decides to let it be, change
+//! it or withdraw it), when its turn came but filing refused it, and when it was dropped because its task closed. Off
+//! when the user turns off Settings → PPM Assistant → "Show me one card of a matter at a time" (`assistant.card_queue`);
+//! turning it off files everything held.
 use super::card_lint::series_match;
 use crate::{api, Server};
 use rusqlite::{params, Connection};
@@ -27,8 +32,10 @@ use tokio::sync::broadcast::error::RecvError;
 
 /// The settings key, under the Assistant's settings.
 pub const SETTING: &str = "card_queue";
-/// A held card nobody let through in this long is dropped rather than shown days late: the matter has moved on.
+/// A held card still waiting after this long is worth a word to its manager: the matter may have moved on.
 pub const STALE_MS: i64 = 72 * 60 * 60_000;
+/// Titles this alike (word share), in one series, are the same question asked again.
+pub const NEAR_DUPLICATE: f64 = 0.6;
 /// How often the queue is looked at even without a card change (a card that expired without an announcement).
 const TICK: Duration = Duration::from_secs(30);
 /// A held card's id starts with this, so `report_withdraw` can tell it from a card id.
@@ -148,6 +155,26 @@ pub fn hold_in_tx(
     })
 }
 
+/// Whether a report skips the duplicate guard: it will be held behind a card of its series, and its title is not nearly
+/// the same as the waiting card's or a held one's. Called by filing, inside its transaction, before the guard.
+pub fn skips_duplicate_guard(
+    db: &Connection,
+    assistant_settings: &Value,
+    project_key: &str,
+    session_id: &str,
+    args: &Map<String, Value>,
+    task_id: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let Decision::Hold { key, .. } = decide(db, assistant_settings, project_key, session_id, args, task_id)? else { return Ok(false) };
+    let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+    let mut stmt = db.prepare(&format!("SELECT title FROM assistant_card_queue WHERE series=?1 AND ({WAITING_ROWS})"))?;
+    let mut titles = stmt.query_map(params![key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some((_, open)) = open_in_series(db, project_key, &key)? {
+        titles.push(open);
+    }
+    Ok(!titles.iter().any(|t| super::report_duplicates::title_likeness(title, t) >= NEAR_DUPLICATE))
+}
+
 /// Called by filing, inside the transaction that files a released report's card.
 pub fn mark_filed(db: &Connection, queue_id: &str, card_id: &str) -> rusqlite::Result<()> {
     record_outcome(db, queue_id, Some(card_id), "filed")
@@ -161,7 +188,7 @@ pub fn held_answer(id: &str, position: i64, behind: &str) -> String {
         "queueId": id,
         "position": position,
         "note": format!(
-            "Not shown yet: the user sees one card of a matter at a time. This card is {place} behind \"{behind}\" and goes to them by itself as soon as they answer that card or it leaves Waiting on you (withdrawn, replaced, expired). Their answer to each card reaches you the moment they give it: act on it at once, without waiting for the rest. If this card is no longer needed, drop it with `report_withdraw` and cards: [\"{id}\"]. A card held more than 72 hours is dropped as stale."
+            "Not shown yet: the user sees one card of a matter at a time. This card is {place} behind \"{behind}\" and goes to them by itself as soon as they answer that card or it leaves Waiting on you (withdrawn, replaced, expired). Their answer to each card reaches you the moment they give it: act on it at once, without waiting for the rest. If this card is no longer needed, drop it with `report_withdraw` and cards: [\"{id}\"]. If it is still waiting after 72 hours, PPM tells you, so you can let it be, change it or withdraw it."
         ),
     })
     .to_string()
@@ -199,21 +226,8 @@ pub fn recover(db: &Connection) -> rusqlite::Result<usize> {
 
 /// Takes every held report that may go now: the oldest of each series whose open card is gone and that has nothing in
 /// flight (or every held report when the queue is off), most pressing first. Each is marked let through here, so a
-/// report is never let through twice. Stale ones and ones whose task closed are dropped. `today` is the local date
-/// (`YYYY-MM-DD`) the task urgency is read for.
+/// report is never let through twice. `today` is the local date (`YYYY-MM-DD`) the task urgency is read for.
 pub fn claim_due(db: &Connection, queue_on: bool, now: i64, today: &str) -> rusqlite::Result<Vec<Released>> {
-    let stale = db.execute(
-        "UPDATE assistant_card_queue SET released_at=?1, outcome='dropped: stale' WHERE released_at IS NULL AND created_at<?2",
-        params![now, now - STALE_MS],
-    )?;
-    let closed = db.execute(
-        "UPDATE assistant_card_queue SET released_at=?1, outcome='dropped: task closed' WHERE released_at IS NULL AND task_id IN
-           (SELECT id FROM tasks WHERE closed_at IS NOT NULL OR deleted_at IS NOT NULL)",
-        params![now],
-    )?;
-    if stale + closed > 0 {
-        log_warn!("assistant-cards", "dropped {stale} held decision card(s) older than 72 hours and {closed} whose task closed");
-    }
     // A series with a card in flight waits for it to be filed.
     let mut seen: HashSet<String> = {
         let mut stmt = db.prepare("SELECT DISTINCT series FROM assistant_card_queue WHERE released_at IS NOT NULL AND outcome IS NULL")?;
@@ -253,6 +267,66 @@ pub fn claim_due(db: &Connection, queue_on: bool, now: i64, today: &str) -> rusq
         }
     }
     Ok(released)
+}
+
+/// A short message PPM puts in a manager chat about one of its held cards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub session_id: String,
+    pub text: String,
+}
+
+/// Held cards whose task closed: dropped, each with a word to its manager.
+pub fn drop_closed(db: &Connection, now: i64) -> rusqlite::Result<Vec<Notice>> {
+    let mut stmt = db.prepare(
+        "SELECT q.id, q.session_id, q.title FROM assistant_card_queue q JOIN tasks t ON t.id=q.task_id
+         WHERE q.released_at IS NULL AND (t.closed_at IS NOT NULL OR t.deleted_at IS NOT NULL)",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut notices = Vec::new();
+    for (id, session_id, title) in rows {
+        if db.execute("UPDATE assistant_card_queue SET released_at=?2, outcome='dropped: task closed' WHERE id=?1 AND released_at IS NULL", params![id, now])? == 1 {
+            notices.push(Notice { session_id, text: format!("PPM: your held decision card \"{title}\" ({id}) was dropped before the user saw it, because its task was closed. File it again if it still matters.") });
+        }
+    }
+    Ok(notices)
+}
+
+/// Held cards that have waited more than 72 hours and whose manager was not told yet: told once, and they keep waiting.
+pub fn stale_notices(db: &Connection, now: i64) -> rusqlite::Result<Vec<Notice>> {
+    let mut stmt = db.prepare(
+        "SELECT id, project_key, session_id, series, title, created_at FROM assistant_card_queue
+         WHERE released_at IS NULL AND told_at IS NULL AND created_at<?1 ORDER BY created_at",
+    )?;
+    let rows = stmt
+        .query_map(params![now - STALE_MS], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut notices = Vec::new();
+    for (id, project_key, session_id, series, title, created_at) in rows {
+        if db.execute("UPDATE assistant_card_queue SET told_at=?2 WHERE id=?1 AND told_at IS NULL", params![id, now])? != 1 {
+            continue;
+        }
+        let behind = match open_in_series(db, &project_key, &series)? {
+            Some((_, open)) => format!("behind \"{open}\", which the user has not answered"),
+            None => "behind an earlier card of the same matter".to_owned(),
+        };
+        let hours = (now - created_at) / 3_600_000;
+        notices.push(Notice {
+            session_id,
+            text: format!("PPM: your decision card \"{title}\" ({id}) has been held {hours} hours {behind}. It still goes to the user when that card is answered. If it is out of date, change it by withdrawing it and filing a new one, or drop it with report_withdraw (cards: [\"{id}\"])."),
+        });
+    }
+    Ok(notices)
+}
+
+/// What a manager is told when a held card's turn came and filing refused it.
+pub fn refused_notice(session_id: &str, id: &str, title: &str, why: &str) -> Notice {
+    Notice {
+        session_id: session_id.to_owned(),
+        text: format!("PPM: your held decision card \"{title}\" ({id}) could not be filed when its turn came, so the user has not seen it: {why}. File it again, fixed, if it still matters."),
+    }
 }
 
 /// Notes what became of a row: the card filed for it, or why there is none.
@@ -339,11 +413,18 @@ async fn release(s: &Server) {
     let today = jiff::Zoned::now().date().to_string();
     let claimed = api::db(s.clone(), move |db| {
         let on = enabled(&super::report_tools::assistant_settings(db));
-        Ok(claim_due(db, on, now, &today)?)
+        let mut notices = drop_closed(db, now)?;
+        notices.extend(stale_notices(db, now)?);
+        Ok((claim_due(db, on, now, &today)?, notices))
     })
     .await;
     let claimed = match claimed {
-        Ok(c) => c,
+        Ok((claimed, notices)) => {
+            for notice in notices {
+                tell_manager(s, notice).await;
+            }
+            claimed
+        }
         Err(e) => {
             log_warn!("assistant-cards", "could not read the held decision cards: {}", e.1);
             return;
@@ -364,8 +445,31 @@ async fn release(s: &Server) {
             Err(e) => format!("failed: {}", e.1),
         };
         log_warn!("assistant-cards", "a held decision card was not filed when its turn came: {outcome}");
+        let title = item.args["title"].as_str().unwrap_or("").to_owned();
+        tell_manager(s, refused_notice(&item.session_id, &item.id, &title, &outcome)).await;
         let id = item.id.clone();
         let _ = api::db(s.clone(), move |db| Ok(record_outcome(db, &id, None, &outcome)?)).await;
+    }
+}
+
+/// Puts a notice in its manager chat as a note from PPM, behind any turn running there.
+async fn tell_manager(s: &Server, notice: Notice) {
+    let session = notice.session_id.clone();
+    let who = api::db(s.clone(), move |db| {
+        use rusqlite::OptionalExtension;
+        let sql = crate::chat::remembered_approvals::key_join(
+            "SELECT m.provider_id, p.name FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key WHERE m.session_id=?1",
+        );
+        Ok(db.query_row(&sql, params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).optional()?)
+    })
+    .await;
+    match who {
+        Ok(Some((provider, Some(project)))) => {
+            if let Err(e) = crate::chat::socket::deliver_system_note(s.clone(), project, notice.session_id, provider, notice.text).await {
+                log_warn!("assistant-cards", "could not tell a manager chat about its held card: {}", e.1);
+            }
+        }
+        _ => log_warn!("assistant-cards", "no manager chat to tell about a held card: {}", notice.text),
     }
 }
 

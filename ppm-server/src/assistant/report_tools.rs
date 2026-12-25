@@ -2487,7 +2487,20 @@ fn execute_report_tx(
     // that card (`supersedes`, `update` or `distinct`); `report_duplicates` has the rules. After the identical-card
     // check above, so sending the very same card twice still just returns the first.
     let mut duplicate_check: Option<Value> = None;
-    if withdraw_enabled && !released {
+    // A card of a series that already has a card waiting goes into line without the guard's question, unless its title
+    // is nearly the same as a waiting one (`card_queue`): that is the same question asked again.
+    let joins_a_series = *filing == Filing::Fresh
+        && files.is_none()
+        && payload_val.get("images").is_none()
+        && super::card_queue::skips_duplicate_guard(
+            &tx,
+            &assistant_settings(&tx),
+            &caller.project_key,
+            &caller.session_id,
+            args,
+            payload_val.get("aboutTask").and_then(|t| t["taskId"].as_str()),
+        )?;
+    if withdraw_enabled && !released && !joins_a_series {
         let distinct_reason = (args.get("distinct") == Some(&json!(true)))
             .then(|| args.get("distinct_reason").and_then(Value::as_str))
             .flatten();
@@ -3435,6 +3448,37 @@ mod tests {
             .query_row("SELECT outcome, released_card FROM assistant_card_queue WHERE id=?1", [&released[0].id], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
         assert_eq!((outcome.as_str(), card.as_str()), ("filed", card_id.as_str()));
+    }
+
+    /// A second card about a task whose card waits goes into line without `distinct`; one that nearly repeats the
+    /// waiting card's title still gets the duplicate guard's question.
+    #[test]
+    fn a_second_card_on_a_task_joins_the_line_unless_it_repeats_the_first() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000;
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO task_statuses(id,project_key,name,base_group,closed_as,position) VALUES('todo',?1,'To do','not_started',NULL,0)",
+            [&caller.project_key],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,created_at,updated_at) VALUES('t1',?1,76,'Ship it','todo','later','should',0,0)",
+            [&caller.project_key],
+        )
+        .unwrap();
+        let send = |conn: &mut Connection, raw: Value, at: i64| {
+            let args = normalize_report_args(raw.as_object().unwrap());
+            execute_report_tx(conn, &home, &caller, &args, "needs_decision", &[], true, None, at, &HashMap::new(), &Filing::Fresh).unwrap()
+        };
+        let first = send(&mut conn, json!({"kind":"needs_decision","title":"Ship the release tonight?","does":"Ships it now.","task":"demo/76"}), now);
+        assert!(first.ok, "{}", first.body);
+        let other = send(&mut conn, json!({"kind":"needs_decision","title":"Which changelog line goes first?","does":"Puts it first.","task":"demo/76"}), now + 1_000);
+        assert!(other.ok, "{}", other.body);
+        assert_eq!(serde_json::from_str::<Value>(&other.body).unwrap()["queued"], true, "{}", other.body);
+        let again = send(&mut conn, json!({"kind":"needs_decision","title":"Ship the release tonight, okay?","does":"Ships it now.","task":"demo/76"}), now + 2_000);
+        assert!(!again.ok, "the same question again is refused by the guard: {}", again.body);
+        assert!(again.body.contains("same task demo/76"), "{}", again.body);
     }
 
     #[test]

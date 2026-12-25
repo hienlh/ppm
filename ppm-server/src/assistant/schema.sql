@@ -190,6 +190,6 @@ CREATE TABLE IF NOT EXISTS ai_message_pairs (
 CREATE TABLE IF NOT EXISTS assistant_card_queue (
  id TEXT PRIMARY KEY, project_key TEXT NOT NULL, session_id TEXT NOT NULL, series TEXT NOT NULL,
  task_id TEXT, title TEXT NOT NULL, args_json TEXT NOT NULL, created_at INTEGER NOT NULL,
- released_at INTEGER, released_card TEXT, outcome TEXT
+ released_at INTEGER, released_card TEXT, outcome TEXT, told_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS assistant_card_queue_pending ON assistant_card_queue(series, released_at, created_at);

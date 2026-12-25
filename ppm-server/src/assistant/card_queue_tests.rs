@@ -184,15 +184,48 @@ fn a_numbered_run_is_a_series_and_a_date_is_not() {
 }
 
 #[test]
-fn a_held_card_nobody_let_through_for_three_days_is_dropped() {
+fn a_card_held_three_days_keeps_waiting_and_its_manager_is_told_once() {
     let db = db();
     let on = json!({});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    assert!(stale_notices(&db, NOW + STALE_MS - 10).unwrap().is_empty(), "not yet");
+    let later = NOW + 1 + STALE_MS + 3_600_000;
+    let told = stale_notices(&db, later).unwrap();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].session_id, MANAGER);
+    assert!(told[0].text.contains("\"HAL: ai dựng máy pilot?\""), "{}", told[0].text);
+    assert!(told[0].text.contains("held 73 hours behind \"HAL: máy pilot đặt ở đâu?\""), "{}", told[0].text);
+    assert!(told[0].text.contains("report_withdraw"), "{}", told[0].text);
+    assert!(stale_notices(&db, later + 60_000).unwrap().is_empty(), "told once");
+    // Not dropped: it still goes when the card ahead is answered.
     close(&db, "c1", "answered");
-    assert!(claim_due(&db, true, NOW + STALE_MS + 10, TODAY).unwrap().is_empty());
-    let outcome: String = db.query_row("SELECT outcome FROM assistant_card_queue", [], |r| r.get(0)).unwrap();
-    assert_eq!(outcome, "dropped: stale");
+    assert_eq!(titles(&claim_due(&db, true, later + 120_000, TODAY).unwrap()), ["HAL: ai dựng máy pilot?"]);
+}
+
+#[test]
+fn a_refusal_when_its_turn_comes_reaches_the_manager() {
+    let notice = refused_notice(MANAGER, "q-1", "HAL: ai dựng máy pilot?", "refused: No task demo/76 in this project.");
+    assert_eq!(notice.session_id, MANAGER);
+    assert!(notice.text.starts_with("PPM: your held decision card \"HAL: ai dựng máy pilot?\" (q-1) could not be filed when its turn came"), "{}", notice.text);
+    assert!(notice.text.contains("No task demo/76 in this project."), "{}", notice.text);
+}
+
+#[test]
+fn a_card_joining_a_series_skips_the_duplicate_question_unless_it_repeats_one() {
+    let db = db();
+    let on = json!({});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu trên DR?", Some("t-508"), NOW);
+    // Another question about the same task goes straight into line.
+    assert!(skips_duplicate_guard(&db, &on, PROJECT, MANAGER, &report("Ai dựng máy pilot cho HAL?"), Some("t-508")).unwrap());
+    // Nearly the same title as the waiting card: the same question again, the guard asks.
+    assert!(!skips_duplicate_guard(&db, &on, PROJECT, MANAGER, &report("HAL: máy pilot đặt ở đâu trên DR"), Some("t-508")).unwrap());
+    // Nearly the same as a held one, too.
+    send(&db, &on, "c2", "Code pipeline của HAL để repo nào?", Some("t-508"), NOW + 1);
+    assert!(!skips_duplicate_guard(&db, &on, PROJECT, MANAGER, &report("Code pipeline của HAL để ở repo nào?"), Some("t-508")).unwrap());
+    // A card on its own, or with the queue off, takes the guard as before.
+    assert!(!skips_duplicate_guard(&db, &on, PROJECT, MANAGER, &report("Mua thêm RAM cho Mac?"), None).unwrap());
+    assert!(!skips_duplicate_guard(&db, &json!({"card_queue": false}), PROJECT, MANAGER, &report("Ai dựng máy pilot cho HAL?"), Some("t-508")).unwrap());
 }
 
 #[test]
@@ -235,6 +268,10 @@ fn a_held_card_whose_task_closed_is_dropped() {
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
     db.execute("UPDATE tasks SET closed_at=1 WHERE id='t-508'", []).unwrap();
     close(&db, "c1", "answered");
+    let told = drop_closed(&db, NOW + 5).unwrap();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].text.contains("because its task was closed"), "{}", told[0].text);
+    assert!(drop_closed(&db, NOW + 6).unwrap().is_empty(), "told once");
     assert!(claim_due(&db, true, NOW + 10, TODAY).unwrap().is_empty());
     let outcome: String = db.query_row("SELECT outcome FROM assistant_card_queue", [], |r| r.get(0)).unwrap();
     assert_eq!(outcome, "dropped: task closed");

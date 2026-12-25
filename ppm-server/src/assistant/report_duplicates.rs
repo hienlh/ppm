@@ -139,6 +139,17 @@ fn words(title: &str) -> HashSet<String> {
         .collect()
 }
 
+/// How alike two titles' words are, from 0 to 1, as the guard measures it (stop words and numbers left out); 0 when
+/// they share fewer than two words.
+pub fn title_likeness(a: &str, b: &str) -> f64 {
+    let (wa, wb) = (words(a), words(b));
+    let shared = wa.intersection(&wb).count();
+    if shared < 2 {
+        return 0.0;
+    }
+    shared as f64 / wa.union(&wb).count() as f64
+}
+
 /// Whether the new card and this open card are about one matter, and why. `None` when they are not.
 pub fn related(new: &NewCard<'_>, other: &Value, threshold: f64) -> Option<Why> {
     let payload = &other["payload"];
