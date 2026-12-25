@@ -14,7 +14,8 @@
 
 pub(crate) mod budget;
 pub(crate) mod danger;
-#[cfg(test)]
+// The night runs drive a fake Claude CLI written as an executable script.
+#[cfg(all(test, unix))]
 mod e2e_tests;
 pub(crate) mod hook;
 pub(crate) mod night;

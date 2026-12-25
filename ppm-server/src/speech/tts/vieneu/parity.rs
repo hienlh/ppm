@@ -76,6 +76,7 @@ fn scratch_home() -> PathBuf {
     home
 }
 
+#[cfg(unix)]
 async fn install_everything(home: &Path) {
     let fake = home.join("probe-ok.sh");
     crate::test_fakes::write_fake(&fake, "#!/bin/sh\ncat > /dev/null\necho '{\"ok\":true,\"durationSec\":0.4,\"sampleRate\":48000,\"loadMs\":1,\"synthMs\":1}'\n");
@@ -197,6 +198,7 @@ fn forced(lm: &mut Lm, embeds: &[f32], anchor: &[f32], ref_frames: &[Vec<usize>]
     out
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads VieNeu (~760 MB) into PPM_RS_TTS_SPIKE_HOME and needs PPM_RS_TTS_GOLDEN_ARRAYS"]
 async fn vieneu_matches_the_python_reference_on_six_sentences() {

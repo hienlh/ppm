@@ -726,6 +726,7 @@ mod tests {
         Asset { file: format!("{root}.tar.bz2"), url: format!("{base}/{root}.tar.bz2"), sha256: format!("{:x}", Sha256::digest(bytes)), bytes: bytes.len() as u64, root: root.into() }
     }
 
+    #[cfg(unix)]
     fn synth(dir: &Path, answer: &str) -> Vec<OsString> {
         let path = dir.join(format!("synth-{}.sh", answer.len()));
         crate::test_fakes::write_fake(&path, &format!("#!/bin/sh\ncat > /dev/null\necho '{answer}'\n"));
@@ -750,6 +751,7 @@ mod tests {
         (asset(&base, "sherpa-lib", &lib_bytes), asset(&base, "supertonic", &model_bytes))
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_install_downloads_checks_unpacks_reads_one_word_and_then_swaps_in() {
         let _serial = runner::TEST_SERIAL.lock().await;
@@ -804,6 +806,7 @@ mod tests {
         assert_eq!(status(&home, &slot, "linux", "x64", &json!({}), true)["job"], Value::Null);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_engine_that_does_not_run_here_is_never_swapped_in() {
         let _serial = runner::TEST_SERIAL.lock().await;
@@ -830,6 +833,7 @@ mod tests {
         assert_eq!(status(&home, &slot, "linux", "x64", &json!({}), true)["installed"], false);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn too_little_memory_for_the_probe_starts_no_process_and_installs_nothing() {
         let _serial = runner::TEST_SERIAL.lock().await;
@@ -863,6 +867,7 @@ mod tests {
         assert_eq!(status(&home, &slot, "linux", "x64", &json!({}), true)["installed"], false);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_download_that_does_not_match_its_checksum_installs_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -990,6 +995,7 @@ mod tests {
         assert_eq!(start(dir.path(), &JobSlot::default(), "nope", true, InstallOptions::default()).unwrap_err().message(), "unknown voice model: nope");
     }
 
+    #[cfg(unix)]
     fn opts_with(lib: Asset, model: Asset, dir: &Path, faults: txn::Faults) -> InstallOptions {
         InstallOptions {
             lib_asset: Some(lib),
@@ -1002,6 +1008,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_metadata_write_installs_nothing_and_records_no_agreement() {
         let _serial = runner::TEST_SERIAL.lock().await;
@@ -1017,6 +1024,7 @@ mod tests {
         assert!(installed_models(&home).is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_install_cut_after_its_last_rename_is_undone_at_the_next_start() {
         let _serial = runner::TEST_SERIAL.lock().await;
@@ -1192,6 +1200,7 @@ mod tests {
 
     static FILES_MODEL: ModelSpec = test_model("test-files-model", &[catalog::SHERPA_LIB, "test-files"]);
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_file_by_file_component_is_fetched_checked_and_swapped_in_and_a_bad_file_installs_nothing() {
         let _serial = runner::TEST_SERIAL.lock().await;

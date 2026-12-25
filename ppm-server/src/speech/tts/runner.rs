@@ -265,6 +265,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn script(dir: &Path, body: &str) -> Vec<OsString> {
         let path = dir.join("fake-synth.sh");
         crate::test_fakes::write_fake(&path, &format!("#!/bin/sh\n{body}\n"));
@@ -279,6 +280,7 @@ mod tests {
         assert_eq!(library_path_env(lib, Some("C:\\x".into()), "win32"), ("PATH", "/t/lib;C:\\x".into()));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn pieces_go_to_the_listener_as_read_and_the_last_line_is_the_answer() {
         let _serial = super::TEST_SERIAL.lock().await;
@@ -307,6 +309,7 @@ mod tests {
         assert!(env.starts_with(&dir.path().join("lib").to_string_lossy().into_owned()), "{env}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn memory_is_asked_once_the_queue_is_ours_and_too_little_starts_no_process() {
         use std::sync::atomic::{AtomicI64, AtomicUsize};
@@ -336,6 +339,7 @@ mod tests {
         assert!(!busy(), "the refused job holds nothing");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_process_killed_mid_reply_fails_at_once_with_how_it_died() {
         let _serial = super::TEST_SERIAL.lock().await;
@@ -348,6 +352,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "it must not wait for the timeout");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_dying_process_is_reported_by_its_last_stderr_line() {
         let _serial = super::TEST_SERIAL.lock().await;
@@ -357,6 +362,7 @@ mod tests {
         assert_eq!(res.error(), Some("the speech process failed: error while loading shared libraries: libonnxruntime.so"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_process_that_hangs_is_killed_at_the_timeout() {
         let _serial = super::TEST_SERIAL.lock().await;

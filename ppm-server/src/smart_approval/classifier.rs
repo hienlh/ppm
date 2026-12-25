@@ -122,6 +122,10 @@ fn inside_project(path: &str, root: &str) -> bool {
 }
 
 fn inside_project_on(path: &str, root: &str, windows: bool) -> bool {
+    // `C:..\x` is under drive C's current folder, which an edit's path does not tell: never a project edit.
+    if super::shell_path_anchor::is_drive_relative(path) {
+        return false;
+    }
     let abs_str = if is_abs_like_on(path, windows) {
         lexical_resolve(path)
     } else {
@@ -252,6 +256,9 @@ mod inside_project_tests {
             assert!(!inside_project_on(p, &root, true), "{p}");
         }
         assert!(inside_project_on(r"src\a.ts", &root, true));
+        for p in [r"C:..\x.ts", "C:x.ts", "c:"] {
+            assert!(!inside_project_on(p, &root, true), "{p}");
+        }
         assert!(inside_project_on(&format!("{root}/src/a.ts"), &root, true));
     }
 
