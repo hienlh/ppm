@@ -298,6 +298,7 @@ async fn diff(repo: &Dir, base: &str, head: &str) -> Result<Value, Failure> {
     Ok(json!({"base":base,"head":head,"mode":"three-dot","mergeBase":merge_base,"headCommit":head_commit,"omitted":omitted,"files":files,"uncommitted":true}))
 }
 
-#[cfg(test)]
+// The tests build their repository with symlinks and file names Windows cannot hold (a newline, a quote).
+#[cfg(all(test, unix))]
 #[path = "branch_worktree_tests.rs"]
 mod tests;

@@ -343,6 +343,7 @@ mod tests {
 
     /// Reads one answer with KorvaTTS chosen at Quality High, Supertonic 3 installed beside it, and Haiku saying the
     /// answer is in `lang`: the speech process's requests, as sent.
+    #[cfg(unix)]
     async fn read_with_korva_chosen(lang: &str) -> Vec<serde_json::Value> {
         use crate::speech::tts::catalog;
         let _serial = crate::speech::tts::runner::TEST_SERIAL.lock().await;
@@ -381,6 +382,7 @@ mod tests {
         std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn korva_reads_at_16_steps_and_supertonic_standing_in_for_it_at_its_own_8() {
         let korva = read_with_korva_chosen("vi").await;
@@ -397,6 +399,7 @@ mod tests {
     /// Reads a three-piece answer (11 "Alpha" sentences, 44 "Bravo", 10 "Delta": exactly the opening, the middle and
     /// the rest) with `bravo` as Haiku's answer for the middle. What the speech process was asked to read, in order,
     /// what the stream carried, and how it ended.
+    #[cfg(unix)]
     async fn read_three_pieces(bravo: Result<String, String>) -> (Vec<String>, Vec<Vec<u8>>, Outcome) {
         let _serial = crate::speech::tts::runner::TEST_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
@@ -448,6 +451,7 @@ mod tests {
         (said, chunks, outcome)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_middle_haiku_cannot_write_is_read_as_it_is_between_the_other_two() {
         let (said, chunks, outcome) = read_three_pieces(Err("Haiku is down".into())).await;
@@ -459,6 +463,7 @@ mod tests {
         assert_eq!(chunks, [sound.clone(), pause.clone(), sound.clone(), pause, sound]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_middle_haiku_skips_leaves_no_hole_so_the_last_piece_is_still_read() {
         let (said, chunks, outcome) = read_three_pieces(Ok(r#"{"skip":true}"#.into())).await;
@@ -469,6 +474,7 @@ mod tests {
         assert_eq!(chunks, [sound.clone(), pause, sound]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_middle_that_cannot_be_read_ends_the_reply_after_the_opening() {
         let (said, chunks, outcome) = read_three_pieces(Ok(r#"{"lang":"en","spoken":"FAILSYNTH."}"#.into())).await;

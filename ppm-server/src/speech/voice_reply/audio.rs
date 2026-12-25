@@ -272,6 +272,7 @@ mod tests {
     use std::ffi::OsString;
 
     /// A speech process that writes a WAV-looking file where it was asked to and answers, like the real one.
+    #[cfg(unix)]
     fn fake_synth(dir: &Path, answer: &str) -> Vec<OsString> {
         let script = dir.join(format!("synth-{}.sh", answer.len()));
         crate::test_fakes::write_fake(
@@ -298,6 +299,7 @@ mod tests {
         assert_eq!(join_wavs(&[wav16(&[0.5; 4], 44_100), wav16(&[0.5; 4], 48_000)]), Err("the pieces of one reply have different sample rates (44100 and 48000)".into()));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_reply_read_in_two_pieces_is_one_file_and_a_failed_second_piece_keeps_the_first() {
         let _serial = runner::TEST_SERIAL.lock().await;
@@ -337,6 +339,7 @@ mod tests {
         assert!(std::fs::read_dir(catalog::tmp_dir(&home)).unwrap().next().is_none(), "no WAV is left in tmp");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn memory_that_runs_short_between_two_pieces_starts_no_process_and_keeps_the_first() {
         use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
@@ -382,6 +385,7 @@ mod tests {
         assert_eq!(synth_timeout(4_000), std::time::Duration::from_secs(210));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn without_ffmpeg_the_wav_is_kept_in_uploads_under_a_voice_name() {
         let _serial = runner::TEST_SERIAL.lock().await;
@@ -401,6 +405,7 @@ mod tests {
         assert!(std::fs::read_dir(catalog::tmp_dir(&home)).unwrap().next().is_none(), "no WAV is left in tmp");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn with_ffmpeg_it_becomes_an_ogg_voice_note_and_a_failed_reading_stores_nothing() {
         let _serial = runner::TEST_SERIAL.lock().await;
