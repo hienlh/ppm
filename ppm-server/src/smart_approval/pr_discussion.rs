@@ -2,7 +2,8 @@
 //! Exact port of `src/services/smart-approval/pr-discussion.ts` (TS `76b70b9d1`).
 
 use super::{
-    shell_words::simple_commands,
+    shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP},
+    shell_words::{split_commands, Dialect},
     smart_call::{mcp_parts, SmartCall},
 };
 use regex::Regex;
@@ -20,11 +21,26 @@ static GITHUB_PR_TOOLS: LazyLock<Regex> = LazyLock::new(|| {
 /// `gh pr create|comment|review|edit`, `gh issue comment`, and `gh api` PR/issue comments/replies.
 /// Only a command that does nothing else counts (no chaining).
 pub(crate) fn is_pr_discussion_command(command: &str) -> bool {
-    let commands = simple_commands(command, false);
-    if commands.len() != 1 {
+    // A body written as `"$(cat <<'EOF' … EOF)"` is still one command: what runs inside a group may only print text.
+    let mut top: Vec<Vec<String>> = Vec::new();
+    let mut depth = 0usize;
+    for words in split_commands(command, Dialect::Bash) {
+        match words.first().map(String::as_str) {
+            Some(MARK_OPEN_SUBSHELL | MARK_OPEN_INLINE) => depth += 1,
+            Some(MARK_CLOSE) => depth = depth.saturating_sub(1),
+            Some(MARK_TOO_DEEP) => return false,
+            Some(prog) if depth > 0 => {
+                if !matches!(prog, "cat" | "echo" | "printf") {
+                    return false;
+                }
+            }
+            _ => top.push(words),
+        }
+    }
+    if top.len() != 1 {
         return false;
     }
-    let words = &commands[0];
+    let words = &top[0];
     let prog = words.first().map(String::as_str).unwrap_or("");
     let sub = words.get(1).map(String::as_str).unwrap_or("");
     let verb = words.get(2).map(String::as_str).unwrap_or("");

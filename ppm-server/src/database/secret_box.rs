@@ -475,6 +475,8 @@ mod tests {
         let dir = data.join("secrets");
         for p in [dir.clone(), dir.join(KEY_FILE)] {
             if let Err(e) = crate::platform::test_set_path_owner_sid(&p, "S-1-5-32-544") {
+                // Where the run must prove it (Windows Sandbox sets PPM_TEST_REQUIRE_ELEVATED), not being elevated fails.
+                assert!(std::env::var_os("PPM_TEST_REQUIRE_ELEVATED").is_none(), "needs an elevated process: {e}");
                 eprintln!("skipped: making Administrators the owner needs an elevated process ({e})");
                 return;
             }

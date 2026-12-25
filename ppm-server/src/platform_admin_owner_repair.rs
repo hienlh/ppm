@@ -139,6 +139,8 @@ mod tests {
             std::fs::create_dir(dir).unwrap();
             test_set_path_dacl_sddl(dir, true, extra).unwrap();
             if let Err(e) = test_set_path_owner_sid(dir, ADMINISTRATORS) {
+                // Where the run must prove it (Windows Sandbox sets PPM_TEST_REQUIRE_ELEVATED), not being elevated fails.
+                assert!(std::env::var_os("PPM_TEST_REQUIRE_ELEVATED").is_none(), "needs an elevated process: {e}");
                 eprintln!("skipped: making Administrators the owner needs an elevated process ({e})");
                 return;
             }

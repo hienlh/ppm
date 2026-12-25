@@ -6,6 +6,9 @@
 //!   drive is the same and unknown otherwise;
 //! - Git Bash's `/c/…`: drive C, but only in bash (PowerShell and cmd read it as rooted on the current drive).
 
+use regex::Regex;
+use std::sync::LazyLock;
+
 use super::{
     shell_temp_paths::{is_abs_like_on, lexical_resolve},
     shell_words::Dialect,
@@ -20,6 +23,12 @@ pub(crate) fn anchor(base: Option<&str>, target: &str, dialect: Dialect) -> Opti
 /// when it cannot be known (no known folder, or a drive-relative path on another drive). Callers treat `None` as
 /// "not inside the project".
 pub(crate) fn anchor_on(base: Option<&str>, target: &str, dialect: Dialect, windows: bool) -> Option<String> {
+    // PowerShell provider paths (`HKCU:\Software`, `FileSystem::C:\x`, a `New-PSDrive` named `Proj:`) are not files
+    // under the shell's folder: unknown.
+    static PROVIDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\w.\\-]{2,}::?").unwrap());
+    if dialect == Dialect::PowerShell && PROVIDER.is_match(target) {
+        return None;
+    }
     let t = target.replace('\\', "/");
     if windows && dialect == Dialect::Bash {
         if let Some(drive_path) = git_bash_drive_path(&t) {

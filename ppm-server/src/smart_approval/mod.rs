@@ -18,7 +18,9 @@ mod node_path;
 pub(crate) mod pr_discussion;
 pub(crate) mod project_settings;
 pub(crate) mod read_only_tools;
+pub(crate) mod shell_groups;
 pub(crate) mod shell_launchers;
+pub(crate) mod shell_nested_script;
 pub(crate) mod shell_path_anchor;
 pub(crate) mod shell_temp_paths;
 pub(crate) mod shell_words;
@@ -32,6 +34,8 @@ mod judge_tests;
 mod tests;
 #[cfg(test)]
 mod windows_path_holes_tests;
+#[cfg(test)]
+mod review_bypass_tests;
 
 pub(crate) use judge_check::run_smart_judge_check_cli;
 

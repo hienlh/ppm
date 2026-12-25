@@ -1,0 +1,189 @@
+//! Bypasses an independent review found in the Windows path work: an assignment-looking `cmd = …`, groups that cut a
+//! command short, `Start-Process` spellings, programs built from variables, folder changes the checker missed,
+//! patterns that climb out of the project, other spellings of a nested shell's script, a chain of cmd `if`s, provider
+//! paths, `-Path:`, more delete programs and `~` forms. Each group has its negative cases.
+
+use super::{
+    pr_discussion::is_pr_discussion_command,
+    tests::{cats, fixture_dirs, prod_markers, ps_cats},
+};
+
+fn destructive(found: &[&str]) -> bool {
+    found.contains(&"destructive")
+}
+
+/// A root outside the temp folder, so no scratch rule hides a delete next to it.
+const C_ROOT: &str = "C:/work/proj";
+
+#[test]
+fn assignments_and_groups_never_hide_a_program_or_a_target() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in [
+        // A bare name before `=` is a program outside a hashtable.
+        r"cmd = /c rd /s /q C:\Users\bob",
+        // A group in argument position stands as one unknown word; the arguments after it stay.
+        r"Remove-Item -Recurse -Force build, @{}, C:\Users\bob",
+        r"Remove-Item -Include * -Exclude @{} -Path C:\Users\bob\* -Recurse -Force",
+        r"Remove-Item -Recurse -Force @('C:\Users\bob')",
+        r"Remove-Item -Recurse -Force build, ('C:\Users\bob')",
+        r"& ('Remove'+'-Item') -Recurse -Force C:\Users\bob",
+        r#"Write-Host "$(Remove-Item -Recurse C:\Users\bob)""#,
+    ] {
+        assert!(destructive(&ps_cats(cmd, &root, &root, &prod)), "powershell cmd={cmd}");
+    }
+    for cmd in ["$(echo rm) -rf /c/Users/bob", "`echo rm` -rf /c/Users/bob", r#"echo "$(rm -rf /opt/app)""#, "R=rm; $R -rf /opt/app"] {
+        assert!(destructive(&cats(cmd, &root, &root, &prod)), "bash cmd={cmd}");
+    }
+    for cmd in [
+        r"$sb.Append('x') | Out-Null",
+        r"$h = @{ name = 'x'; path = 'build' }",
+        r"if (Test-Path build) { Remove-Item -Recurse build }",
+        r"& $python scripts\build.py",
+    ] {
+        assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+    for cmd in ["echo $(git rev-parse HEAD)", "f() { rm -rf dist; }; f", "x=$(ls build | wc -l)"] {
+        assert!(cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+}
+
+#[test]
+fn start_process_spellings_are_read_or_fail_closed() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in [
+        r"Start-Process -Verbose cmd '/c rd /s /q C:\Users\bob'",
+        r"Start-Process -FilePath:cmd -ArgumentList:'/c rd /s /q C:\Users\bob'",
+        r"Start-Process cmd -ArgumentList @('/c','rd /s /q C:\Users\bob')",
+        r"Start-Process -WorkingDirectory $env:USERPROFILE cmd '/c rd /s /q Documents'",
+        r"Start-Process -WorkingDirectory ~ cmd '/c rd /s /q Documents'",
+        r"Start-Process -WorkingDirectory:C:\Users\bob cmd '/c rd /s /q Documents'",
+    ] {
+        assert!(destructive(&ps_cats(cmd, &root, &root, &prod)), "powershell cmd={cmd}");
+    }
+    assert!(ps_cats(r"Start-Process -Verbose cmd '/c del /q build\x.tmp'", &root, &root, &prod).is_empty());
+}
+
+#[test]
+fn a_program_built_from_a_variable_fails_closed_in_cmd() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in [r"cmd /c r%PATH:~99999%d /s /q C:\Users\bob", r#"cmd /v:on /c "set R=r& !R!d /s /q C:\Users\bob""#] {
+        assert!(destructive(&ps_cats(cmd, &root, &root, &prod)), "powershell cmd={cmd}");
+    }
+}
+
+#[test]
+fn folder_changes_the_checker_follows() {
+    let prod = prod_markers();
+    for cmd in [
+        "cd..; Remove-Item -Recurse -Force other-project",
+        r#"cmd /c "cd\ & rd /s /q Users\bob""#,
+        "D:; Remove-Item -Recurse -Force data",
+        r#"cmd /c "D: & rd /s /q data""#,
+        "Push-Location ..; Remove-Item -Recurse x",
+        r#"cmd /c "start /d C:\Users\bob /b cmd /c rd /s /q Documents""#,
+    ] {
+        assert!(destructive(&ps_cats(cmd, C_ROOT, C_ROOT, &prod)), "powershell cmd={cmd}");
+    }
+    // A subshell's `cd` does not reach the commands after it; `popd` leaves an unknown folder.
+    let posix_root = "/c/work/proj";
+    for cmd in [
+        "cd /c/Users/bob; (cd /c/work/proj); rm -rf Documents",
+        "pushd /c/Users/bob; pushd /c/work/proj; popd; rm -rf Documents",
+    ] {
+        assert!(destructive(&cats(cmd, posix_root, posix_root, &prod)), "bash cmd={cmd}");
+    }
+    for cmd in ["cd build; Remove-Item -Recurse x", "C:; Remove-Item -Recurse build"] {
+        assert!(ps_cats(cmd, C_ROOT, C_ROOT, &prod).is_empty(), "false positive: {cmd}");
+    }
+    assert!(cats("(cd build && rm -rf x); rm -rf dist", posix_root, posix_root, &prod).is_empty());
+}
+
+#[test]
+fn patterns_that_climb_out_of_the_project() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in ["rm -rf src/*/../../..", "rm -rf x{,/../../..}", "{rm,-rf,/c/Users/bob}", "rm -rf dist/{1..3}"] {
+        assert!(destructive(&cats(cmd, &root, &root, &prod)), "bash cmd={cmd}");
+    }
+    for cmd in ["rm -rf dist/{a,b}", "rm -rf src/*.tmp", "[ -d dist ] && rm -rf dist"] {
+        assert!(cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+}
+
+#[test]
+fn other_spellings_of_a_nested_script() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in [
+        r"cmd /crd /s /q C:\Users\bob",
+        r"cmd /q/c rd /s /q C:\Users\bob",
+        r#"cmd /c"rd /s /q C:\Users\bob""#,
+        "powershell -enc AAAA",
+        "powershell -ExecutionPolicy Bypass -Command Remove-Item -Recurse C:\\Users\\bob",
+        r"iex 'Remove-Item -Recurse C:\x'",
+        "iex $code",
+        r#"forfiles /p C:\Users\bob /c "cmd /c rd /s /q @path""#,
+    ] {
+        assert!(destructive(&ps_cats(cmd, &root, &root, &prod)), "powershell cmd={cmd}");
+    }
+    for cmd in ["bash -ec 'rm -rf /c/Users/bob'", "echo 'rm -rf /x' | bash", "bash -o pipefail -c 'rm -rf /opt/app'"] {
+        assert!(destructive(&cats(cmd, &root, &root, &prod)), "bash cmd={cmd}");
+    }
+    for cmd in ["cmd /c echo hi", "powershell -NoProfile -File scripts\\x.ps1", r#"forfiles /c "cmd /c echo @file""#] {
+        assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+    for cmd in ["bash scripts/x.sh", "bash --version", "bash -c 'rm -rf dist'"] {
+        assert!(cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+}
+
+/// A chain of cmd `if`s is judged quickly and fails closed, never 2^n commands.
+#[test]
+fn a_long_chain_of_cmd_ifs_fails_closed_quickly() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    let chain = format!("cmd /c {}echo x", "if 1==1 ".repeat(40));
+    let started = std::time::Instant::now();
+    assert!(destructive(&ps_cats(&chain, &root, &root, &prod)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(ps_cats("cmd /c if 1==1 if 1==1 echo x", &root, &root, &prod).is_empty());
+}
+
+#[test]
+fn provider_paths_path_params_more_delete_programs_and_tilde_forms() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in [
+        r"Remove-Item -Recurse -Force HKCU:\Software\X",
+        r"Remove-Item -Recurse FileSystem::C:\Users\bob",
+        r"New-PSDrive -Name Proj -Root C:\Users\bob -PSProvider FileSystem; Remove-Item -Recurse Proj:\x",
+        r"Remove-Item -Path:C:\Users\bob\* -Recurse -Force -Filter *",
+        r"ri -Recurse -Force C:\Users\bob",
+        r"robocopy C:\empty C:\Users\bob /MIR",
+        r"conhost cmd /c rd /s /q C:\Users\bob",
+    ] {
+        assert!(destructive(&ps_cats(cmd, &root, &root, &prod)), "powershell cmd={cmd}");
+    }
+    for cmd in ["wsl rm -rf /mnt/c/Users/bob", "cd /c/Users/bob; cd /c/work; rm -rf ~-/Documents", "rm -rf ~+/x"] {
+        assert!(destructive(&cats(cmd, &root, &root, &prod)), "bash cmd={cmd}");
+    }
+    for cmd in [r"Remove-Item -Path:build\x -Recurse", r"robocopy src build\out /E", "ri build"] {
+        assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
+    }
+}
+
+/// A PR body written as `"$(cat <<'EOF' … EOF)"` is still one PR command, and its text is never judged as commands;
+/// anything else run inside a group is not.
+#[test]
+fn a_pr_body_from_a_heredoc_stays_a_pr_command() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    let body = "gh pr create --title x --body \"$(cat <<'EOF'\nDon't rm -rf /opt (it's fine)\nEOF\n)\"";
+    assert!(is_pr_discussion_command(body), "heredoc PR body");
+    assert!(cats(body, &root, &root, &prod).is_empty(), "the body's text is not a command");
+    assert!(!is_pr_discussion_command("gh pr comment 1 -b \"$(rm -rf x)\""));
+    assert!(!is_pr_discussion_command("gh pr comment 1 -b x; rm y"));
+}

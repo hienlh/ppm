@@ -1,13 +1,17 @@
 //! Shell command splitter for hard-limit rules.
 //! Exact port of `src/services/smart-approval/shell-words.ts` (TS `76b70b9d1`).
 
+use super::shell_groups::{
+    find_backtick_close, find_close, heredoc_at, is_marker, skip_heredoc, GROUP_WORD, MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL,
+    MARK_TOO_DEEP, MAX_GROUP_DEPTH,
+};
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
 
 static WRAPPERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         "sudo", "env", "time", "nohup", "nice", "exec", "command", "npx", "bunx", "pnpx", "doas",
-        "stdbuf",
+        "stdbuf", "wsl", "conhost",
     ])
 });
 
@@ -18,6 +22,9 @@ static ASSIGNMENT: LazyLock<Regex> =
 static PS_ASSIGN_TARGET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\$[\w:{}.]+|[A-Za-z_]\w*)$").unwrap());
 static PS_ASSIGN_OP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([-+*/%]|\?\?)?=$").unwrap());
+/// A PowerShell variable as an assignment's left side, outside a hashtable.
+static PS_VAR_TARGET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$[\w:{}.]+$").unwrap());
+static PS_GLUED_VAR_ASSIGN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$[\w:{}.]+=(.*)$").unwrap());
 static PS_GLUED_ASSIGN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:\$[\w:{}.]+|[A-Za-z_]\w*)=(.*)$").unwrap());
 
@@ -43,17 +50,35 @@ pub(crate) fn simple_commands(command: &str, powershell: bool) -> Vec<Vec<String
 /// rules, `cmd /c "echo Don't & rd /s /q C:\x"` opened a quote at `'` that cmd never sees, hiding the
 /// delete behind it, and `r^d` / `C^:\x` hid the program or the drive.
 pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<String>> {
+    split_commands(command, dialect).into_iter().filter(|c| !is_marker(c)).collect()
+}
+
+/// [`simple_commands_in`] with the group markers of [`super::shell_groups`] kept, for the hard limits.
+pub(crate) fn split_commands(command: &str, dialect: Dialect) -> Vec<Vec<String>> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = Vec::new();
+    split_into(&chars, dialect, false, 0, &mut out);
+    out
+}
+
+/// Splits `chars` into `out`. `hashtable`: the text is a PowerShell hashtable's body, whose `key = value` entries run
+/// the command on the right. `depth`: how many groups deep this text is.
+fn split_into(chars: &[char], dialect: Dialect, hashtable: bool, depth: usize, out: &mut Vec<Vec<String>>) {
+    if depth > MAX_GROUP_DEPTH {
+        out.push(vec![MARK_TOO_DEEP.to_owned()]);
+        return;
+    }
     let escapes = dialect == Dialect::Bash;
     let cmd = dialect == Dialect::Cmd;
     let ps = dialect == Dialect::PowerShell;
-    // PowerShell `{` opened inside the current word (`${env:X}`, `@{a=1}`) and not yet closed.
+    // PowerShell `{` opened inside the current word (`${env:X}`) and not yet closed.
     let mut word_braces = 0usize;
-    let chars: Vec<char> = command.chars().collect();
-    let mut out: Vec<Vec<String>> = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
     let mut quote: Option<char> = None;
+    // Bash heredocs opened on the current line; their bodies follow the line and are text, not commands.
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
 
     let end_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
         if *in_word {
@@ -67,17 +92,36 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
                        in_word: &mut bool| {
         end_word(words, word, in_word);
         if !words.is_empty() {
-            let unwrapped = unwrap_in(std::mem::take(words), dialect);
+            let unwrapped = unwrap_with(std::mem::take(words), dialect, hashtable);
             if !unwrapped.is_empty() {
                 out.push(unwrapped);
             }
         }
+    };
+    // The commands of the group `chars[from..to]`, between markers. A bash subshell's folder changes stay inside it.
+    let group = |out: &mut Vec<Vec<String>>, from: usize, to: usize, subshell: bool, table: bool| {
+        out.push(vec![if subshell { MARK_OPEN_SUBSHELL } else { MARK_OPEN_INLINE }.to_owned()]);
+        split_into(&chars[from..to], dialect, table, depth + 1, out);
+        out.push(vec![MARK_CLOSE.to_owned()]);
     };
 
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
         if let Some(q) = quote {
+            if q == '"' && !cmd && ((ch == '$' && chars.get(i + 1) == Some(&'(')) || (escapes && ch == '`')) {
+                // `"…$(cmd)…"` and bash's `"…`cmd`…"` run the command inside the quotes.
+                let (open, close) = if ch == '$' {
+                    (i + 1, find_close(chars, i + 1, dialect))
+                } else {
+                    (i, find_backtick_close(chars, i))
+                };
+                let end = close.unwrap_or(chars.len());
+                group(out, open + 1, end, escapes, false);
+                word.push_str(GROUP_WORD);
+                i = end + 1;
+                continue;
+            }
             if ch == q {
                 quote = None;
             } else if escapes
@@ -132,6 +176,30 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
             }
             continue;
         }
+        if escapes {
+            if let Some((delim, strip, next)) = heredoc_at(chars, i) {
+                end_word(&mut words, &mut word, &mut in_word);
+                heredocs.push((delim, strip));
+                i = next;
+                continue;
+            }
+            if ch == '\n' && !heredocs.is_empty() {
+                end_command(out, &mut words, &mut word, &mut in_word);
+                for (delim, strip) in std::mem::take(&mut heredocs) {
+                    i = skip_heredoc(chars, i, &delim, strip);
+                }
+                continue;
+            }
+        }
+        if escapes && ch == '`' {
+            // Bash's `` `cmd` ``: the command runs, and its output stands where it was.
+            let end = find_backtick_close(chars, i).unwrap_or(chars.len());
+            group(out, i + 1, end, true, false);
+            word.push_str(GROUP_WORD);
+            in_word = true;
+            i = end + 1;
+            continue;
+        }
         if escapes && ch == '\\' && i + 1 < chars.len() {
             i += 1;
             word.push(chars[i]);
@@ -139,32 +207,45 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
             i += 1;
             continue;
         }
-        if ps && ch == '{' {
-            // A script block's `{` starts the commands inside it (`if (…) { Remove-Item … }`,
-            // `ForEach-Object { … }`, `try { … }`); so does a hashtable's `@{`, whose values run commands
-            // (`@{ x = Remove-Item … }`). `${…}` stays one word.
-            if word.ends_with('$') {
-                word.push(ch);
-                word_braces += 1;
-            } else {
-                if word.ends_with('@') {
-                    word.pop();
-                    in_word = !word.is_empty();
-                }
-                end_command(&mut out, &mut words, &mut word, &mut in_word);
-                word_braces = 0;
-            }
+        if ps && ch == '{' && word.ends_with('$') {
+            // `${env:X}` stays one word.
+            word.push(ch);
+            word_braces += 1;
             i += 1;
             continue;
         }
-        if ps && ch == '}' {
-            if word_braces > 0 {
-                word.push(ch);
-                word_braces -= 1;
-            } else {
-                end_command(&mut out, &mut words, &mut word, &mut in_word);
-            }
+        if ps && ch == '}' && word_braces > 0 {
+            word.push(ch);
+            word_braces -= 1;
             i += 1;
+            continue;
+        }
+        if !cmd && (ch == '(' || (ps && ch == '{')) {
+            // A group: PowerShell's script block `{ … }`, hashtable `@{ … }`, `( … )`, `@( … )`, `$( … )`; bash's
+            // subshell `( … )`, `$( … )`, `<( … )`. Its commands are judged; it stands as one unknown word.
+            let prefix = word.chars().last().filter(|c| matches!(c, '@' | '$' | '<' | '>'));
+            if prefix.is_some() {
+                word.pop();
+                in_word = !word.is_empty();
+            }
+            let at_program = words.is_empty() && !in_word;
+            let end = find_close(chars, i, dialect).unwrap_or(chars.len());
+            let inner_blank = chars[i + 1..end].iter().all(|c| c.is_whitespace());
+            if escapes && ch == '(' && prefix.is_none() && inner_blank {
+                // Bash's `f()` of a function definition.
+                end_command(out, &mut words, &mut word, &mut in_word);
+                i = end + 1;
+                continue;
+            }
+            group(out, i + 1, end, escapes, ps && ch == '{' && prefix == Some('@'));
+            // A bash subshell or a PowerShell block where a program would stand runs on its own; a value there
+            // (`$(…)`, PowerShell's `( … )`) is the program, unknown.
+            let block = ch == '{' || (escapes && prefix.is_none());
+            if !(at_program && block) {
+                word.push_str(GROUP_WORD);
+                in_word = true;
+            }
+            i = end + 1;
             continue;
         }
         if cmd && matches!(ch, ',' | ';' | '=') {
@@ -173,8 +254,8 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
             i += 1;
             continue;
         }
-        if matches!(ch, ';' | '|' | '&' | '\n' | '\r' | '(' | ')') {
-            end_command(&mut out, &mut words, &mut word, &mut in_word);
+        if matches!(ch, ';' | '|' | '&' | '\n' | '\r' | '(' | ')') || (ps && ch == '}') {
+            end_command(out, &mut words, &mut word, &mut in_word);
             word_braces = 0;
             i += 1;
             continue;
@@ -189,8 +270,7 @@ pub(crate) fn simple_commands_in(command: &str, dialect: Dialect) -> Vec<Vec<Str
         in_word = true;
         i += 1;
     }
-    end_command(&mut out, &mut words, &mut word, &mut in_word);
-    out
+    end_command(out, &mut words, &mut word, &mut in_word);
 }
 
 /// Bash words that open or continue a compound command; the command they lead to is the next word, so
@@ -201,7 +281,13 @@ const BASH_KEYWORDS: [&str; 9] = ["then", "do", "else", "elif", "if", "while", "
 /// `then`/`do`/…, PowerShell's `try`/`catch`/`else`/…, cmd's `@`, `call`, `do` and `else`) and reduces the
 /// program to its base name. For cmd,
 /// `rd/s/q` is `rd /s /q`: cmd ends a command's name at `/`.
-pub(crate) fn unwrap_in(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
+pub(crate) fn unwrap_in(words: Vec<String>, dialect: Dialect) -> Vec<String> {
+    unwrap_with(words, dialect, false)
+}
+
+/// [`unwrap_in`]; `hashtable`: the words are an entry of a PowerShell hashtable, where a bare `key = value` runs the
+/// command on the right. Outside one, a bare name before `=` is a program (`cmd = /c …` runs cmd).
+fn unwrap_with(mut words: Vec<String>, dialect: Dialect, hashtable: bool) -> Vec<String> {
     let mut i = 0usize;
     while i < words.len() {
         if dialect == Dialect::Cmd {
@@ -226,11 +312,13 @@ pub(crate) fn unwrap_in(mut words: Vec<String>, dialect: Dialect) -> Vec<String>
         }
         if dialect == Dialect::PowerShell {
             // `$r = Remove-Item …` and a hashtable entry `x = Remove-Item …` run the command on the right.
-            if PS_ASSIGN_TARGET.is_match(&words[i]) && words.get(i + 1).is_some_and(|w| PS_ASSIGN_OP.is_match(w)) {
+            let target = |w: &str| if hashtable { PS_ASSIGN_TARGET.is_match(w) } else { PS_VAR_TARGET.is_match(w) };
+            if target(&words[i]) && words.get(i + 1).is_some_and(|w| PS_ASSIGN_OP.is_match(w)) {
                 i += 2;
                 continue;
             }
-            if let Some(rhs) = PS_GLUED_ASSIGN.captures(&words[i]).map(|c| c[1].to_owned()) {
+            let glued = if hashtable { &*PS_GLUED_ASSIGN } else { &*PS_GLUED_VAR_ASSIGN };
+            if let Some(rhs) = glued.captures(&words[i]).map(|c| c[1].to_owned()) {
                 if rhs.starts_with(|c: char| c.is_ascii_alphabetic()) {
                     words[i] = rhs;
                 } else {
@@ -258,9 +346,12 @@ pub(crate) fn unwrap_in(mut words: Vec<String>, dialect: Dialect) -> Vec<String>
             continue;
         }
         if WRAPPERS.contains(base_name(w).as_str()) {
+            // `wsl` takes a distribution, a user or a folder before the Linux command it runs.
+            let wsl = base_name(w) == "wsl";
             i += 1;
             while i < words.len() && words[i].starts_with('-') {
-                let takes_val = matches!(words[i].as_str(), "-u" | "-n" | "-g");
+                let takes_val = matches!(words[i].as_str(), "-u" | "-n" | "-g")
+                    || (wsl && matches!(words[i].as_str(), "-d" | "--distribution" | "--user" | "--cd"));
                 i += if takes_val { 2 } else { 1 };
             }
             continue;
@@ -271,10 +362,30 @@ pub(crate) fn unwrap_in(mut words: Vec<String>, dialect: Dialect) -> Vec<String>
     if dialect == Dialect::Cmd {
         split_cmd_name_switches(&mut rest);
     }
+    if dialect != Dialect::Bash {
+        // cmd and PowerShell run `cd..` and `cd\x` as `cd ..` and `cd \x`.
+        split_glued_cd(&mut rest);
+    }
     rest.into_iter()
         .enumerate()
         .map(|(n, w)| if n == 0 { base_name(&w) } else { w })
         .collect()
+}
+
+fn split_glued_cd(words: &mut Vec<String>) {
+    let Some(first) = words.first() else {
+        return;
+    };
+    let lower = first.to_ascii_lowercase();
+    for name in ["chdir", "cd"] {
+        if let Some(tail) = lower.strip_prefix(name) {
+            if tail.starts_with(['.', '\\', '/']) {
+                let rest = first[name.len()..].to_owned();
+                let _ = words.splice(0..1, [name.to_owned(), rest]);
+            }
+            return;
+        }
+    }
 }
 
 /// cmd ends a command's name at `/`: `rd/s/q x` is `rd /s /q x`. Only a plain name is split, so a program

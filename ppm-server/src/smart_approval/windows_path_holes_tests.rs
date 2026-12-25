@@ -93,10 +93,10 @@ fn a_delete_inside_a_function_assignment_or_hashtable_is_judged() {
     ] {
         assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
     }
-    // The splitter: the hashtable's own `@{` and the assignment leave only the command on the right.
+    // The splitter: the hashtable entry's command is judged on its own; the hashtable stands as `$()` in the assignment.
     assert_eq!(
         simple_commands(r"$h = @{ x = Remove-Item -Recurse C:\x }; $y = 1", true),
-        vec![vec!["remove-item", "-Recurse", r"C:\x"], vec!["1"]]
+        vec![vec!["remove-item", "-Recurse", r"C:\x"], vec!["$()"], vec!["1"]]
     );
 }
 
@@ -191,9 +191,11 @@ fn too_deep_nesting_fails_closed_and_a_backtick_does_not_hide_a_program() {
 fn cmd_switches_are_not_delete_targets() {
     let (_rt, _ht, root, _home) = fixture_dirs();
     let prod = prod_markers();
-    for cmd in [r"cmd /c del /a:h /q build\x.tmp", r"cmd /c del /f /a:-r build\x.tmp", r"del /a:h /q build\x.tmp"] {
+    for cmd in [r"cmd /c del /a:h /q build\x.tmp", r"cmd /c del /f /a:-r build\x.tmp", r"cmd /c rd /s/q build"] {
         assert!(ps_cats(cmd, &root, &root, &prod).is_empty(), "false positive: {cmd}");
     }
+    // In PowerShell `del` is Remove-Item and `/w` is `\w` on the current drive, not a switch.
+    assert!(destructive(&ps_cats(r"Remove-Item -Recurse -Force build, /w", &root, &root, &prod)));
     assert!(cats(r#"cmd //c "rd //s //q build""#, &root, &root, &prod).is_empty());
     assert!(destructive(&cats(r#"cmd //c "rd //s //q C:\x""#, &root, &root, &prod)));
     assert!(destructive(&cats("rm -rf build /e", &root, &root, &prod)), "bash /e is the folder /e");

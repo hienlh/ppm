@@ -4,13 +4,15 @@
 
 use super::{
     pr_discussion::PR_API_COMMENT_PATH,
-    shell_launchers::{cmd_inner_commands, is_cmd_variable_program, is_comspec, started_process},
-    shell_path_anchor::anchor,
+    shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP},
+    shell_launchers::{cmd_inner_commands, is_cmd_variable_program, is_comspec, started_process, WorkingDir},
+    shell_nested_script::{nested_script, NestedScript},
+    shell_path_anchor::{anchor, drive_of},
     shell_temp_paths::{
         expand_word, inside_temp, is_abs_like, lexical_resolve, shell_variables, ExpandedWord,
         ShellVar,
     },
-    shell_words::{base_name, simple_commands_in, Dialect},
+    shell_words::{base_name, split_commands, Dialect},
     js_re::{DOT, NOT_WS, WS, WS_CHARS},
     types::{has_secret_env_ref, is_secret_path, HardLimitCategory, HardLimitHit},
 };
@@ -132,10 +134,6 @@ pub(crate) static NESTED_SHELLS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(bash|sh|zsh|dash|ksh|fish|pwsh|powershell|cmd)$").unwrap()
 });
 
-/// The flag before a nested shell's script. cmd takes `/r` as `/c` (an old spelling still accepted); `//c`, `//k` and
-/// `//r` are how Git Bash spells them (a single `/c` would be rewritten into a path by MSYS).
-static NESTED_FLAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i-u)^(-c|-lc|-ic|-command|-c:|/c|/k|/r|//c|//k|//r)$").unwrap());
 
 pub(crate) static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
@@ -145,6 +143,7 @@ pub(crate) static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::n
         "erase",
         "rd",
         "remove-item",
+        "ri",
         "shred",
         "unlink",
         "srm",
@@ -330,8 +329,32 @@ fn path_basename(p: &str) -> String {
     norm.rsplit('/').next().unwrap_or("").to_owned()
 }
 
+/// `~`, `~/x`, and also `~-` (the previous folder), `~+` and `~user`: never a name inside the project.
 fn is_home_tilde(target: &str) -> bool {
-    target == "~" || target.starts_with("~/") || target.starts_with("~\\")
+    target.starts_with('~')
+}
+
+/// Bash's brace expansion of one `{a,b}` group (repeated for further groups), at most 32 words; `None` when a
+/// group is malformed or a sequence (`{1..9}`), which is then judged unknown.
+fn expand_braces(word: &str) -> Option<Vec<String>> {
+    let Some(open) = word.find('{') else {
+        return Some(vec![word.to_owned()]);
+    };
+    let close = open + word[open..].find('}')?;
+    let inner = &word[open + 1..close];
+    if inner.contains('{') || inner.contains("..") || !inner.contains(',') {
+        return None;
+    }
+    let mut out = Vec::new();
+    for alt in inner.split(',') {
+        for tail in expand_braces(&word[close + 1..])? {
+            out.push(format!("{}{alt}{tail}", &word[..open]));
+            if out.len() > 32 {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn scratch_path(target: &str, base: Option<&str>, project_root: Option<&str>, dialect: Dialect) -> bool {
@@ -386,8 +409,21 @@ fn deletes_outside(target: &str, base: Option<&str>, project_root: Option<&str>,
     {
         return true;
     }
+    if dialect == Dialect::Bash && target.contains('{') {
+        // `x{,/../../..}` expands to `x` and `x/../../..`: each is judged.
+        return match expand_braces(target) {
+            Some(words) if words.len() > 1 || words[0] != target => {
+                words.iter().any(|w| deletes_outside(w, base, project_root, dialect))
+            }
+            _ => true,
+        };
+    }
     let mut path = target.to_owned();
     if let Some(glob_idx) = path.find(['*', '?', '[', '{']) {
+        // `src/*/../../..` climbs out after the pattern.
+        if path[glob_idx..].contains("..") {
+            return true;
+        }
         let head = &path[..glob_idx];
         let cut = head.rfind(['/', '\\']);
         path = match cut {
@@ -516,19 +552,52 @@ fn shell_hard_limits_inner(
         LazyLock::new(|| Regex::new(r"^(-f|-F|--field|--raw-field|--input)$|^--(raw-)?field=").unwrap());
     static MUTATION_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i-u)\bmutation\b").unwrap());
-    // cmd's switches (`/s`, `/a:h`, and Git Bash's `//s`). Bash has none: there `/e` is the folder `/e`.
+    // cmd's switches (`/s`, `/a:h`, `/s/q`, and Git Bash's `//s`). Only cmd has them: in bash `/e` is the folder `/e`,
+    // and in PowerShell `/w` is `\w` on the current drive.
     static CMD_SWITCH_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i-u)^//?[a-z](:[-a-z]+)?$").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i-u)^(//?[a-z](:[-a-z]+)?)+$").unwrap());
     static DB_WIPE_ARG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^db:(drop|reset|purge|schema:load)$").unwrap());
     static APPROVAL_PERM_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i-u)approval|permission").unwrap());
-    let is_switch = |a: &str| dialect != Dialect::Bash && CMD_SWITCH_RE.is_match(a);
+    let is_switch = |a: &str| dialect == Dialect::Cmd && CMD_SWITCH_RE.is_match(a);
 
-    let commands = simple_commands_in(command, dialect)
+    let commands = split_commands(command, dialect)
         .into_iter()
         .flat_map(|words| if dialect == Dialect::Cmd { cmd_inner_commands(words) } else { vec![words] });
+    // The folder before each open group, and whether the group's folder changes stay inside it (a subshell).
+    let mut groups: Vec<(Option<String>, bool)> = Vec::new();
     for mut words in commands {
+        match words.first().map(String::as_str) {
+            Some(MARK_OPEN_SUBSHELL) => {
+                groups.push((base.clone(), true));
+                continue;
+            }
+            Some(MARK_OPEN_INLINE) => {
+                groups.push((base.clone(), false));
+                continue;
+            }
+            Some(MARK_CLOSE) => {
+                // A subshell's folder is gone after it; a PowerShell block may or may not have run, so a folder it
+                // changed is unknown after it.
+                if let Some((before, subshell)) = groups.pop() {
+                    if subshell {
+                        base = before;
+                    } else if base != before {
+                        base = None;
+                    }
+                }
+                continue;
+            }
+            Some(MARK_TOO_DEEP) => {
+                add(
+                    HardLimitCategory::Destructive,
+                    "it nests commands deeper than can be checked".into(),
+                );
+                continue;
+            }
+            _ => {}
+        }
         if words.first().is_some_and(|p| is_comspec(p, dialect)) {
             words[0] = "cmd".into();
         }
@@ -560,11 +629,46 @@ fn shell_hard_limits_inner(
             );
         }
 
-        if matches!(prog, "cd" | "pushd" | "chdir" | "set-location" | "sl") {
+        // A program the command does not name (`$R`, `$(…)`, `` `…` ``, `& ('Remove'+'-Item')`) run on a path written
+        // out that lies outside the project is judged like a delete there.
+        let unnamed_program = prog.starts_with('$') || (dialect == Dialect::Bash && prog.contains('`'));
+        if unnamed_program
+            && args
+                .iter()
+                .filter(|a| !a.starts_with('-') && !a.contains(['$', '`']))
+                .any(|a| deletes_outside(a, base.as_deref(), project_root, dialect))
+        {
+            add(
+                HardLimitCategory::Destructive,
+                "it runs a program it does not name on a path outside the project".into(),
+            );
+        }
+        // Bash expands a program written as a pattern (`{rm,-rf,/x}`, `r?`): what runs cannot be read.
+        if dialect == Dialect::Bash && prog.contains(['{', '}', '*', '?', '[']) && !matches!(prog, "[" | "[[") {
+            add(
+                HardLimitCategory::Destructive,
+                "its program is a pattern the shell expands".into(),
+            );
+        }
+
+        if matches!(prog, "popd" | "pop-location") {
+            base = None;
+            continue;
+        }
+        if dialect != Dialect::Bash && prog.len() == 2 && prog.ends_with(':') && prog.as_bytes()[0].is_ascii_alphabetic() {
+            // `D:` alone moves to drive D's current folder: the same folder on the same drive, unknown on another.
+            let same = base.as_deref().and_then(drive_of).is_some_and(|d| d.eq_ignore_ascii_case(&(prog.as_bytes()[0] as char)));
+            if !same {
+                base = None;
+            }
+            continue;
+        }
+        if matches!(prog, "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location") {
             let to = args.iter().find(|a| !a.starts_with('-') && !is_switch(a.as_str()));
             // cmd's `cd D:\x` without `/d` sets drive D's folder but stays on the current drive.
             let stays = dialect == Dialect::Cmd
                 && prog != "pushd"
+                && prog != "push-location"
                 && !args.iter().any(|a| a.eq_ignore_ascii_case("/d") || a.eq_ignore_ascii_case("//d"));
             base = match to {
                 None => None,
@@ -592,31 +696,29 @@ fn shell_hard_limits_inner(
             continue;
         }
 
-        if NESTED_SHELLS.is_match(prog) {
-            if let Some(flag_idx) = args.iter().position(|a| NESTED_FLAG.is_match(a)) {
-                let script = args[flag_idx + 1..].join(" ");
-                if !script.is_empty() {
-                    // Each nested shell's script is split by its own quoting. PowerShell and cmd keep `\` as a
-                    // path separator, or `cmd /c rd /s /q C:\Users\bob` reads as `C:Usersbob`, a name inside the
-                    // project; cmd also has no `'` quote and escapes with `^`.
-                    let nested = match prog {
-                        "pwsh" | "powershell" => Dialect::PowerShell,
-                        "cmd" => Dialect::Cmd,
-                        _ => Dialect::Bash,
-                    };
-                    nest(&mut add, &script, base.clone(), nested);
-                }
+        // A nested shell's script, `eval`, `Invoke-Expression` and `forfiles /c`, each split by its own quoting:
+        // PowerShell and cmd keep `\` as a path separator, or `cmd /c rd /s /q C:\Users\bob` reads as `C:Usersbob`, a
+        // name inside the project; cmd also has no `'` quote and escapes with `^`.
+        match nested_script(prog, args, dialect) {
+            NestedScript::None => {}
+            NestedScript::Script { script, dialect: nested, unknown_folder } => {
+                nest(&mut add, &script, if unknown_folder { None } else { base.clone() }, nested);
             }
-        }
-        if prog == "eval" && !args.is_empty() {
-            nest(&mut add, &args.join(" "), base.clone(), Dialect::Bash);
+            NestedScript::Unreadable(reason) => add(HardLimitCategory::Destructive, reason.into()),
         }
         // PowerShell's `Start-Process` (`start`, `saps`) runs its file with its argument list.
         if dialect == Dialect::PowerShell && matches!(prog, "start-process" | "start" | "saps") {
             if let Some(started) = started_process(args) {
+                if !started.readable {
+                    add(
+                        HardLimitCategory::Destructive,
+                        "Start-Process runs a program or script it does not spell out".into(),
+                    );
+                }
                 let started_base = match &started.working_dir {
-                    Some(wd) => anchor(base.as_deref(), wd, dialect),
-                    None => base.clone(),
+                    WorkingDir::Same => base.clone(),
+                    WorkingDir::At(wd) => anchor(base.as_deref(), wd, dialect),
+                    WorkingDir::Unknown => None,
                 };
                 nest(&mut add, &started.line, started_base, started.dialect);
             }
@@ -789,12 +891,27 @@ fn shell_hard_limits_inner(
             }
         }
 
-        if DELETE_PROGRAMS.contains(prog) {
-            let targets: Vec<&str> = args
-                .iter()
-                .map(String::as_str)
-                .filter(|a| !a.starts_with('-') && !is_switch(*a))
-                .collect();
+        // `robocopy <empty> <dest> /MIR` (or `/PURGE`) deletes what `<dest>` holds beyond the source.
+        let robocopy_mirror = prog == "robocopy"
+            && args.iter().any(|a| matches!(a.to_ascii_lowercase().trim_start_matches(['/', '-']), "mir" | "purge"));
+        if DELETE_PROGRAMS.contains(prog) || robocopy_mirror {
+            let targets: Vec<&str> = if robocopy_mirror {
+                args.iter().map(String::as_str).filter(|a| !a.starts_with(['/', '-'])).skip(1).take(1).collect()
+            } else {
+                args.iter()
+                    .map(String::as_str)
+                    .filter_map(|a| {
+                        // `-Path:C:\x` and `-LiteralPath:C:\x` name a target; any other `-…` is a parameter.
+                        if let Some((name, value)) = a.split_once(':').filter(|_| a.starts_with('-')) {
+                            let name = name.to_ascii_lowercase();
+                            let path_param = name.len() >= 2
+                                && ["-path", "-literalpath", "-pspath", "-lp"].iter().any(|p| p.starts_with(name.as_str()));
+                            return path_param.then_some(value);
+                        }
+                        (!a.starts_with('-') && !is_switch(a)).then_some(a)
+                    })
+                    .collect()
+            };
             let outside = targets.iter().any(|t| {
                 let Some(expanded) = expand_word(t, &vars) else {
                     return true;

@@ -130,14 +130,16 @@ m""#, false),
             vec!["rm", "a"],
         ]
     );
-    // PowerShell: a script block's `{` `}` cut commands and `try`/`catch`/… lead to the next word; `${…}` stays
-    // one word. A hashtable's `@{` cuts too (its values run commands), and an assignment leads to its right side, so
-    // `$h = @{a=1}` leaves no command.
+    // PowerShell: the commands inside a script block `{ … }` or a hashtable `@{ … }` are judged on their own, and the
+    // group stands as one unknown word (`$()`) in the command around it; `try`/`catch`/… lead to the next word;
+    // `${…}` stays one word; an assignment leads to its right side.
     assert_eq!(
         simple_commands(r"try { Remove-Item -Recurse C:\x } catch {}; Remove-Item ${env:TEMP}\a; $h = @{a=1}", true),
         vec![
             vec!["remove-item", "-Recurse", r"C:\x"],
+            vec!["$()", "catch", "$()"],
             vec!["remove-item", r"${env:TEMP}\a"],
+            vec!["$()"],
         ]
     );
     // Unquoted, bash still eats every `\`; single quotes keep it.
