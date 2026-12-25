@@ -318,6 +318,7 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
             // The snoozed list says when each card comes back, in the user's zone.
             if snoozed{return Ok(api::ok(json!({"cards":cards,"zone":super::card_snooze_service::user_zone(db)})));}
             super::card_priority::attach(db,&mut cards,&jiff::Zoned::now().date().to_string())?;
+            super::card_queue::attach_held_counts(db,&mut cards)?;
             return Ok(api::ok(json!({"cards":cards})));
         }else{
             let mut stmt=db.prepare(&format!("{select} WHERE (?1 IS NULL OR c.created_at<?1) AND (?2 IS NULL OR p.name=?2) ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?3"))?;

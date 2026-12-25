@@ -526,6 +526,8 @@ export interface AssistantCard {
    */
   followUps?: CardFollowUp[];
   replyRequests?: CardReplyRequest[];
+  /** An open decision card: how many cards of the same matter PPM holds behind it (series queue), when any. */
+  heldBehind?: number;
   /**
    * Snoozed until this time (ms): the card is still open (the chat that asked keeps waiting) but out of Waiting on you
    * and its counts, under "Snoozed". Absent when not snoozed.

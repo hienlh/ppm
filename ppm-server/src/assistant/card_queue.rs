@@ -18,11 +18,15 @@
 //! with a card waiting skips the duplicate guard's "what is this to the waiting card?" question and goes straight into
 //! line, unless its title is nearly the same as a waiting one: that is the same question asked again, and the guard asks.
 //!
+//! A card is never held for long, nor behind a card the user put aside: a snoozed card, or one the user asked a question
+//! on (`askOnCard`), does not hold its series, and a held card goes to the user after `HOLD_MAX_MS` (6 hours) whatever
+//! waits ahead of it. The open card says how many cards of its matter wait behind it (`heldBehind`).
+//!
 //! Nothing happens to a held card unseen. A manager drops one with `report_withdraw` and its `q-…` id. PPM tells the
-//! manager chat when a held card waited more than 72 hours (it keeps waiting: the manager decides to let it be, change
-//! it or withdraw it), when its turn came but filing refused it, and when it was dropped because its task closed. Off
-//! when the user turns off Settings → PPM Assistant → "Show me one card of a matter at a time" (`assistant.card_queue`);
-//! turning it off files everything held.
+//! manager chat when a held card went to the user because it had waited 6 hours, when its turn came but filing refused
+//! it, and when it was dropped because its task closed. Off by default: one card at a time is how one user asked to see
+//! cards, not every user's; on when the user turns on Settings → PPM Assistant → "Show me one card of a matter at a
+//! time" (`assistant.card_queue`). Turning it off files everything held.
 use super::card_lint::series_match;
 use crate::{api, Server};
 use rusqlite::{params, Connection};
@@ -32,8 +36,8 @@ use tokio::sync::broadcast::error::RecvError;
 
 /// The settings key, under the Assistant's settings.
 pub const SETTING: &str = "card_queue";
-/// A held card still waiting after this long is worth a word to its manager: the matter may have moved on.
-pub const STALE_MS: i64 = 72 * 60 * 60_000;
+/// The longest a card is held: after this it goes to the user whatever waits ahead of it, and its manager is told.
+pub const HOLD_MAX_MS: i64 = 6 * 60 * 60_000;
 /// Titles this alike (word share), in one series, are the same question asked again.
 pub const NEAR_DUPLICATE: f64 = 0.6;
 /// How often the queue is looked at even without a card change (a card that expired without an announcement).
@@ -41,9 +45,9 @@ const TICK: Duration = Duration::from_secs(30);
 /// A held card's id starts with this, so `report_withdraw` can tell it from a card id.
 pub const ID_PREFIX: &str = "q-";
 
-/// Whether the user left the queue on (default on: it is how every user sees a series, not one user's rule).
+/// Whether the user turned the queue on (off by default).
 pub fn enabled(assistant_settings: &Value) -> bool {
-    assistant_settings[SETTING].as_bool().unwrap_or(true)
+    assistant_settings[SETTING].as_bool().unwrap_or(false)
 }
 
 /// The series a card belongs to: its task when it names one, else its numbered run (per manager chat), keyed by the
@@ -58,11 +62,14 @@ pub fn series_key(project_key: &str, session_id: &str, title: &str, task_id: Opt
     Some(format!("series\n{session_id}\n{stem}\n{total}"))
 }
 
-/// The open decision card of this series, as (id, title), if one waits.
+/// The open decision card of this series that holds the rest back, as (id, title). A snoozed card, or one the user asked
+/// a question on (`askOnCard`), is open but put aside: it holds nothing.
 fn open_in_series(db: &Connection, project_key: &str, key: &str) -> rusqlite::Result<Option<(String, String)>> {
     let mut stmt = db.prepare(
         "SELECT id, session_id, title, json_extract(payload_json,'$.aboutTask.taskId') FROM assistant_cards
-         WHERE status='open' AND kind='needs_decision' AND project_key=?1 ORDER BY created_at",
+         WHERE status='open' AND kind='needs_decision' AND project_key=?1 AND snoozed_until IS NULL
+           AND json_extract(payload_json,'$.askOnCard') IS NOT 1
+         ORDER BY created_at",
     )?;
     let rows = stmt.query_map(params![project_key], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
@@ -128,9 +135,13 @@ pub fn decide(
 pub fn enqueue(db: &Connection, key: &str, project_key: &str, session_id: &str, task_id: Option<&str>, args: &Map<String, Value>, now: i64) -> rusqlite::Result<String> {
     let id = format!("{ID_PREFIX}{}", uuid::Uuid::new_v4());
     let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+    // Kept as the manager sent it: what filing added (the user's words) is looked up afresh when the card goes, and a
+    // field the manager may not send would get the card refused then.
+    let mut args = args.clone();
+    args.remove(super::card_user_said::PAYLOAD_KEY);
     db.execute(
         "INSERT INTO assistant_card_queue(id,project_key,session_id,series,task_id,title,args_json,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![id, project_key, session_id, key, task_id, title, Value::Object(args.clone()).to_string(), now],
+        params![id, project_key, session_id, key, task_id, title, Value::Object(args).to_string(), now],
     )?;
     Ok(id)
 }
@@ -207,7 +218,7 @@ pub fn held_answer(id: &str, position: i64, behind: &str) -> String {
         "queueId": id,
         "position": position,
         "note": format!(
-            "Not shown yet: the user sees one card of a matter at a time. This card is {place} behind \"{behind}\" and goes to them by itself as soon as they answer that card or it leaves Waiting on you (withdrawn, replaced, expired). Their answer to each card reaches you the moment they give it: act on it at once, without waiting for the rest. If this card is no longer needed, drop it with `report_withdraw` and cards: [\"{id}\"]. If it is still waiting after 72 hours, PPM tells you, so you can let it be, change it or withdraw it."
+            "Not shown yet: the user sees one card of a matter at a time. This card is {place} behind \"{behind}\" and goes to them by itself as soon as they answer that card or it leaves Waiting on you (withdrawn, replaced, expired). Their answer to each card reaches you the moment they give it: act on it at once, without waiting for the rest. If this card is no longer needed, drop it with `report_withdraw` and cards: [\"{id}\"]. It goes to the user after 6 hours at the latest, and PPM tells you if it went that way."
         ),
     })
     .to_string()
@@ -219,6 +230,8 @@ pub struct Released {
     pub id: String,
     pub session_id: String,
     pub args: Value,
+    /// Let through because it had waited `HOLD_MAX_MS`, not because the card ahead left.
+    pub overdue: bool,
 }
 
 /// Rank for releasing: (urgency, importance), lower first; a card with no task counts as today / should.
@@ -240,16 +253,11 @@ fn rank(priority: &Value) -> (u8, u8) {
 /// After a restart: rows let through whose card was never filed (filing marks its row in the same transaction) wait
 /// again, so none is lost.
 pub fn recover(db: &Connection) -> rusqlite::Result<usize> {
-    // A queue table made by an earlier build lacks the column that remembers a manager was told.
-    let has_told: bool = db.query_row("SELECT count(*) FROM pragma_table_info('assistant_card_queue') WHERE name='told_at'", [], |r| r.get::<_, i64>(0))? > 0;
-    if !has_told {
-        db.execute_batch("ALTER TABLE assistant_card_queue ADD COLUMN told_at INTEGER")?;
-    }
     db.execute("UPDATE assistant_card_queue SET released_at=NULL WHERE released_at IS NOT NULL AND outcome IS NULL", [])
 }
 
-/// Takes every held report that may go now: the oldest of each series whose open card is gone and that has nothing in
-/// flight (or every held report when the queue is off), most pressing first. Each is marked let through here, so a
+/// Takes every held report that may go now: the oldest of each series whose open card is gone, or that has waited
+/// `HOLD_MAX_MS`, and that has nothing in flight (or every held report when the queue is off), most pressing first. Each is marked let through here, so a
 /// report is never let through twice. `today` is the local date (`YYYY-MM-DD`) the task urgency is read for.
 pub fn claim_due(db: &Connection, queue_on: bool, now: i64, today: &str) -> rusqlite::Result<Vec<Released>> {
     // A series with a card in flight waits for it to be filed.
@@ -269,25 +277,31 @@ pub fn claim_due(db: &Connection, queue_on: bool, now: i64, today: &str) -> rusq
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut due = Vec::new();
     for (id, project_key, session_id, series, task_id, args, created_at) in rows {
+        let mut overdue = false;
         if queue_on {
-            // Only the oldest of a series may go, and only once its open card is gone.
-            if !seen.insert(series.clone()) || open_in_series(db, &project_key, &series)?.is_some() {
+            // Only the oldest of a series may go: once its open card is gone, or once it has waited long enough.
+            if !seen.insert(series.clone()) {
                 continue;
             }
+            overdue = now - created_at >= HOLD_MAX_MS;
+            if !overdue && open_in_series(db, &project_key, &series)?.is_some() {
+                continue;
+            }
+            overdue = overdue && open_in_series(db, &project_key, &series)?.is_some();
         }
         let card = json!({"payload": {"aboutTask": {"taskId": task_id}}});
-        due.push((id, session_id, args, created_at, card));
+        due.push((id, session_id, args, created_at, card, overdue));
     }
     let mut cards: Vec<Value> = due.iter().map(|d| d.4.clone()).collect();
     super::card_priority::attach(db, &mut cards, today)?;
     let mut ranked: Vec<_> = due.into_iter().zip(cards).map(|(d, c)| (rank(&c["priority"]), d)).collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1 .3.cmp(&b.1 .3)));
     let mut released = Vec::new();
-    for (_, (id, session_id, args, _, _)) in ranked {
+    for (_, (id, session_id, args, _, _, overdue)) in ranked {
         let taken = db.execute("UPDATE assistant_card_queue SET released_at=?1 WHERE id=?2 AND released_at IS NULL", params![now, id])?;
         if taken == 1 {
             let args = serde_json::from_str(&args).unwrap_or(Value::Null);
-            released.push(Released { id, session_id, args });
+            released.push(Released { id, session_id, args, overdue });
         }
     }
     Ok(released)
@@ -316,33 +330,33 @@ pub fn drop_closed(db: &Connection, now: i64) -> rusqlite::Result<Vec<Notice>> {
     Ok(notices)
 }
 
-/// Held cards that have waited more than 72 hours and whose manager was not told yet: told once, and they keep waiting.
-pub fn stale_notices(db: &Connection, now: i64) -> rusqlite::Result<Vec<Notice>> {
-    let mut stmt = db.prepare(
-        "SELECT id, project_key, session_id, series, title, created_at FROM assistant_card_queue
-         WHERE released_at IS NULL AND told_at IS NULL AND created_at<?1 ORDER BY created_at",
-    )?;
-    let rows = stmt
-        .query_map(params![now - STALE_MS], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut notices = Vec::new();
-    for (id, project_key, session_id, series, title, created_at) in rows {
-        if db.execute("UPDATE assistant_card_queue SET told_at=?2 WHERE id=?1 AND told_at IS NULL", params![id, now])? != 1 {
+/// What a manager is told when its held card went to the user because it had waited `HOLD_MAX_MS`.
+pub fn overdue_notice(session_id: &str, id: &str, title: &str) -> Notice {
+    Notice {
+        session_id: session_id.to_owned(),
+        text: format!("PPM: your decision card \"{title}\" ({id}) had waited 6 hours behind another card of the same matter, so PPM showed it to the user now rather than hold it longer. If it is out of date, withdraw it."),
+    }
+}
+
+/// How many held cards wait behind each open decision card of `cards` (rendered cards, as the waiting list serves them),
+/// set as `heldBehind` when there are any, so the user knows more of the matter is coming.
+pub fn attach_held_counts(db: &Connection, cards: &mut [Value]) -> rusqlite::Result<()> {
+    let held: i64 = db.query_row("SELECT count(*) FROM assistant_card_queue WHERE released_at IS NULL", [], |r| r.get(0))?;
+    if held == 0 {
+        return Ok(());
+    }
+    for card in cards.iter_mut() {
+        if card["kind"] != "needs_decision" || card["status"] != "open" {
             continue;
         }
-        let behind = match open_in_series(db, &project_key, &series)? {
-            Some((_, open)) => format!("behind \"{open}\", which the user has not answered"),
-            None => "behind an earlier card of the same matter".to_owned(),
-        };
-        let hours = (now - created_at) / 3_600_000;
-        notices.push(Notice {
-            session_id,
-            text: format!("PPM: your decision card \"{title}\" ({id}) has been held {hours} hours {behind}. It still goes to the user when that card is answered. If it is out of date, change it by withdrawing it and filing a new one, or drop it with report_withdraw (cards: [\"{id}\"])."),
-        });
+        let (Some(project), Some(title)) = (card["projectKey"].as_str(), card["title"].as_str()) else { continue };
+        let Some(key) = series_key(project, card["sessionId"].as_str().unwrap_or(""), title, card["payload"]["aboutTask"]["taskId"].as_str()) else { continue };
+        let n: i64 = db.query_row("SELECT count(*) FROM assistant_card_queue WHERE series=?1 AND released_at IS NULL", params![key], |r| r.get(0))?;
+        if n > 0 {
+            card["heldBehind"] = json!(n);
+        }
     }
-    Ok(notices)
+    Ok(())
 }
 
 /// What a manager is told when a held card's turn came and filing refused it.
@@ -434,19 +448,18 @@ pub fn withdraw_held(db: &Connection, session_id: &str, args: &Map<String, Value
 /// Lets through whatever may go now and files it, one after another, so a series never gets two cards at once.
 async fn release(s: &Server) {
     let now = jiff::Timestamp::now().as_millisecond();
-    let today = jiff::Zoned::now().date().to_string();
     // Notices are read after the claim (a card let through now is not "still waiting") and apart from it, so a notice
     // that cannot be read never stops the queue.
     let claimed = api::db(s.clone(), move |db| {
         let on = enabled(&super::report_tools::assistant_settings(db));
+        // A task's due date is read in the user's own zone, as the task list and the digest read it.
+        let today = jiff::tz::TimeZone::get(&super::card_snooze_service::user_zone(db))
+            .map(|tz| jiff::Timestamp::now().to_zoned(tz).date().to_string())
+            .unwrap_or_else(|_| jiff::Zoned::now().date().to_string());
         Ok(claim_due(db, on, now, &today)?)
     })
     .await;
-    match api::db(s.clone(), move |db| {
-        let mut notices = drop_closed(db, now)?;
-        notices.extend(stale_notices(db, now)?);
-        Ok(notices)
-    })
+    match api::db(s.clone(), move |db| Ok(drop_closed(db, now)?))
     .await
     {
         Ok(notices) => notices.into_iter().for_each(|n| spawn_tell(s, n)),
@@ -467,6 +480,9 @@ async fn release(s: &Server) {
             Ok(v) if v["isError"] != true && text_card_id(v).is_some() => {
                 let (id, card) = (item.id.clone(), text_card_id(v));
                 let _ = api::db(s.clone(), move |db| Ok(settle_unmarked(db, &id, card.as_deref())?)).await;
+                if item.overdue {
+                    spawn_tell(s, overdue_notice(&item.session_id, &item.id, item.args["title"].as_str().unwrap_or("")));
+                }
                 continue;
             }
             Ok(v) if v["isError"] != true => format!("not filed: {}", crate::mcp_http::outcome_line(v)),
@@ -546,3 +562,6 @@ pub(crate) fn start(s: Server) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 #[path = "card_queue_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "card_queue_release_tests.rs"]
+mod release_tests;

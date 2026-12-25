@@ -72,7 +72,7 @@ fn titles(released: &[Released]) -> Vec<String> {
 #[test]
 fn three_cards_of_a_task_show_one_at_a_time() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     assert_eq!(send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW), Decision::File);
     assert!(matches!(send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1),
         Decision::Hold { position: 1, ref behind, .. } if behind == "HAL: máy pilot đặt ở đâu?"));
@@ -101,7 +101,7 @@ fn three_cards_of_a_task_show_one_at_a_time() {
 fn a_withdrawn_replaced_or_expired_card_lets_the_next_go() {
     for status in ["dismissed", "gone", "resolved"] {
         let db = db();
-        let on = json!({});
+        let on = json!({"card_queue": true});
         send(&db, &on, "c1", "Yoti: tạo key mới?", Some("t-621"), NOW);
         send(&db, &on, "c2", "Yoti: tách sandbox?", Some("t-621"), NOW + 1);
         close(&db, "c1", status);
@@ -112,7 +112,7 @@ fn a_withdrawn_replaced_or_expired_card_lets_the_next_go() {
 #[test]
 fn urgent_cards_and_cards_that_replace_one_go_straight() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     let mut urgent = report("HAL đang ghi nhầm vào prod: tắt ngay?");
     urgent["kind"] = json!("urgent");
@@ -126,13 +126,14 @@ fn urgent_cards_and_cards_that_replace_one_go_straight() {
 fn turned_off_it_files_everything_at_once() {
     let db = db();
     let off = json!({"card_queue": false});
-    assert!(!enabled(&off) && enabled(&json!({})));
+    assert!(!enabled(&off) && !enabled(&json!({})), "off by default");
+    assert!(enabled(&json!({"card_queue": true})));
     assert_eq!(send(&db, &off, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW), Decision::File);
     assert_eq!(send(&db, &off, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1), Decision::File);
 
     // Cards held while it was on all go when it is turned off, though the card ahead still waits.
     let db = self::db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
     send(&db, &on, "c3", "HAL: code để repo nào?", Some("t-508"), NOW + 2);
@@ -142,7 +143,7 @@ fn turned_off_it_files_everything_at_once() {
 #[test]
 fn the_most_pressing_matter_goes_first_and_a_series_keeps_its_order() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     // A later/nice task's card has waited longest; a now/must and a week/should task's cards came after.
     send(&db, &on, "a1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "a2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
@@ -177,30 +178,79 @@ fn a_numbered_run_is_a_series_and_a_date_is_not() {
     assert_eq!(series_key(PROJECT, MANAGER, "Mua thêm RAM cho Mac?", None), None);
 
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     assert_eq!(send(&db, &on, "s1", "HAL (1/3): người duyệt plan T2/T3 bằng cách nào?", None, NOW), Decision::File);
     assert!(matches!(send(&db, &on, "s2", "HAL (2/3): kết quả cuối mỗi ticket dùng mấy loại?", None, NOW + 1), Decision::Hold { .. }));
     assert_eq!(send(&db, &on, "x1", "Mua thêm RAM cho Mac?", None, NOW + 2), Decision::File, "a card on its own is never held");
 }
 
 #[test]
-fn a_card_held_three_days_keeps_waiting_and_its_manager_is_told_once() {
+fn a_card_held_six_hours_goes_to_the_user_and_its_manager_is_told() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
-    assert!(stale_notices(&db, NOW + STALE_MS - 10).unwrap().is_empty(), "not yet");
-    let later = NOW + 1 + STALE_MS + 3_600_000;
-    let told = stale_notices(&db, later).unwrap();
-    assert_eq!(told.len(), 1);
-    assert_eq!(told[0].session_id, MANAGER);
-    assert!(told[0].text.contains("\"HAL: ai dựng máy pilot?\""), "{}", told[0].text);
-    assert!(told[0].text.contains("held 73 hours behind \"HAL: máy pilot đặt ở đâu?\""), "{}", told[0].text);
-    assert!(told[0].text.contains("report_withdraw"), "{}", told[0].text);
-    assert!(stale_notices(&db, later + 60_000).unwrap().is_empty(), "told once");
-    // Not dropped: it still goes when the card ahead is answered.
+    send(&db, &on, "c3", "HAL: code để repo nào?", Some("t-508"), NOW + 2);
+    assert!(claim_due(&db, true, NOW + HOLD_MAX_MS - 10, TODAY).unwrap().is_empty(), "not yet");
+    // Six hours on, card 1 still unanswered: the oldest held card goes, the next keeps its turn behind it.
+    let released = claim_due(&db, true, NOW + 1 + HOLD_MAX_MS, TODAY).unwrap();
+    assert_eq!(titles(&released), ["HAL: ai dựng máy pilot?"]);
+    assert!(released[0].overdue);
+    let notice = overdue_notice(&released[0].session_id, &released[0].id, released[0].args["title"].as_str().unwrap());
+    assert_eq!(notice.session_id, MANAGER);
+    assert!(notice.text.contains("\"HAL: ai dựng máy pilot?\"") && notice.text.contains("waited 6 hours"), "{}", notice.text);
+    // A card let through because the one ahead left is not overdue.
+    let db = self::db();
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
     close(&db, "c1", "answered");
-    assert_eq!(titles(&claim_due(&db, true, later + 120_000, TODAY).unwrap()), ["HAL: ai dựng máy pilot?"]);
+    let released = claim_due(&db, true, NOW + 1 + HOLD_MAX_MS, TODAY).unwrap();
+    assert_eq!(released.len(), 1);
+    assert!(!released[0].overdue);
+}
+
+#[test]
+fn a_snoozed_card_or_one_asked_about_holds_nothing() {
+    for put_aside in ["UPDATE assistant_cards SET snoozed_until=?2 WHERE id=?1", "UPDATE assistant_cards SET payload_json=json_set(payload_json,'$.askOnCard',json('true')) WHERE id=?1 AND ?2 IS NOT NULL"] {
+        let db = db();
+        let on = json!({"card_queue": true});
+        send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+        db.execute(put_aside, params!["c1", NOW + 86_400_000]).unwrap();
+        // A new card of the matter is not held behind a card the user put aside...
+        assert_eq!(send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1), Decision::File, "{put_aside}");
+        // ...and one already held goes as soon as the card ahead is put aside.
+        let db = self::db();
+        send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+        send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+        db.execute(put_aside, params!["c1", NOW + 86_400_000]).unwrap();
+        assert_eq!(titles(&claim_due(&db, true, NOW + 10, TODAY).unwrap()), ["HAL: ai dựng máy pilot?"], "{put_aside}");
+    }
+}
+
+#[test]
+fn the_open_card_says_how_many_wait_behind_it() {
+    let db = db();
+    let on = json!({"card_queue": true});
+    send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
+    send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
+    send(&db, &on, "c3", "HAL: code để repo nào?", Some("t-508"), NOW + 2);
+    send(&db, &on, "x1", "Mua thêm RAM cho Mac?", None, NOW + 3);
+    let mut cards: Vec<Value> = ["c1", "x1"].iter().map(|id| crate::assistant::card_store::read(&db, id).unwrap().unwrap()).collect();
+    attach_held_counts(&db, &mut cards).unwrap();
+    assert_eq!(cards[0]["heldBehind"], 2);
+    assert!(cards[1].get("heldBehind").is_none(), "a card on its own holds nothing");
+}
+
+#[test]
+fn a_held_card_is_kept_without_the_users_words_filing_added() {
+    let db = db();
+    let mut args = report("HAL: ai dựng máy pilot?");
+    args.insert(crate::assistant::card_user_said::PAYLOAD_KEY.into(), json!([{"at": 1, "text": "OK"}]));
+    let id = enqueue(&db, "task\n/nxsys\nt-508", PROJECT, MANAGER, Some("t-508"), &args, NOW).unwrap();
+    let kept: String = db.query_row("SELECT args_json FROM assistant_card_queue WHERE id=?1", params![id], |r| r.get(0)).unwrap();
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert!(kept.get(crate::assistant::card_user_said::PAYLOAD_KEY).is_none(), "{kept}");
+    assert_eq!(kept["title"], "HAL: ai dựng máy pilot?");
 }
 
 #[test]
@@ -214,7 +264,7 @@ fn a_refusal_when_its_turn_comes_reaches_the_manager() {
 #[test]
 fn a_card_joining_a_series_skips_the_duplicate_question_unless_it_repeats_one() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu trên DR?", Some("t-508"), NOW);
     // Another question about the same task goes straight into line.
     assert!(skips_duplicate_guard(&db, &on, PROJECT, MANAGER, &report("Ai dựng máy pilot cho HAL?"), Some("t-508")).unwrap());
@@ -245,7 +295,7 @@ fn the_manager_hears_where_its_card_waits_and_to_act_on_answers_at_once() {
 #[test]
 fn a_card_in_flight_holds_its_series_and_comes_back_after_a_restart() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
     close(&db, "c1", "answered");
@@ -266,7 +316,7 @@ fn a_card_in_flight_holds_its_series_and_comes_back_after_a_restart() {
 #[test]
 fn a_held_card_whose_task_closed_is_dropped() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
     db.execute("UPDATE tasks SET closed_at=1 WHERE id='t-508'", []).unwrap();
@@ -283,7 +333,7 @@ fn a_held_card_whose_task_closed_is_dropped() {
 #[test]
 fn the_manager_drops_a_held_card_with_report_withdraw() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
     let held: String = db.query_row("SELECT id FROM assistant_card_queue", [], |r| r.get(0)).unwrap();
@@ -316,7 +366,7 @@ fn the_manager_drops_a_held_card_with_report_withdraw() {
 #[test]
 fn a_row_an_existing_card_answered_for_is_settled_so_its_series_moves_on() {
     let db = db();
-    let on = json!({});
+    let on = json!({"card_queue": true});
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
     send(&db, &on, "c2", "HAL: ai dựng máy pilot?", Some("t-508"), NOW + 1);
     send(&db, &on, "c3", "HAL: code để repo nào?", Some("t-508"), NOW + 2);

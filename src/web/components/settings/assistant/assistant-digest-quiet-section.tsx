@@ -29,7 +29,7 @@ export const CARD_LINT_HINT = "Before a manager's decision card reaches you, PPM
 export const CARD_WEEKLY_STATS_LABEL = "Measure each week how often I ask back on cards";
 export const CARD_WEEKLY_STATS_HINT = "Every Monday PPM counts last week's decision cards: how many you had to ask back about, how many you decided within 15 minutes, matters that took 3 cards or more, cards nobody answered. One Claude Haiku call reads your typed replies; the figures go in the morning digest. Uses your Claude account.";
 export const CARD_QUEUE_LABEL = "Show me one card of a matter at a time";
-export const CARD_QUEUE_HINT = "When a manager sends several decision cards about one task, or a numbered run (1/8, 2/8…), you see one at a time: the next appears as soon as you answer, or the one before is withdrawn, replaced or expires. Your answer reaches the manager at once. When several matters free up together, the card of the most pressing task comes first. Urgent cards are never held.";
+export const CARD_QUEUE_HINT = "When a manager sends several decision cards about one task, or a numbered run (1/8, 2/8…), you see one at a time: the next appears as soon as you answer, snooze or ask about the one before, or it is withdrawn, replaced or expires, and after 6 hours at the latest. The open card says how many more wait behind it. Your answer reaches the manager at once. Urgent cards are never held.";
 export const CARD_BUTTON_AI_HINT = "Before a manager's decision card reaches you, one short Haiku call checks its buttons: a label that can be read two ways, two buttons that look alike but do opposite things, a glossary word used in another sense. Such a card goes back to the manager to rewrite. The same call reads a Telegram reply in words, to offer you the button it picks. Uses your Claude account."
 
 export const REPORT_EXPIRY_LABEL = "Reports leave Waiting on you after";
@@ -50,7 +50,7 @@ function savedFrom(res: AssistantSettingsResponse): Saved {
   // A server older than the switch sends none; the news is on unless switched off.
   return {
     digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, timezoneSecondary: s.timezone_secondary,
-    restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false, cardLint: s.card_lint !== false, cardWeeklyStats: s.card_weekly_stats === true, cardQueue: s.card_queue !== false, reportExpiryDays: s.report_expiry_days ?? DEFAULT_REPORT_EXPIRY_DAYS,
+    restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false, cardLint: s.card_lint !== false, cardWeeklyStats: s.card_weekly_stats === true, cardQueue: s.card_queue === true, reportExpiryDays: s.report_expiry_days ?? DEFAULT_REPORT_EXPIRY_DAYS,
   };
 }
 

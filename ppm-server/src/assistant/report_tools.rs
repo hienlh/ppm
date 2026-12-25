@@ -1776,7 +1776,12 @@ async fn call_report_inner(
     filing: Filing,
 ) -> Result<Value, Failure> {
     let released = matches!(filing, Filing::Released(_));
-    let args = raw_args.as_object().map(normalize_report_args).unwrap_or_default();
+    let mut args = raw_args.as_object().map(normalize_report_args).unwrap_or_default();
+    // A held card is kept as the manager sent it; one held by an earlier build may still carry the user's words filing
+    // added, which `field_error` would refuse. They are looked up afresh below.
+    if released {
+        args.remove(super::card_user_said::PAYLOAD_KEY);
+    }
     let sid = session_id.clone();
     let (manager, allowed_dirs, ai, assistant) = api::db(s.clone(), move |db| {
         let manager = manager_for_session(db, &sid)?;
@@ -3411,6 +3416,8 @@ mod tests {
         let (_dir, home, db_path, caller) = setup_file_db();
         let now = 1_765_000_000_000;
         let mut conn = Connection::open(&db_path).unwrap();
+        // The series queue is off by default; these cards are about it.
+        conn.execute("INSERT INTO settings(key,value) VALUES('assistant','{\"card_queue\":true}') ON CONFLICT(key) DO UPDATE SET value=excluded.value", []).unwrap();
         conn.execute(
             "INSERT INTO task_statuses(id,project_key,name,base_group,closed_as,position) VALUES('todo',?1,'To do','not_started',NULL,0)",
             [&caller.project_key],
@@ -3460,6 +3467,8 @@ mod tests {
         let (_dir, home, db_path, caller) = setup_file_db();
         let now = 1_765_000_000_000;
         let mut conn = Connection::open(&db_path).unwrap();
+        // The series queue is off by default; these cards are about it.
+        conn.execute("INSERT INTO settings(key,value) VALUES('assistant','{\"card_queue\":true}') ON CONFLICT(key) DO UPDATE SET value=excluded.value", []).unwrap();
         conn.execute(
             "INSERT INTO task_statuses(id,project_key,name,base_group,closed_as,position) VALUES('todo',?1,'To do','not_started',NULL,0)",
             [&caller.project_key],

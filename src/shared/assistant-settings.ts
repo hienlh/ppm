@@ -115,7 +115,7 @@ export interface AssistantSettings {
   card_lint?: boolean;
   /** Every Monday PPM counts last week's decision cards: how many you had to ask back about, how many you decided within 15 minutes, matters that took 3 cards or more, cards nobody answered. One Claude Haiku call reads your typed replies; the figures go in the morning digest. Uses your Claude account. Off by default. */
   card_weekly_stats?: boolean;
-  /** When a manager sends several decision cards about one task, or a numbered run (1/8, 2/8…), you see one at a time: the next appears as soon as you answer, or the one before is withdrawn, replaced or expires. Your answer reaches the manager at once. When several matters free up together, the card of the most pressing task comes first. Urgent cards are never held. On by default. */
+  /** When a manager sends several decision cards about one task, or a numbered run (1/8, 2/8…), you see one at a time: the next appears as soon as you answer, or the one before is withdrawn, replaced or expires. Your answer reaches the manager at once. When several matters free up together, the card of the most pressing task comes first. Urgent cards are never held, and a card waits 6 hours at most. Off by default. */
   card_queue?: boolean;
   /**
    * Days before a done or failed report the user never dismissed leaves the waiting counts, the
@@ -221,7 +221,7 @@ export const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = {
   card_button_ai: true,
   card_lint: true,
   card_weekly_stats: false,
-  card_queue: true,
+  card_queue: false,
   report_expiry_days: 3,
   rule_changes_need_approval: true,
   auto_readonly_commands: true,
