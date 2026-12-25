@@ -160,7 +160,7 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
   },
   ppm_task_get: {
     label: "Read tasks",
-    note: "Reads one task: its fields, links, children, recent history and the check of the chat it was handed to.",
+    note: "Reads one task: its fields, links, children, recent history and what the chat it was handed to is doing.",
   },
   ppm_task_project: {
     label: "Read task settings",

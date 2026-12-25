@@ -87,7 +87,7 @@ export function TaskPeekBody({ target, layout, onLeave, onOpenPage, onBack, onCl
   }, [current, enqueue, settings, task, write]);
 
   const page: TaskTabTarget = task ? { id: task.id, project: task.project, title: task.title, number: task.number } : target;
-  const chat = task ? sessionChipView(task.workingSession, task.check, Date.now()) : null;
+  const chat = task ? sessionChipView(task.workingSession) : null;
   const buttons = task ? taskChatButtons(task, managers) : null;
   // Only a chat the task was handed to: the manager chat is Ask manager's.
   const openChat = () => {

@@ -6,6 +6,7 @@ mod history;
 mod input;
 mod lifecycle;
 pub(crate) mod list;
+pub(crate) mod live_state_events;
 pub(crate) mod milestones;
 pub(crate) mod mcp_create;
 mod mcp_format;
@@ -351,9 +352,9 @@ mod alias_tests {
         db.execute(ins, params!["t-ag-orig", 4, "AG orig", "orig-ag"]).unwrap();
         db.execute(ins, params!["t-cur-live", 5, "Cursor live", "cli-cur"]).unwrap();
 
-        // Child check stored under pre-migration orig-ag matches task referencing acp-ag.
+        // What the checker TS had wrote last: shown on no task, whatever id it names.
         db.execute(
-            "INSERT INTO task_child_checks(task_id,session_id,state,checked_at,last_progress_at) VALUES('t-ag-live','orig-ag','running',2000,1500)",
+            "INSERT INTO task_child_checks(task_id,session_id,state,checked_at,last_progress_at) VALUES('t-ag-live','orig-ag','stalled',2000,1500)",
             [],
         )
         .unwrap();
@@ -387,7 +388,7 @@ mod alias_tests {
         assert_eq!(t_ag["workingSessionId"], "acp-ag");
         assert_eq!(
             t_ag["workingSession"],
-            json!({"kind":"session","session":{"sessionId":"acp-ag","title":"Antigravity Migrated","providerId":"antigravity","state":"idle","check":{"state":"running","since":1500,"lastProgressAt":1500}}})
+            json!({"kind":"session","session":{"sessionId":"acp-ag","title":"Antigravity Migrated","providerId":"antigravity","state":"idle","check":null}})
         );
 
         let t_ag_orig = list::one_at(&db, &chats, "t-ag-orig", "2026-12-03").unwrap().unwrap();

@@ -139,7 +139,7 @@ function TaskListRowBody(p: TaskListRowProps) {
               : task.dueDate ? <TaskDueLabel dueDate={task.dueDate} className="text-[11px]" /> : null}
             <TaskSnoozeBadge task={task} />
             {p.progress && p.progress.total > 0 && <span className="font-mono text-[11px]">{p.progress.done}/{p.progress.total}</span>}
-            <TaskWorkingSessionChip working={p.working ?? task.workingSession} check={task.check}
+            <TaskWorkingSessionChip working={p.working ?? task.workingSession}
               onOpen={(sid) => p.onOpenChat(task, sid)} onStartChat={() => p.onStartChat(task)} />
             {task.snoozed && p.onSnooze && <UnsnoozeButton onClick={() => p.onSnooze!(task, UNSNOOZE_PATCH)} />}
           </div>

@@ -148,21 +148,6 @@ export interface Task {
   deletedAt: number | null;
 }
 
-/** What the last check of a handed-off task's working session found (written by the checker). */
-export type ChildCheckState = "running" | "waiting_card" | "stalled" | "finished_no_report";
-export const CHILD_CHECK_STATES: readonly ChildCheckState[] = ["running", "waiting_card", "stalled", "finished_no_report"];
-
-export interface TaskChildCheck {
-  taskId: string;
-  sessionId: string;
-  state: ChildCheckState;
-  checkedAt: number;
-  lastProgressAt: number | null;
-  alerts: number;
-  lastAlertAt: number | null;
-  lastAlertState: ChildCheckState | null;
-}
-
 /** A task as lists and details show it: with its status group and the urgency its due date implies. */
 export interface TaskView extends Task {
   baseGroup: BaseGroup;

@@ -668,6 +668,8 @@ async fn run() -> storage::Result<()> {
     assistant::startup::start((*root).clone());
     // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.
     tasks::child_alerts::start((*root).clone());
+    // Pages and phones showing a task read its chats' states again when one starts, waits on a card or ends.
+    tasks::live_state_events::start((*root).clone());
     collab::turn_routing::start((*root).clone());
     // Tasks marked as waiting on the user with nothing in front of the user: told to their manager once a day.
     tasks::wait_nudge::start((*root).clone());

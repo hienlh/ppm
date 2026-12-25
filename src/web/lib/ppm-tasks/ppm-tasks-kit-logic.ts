@@ -5,7 +5,7 @@
  */
 import { daysBetween } from "../../../shared/ppm-tasks-urgency";
 import type { Importance, LinkState, TaskLink, Urgency } from "../../../shared/ppm-tasks";
-import type { TaskCheckSummary, TaskWorkingSession } from "../../../shared/ppm-tasks-api";
+import type { TaskWorkingSession } from "../../../shared/ppm-tasks-api";
 
 export const URGENCY_LABEL: Record<Urgency, string> = { now: "Now", today: "Today", week: "This week", later: "Later" };
 export const IMPORTANCE_LABEL: Record<Importance, string> = { must: "Must", should: "Should", nice: "Nice to have" };
@@ -51,26 +51,20 @@ export function memberTone(id: string): 1 | 2 | 3 | 4 | 5 {
   return ((h % 5) + 1) as 1 | 2 | 3 | 4 | 5;
 }
 
-export type SessionChipTone = "run" | "idle" | "need" | "mgr" | "none" | "stalled" | "finished" | "gone";
+export type SessionChipTone = "run" | "idle" | "need" | "mgr" | "none" | "gone";
 
 export interface SessionChipView {
   tone: SessionChipTone;
   label: string;
-  /** Extra words after the label ("stalled 40 min"), when there are any. */
+  /** Extra words after the label ("waiting on you"), when there are any. */
   detail: string | null;
   /** The chat a tap opens; null for Start chat. */
   sessionId: string | null;
   title: string;
 }
 
-const minutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
-
-/**
- * What the working-session chip shows. A handed-off chat's check wins over its live dot: a chat
- * that is idle but finished without reporting, or running but making no progress, is what the
- * user must see.
- */
-export function sessionChipView(working: TaskWorkingSession, check: TaskCheckSummary | null | undefined, now: number): SessionChipView {
+/** What the working-session chip shows: the chat's own live state. */
+export function sessionChipView(working: TaskWorkingSession): SessionChipView {
   if (working.kind === "start_chat") {
     return { tone: "none", label: "Start chat", detail: null, sessionId: null, title: "No chat works on this task: start one" };
   }
@@ -78,13 +72,6 @@ export function sessionChipView(working: TaskWorkingSession, check: TaskCheckSum
   const name = working.kind === "manager" ? "Manager" : s.title?.trim() || "Chat";
   const base = { label: name, sessionId: s.sessionId };
   if (s.state === "gone") return { ...base, tone: "gone", detail: "deleted", title: `${name} — the chat no longer exists` };
-  if (working.kind === "session" && check?.state === "finished_no_report") {
-    return { ...base, tone: "finished", detail: "finished, no report", title: `${name} — finished without recording a result` };
-  }
-  if (working.kind === "session" && check?.state === "stalled") {
-    const detail = `stalled ${minutes(now - check.since)} min`;
-    return { ...base, tone: "stalled", detail, title: `${name} — ${detail}` };
-  }
   if (s.state === "waiting_card") return { ...base, tone: "need", detail: "waiting on you", title: `${name} — waiting on you` };
   if (s.state === "running") return { ...base, tone: working.kind === "manager" ? "mgr" : "run", detail: null, title: `${name} — running` };
   return { ...base, tone: working.kind === "manager" ? "mgr" : "idle", detail: null, title: `${name} — ${s.state === "unknown" ? "state unknown" : "idle"}` };

@@ -186,7 +186,7 @@ function ChipRow({ task, working, selected, onOpen, onOpenChat }: {
             </>}
         </span>
       </button>
-      <TaskWorkingSessionChip working={working} check={task.check} onOpen={onOpenChat} className="shrink max-w-[40%]" />
+      <TaskWorkingSessionChip working={working} onOpen={onOpenChat} className="shrink max-w-[40%]" />
     </li>
   );
 }

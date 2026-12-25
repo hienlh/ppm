@@ -1186,7 +1186,7 @@
   },
   {
     "name": "ppm_task_get",
-    "description": "One task of PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list. Every field (its snooze too), its links with their last known state, its children, its last 20 history rows (with ids ppm_task_undo takes), the check of the chat it was handed to, and the revision your next write must name.",
+    "description": "One task of PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list. Every field (its snooze too), its links with their last known state, its children, its last 20 history rows (with ids ppm_task_undo takes), what the chat it was handed to is doing now, and the revision your next write must name.",
     "inputSchema": {
       "type": "object",
       "properties": {

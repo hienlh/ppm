@@ -48,6 +48,8 @@ export interface PpmTasksActions {
   write<T extends TaskWriteResponse>(taskId: string | null, run: () => Promise<T>): Promise<T | null>;
   onTasksChanged(project: string, taskIds: readonly string[]): void;
   onProjectChanged(project: string): void;
+  /** A chat shown on a task of the project changed state: only open details read it from the task. */
+  onChatStatesChanged(project: string): void;
   /** After a lost connection: re-read what is shown, forget what is not (it may have changed). */
   resync(): void;
 }
@@ -214,6 +216,10 @@ export function createPpmTasksStore(deps: PpmTasksStoreDeps): PpmTasksStore {
 
       onProjectChanged(project) {
         refreshLists(project);
+        get().onChatStatesChanged(project);
+      },
+
+      onChatStatesChanged(project) {
         for (const [id, entry] of Object.entries(get().details)) if (entry.data?.task.project === project) refreshDetail(id);
       },
     };

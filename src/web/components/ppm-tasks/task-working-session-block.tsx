@@ -1,8 +1,7 @@
 /**
  * The working-session block at the top of a task's properties, headed with the task's code: the chat doing the task, its live
- * state, what the handed-off work check last found ("stalled 40 min", "finished, no report", with
- * when progress was last seen), and Open chat. With no chat it offers Start chat; with one it also
- * offers a new chat, which the caller confirms before it replaces the current one.
+ * state, and Open chat. With no chat it offers Start chat; with one it also offers a new chat, which
+ * the caller confirms before it replaces the current one.
  *
  * Open chat is for a chat the task was handed to. When the manager chat itself works on the task,
  * opening it is Ask manager's job: the block shows Ask manager instead when the page gives it one
@@ -13,24 +12,14 @@ import { Bot, ExternalLink, MessageCircle, MessageSquare, Plus } from "@/lib/ico
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { sessionChipView } from "@/lib/ppm-tasks/ppm-tasks-kit-logic";
-import { ageShort, whenShort } from "@/lib/ppm-tasks/task-format";
+import { ageShort } from "@/lib/ppm-tasks/task-format";
 import { TaskCode } from "./kit/task-code";
-import type { TaskCheckSummary, TaskWorkingSession } from "../../../shared/ppm-tasks-api";
-
-const STATE_LABEL: Record<string, string> = {
-  run: "Running", mgr: "Manager", idle: "Idle", need: "Waiting on you", stalled: "Stalled", finished: "Finished, no report", gone: "Deleted",
-};
-
-export function checkTooltip(check: TaskCheckSummary | null | undefined): string | undefined {
-  if (!check) return undefined;
-  return check.lastProgressAt ? `Progress last seen ${whenShort(check.lastProgressAt)}` : "No progress seen since it was handed off";
-}
+import type { TaskWorkingSession } from "../../../shared/ppm-tasks-api";
 
 export interface TaskWorkingSessionBlockProps {
   /** The task the block belongs to: its code sits beside the heading. */
   task: { number: number; project: string };
   working: TaskWorkingSession;
-  check: TaskCheckSummary | null;
   onOpen(sessionId: string): void;
   onStartChat(): void;
   /** Ask manager, when this block is where the page offers it (the project has a manager chat). */
@@ -49,8 +38,8 @@ function Heading({ task }: { task: TaskWorkingSessionBlockProps["task"] }) {
   );
 }
 
-export function TaskWorkingSessionBlock({ task, working, check, onOpen, onStartChat, onAskManager, managerSessionId }: TaskWorkingSessionBlockProps) {
-  const view = sessionChipView(working, check, Date.now());
+export function TaskWorkingSessionBlock({ task, working, onOpen, onStartChat, onAskManager, managerSessionId }: TaskWorkingSessionBlockProps) {
+  const view = sessionChipView(working);
   if (working.kind === "start_chat") {
     return (
       <div className="rounded-lg border border-dashed border-border p-3" data-working-session="none">
@@ -63,10 +52,9 @@ export function TaskWorkingSessionBlock({ task, working, check, onOpen, onStartC
   const s = working.session;
   const isManager = working.kind === "manager" || (!!managerSessionId && s.sessionId === managerSessionId);
   const name = isManager ? "Manager" : s.title?.trim() || "Chat";
-  // A check finding (stalled, finished without reporting) wins; otherwise the chat's own state.
-  const live = view.tone === "stalled" || view.tone === "finished" || view.tone === "gone" ? STATE_LABEL[view.tone]!
+  const live = view.tone === "gone" ? "Deleted"
     : s.state === "running" ? "Running" : s.state === "waiting_card" ? "Waiting on you" : s.state === "unknown" ? "State unknown" : "Idle";
-  const tone = view.tone === "stalled" ? "text-warning" : view.tone === "finished" || view.tone === "need" ? "text-error" : view.tone === "run" || s.state === "running" ? "text-success" : "text-text-2";
+  const tone = view.tone === "need" ? "text-error" : view.tone === "run" || s.state === "running" ? "text-success" : "text-text-2";
   return (
     <div className="rounded-lg border border-border-soft bg-panel p-3" data-working-session={view.tone}>
       <div className="flex gap-2.5">
@@ -76,8 +64,8 @@ export function TaskWorkingSessionBlock({ task, working, check, onOpen, onStartC
         <div className="min-w-0 flex-1">
           <Heading task={task} />
           <p className="truncate text-[13.5px] font-semibold text-text" title={s.title ?? undefined}>{isManager ? `Manager${s.title ? ` · ${s.title}` : ""}` : name}</p>
-          <p className={cn("mt-0.5 text-xs font-medium", tone)} title={checkTooltip(check)}>
-            {live}{view.tone === "stalled" && view.detail ? ` · ${view.detail.replace(/^stalled /, "")}` : ""}
+          <p className={cn("mt-0.5 text-xs font-medium", tone)}>
+            {live}
             {s.runningSince && s.state === "running" ? <span className="font-normal text-text-3"> · {ageShort(s.runningSince)} into this turn</span> : null}
           </p>
           <p className="mt-0.5 text-xs text-text-3">{isManager ? "The project's manager chat · not handed to a child chat" : "Handed to this chat"}</p>
