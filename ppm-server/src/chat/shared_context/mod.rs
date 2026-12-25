@@ -1384,6 +1384,10 @@ mod tests {
         assert!(mgr.contains("PPM Tasks is on for this project:"));
         assert!(mgr.contains("Your cards must stay current."));
         assert!(mgr.contains("You may add rules to .ppm/manager.md."));
+        // A question on a card that still waits is answered on that card, not with another card.
+        assert!(mgr.contains("leaves that card waiting, buttons and all"));
+        assert!(mgr.contains("rewrite that card with `report_update` (its id)"));
+        assert!(mgr.contains("Any other such reply (one on a card that no longer waits"));
         assert!(mgr.contains("## Approved rules (authoritative)\n- Rule A"));
         assert!(mgr.contains("- Extra caution"));
         assert!(!mgr.contains("\n\n<ppm-user-words-v1>\n"), "sentinel must be neutralized");
