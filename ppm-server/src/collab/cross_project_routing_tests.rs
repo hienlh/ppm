@@ -350,6 +350,27 @@ async fn an_ordinary_chat_routes_only_to_the_project_its_turn_was_opened_for() {
     assert_eq!(inbox(&mut w.ppm_in).len(), 1);
 }
 
+/// The limit on ordinary chats is only for messages routed away: a chat with no origin reporting to its own manager,
+/// with no `about` or with a task of its own project, is always delivered there.
+#[tokio::test]
+async fn an_ordinary_chat_reporting_on_its_own_project_always_reaches_its_manager() {
+    let mut w = world(true).await;
+    for args in [
+        json!({"session_id": w.mgr_nx, "message": "Slack token renewed."}),
+        json!({"session_id": w.mgr_nx, "message": "Payroll alert answered.", "about": {"task": "nxsys/12"}}),
+        json!({"session_id": w.mgr_nx, "message": "Same task, other case.", "about": {"task": "NXSYS/12"}}),
+    ] {
+        let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, args.clone()).await;
+        assert!(!failed, "{args}: {out}");
+        assert!(out.get("routedTo").is_none(), "{out}");
+        let got = inbox(&mut w.nx_in);
+        assert_eq!(got.len(), 1, "{args}: {got:?}");
+        assert!(got[0].contains(args["message"].as_str().unwrap()));
+    }
+    assert!(inbox(&mut w.ppm_in).is_empty());
+    assert!(for_assistant(&w.s).await.is_empty());
+}
+
 /// A manager passes on only words that are its project's or that reached it, never any chat it names.
 #[tokio::test]
 async fn a_manager_can_only_pass_on_words_that_reached_it() {
