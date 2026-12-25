@@ -1196,3 +1196,4 @@ Không chắc (chỉ lộ khi chạy):
 - `tab_tools/work_stats` (ca range) cần `chat_provider` coi hàng `chat_sessions` trơn là claude; `basic/chat_fork` test Codex phụ thuộc `rollout::read` tìm file dưới home tài khoản.
 - Mọi module test `#[cfg(all(test, unix))]` (socket_*_tests, test_fakes) chỉ biên dịch trên Mac/Linux.
 - `tab_tools/codex_turns.rs`: `let lines = vec![..]; f(&lines)` có thể bị `useless_vec`, nhưng mẫu này có từ trước `f166ef94e` (không thuộc phần đổi).
+| 25/12 07:55 | Gộp soát test trước lượt full (`merge/ppm396-w4d` b5ea74c48, `merge/ppm396-w5c` e5db4773f) | Phần Assistant: 3 chỗ (helper trả `storage::Db`, mượn ở biểu thức cuối, move một phần trong async). Phần lõi chat: 8 chỗ (helper `test_fakes::write_fake` 2, fixture rr `live_mode_tests` thay bằng fixture riêng 1, clippy useless_vec/needless_borrow 5). Sẵn sàng lượt full cargo test + clippy |
