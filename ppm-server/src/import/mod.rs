@@ -27,6 +27,7 @@
 //! - Never prints tokens, passwords, keys, or other secrets in reports or logs.
 pub(crate) mod adopt;
 mod accounts;
+mod both_databases_message;
 mod chat_sessions;
 mod connections_mcp;
 mod core_projects;
