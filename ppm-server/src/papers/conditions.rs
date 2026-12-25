@@ -67,6 +67,10 @@ pub(crate) fn merge_ready(locked: &Value, pr: &Value) -> Result<String, String> 
     }
     let head = pr["headRefOid"].as_str().filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("GitHub did not name the PR's head commit")?;
     checks_green(&pr["statusCheckRollup"])?;
+    // GitHub's own word on it: a required check not started yet, a missing review or a conflict is not CLEAN.
+    if !matches!(pr["mergeStateStatus"].as_str(), Some("CLEAN" | "HAS_HOOKS")) {
+        return Err(format!("GitHub says the PR is not ready to merge ({})", pr["mergeStateStatus"].as_str().unwrap_or("unknown").to_ascii_lowercase()));
+    }
     Ok(head.to_ascii_lowercase())
 }
 
@@ -82,6 +86,10 @@ pub(crate) fn needs_blind_check(locked: &Value, pr: &Value, globs: &[String]) ->
     }
     let files: Vec<&str> = pr["files"].as_array().map(|f| f.iter().filter_map(|x| x["path"].as_str()).collect()).unwrap_or_default();
     if files.len() >= 100 || files.is_empty() {
+        return true;
+    }
+    // A PR that changes the declaration itself could be the one that narrows it.
+    if files.iter().any(|f| f.trim_start_matches("./") == PROJECT_FILE) {
         return true;
     }
     let mut set = globset::GlobSetBuilder::new();
@@ -137,7 +145,7 @@ pub(crate) fn fake_pr(repo: &str, pr: u64, view: Value) {
 #[cfg(not(test))]
 pub(crate) async fn fetch_pr(repo: &str, pr: u64) -> Result<Value, String> {
     let mut cmd = crate::hidden_spawn::tokio_command("gh");
-    cmd.args(["pr", "view", &pr.to_string(), "--repo", repo, "--json", "title,state,baseRefName,headRefName,headRefOid,statusCheckRollup,files"])
+    cmd.args(["pr", "view", &pr.to_string(), "--repo", repo, "--json", "title,state,baseRefName,headRefName,headRefOid,statusCheckRollup,mergeStateStatus,files"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
@@ -163,9 +171,21 @@ pub(crate) async fn check(s: &Server, paper: &Paper, command: Option<&str>, pin:
     match paper.kind.as_str() {
         "message" => {
             let path = paper.target["draft"]["path"].as_str().unwrap_or("").to_owned();
-            let (sha, _) = tokio::task::spawn_blocking(move || read_draft(&path)).await.map_err(|_| "the draft file could not be read".to_owned())??;
+            let read = path.clone();
+            let (sha, text) = tokio::task::spawn_blocking(move || read_draft(&read)).await.map_err(|_| "the draft file could not be read".to_owned())??;
             if Some(sha.as_str()) != paper.target["draft"]["sha256"].as_str() {
                 return Err("the draft file changed since the user signed it".into());
+            }
+            // Where PPM can change the command, it sends its own copy of the text it just checked: the draft file may
+            // change in the moment between this check and the send; PPM's copy does not.
+            if pin == Pin::Command {
+                if let Some(command) = command {
+                    let powershell = paper.target["shell"] == "powershell";
+                    let home = s.home.to_path_buf();
+                    let (command, path) = (command.to_owned(), path.clone());
+                    let snapshot = tokio::task::spawn_blocking(move || snapshot_command(&home, &command, &path, &text, powershell)).await.map_err(|_| "PPM could not copy the draft".to_owned())??;
+                    return Ok(Some(snapshot));
+                }
             }
             Ok(None)
         }
@@ -181,13 +201,19 @@ pub(crate) async fn check(s: &Server, paper: &Paper, command: Option<&str>, pin:
             let view = fetch_pr(repo, pr).await?;
             let head = merge_ready(&paper.target, &view)?;
             if let Some(c) = signed_commit.as_deref() {
-                if !head.starts_with(&c.to_ascii_lowercase()) {
+                if head != c.to_ascii_lowercase() {
                     return Err("the PR's head is not the commit the user signed".into());
                 }
             }
             let chat = paper.chat_id.clone();
             let path = api::db(s.clone(), move |db| Ok(project_path_of_chat(db, &chat)?)).await.map_err(|e| e.1)?.unwrap_or_default();
-            let globs = declared_globs(&path)?.unwrap_or_default();
+            // The paths declared when the user signed, and any declared since: the chat's own folder cannot narrow them.
+            let mut globs: Vec<String> = paper.target["declaredPaths"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+            for g in declared_globs(&path)?.unwrap_or_default() {
+                if !globs.contains(&g) {
+                    globs.push(g);
+                }
+            }
             if needs_blind_check(&paper.target, &view, &globs) {
                 let mut excluded = holders.to_vec();
                 excluded.extend([paper.chat_id.clone(), paper.proposed_by.clone()]);
@@ -195,11 +221,48 @@ pub(crate) async fn check(s: &Server, paper: &Paper, command: Option<&str>, pin:
                 api::db(s.clone(), move |db| Ok(blind::passes(db, &repo, pr, &head2, &excluded)?)).await.map_err(|e| e.1)??;
             }
             Ok(match (pin, signed_commit) {
-                (Pin::Command, None) => Some(format!("{command} --match-head-commit {head}")),
+                (Pin::Command, None) => {
+                    let pinned = format!("{command} --match-head-commit {head}");
+                    // The pinned command must still be one plain merge of the same PR, pinned to that commit.
+                    let again = target_shell::parse_merge(&pinned, powershell);
+                    if again.as_ref().map(|m| (m.repo.as_str(), m.pr, m.commit.as_deref())) != Some((repo, pr, Some(head.as_str()))) {
+                        return Err("PPM could not pin the merge to the commit it checked".into());
+                    }
+                    Some(pinned)
+                }
                 _ => None,
             })
         }
         _ => Ok(None),
+    }
+}
+
+/// The command with its draft file replaced by PPM's own copy of `text` (in `<home>/paper-drafts`), checked to send
+/// exactly that copy. Copies older than a day are removed as a new one is written.
+fn snapshot_command(home: &std::path::Path, command: &str, path: &str, text: &str, powershell: bool) -> Result<String, String> {
+    let dir = home.join("paper-drafts");
+    std::fs::create_dir_all(&dir).map_err(|_| "PPM could not copy the draft".to_owned())?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let day = std::time::Duration::from_secs(24 * 3600);
+        for e in entries.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > day);
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let file = dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
+    std::fs::write(&file, text).map_err(|_| "PPM could not copy the draft".to_owned())?;
+    let copy = file.to_string_lossy().replace('\\', "/");
+    if copy.contains('\'') {
+        return Err("PPM could not copy the draft to a path a command can name".into());
+    }
+    let quoted = format!("'{copy}'");
+    let replaced = [format!("'{path}'"), format!("\"{path}\""), path.to_owned()].iter().find(|w| command.contains(w.as_str())).map(|w| command.replacen(w.as_str(), &quoted, 1));
+    let sends = |c: &str| target_shell::message_draft(c, powershell).ok();
+    match replaced {
+        Some(c) if sends(&c).as_deref() == Some(copy.as_str()) => Ok(c),
+        _ => Err("PPM could not point the command at its copy of the draft".into()),
     }
 }
 

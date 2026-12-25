@@ -10724,11 +10724,13 @@ impl Turn {
                                 // guard let it: it runs without a card or the refusal a turn PPM opened on its own gets. Codex's
                                 // answer cannot change the command, so a merge paper is used here only when the signed command
                                 // pins its commit (`--match-head-commit`). A command that may be heavy keeps the ordinary road.
-                                if method.contains("ommand") && !matches!(answer, CodexApprovalAnswer::Mcp(_)) {
-                                    let (paper_tool, paper_command) = match crate::assistant::shell_decision::unwrap_codex_command(&p["command"]) {
-                                        Some(u) => (if matches!(u.shell, crate::assistant::shell_decision::ShellKind::PowerShell) { "PowerShell" } else { "Bash" }, u.script),
-                                        None => (crate::assistant::shell_decision::codex_shell_tool_name(&p["command"]), crate::machine_guard::codex_command_line(&p["command"])),
-                                    };
+                                // A raw word list is never matched: joined back into one line, its words could read as a
+                                // different command than the one that runs. Bypass runs the command anyway: no use is spent.
+                                let paper_command = match crate::assistant::shell_decision::unwrap_codex_command(&p["command"]) {
+                                    Some(u) => Some((if matches!(u.shell, crate::assistant::shell_decision::ShellKind::PowerShell) { "PowerShell" } else { "Bash" }, u.script)),
+                                    None => p["command"].as_str().map(|c| (crate::assistant::shell_decision::codex_shell_tool_name(&p["command"]), c.to_owned())),
+                                };
+                                if let (Some((paper_tool, paper_command)), true, false) = (paper_command, method.contains("ommand") && !matches!(answer, CodexApprovalAnswer::Mcp(_)), codex_guard_only) {
                                     let paper_input = json!({"command": paper_command});
                                     let may_be_heavy = crate::memory_guard::heavy_queue::shell_request(&paper_input, None, &self.cwd, p["cwd"].as_str(), &self.id, &self.project, "codex").is_some();
                                     if !may_be_heavy {

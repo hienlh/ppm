@@ -18,7 +18,7 @@ fn green() -> Value {
 }
 
 fn pr(checks: Value) -> Value {
-    json!({"state": "OPEN", "baseRefName": "develop", "headRefName": "fix/tax", "headRefOid": SHA.to_uppercase(), "statusCheckRollup": checks, "files": [{"path": "src/api/users.ts"}]})
+    json!({"state": "OPEN", "baseRefName": "develop", "headRefName": "fix/tax", "headRefOid": SHA.to_uppercase(), "statusCheckRollup": checks, "mergeStateStatus": "CLEAN", "files": [{"path": "src/api/users.ts"}]})
 }
 
 #[test]
@@ -54,6 +54,14 @@ fn a_merge_is_ready_only_open_on_the_signed_branches_and_green() {
     let mut no_head = pr(green());
     no_head["headRefOid"] = json!("abc");
     assert!(merge_ready(&locked(), &no_head).is_err());
+    for state in ["BLOCKED", "BEHIND", "DIRTY", "UNKNOWN", "UNSTABLE"] {
+        let mut not_ready = pr(green());
+        not_ready["mergeStateStatus"] = json!(state);
+        assert!(merge_ready(&locked(), &not_ready).unwrap_err().contains("not ready to merge"), "{state}: a required check not started, a missing review, a conflict");
+    }
+    let mut unknown = pr(green());
+    unknown.as_object_mut().unwrap().remove("mergeStateStatus");
+    assert!(merge_ready(&locked(), &unknown).is_err(), "GitHub's word is required");
 }
 
 #[test]
@@ -71,6 +79,9 @@ fn a_blind_check_is_needed_when_signed_so_or_a_declared_path_changes() {
     many["files"] = json!((0..100).map(|i| json!({"path": format!("docs/{i}.md")})).collect::<Vec<_>>());
     assert!(needs_blind_check(&locked(), &many, &globs), "GitHub stops listing at 100: it may change more");
     assert!(needs_blind_check(&locked(), &pr(green()), &["src/[".to_owned()]), "a pattern PPM cannot read counts as everything");
+    let mut narrows = pr(green());
+    narrows["files"] = json!([{"path": ".ppm/papers.json"}]);
+    assert!(needs_blind_check(&locked(), &narrows, &globs), "a PR changing the declaration itself");
 }
 
 #[test]

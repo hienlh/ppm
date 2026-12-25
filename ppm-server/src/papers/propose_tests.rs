@@ -79,6 +79,7 @@ async fn a_merge_proposal_reads_the_branches_from_github_and_warns_when_nothing_
     let (t, card) = prepare(&s, "miu-main", &a, crate::notifications::now_ms()).await.unwrap();
     assert_eq!((t.target.kind, t.target.locked["base"].as_str(), t.target.locked["head"].as_str()), ("merge", Some("develop"), Some("fix/tax")));
     assert_eq!(t.target.locked["blindCheck"], false);
+    assert_eq!(t.target.locked["declaredPaths"], json!([]), "what the project declared when signed, locked with the paper");
     assert!(card["warning"].as_str().unwrap().contains("declares no money or rules paths"), "{card}");
     assert_eq!(card["body"]["text"], "gh pr merge 7 --repo acme/propose-repo --squash");
 
@@ -113,5 +114,8 @@ async fn a_message_proposal_reads_and_shows_its_draft_file() {
     assert!(prepare(&s, "miu-main", &missing, crate::notifications::now_ms()).await.is_err());
     let mut unnamed = a.clone();
     unnamed["call"]["command"] = json!("gh pr comment 412 --repo nxsys/nxsys-backend --body-file /tmp/other.md");
-    assert!(prepare(&s, "miu-main", &unnamed, crate::notifications::now_ms()).await.unwrap_err().contains("does not name the draft file"));
+    assert!(prepare(&s, "miu-main", &unnamed, crate::notifications::now_ms()).await.unwrap_err().contains("does not send the draft file"));
+    let main = json!({"tool": "shell", "call": {"command": "gh pr merge 9 --repo acme/propose-main"}, "validUntil": crate::notifications::now_ms() + HOUR, "reason": "x"});
+    crate::papers::conditions::fake_pr("acme/propose-main", 9, json!({"state": "OPEN", "baseRefName": "main", "headRefName": "fix/x"}));
+    assert!(prepare(&s, "miu-main", &main, crate::notifications::now_ms()).await.unwrap_err().contains("merge into main"), "signed on the spot");
 }

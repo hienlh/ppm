@@ -4,8 +4,8 @@
 //! or refuses, as it always did.
 //!
 //! Wired into: the PPM Assistant's broker (`approval_broker::request_with_paper`), a chat's shell tool calls (Claude's
-//! permission hook and `can_use_tool`, Codex's command approvals, in `chat/socket.rs`) and the session tools' cards
-//! (`collab/approvals.rs`).
+//! PreToolUse permission hook, which decides before `can_use_tool` is ever asked, and Codex's command approvals, in
+//! `chat/socket.rs`) and the session tools' cards (`collab/approvals.rs`).
 use super::{
     conditions::{self, Pin},
     store, target,

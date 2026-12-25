@@ -46,7 +46,7 @@ async fn present(s: &Server, chat: &str, paper: &str) {
 fn green_pr(head: &str) -> Value {
     json!({"title": "Fix tax bands", "state": "OPEN", "baseRefName": "develop", "headRefName": "fix/tax", "headRefOid": head,
         "statusCheckRollup": [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        "files": [{"path": "src/payroll/tax.ts"}]})
+        "mergeStateStatus": "CLEAN", "files": [{"path": "src/payroll/tax.ts"}]})
 }
 
 fn merge_call(repo: &str, extra: &str) -> (String, Value) {
@@ -123,8 +123,36 @@ async fn a_merge_marked_for_money_or_rules_waits_for_another_chats_blind_check()
     tools::call_session(&s, "miu-main", super::blind::SUBMIT_TOOL, &check("match")).await.unwrap();
     assert!(spend(&s, DEV, "Bash", &command, Pin::Command).await.is_none(), "nor does the chat that proposed it");
     assert!(tools::call_session(&s, "checker", super::blind::SUBMIT_TOOL, &json!({"repo": repo})).await.unwrap_err().contains("Nothing was recorded"));
+    s._db_anchor.lock().unwrap().execute("INSERT INTO chat_spawns(child,parent) VALUES('dev-helper',?1)", [DEV]).unwrap();
+    tools::call_session(&s, "dev-helper", super::blind::SUBMIT_TOOL, &check("match")).await.unwrap();
+    assert!(spend(&s, DEV, "Bash", &command, Pin::Command).await.is_none(), "nor a chat the holder opened");
     tools::call_session(&s, "checker", super::blind::SUBMIT_TOOL, &check("match")).await.unwrap();
     assert!(spend(&s, DEV, "Bash", &command, Pin::Command).await.is_some(), "another chat's match at this commit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_money_paths_declared_when_signed_hold_even_if_the_project_file_goes() {
+    let (_dir, s) = server();
+    let repo = "acme/merge-declared";
+    fake_pr(repo, 412, green_pr(SHA));
+    let (command, mut call) = merge_call(repo, "");
+    call["declaredPaths"] = json!(["src/payroll/**"]);
+    let id = sign(&s, "shell", call, DEV, 1);
+    present(&s, DEV, &id).await;
+    // DEV's project declares nothing now (no project at all here): the paths locked at signing still apply.
+    assert!(spend(&s, DEV, "Bash", &command, Pin::Command).await.is_none());
+    assert!(last_note(&s, &id).contains("no blind check"));
+}
+
+#[test]
+fn a_merge_into_a_release_branch_cannot_be_signed() {
+    let (_, call) = merge_call("acme/x", "");
+    let mut main = call.clone();
+    main["base"] = json!("main");
+    assert!(target::for_paper("shell", &main).unwrap_err().contains("merge into main"));
+    let mut master = call;
+    master["base"] = json!("master");
+    assert!(target::for_paper("shell", &master).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -143,7 +171,17 @@ async fn a_message_goes_only_with_the_exact_draft_the_user_read() {
     std::fs::write(&draft, "NX-6910 ships at 09:00.").unwrap();
     assert!(spend(&s, DEV, "Bash", &format!("{command} --edit-last"), Pin::Command).await.is_none(), "nearly the same command");
     let spent = spend(&s, DEV, "Bash", &command, Pin::Command).await.expect("the signed text, the signed command");
-    assert_eq!((spent.uses_left, spent.updated_command), (1, None));
+    assert_eq!(spent.uses_left, 1);
+    // Claude: the command now sends PPM's own copy of the text it checked, not the file a chat could still change.
+    let sent = spent.updated_command.expect("pointed at PPM's copy");
+    let copy = super::target_shell::message_draft(&sent, false).unwrap();
+    assert!(copy.contains("paper-drafts") && copy != path, "{sent}");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "NX-6910 ships at 09:00.");
+    assert!(sent.starts_with("gh pr comment 412 --repo nxsys/nxsys-backend --body-file "), "{sent}");
+    // Codex cannot change the command: the file itself is sent, checked just before.
+    present(&s, DEV, &id).await;
+    let codex = spend(&s, DEV, "Bash", &command, Pin::None).await.expect("the second use");
+    assert_eq!(codex.updated_command, None);
     assert!(spend(&s, "other-chat", "Bash", &command, Pin::Command).await.is_none(), "another chat");
 }
 

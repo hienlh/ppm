@@ -64,7 +64,12 @@ pub(crate) fn record(db: &Connection, v: &Verdict, checker: &str, now: i64) -> r
 pub(crate) fn passes(db: &Connection, repo: &str, pr: u64, commit: &str, excluded: &[String]) -> rusqlite::Result<Result<String, String>> {
     let mut st = db.prepare("SELECT verdict, checker_chat FROM approval_blind_checks WHERE repo=?1 AND pr=?2 AND commit_sha=?3 ORDER BY at DESC, id DESC")?;
     let rows: Vec<(String, String)> = st.query_map(params![repo, pr, commit.to_ascii_lowercase()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-    let eligible: Vec<&(String, String)> = rows.iter().filter(|(_, chat)| !excluded.iter().any(|e| e == chat)).collect();
+    let mut eligible: Vec<&(String, String)> = vec![];
+    for row in &rows {
+        if !excluded.iter().any(|e| *e == row.1) && !opened_by(db, &row.1, excluded)? {
+            eligible.push(row);
+        }
+    }
     if let Some((verdict, chat)) = eligible.iter().find(|(v, _)| v != "match") {
         return Ok(Err(format!("a blind check by chat {} found the PR {} at this commit, so the user decides", short(chat), if verdict == "differs" { "differs from the rules" } else { "unsure" })));
     }
@@ -73,6 +78,22 @@ pub(crate) fn passes(db: &Connection, repo: &str, pr: u64, commit: &str, exclude
         None if rows.is_empty() => Err("this PR touches money or rules and has no blind check at its head commit yet".into()),
         None => Err("the only blind checks of this commit were written by the chat holding the paper or the one that proposed it".into()),
     })
+}
+
+/// Whether `chat` was opened, directly or through its own children, by one of `excluded` (`chat_spawns`): a check by
+/// a chat the paper's holder opened is not independent of it.
+fn opened_by(db: &Connection, chat: &str, excluded: &[String]) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let mut at = chat.to_owned();
+    for _ in 0..16 {
+        let Some(parent) = db.query_row("SELECT parent FROM chat_spawns WHERE child=?1", [&at], |r| r.get::<_, String>(0)).optional()? else { return Ok(false) };
+        if excluded.iter().any(|e| *e == parent) {
+            return Ok(true);
+        }
+        at = parent;
+    }
+    // Deeper than any chain PPM opens: not taken as independent.
+    Ok(true)
 }
 
 fn short(id: &str) -> String {
@@ -94,6 +115,7 @@ mod tests {
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         crate::papers::ensure_schema(&db).unwrap();
+        db.execute_batch("CREATE TABLE chat_spawns(child TEXT PRIMARY KEY,parent TEXT NOT NULL);").unwrap();
         db
     }
 
@@ -134,5 +156,16 @@ mod tests {
         assert!(passes(&db, "nxsys/nxsys-backend", 11942, SHA, &excluded).unwrap().is_err(), "another PR");
         record(&db, &verdict("differs"), "second-checker", 3).unwrap();
         assert!(passes(&db, "nxsys/nxsys-backend", 11941, SHA, &excluded).unwrap().unwrap_err().contains("differs"), "a check that found differences holds it back");
+    }
+
+    #[test]
+    fn a_check_by_a_chat_the_holder_opened_is_not_independent() {
+        let db = db();
+        let excluded = ids(&["holder", "miu"]);
+        db.execute_batch("INSERT INTO chat_spawns VALUES('child','holder'),('grandchild','child'),('stranger-child','stranger');").unwrap();
+        record(&db, &verdict("match"), "grandchild", 1).unwrap();
+        assert!(passes(&db, "nxsys/nxsys-backend", 11941, SHA, &excluded).unwrap().is_err(), "opened by the holder's child");
+        record(&db, &verdict("match"), "stranger-child", 2).unwrap();
+        assert_eq!(passes(&db, "nxsys/nxsys-backend", 11941, SHA, &excluded).unwrap(), Ok("stranger-child".into()));
     }
 }

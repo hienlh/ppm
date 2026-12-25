@@ -81,6 +81,8 @@ async fn resolve(s: &Server, tool: &str, call: &Value, chat: &str) -> Result<(Va
                 api::db(s.clone(), move |db| Ok(conditions::project_path_of_chat(db, &chat)?)).await.map_err(|e| e.1)?.unwrap_or_default()
             };
             let globs = conditions::declared_globs(&path)?.unwrap_or_default();
+            // Locked with the paper: the chat's own folder cannot narrow them before the paper is used.
+            out["declaredPaths"] = json!(globs);
             card.facts.push(json!({"label": "Pull request", "value": format!("#{} {} in {}", m.pr, view["title"].as_str().unwrap_or("").chars().take(120).collect::<String>(), m.repo)}));
             card.facts.push(json!({"label": "Branches", "value": format!("{head} into {base}")}));
             card.facts.push(json!({"label": "When used", "value": "PPM checks the PR is still open and every check passed at its head commit, and merges that commit only"}));
@@ -105,7 +107,7 @@ async fn resolve(s: &Server, tool: &str, call: &Value, chat: &str) -> Result<(Va
         out["draft"] = json!({"path": path, "sha256": sha});
         card.facts.push(json!({"label": "Command, exactly", "value": command}));
         card.facts.push(json!({"label": "Draft", "value": format!("{path} (sha256 {})", &sha[..12])}));
-        card.facts.push(json!({"label": "When used", "value": "PPM hashes the draft file again: any change since you signed and it does not send"}));
+        card.facts.push(json!({"label": "When used", "value": "PPM hashes the draft file again (any change since you signed and nothing is sent) and, in a Claude chat, sends its own copy of the text it checked"}));
         card.body = Some(json!({"label": format!("Text of {name}, exactly"), "text": draft, "format": "text"}));
         return Ok((out, card));
     }
