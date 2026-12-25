@@ -97,6 +97,14 @@ export const isOvernightCard = (card: Pick<AssistantCard, "sessionId" | "payload
 export const cardHasManager = (card: Pick<AssistantCard, "sessionId">): boolean => !!card.sessionId;
 
 /**
+ * Whether the set draws the card's answers at all: a card with a manager chat, or an Overnight card PPM asks itself,
+ * whose pressed choice PPM reads from the card. Anything else (the handed-off checker's card with no manager chat)
+ * gets the "No manager chat" line and Dismiss instead.
+ */
+export const cardOffersAnswers = (card: Pick<AssistantCard, "sessionId" | "payload">): boolean =>
+  cardHasManager(card) || isOvernightCard(card);
+
+/**
  * The tiles a card offers. None when the server says the card is not shown whole here
  * (`okOffered` false): such a card is answered in words or in its chat.
  */

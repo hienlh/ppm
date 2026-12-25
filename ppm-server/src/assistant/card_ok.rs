@@ -63,9 +63,11 @@ pub fn card_ok_offered(card: &Value) -> bool {
 /// Whether PPM and Telegram offer the OK and the choices on this card: [`card_ok_offered`], and a manager chat the press
 /// can go to. A press is forwarded to the card's manager chat and refused without one ("This card has no manager
 /// chat"), so a card with no `sessionId` (the handed-off work checker's card in a project with no manager chat, ppm/121)
-/// offered buttons that could only fail. The fit rule stays apart because the pinned TS corpus records it alone.
+/// offered buttons that could only fail. An Overnight card PPM asks itself (the evening card, a raise) has no manager chat
+/// either, but PPM reads its pressed choice from the card (`overnight_pressable`), so its choices stay offered. The fit
+/// rule stays apart because the pinned TS corpus records it alone.
 pub fn card_ok_shown(card: &Value) -> bool {
-    card_ok_offered(card) && super::card_actions::replies_to_manager(card)
+    card_ok_offered(card) && (super::card_actions::replies_to_manager(card) || super::card_actions::overnight_pressable(card))
 }
 
 #[cfg(test)]
@@ -197,5 +199,15 @@ mod tests {
         // ... but with no manager chat every press is refused, so none is offered.
         assert!(!card_ok_shown(&checker(Value::Null)));
         assert!(card_ok_shown(&checker(json!("s1"))));
+    }
+
+    /// An Overnight card PPM asks itself has no manager chat, but its choices are read from the card: still offered.
+    #[test]
+    fn an_overnight_card_ppm_asks_itself_keeps_its_choices() {
+        let evening = json!({"id": "c", "kind": "needs_decision", "status": "open", "sessionId": null, "projectName": "demo",
+            "provenance": null, "answer": null, "title": "Overnight tonight? [Off]", "body": "1. **Bump the app**",
+            "payload": {"detected": true, "overnight": {"night": "2030-01-07", "autonomy": "off"},
+                "options": [{"id": "start", "label": "Start tonight"}, {"id": "skip", "label": "Not tonight"}]}});
+        assert!(card_ok_shown(&evening));
     }
 }

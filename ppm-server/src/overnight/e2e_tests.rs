@@ -242,6 +242,12 @@ impl Fixture {
     }
 }
 
+/// What a night's chat (Bypass) is answered for a call the fence lets through: Bypass is honoured with an explicit allow
+/// (`chat/socket.rs`), not left to the CLI's own permission checks.
+fn let_through() -> Value {
+    json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}})
+}
+
 /// The manager's call of `overnight_propose`, through the tool's own handler.
 async fn propose_at(s: &Server, manager: &str, title: &str) -> Value {
     let args = json!({"items": [{"title": title, "why": "It is on the list.", "brief": "Change app.txt and say so in DONE.md."}]});
@@ -286,7 +292,7 @@ async fn off_waits_for_the_evening_card_then_runs_one_item_to_done() {
     assert_eq!(Path::new(prompt["cwd"].as_str().unwrap()), dir, "the item chat runs in its worktree");
     assert!(prompt["text"].as_str().unwrap().contains("[Off]"));
     // An ordinary command is not the fence's business.
-    assert_eq!(lines(&cli, "answers.jsonl")[0]["response"]["response"], json!({}));
+    assert_eq!(lines(&cli, "answers.jsonl")[0]["response"]["response"], let_through());
 
     f.tick("23:35").await;
     let item = &f.items()[0];
@@ -345,7 +351,7 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     f.tick("23:30").await;
     f.item_turns(&cli, 1).await;
     let answers = lines(&cli, "answers.jsonl");
-    assert_eq!(answers[0]["response"]["response"], json!({}), "cargo test runs");
+    assert_eq!(answers[0]["response"]["response"], let_through(), "cargo test runs");
     let refused = &answers[1]["response"]["response"]["hookSpecificOutput"];
     assert_eq!(refused["permissionDecision"], "deny", "{answers:?}");
     assert!(refused["permissionDecisionReason"].as_str().unwrap().contains("morning"), "{refused}");
@@ -357,7 +363,7 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     let delegated = &answers[2]["response"]["response"]["hookSpecificOutput"];
     assert_eq!(delegated["permissionDecision"], "deny", "{answers:?}");
     assert!(delegated["permissionDecisionReason"].as_str().unwrap().contains("send_to_session"), "{delegated}");
-    assert_eq!(answers[3]["response"]["response"], json!({}), "memory_search runs");
+    assert_eq!(answers[3]["response"]["response"], let_through(), "memory_search runs");
     // Writing the repository's hooks, or leaving the worktree, is refused too (review H3).
     // (The scratch PPM folder is under /tmp here, so `..` reads as PPM's own folder rather than "leaves the worktree".)
     for (i, what) in [(4, "repository"), (5, "refused. ..")] {

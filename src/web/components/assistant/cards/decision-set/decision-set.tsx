@@ -20,7 +20,7 @@ import { dismissAssistantCard } from "@/lib/assistant-cards-api";
 import { useWaitingJumpStore } from "@/stores/assistant-waiting-jump-store";
 import { forgetCard, pickAnswer, setConfirm, useDecisionSetStore } from "@/stores/decision-set-store";
 import { QuestionTabStrip, questionFrameClass, questionTone } from "@/components/chat/question-form-parts";
-import { cardHasManager, cardTakesAnswer, currentPick, decisionTiles, isOvernightCard, projectCounts, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { cardOffersAnswers, cardTakesAnswer, currentPick, decisionTiles, isOvernightCard, projectCounts, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
 import type { AssistantCard } from "../../../../../shared/assistant-cards";
 import { openCardManagerChat } from "../use-card-action";
 import { applyAssistantCard } from "@/stores/assistant-cards-store";
@@ -118,7 +118,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
   // With no card that can take an answer, nothing can be chosen or sent (ppm/213).
   const sendable = tabs.some(cardTakesAnswer);
   // A card with no manager chat has no answer box either: nothing to move over, Dismiss is what is left (ppm/148).
-  const noManager = !!card && !cardHasManager(card);
+  const noManager = !!card && !cardOffersAnswers(card);
   // An Overnight card takes no words, so it has no reply row.
   const rows = card && !noManager ? decisionTiles(card).length + (isOvernightCard(card) ? 0 : 1) : 0;
   const pickRow = useCallback((row: number) => {

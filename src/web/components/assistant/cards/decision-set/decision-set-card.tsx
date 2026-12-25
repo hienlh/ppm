@@ -8,7 +8,7 @@ import { useMemo, type KeyboardEvent, type RefObject, type ReactNode } from "rea
 import { BellRing, ExternalLink, Lock, TriangleAlert, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { QuestionOptionTile, type QuestionTone } from "@/components/chat/question-form-parts";
-import { cardHasManager, decisionTiles, isOvernightCard, isTicked, sameAnswer, toggleOption, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { cardOffersAnswers, decisionTiles, isOvernightCard, isTicked, sameAnswer, toggleOption, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
 import { multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../../shared/assistant-cards";
 import { CardText, cardTime } from "../card-shell";
 import { CardImages } from "../card-images";
@@ -103,7 +103,7 @@ export function DecisionSetCard({
   onSendNow?: (answer: DecisionAnswer) => void;
 }) {
   const tone = toneOf(card);
-  const noManager = !cardHasManager(card);
+  const noManager = !cardOffersAnswers(card);
   const tiles = decisionTiles(card);
   const limits = multiSelectLimits(card.payload);
   const draft = card.payload.draft;
