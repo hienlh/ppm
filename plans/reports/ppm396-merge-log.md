@@ -1301,3 +1301,7 @@ Thứ tự QL giao: ppm470 → ppm468 → ppm462 → ppm475; mỗi nhánh một 
   - `provider_lint::repo_scan`: cả 105 mục baseline báo STALE (quét không thấy mục nào) chỉ khi chạy full; chạy riêng thì xanh (`ppm396-lint.log`). Đã như vậy ở full2 @ff07b08c8, trước 4 nhánh → không phải lỗi gộp mà là test bị test khác ảnh hưởng khi chạy chung; chưa tìm ra test nào.
 - Sau fix @1f6536c91: golden và feature_hints xanh. tunnel chạy riêng 3 lần hỏng cả 3: hỏng chắc chắn trên Mac, chỉ ở test (`is_pid_running` chỉ loại zombie trên Linux; con chưa `wait` của test là zombie trên macOS mà `kill(pid,0)` vẫn thấy). repo_scan chạy riêng vẫn hỏng (quét không thấy chỗ nào) → cần bisect; không do 4 nhánh mà có từ full2.
 - clippy @1578a000f: exit 0, **711** warning ppm-server (nền 712), +34 sea-g2p-rs, +2 ppm-walk.
+
+### Exe Windows (25/12, lane a)
+- Lần dựng đầu (`cross1` @50ea350b8) hỏng: `cargo build --locked` báo Cargo.lock cần cập nhật. Lock của nhánh gộp thiếu crate từ rr (ort, tokenizers, sea-g2p-rs và phụ thuộc) và minisign-verify; test không dùng `--locked` nên mỗi lần cargo tự bổ sung trên lane. Bổ sung offline bằng `cargo metadata --offline` (chỉ thêm; 5 dòng xoá là `"base64",` thành `"base64 0.22.1",`, cùng phiên bản; không dòng `version =` nào bị xoá). Phiên bản khớp lock của rr. `aa83654f9`.
+- `cross2` @aa83654f9: xanh, 880 s; sha có trong exe 3 lần. Stage `D:\ppm-rs-aa83654f9-stage\packages\packages\ppm-win32-x64`, sha256 `0fc1b0e9…0e810`, 220 653 392 byte. Chạy thử: health 200, `/` 200, dừng sạch.
