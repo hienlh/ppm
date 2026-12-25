@@ -12,27 +12,27 @@
     "sha256": "513de228dda3922f6e53f69f933fc003d9507cc8dbf7fe1b359e76d7c623f1b3"
   },
   "tools-default": {
-    "bytes": 34634,
-    "sha256": "81a56650984de14a4f4a57431bb6f0c116db25aceb99562cf619f2e0a2e5cca0"
+    "bytes": 35083,
+    "sha256": "9612d890e79b140630f7e370c12f5130ceb77e4706540d1c99dc1f95f68b58e8"
   },
   "tools-act-on-own": {
-    "bytes": 35210,
-    "sha256": "c07c166695f1384d36d3301cf823d848966026ee22229fb9ea5f69aa8312631e"
+    "bytes": 35659,
+    "sha256": "d4d726b5e1fc15601152791bb49a81bbd5d713eb5c2a5580290d57bd990524a7"
   },
   "tools-full": {
-    "bytes": 35590,
-    "sha256": "26c869b0659fcfb5272d0a845b731150e92f9c35d748190b5e506c2af3839e1d"
+    "bytes": 36039,
+    "sha256": "a08588f38d356861b725119127ee1c771e04273ab3f6e9a61c8bd310b6f18105"
   },
   "tools-full-and-act-on-own": {
-    "bytes": 35590,
-    "sha256": "26c869b0659fcfb5272d0a845b731150e92f9c35d748190b5e506c2af3839e1d"
+    "bytes": 36039,
+    "sha256": "a08588f38d356861b725119127ee1c771e04273ab3f6e9a61c8bd310b6f18105"
   },
   "tools-act-on-own-persona-user-mcp": {
-    "bytes": 36621,
-    "sha256": "0c235b54b9a3482b9ea9a0ad6269a366fabdaf0a395c26b379ba3d725f0915cb"
+    "bytes": 37070,
+    "sha256": "47c6b9403eab88c67932f2a0da90e2fe29ce96f635076a7227c903abb77be605"
   },
   "tools-full-persona-user-mcp": {
-    "bytes": 37001,
-    "sha256": "b55a385d3cb871ff11744f31e548ceee5c05a0a7807818c27ec6e8716b817f21"
+    "bytes": 37450,
+    "sha256": "2bb6ec95eb6386457b81150e153bd0ae7ca0839cfe7ed6d374f94446d8803820"
   }
 }
