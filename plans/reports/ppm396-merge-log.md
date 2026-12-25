@@ -1245,3 +1245,8 @@ Ghi chú cho QL (không sửa, ngoài phạm vi đợt này):
 - `Ledger` dùng đồng hồ tường (`now_ms`) cho `admitted_at`/lúc thấy lần đầu/`LEASE_MAX_MS`; đồng hồ lùi (NTP, VM resume) có thể làm lệch so sánh này. rr cũng giữ đồng hồ tường cho hạn lease. Chưa thấy hậu quả thật với một việc mỗi lúc.
 
 braces.py: không chạy vì không sửa file `.rs` nào.
+| 25/12 08:38 | Gộp đợt 5 phần 2 (`merge/ppm396-w5d` @ea268564a) | `d33b8d3d4`; không lấy commit rr nào vùng memory_guard (34120f517, 9521aaaad theo QL #2; 591fe9055 đã có ở bên mình/ppm467; a8bd6b479 cần gom tiến trình theo dòng dõi = tính năng mới, N1 không áp vào ledger ppm467; f03507c83 chỉ phục vụ N1) |
+| 25/12 08:40 | **Merge ghi lịch sử rr** tại `47c59f516` (fetch lại: rr vẫn 47c59f516; Thăng xác nhận dừng 01:00 UK) | `6bd1a36b2`, `-s ours`: cây không đổi (kiểm tree hash), `47c59f516` là tổ tiên. Thăng gộp tiếp từ nhánh chung sẽ bắt đầu từ đây |
+| 25/12 08:41 | Test phủ thẻ nhánh Rust @6bd1a36b2 | 347 pass, 0 fail |
+
+Hai điểm đợt 5 nêu cho QL (ngoài phạm vi gộp): (1) ppm467 giữ `ai.heavy_max_parallel` (mặc định 1, Assistant nâng tới 8 qua settings_set, CLI không nâng được) — có giữ đường nâng này không? (2) ledger ppm467 dùng giờ hệ thống cho `admitted_at` và hạn lease; giờ bị lùi có thể lệch so sánh, chưa thấy hậu quả khi một việc mỗi lúc.
