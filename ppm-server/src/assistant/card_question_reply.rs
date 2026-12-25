@@ -28,11 +28,19 @@ const STARTS: [&str; 19] = [
 ];
 /// Question phrases anywhere in a reply (Vietnamese).
 const ANYWHERE: [&str; 8] = ["là gì", "thế nào", "như nào", "ra sao", "bao nhiêu", "nghĩa là sao", "để làm gì", "khác gì"];
-/// The particles a Vietnamese question ends on ("xong chưa", "được không", "vậy à").
-const ENDS: [&str; 7] = ["không", "ko", "chưa", "à", "hả", "nhỉ", "sao"];
+/// Particles that end a Vietnamese question and nothing else ("vậy à", "đúng hả", "đẹp nhỉ").
+const QUESTION_ENDS: [&str; 3] = ["à", "hả", "nhỉ"];
+/// Words before a closing "không"/"ko" that make it ask ("được không", "ổn ko"); on their own those words say "no".
+const BEFORE_KHONG: [&str; 8] = ["được", "đc", "ổn", "đúng", "phải", "kịp", "nổi", "hay"];
+/// Words before a closing "chưa" that make it ask ("xong chưa", "gửi rồi chưa"); on its own "chưa" says "not yet".
+const BEFORE_CHUA: [&str; 5] = ["xong", "rồi", "được", "đc", "kịp"];
+/// Words that turn what follows into a refusal ("không sao" is "no problem", "thôi khỏi à" is "never mind").
+const REFUSING: [&str; 6] = ["không", "ko", "chẳng", "chả", "khỏi", "thôi"];
 
 /// Whether a reply reads as a question: a question mark, a question word at its start or a question phrase in it, or a
-/// Vietnamese question particle at its end. "OK", "làm đi", "chọn A" are not.
+/// Vietnamese question form at its end. "OK", "làm đi", "chọn A" are not, and neither is a bare "Không", "ko", "Chưa" or
+/// "Ok không sao": those words also say no, so they ask only as part of a question form ("được không", "có … không",
+/// "xong chưa", "đã … chưa") in a clause of two words or more.
 pub fn is_question(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
@@ -42,11 +50,24 @@ pub fn is_question(text: &str) -> bool {
         return true;
     }
     let lower = t.to_lowercase();
-    if STARTS.iter().any(|s| lower.starts_with(s)) || ANYWHERE.iter().any(|p| lower.contains(p)) {
+    let starts_asking = STARTS.iter().any(|s| lower.starts_with(s)) && !lower.starts_with("sao cũng");
+    if starts_asking || ANYWHERE.iter().any(|p| lower.contains(p)) {
         return true;
     }
-    let last = lower.split_whitespace().last().unwrap_or("").trim_matches(|c: char| !c.is_alphanumeric());
-    ENDS.contains(&last)
+    // Only the last clause counts: "Thôi, không" and "Chưa, để sau" answer.
+    let clause = lower.rsplit([',', '.', ';', '!', '\n']).find(|c| !c.trim().is_empty()).unwrap_or("");
+    let words: Vec<&str> = clause.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty()).collect();
+    let [.., before, last] = words.as_slice() else { return false };
+    let earlier = &words[..words.len() - 1];
+    // "có … không" asks; "có lẽ không" ("probably not") does not.
+    let has_co = earlier.iter().enumerate().any(|(i, w)| *w == "có" && earlier.get(i + 1) != Some(&"lẽ"));
+    match *last {
+        "không" | "ko" => BEFORE_KHONG.contains(before) || has_co,
+        "chưa" => BEFORE_CHUA.contains(before) || earlier.contains(&"đã") || has_co,
+        "sao" => !REFUSING.contains(before),
+        p if QUESTION_ENDS.contains(&p) => !REFUSING.contains(before),
+        _ => false,
+    }
 }
 
 /// Whether `text` typed on `card` keeps the card waiting: a question on a manager's decision card still open, not one the
@@ -95,6 +116,24 @@ mod tests {
         }
         for a in ["OK", "ok làm đi", "Chọn A", "duyệt", "Go ahead.", "Do it now", "Can you go with A", "Không cần, giữ nguyên", "làm luôn nhé", "", "  "] {
             assert!(!is_question(a), "{a}");
+        }
+    }
+
+    /// "Không", "ko", "Chưa" also say no: alone, after a comma or in "không sao" they refuse, and a refusal closes the card.
+    #[test]
+    fn a_one_or_two_word_refusal_is_no_question() {
+        for a in [
+            "Không", "không", "Ko", "ko", "ko.", "Chưa", "chưa", "Không!", "Không sao", "Ok không sao", "ok ko sao",
+            "Thôi, không", "Chưa, để sau", "Tạm thời chưa", "Thôi khỏi à", "có lẽ không", "Sao cũng được", "Không, cảm ơn",
+        ] {
+            assert!(!is_question(a), "{a}");
+        }
+        // The same words in a question form still ask, as does any reply with a question mark.
+        for q in [
+            "Không?", "ko?", "Chưa?", "Deploy xong chưa", "gửi rồi chưa", "đã chạy test chưa", "làm vậy được không", "được ko",
+            "ổn không", "Anh có muốn đổi không", "có cần chạy lại ko", "vậy à", "đúng hả", "nếu lỗi thì sao", "Ok, mà nhanh hơn nhỉ",
+        ] {
+            assert!(is_question(q), "{q}");
         }
     }
 

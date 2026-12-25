@@ -161,6 +161,9 @@ fn a_quoted_expression_in_a_data_folder_is_no_glob() {
         ("C:/Users/PC/.ppm", "grep -o \"card [^ ]*\" ppm.log"),
         // A pattern bash cannot read stays text: `[^x` with no `]`.
         ("C:/Users/PC/.ppm", "cat [^x"),
+        // Inline code that names nothing in a data folder runs.
+        ("D:/w", r#"python -c "import glob; print(glob.glob('src/*.py'))""#),
+        ("D:/w", r#"node -e "console.log(1)""#),
     ];
     for (cwd, command) in passes {
         assert_eq!(judge(&s, cwd, command), None, "{cwd}: {command}");
@@ -195,6 +198,13 @@ fn a_quoted_expression_in_a_data_folder_is_no_glob() {
         ("D:/w", "zip x.zip \"C:/Users/PC/.ppm/ppm.d*\""),
         // A finder given a data folder reads what it finds there.
         ("D:/elsewhere", "find C:/Users/PC/.ppm -name 'ppm.d*' -exec cat {} +"),
+        // Inline code globs for itself: the quotes stop the shell, not the interpreter.
+        ("D:/w", r#"python -c "import glob; print(open(glob.glob('C:/Users/PC/.ppm/ppm.d*')[0],'rb').read()[:16])""#),
+        ("D:/w", r#"python3 -c "import glob; glob.glob('C:/Users/PC/.ppm/*')""#),
+        ("D:/w", r#"node -e "require('fs').readdirSync('C:/Users/PC/.ppm').filter(f => f.startsWith('ppm.d'))" 'C:/Users/PC/.ppm/ppm.d*'"#),
+        ("D:/w", r#"perl -e 'print for glob("C:/Users/PC/.ppm/ppm.d*")'"#),
+        ("D:/w", r#"bun -e "console.log(new Bun.Glob('C:/Users/PC/.ppm/ppm.d*'))""#),
+        ("D:/w", r#"python -c "open('C:/Users/PC/.ppm/ppm.db')""#),
     ];
     for (cwd, command) in refused {
         assert_eq!(judge(&s, cwd, command), Some(Refusal::LiveDatabase), "{cwd}: {command}");

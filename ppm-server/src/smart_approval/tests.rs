@@ -206,6 +206,52 @@ fn hard_limits_shell_positive_and_ordinary_cases_match_ts() {
     }
 }
 
+/// Config files that commonly carry an API key or OAuth token always ask, by the fixed rule, whatever the judge would
+/// say: the judge cannot see inside the file, so "a config file that holds no keys" is not something it can know.
+#[test]
+fn config_files_that_hold_tokens_are_secrets() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    let prod = prod_markers();
+    for cmd in [
+        "cat .mcp.json",
+        "cat ~/.claude.json",
+        "jq .mcpServers ~/.claude.json",
+        "cat ~/.config/gh/hosts.yml",
+        "cat ~/.config/gh/hosts.yaml",
+        "cat ~/.codex/config.toml",
+        "cat ~/.codex/auth.json",
+        "cat ~/.npmrc",
+        "cat ~/.netrc",
+        "cat /c/Users/u/_netrc",
+        "cat ~/.pypirc",
+    ] {
+        assert_eq!(cats(cmd, &root, &root, &prod), vec!["secrets"], "cmd={cmd}");
+    }
+    let read = |file: String| -> Vec<&'static str> {
+        hard_limits_of(
+            &claude_smart_call("Read", &json!({ "file_path": file }), None),
+            &HardLimitContext { project_root: Some(&root), cwd: Some(&root), production: Some(&prod) },
+        )
+        .into_iter()
+        .map(|h| h.category.as_str())
+        .collect()
+    };
+    assert_eq!(read(format!("{root}/.mcp.json")), vec!["secrets"]);
+    assert_eq!(read("/home/u/.claude.json".into()), vec!["secrets"]);
+    assert_eq!(read("/home/u/.config/gh/hosts.yml".into()), vec!["secrets"]);
+    // Rule and instruction files, and look-alike names, are no secret.
+    for cmd in [
+        "cat CLAUDE.md",
+        "cat .claude/settings.json",
+        "cat docs/mcp.json.md",
+        "cat my.mcp.json.example",
+        "cat ~/.codex/config.toml.md",
+        "grep -rn hosts.yml docs",
+    ] {
+        assert!(cats(cmd, &root, &root, &prod).is_empty(), "flagged: {cmd}");
+    }
+}
+
 #[test]
 fn hard_limits_mcp_and_builtin_tools_match_ts() {
     let (_rt, _ht, root, _home) = fixture_dirs();

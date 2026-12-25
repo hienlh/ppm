@@ -171,7 +171,14 @@ fn expands_patterns(program: &str) -> bool {
         program,
         "find" | "fd" | "fdfind" | "copy" | "xcopy" | "robocopy" | "type" | "del" | "erase" | "move" | "forfiles" | "where" | "zip" | "7z"
             | "7za" | "7zr" | "rar" | "winrar"
-    )
+    ) || runs_inline_code(program)
+}
+
+/// Interpreters whose quoted words may be code that globs for itself (`python -c "glob.glob('…/ppm.d*')"`, `node -e`,
+/// `perl -e`): the quotes keep the shell from expanding the pattern, not the program.
+fn runs_inline_code(program: &str) -> bool {
+    matches!(program, "py" | "node" | "nodejs" | "deno" | "bun" | "perl" | "ruby" | "php" | "lua" | "rscript" | "osascript")
+        || program.starts_with("python")
 }
 
 /// `ppm.db`, `ppm-rs.db`, `ppm.dev.db`, and their `-wal`/`-shm`/`-journal` files.

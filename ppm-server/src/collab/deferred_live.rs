@@ -55,6 +55,17 @@ fn approval_card(r: &Record) -> Value {
     json!({"requestId": r.id, "tool": "ppm:schedule_script", "input": {}, "summary": summary})
 }
 
+/// Whether a press away from PPM (Telegram) in chat `session_id` may answer deferred card `id`: the card still waits, it
+/// belongs to that chat, and an Allow needs a card that shows all that runs. The same checks an ordinary approval card
+/// gets in `chat_control`, so this answer does not rest on the showing surface alone.
+pub(crate) fn may_answer_away(s: &Server, session_id: &str, id: &str, approved: bool) -> bool {
+    let env = LiveEnv::arc(s);
+    s.deferred.waiting_record(env.as_ref(), id).is_some_and(|r| {
+        env.canonical(&r.session_id) == env.canonical(session_id)
+            && (!approved || crate::assistant::telegram::deciding_input::deciding_input(&approval_card(&r)).complete)
+    })
+}
+
 /// What the card asked for, as the chat is reminded of it.
 fn what(r: &Record) -> String {
     match (r.kind.as_str(), r.payload["proposal"]["name"].as_str()) {
@@ -419,6 +430,36 @@ mod tests {
         assert_eq!(deciding.text, "echo hi");
         // The record itself is untouched: PPM's own card still says it is allowed only in PPM.
         assert_eq!(record.input["summary"]["reviewInPpm"], "only in PPM");
+    }
+
+    /// A press away from PPM answers a deferred card only from the chat it belongs to, and only while it waits.
+    #[tokio::test]
+    async fn a_deferred_card_is_answered_away_only_from_its_own_chat_while_it_waits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let made = s.deferred.propose(
+            LiveEnv::arc(&s),
+            NewCard {
+                session_id: "chat-1".into(),
+                project_name: "web".into(),
+                project_path: tmp.path().to_string_lossy().into_owned(),
+                provider_id: "claude".into(),
+                kind: "create_script".into(),
+                input: json!({"summary": {"headline": "Create the script schedule \"Watch\"", "body": {"format": "code", "text": "echo hi"}, "reviewInPpm": "only in PPM"}}),
+                payload: json!({}),
+                dedupe_key: "watch".into(),
+            },
+        );
+        let id = match &made {
+            Proposed::Made { id, .. } => id.clone(),
+            other => panic!("not made: {other:?}"),
+        };
+        assert!(may_answer_away(&s, "chat-1", &id, true), "its own chat may allow it: the card shows the whole script");
+        assert!(may_answer_away(&s, "chat-1", &id, false));
+        assert!(!may_answer_away(&s, "chat-2", &id, true), "another chat's press");
+        assert!(!may_answer_away(&s, "chat-2", &id, false));
+        assert!(!may_answer_away(&s, "", &id, false), "a press that names no chat");
+        assert!(!may_answer_away(&s, "chat-1", "deferred-00000000-0000-0000-0000-000000000000", false), "a card PPM does not know");
     }
 
     fn mirror(db: &rusqlite::Connection, id: &str, request: &str, session: &str) {
