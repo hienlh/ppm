@@ -15,8 +15,8 @@ export function userSaidSummary(text: string, max = 90): string {
 
 export function CardUserSaidLine({ card }: { card: AssistantCard }) {
   const said = card.payload.userSaid ?? [];
-  if (said.length === 0) return null;
-  const [newest] = said;
+  const newest = said[0];
+  if (!newest) return null;
   return (
     <details className="group rounded-md bg-panel-2 px-2.5 py-1.5 text-xs text-text-secondary" data-card-user-said="">
       <summary className="cursor-pointer list-none truncate marker:hidden">
