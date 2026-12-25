@@ -1250,3 +1250,5 @@ braces.py: không chạy vì không sửa file `.rs` nào.
 | 25/12 08:41 | Test phủ thẻ nhánh Rust @6bd1a36b2 | 347 pass, 0 fail |
 
 Hai điểm đợt 5 nêu cho QL (ngoài phạm vi gộp): (1) ppm467 giữ `ai.heavy_max_parallel` (mặc định 1, Assistant nâng tới 8 qua settings_set, CLI không nâng được) — có giữ đường nâng này không? (2) ledger ppm467 dùng giờ hệ thống cho `admitted_at` và hạn lease; giờ bị lùi có thể lệch so sánh, chưa thấy hậu quả khi một việc mỗi lúc.
+
+| 25/12 10:42 | Mac: build test (`ppm396-ff07b08c8-testbuild`, xanh 1094 s), full test (`full2`: 5185 pass, 26 fail, 11 ignored), clippy (`clippy1`: exit 0, 712 warning ppm-server) | Phân loại 26 test hỏng: `C:\Users\PC\ppm\plans\reports\261225-ppm396-full-test-triage.md` (A môi trường 9, B sinh lại 2, C lỗi gộp 15). Sửa test upgrade `61f7eac8f`; giao C cho chat đợt 5 (w5e) và đợt 4 (w4e) |
