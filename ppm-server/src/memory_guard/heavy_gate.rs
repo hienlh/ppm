@@ -38,12 +38,13 @@ fn is_leading_env_assign(w: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// One simple command: its words with the quotes taken off, which of them began with a quote, and which held a
-/// character outside any quote.
+/// One simple command: its words with the quotes taken off, which of them began with a quote, which held a character
+/// outside any quote, and which held a `$` or a backtick inside double quotes (where the shell still expands them).
 struct Segment {
     words: Vec<String>,
     quoted: Vec<bool>,
     bare: Vec<bool>,
+    expands: Vec<bool>,
 }
 
 /// Splits a shell command line into simple commands at `&&`, `||`, `;`, `|` and newlines outside
@@ -52,14 +53,15 @@ pub fn command_segments(command: &str) -> Vec<Vec<String>> {
     split_command(command).into_iter().map(|s| s.words).collect()
 }
 
-/// `command_segments`, each word paired with whether it was written wholly inside quotes (`'…'`, `"…"`, with no bare
-/// character, as `"$HOME"/x*` has): a POSIX shell expands no glob in such a word, so `sed 's/"[^"]*"/x/'` names no file.
+/// `command_segments`, each word paired with whether it is literal text to a POSIX shell: written wholly inside quotes
+/// (no bare character, as `"$HOME"/x*` has) and with no `$` or backtick inside double quotes (`"$(ls x*)"` still runs and
+/// globs). The shell expands no glob in such a word, so `sed 's/"[^"]*"/x/'` names no file.
 pub fn command_segments_quoted(command: &str) -> Vec<Vec<(String, bool)>> {
     split_command(command)
         .into_iter()
         .map(|s| {
-            let whole: Vec<bool> = s.quoted.iter().zip(&s.bare).map(|(q, b)| *q && !*b).collect();
-            s.words.into_iter().zip(whole).collect()
+            let literal: Vec<bool> = (0..s.words.len()).map(|i| s.quoted[i] && !s.bare[i] && !s.expands[i]).collect();
+            s.words.into_iter().zip(literal).collect()
         })
         .collect()
 }
@@ -88,30 +90,41 @@ fn split_command(command: &str) -> Vec<Segment> {
     let mut words: Vec<String> = Vec::new();
     let mut quoted_words: Vec<bool> = Vec::new();
     let mut bare_words: Vec<bool> = Vec::new();
+    let mut expanding_words: Vec<bool> = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
     let mut in_word = false;
     let mut word_quoted = false;
     let mut word_bare = false;
+    let mut word_expands = false;
 
+    /// What a word ended with: its text and the three marks `Segment` keeps per word.
+    struct Marks<'a> {
+        quoted: &'a mut bool,
+        bare: &'a mut bool,
+        expands: &'a mut bool,
+    }
+    #[allow(clippy::too_many_arguments)]
     fn end_word(
         words: &mut Vec<String>,
         quoted_words: &mut Vec<bool>,
         bare_words: &mut Vec<bool>,
+        expanding_words: &mut Vec<bool>,
         word: &mut String,
         in_word: &mut bool,
-        word_quoted: &mut bool,
-        word_bare: &mut bool,
+        marks: Marks<'_>,
     ) {
         if *in_word {
             words.push(std::mem::take(word));
-            quoted_words.push(*word_quoted);
-            bare_words.push(*word_bare);
+            quoted_words.push(*marks.quoted);
+            bare_words.push(*marks.bare);
+            expanding_words.push(*marks.expands);
         }
         word.clear();
         *in_word = false;
-        *word_quoted = false;
-        *word_bare = false;
+        *marks.quoted = false;
+        *marks.bare = false;
+        *marks.expands = false;
     }
 
     let chars: Vec<char> = command.chars().collect();
@@ -123,6 +136,9 @@ fn split_command(command: &str) -> Vec<Segment> {
                 quote = None;
             } else {
                 word.push(c);
+                if q == '"' && (c == '$' || c == '`') {
+                    word_expands = true;
+                }
             }
             i += 1;
             continue;
@@ -138,16 +154,18 @@ fn split_command(command: &str) -> Vec<Segment> {
             continue;
         }
         if c == '\n' || c == ';' || c == '|' || (c == '&' && chars.get(i + 1) == Some(&'&')) {
-            end_word(&mut words, &mut quoted_words, &mut bare_words, &mut word, &mut in_word, &mut word_quoted, &mut word_bare);
+            end_word(&mut words, &mut quoted_words, &mut bare_words, &mut expanding_words, &mut word, &mut in_word, Marks { quoted: &mut word_quoted, bare: &mut word_bare, expands: &mut word_expands });
             if !words.is_empty() {
                 segments.push(Segment {
                     words: std::mem::take(&mut words),
                     quoted: std::mem::take(&mut quoted_words),
                     bare: std::mem::take(&mut bare_words),
+                    expands: std::mem::take(&mut expanding_words),
                 });
             }
             quoted_words.clear();
             bare_words.clear();
+            expanding_words.clear();
             if (c == '&' || c == '|') && chars.get(i + 1) == Some(&c) {
                 i += 1;
             }
@@ -155,7 +173,7 @@ fn split_command(command: &str) -> Vec<Segment> {
             continue;
         }
         if c.is_whitespace() {
-            end_word(&mut words, &mut quoted_words, &mut bare_words, &mut word, &mut in_word, &mut word_quoted, &mut word_bare);
+            end_word(&mut words, &mut quoted_words, &mut bare_words, &mut expanding_words, &mut word, &mut in_word, Marks { quoted: &mut word_quoted, bare: &mut word_bare, expands: &mut word_expands });
             i += 1;
             continue;
         }
@@ -164,9 +182,9 @@ fn split_command(command: &str) -> Vec<Segment> {
         word_bare = true;
         i += 1;
     }
-    end_word(&mut words, &mut quoted_words, &mut bare_words, &mut word, &mut in_word, &mut word_quoted, &mut word_bare);
+    end_word(&mut words, &mut quoted_words, &mut bare_words, &mut expanding_words, &mut word, &mut in_word, Marks { quoted: &mut word_quoted, bare: &mut word_bare, expands: &mut word_expands });
     if !words.is_empty() {
-        segments.push(Segment { words, quoted: quoted_words, bare: bare_words });
+        segments.push(Segment { words, quoted: quoted_words, bare: bare_words, expands: expanding_words });
     }
     segments
 }

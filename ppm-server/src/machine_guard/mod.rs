@@ -156,18 +156,17 @@ impl Places {
     }
 }
 
-/// Whether the glob characters of a path are a pattern (a bare path argument the shell expands) or plain text (a word
-/// in quotes, or a piece of a word that is no path, such as a `sed` expression).
+/// Whether the glob characters of a path are a pattern (what the shell or the program expands) or plain text (a word in
+/// quotes the shell leaves alone, such as a `sed` expression).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Glob {
     Expands,
     Text,
 }
 
-/// The characters `paths::candidates` cuts a word at: a word holding one is an expression or a script, not a path
-/// argument, so the shell would not expand a pattern out of its pieces. `=` is left out: `--db=<folder>/*` is a path.
-fn holds_non_path_characters(word: &str) -> bool {
-    word.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ';' | '|' | '<' | '>' | '(' | ')' | ','))
+/// Programs that expand a pattern themselves, quoted or not (`find . -name 'ppm.d*'`, `copy "x\ppm.d*"`).
+fn expands_patterns(program: &str) -> bool {
+    matches!(program, "find" | "fd" | "fdfind" | "copy" | "xcopy" | "robocopy" | "type" | "del" | "erase" | "move" | "forfiles" | "where")
 }
 
 /// `ppm.db`, `ppm-rs.db`, `ppm.dev.db`, and their `-wal`/`-shm`/`-journal` files.
@@ -320,17 +319,19 @@ fn sets_ppm_home(command: &str) -> bool {
     })
 }
 
-/// Whether one word of a command names a path the database rule protects. `quoted`: the word was written in quotes,
-/// so its glob characters are text; so are those of a word that holds characters no path argument has.
-fn path_protected(places: &Places, raw: &str, quoted: bool, dir: &Path, ppm_data: Option<&Path>) -> bool {
-    let glob = if quoted || holds_non_path_characters(raw) { Glob::Text } else { Glob::Expands };
+/// Whether one word of a command names a path the database rule protects. `literal`: the word is text the shell and the
+/// program leave alone (`Simple::is_quoted`, and no program that expands patterns itself), so its glob characters are
+/// text; a piece of any other word is judged as a glob.
+fn path_protected(places: &Places, raw: &str, literal: bool, dir: &Path, ppm_data: Option<&Path>) -> bool {
+    let glob = if literal { Glob::Text } else { Glob::Expands };
     paths::candidates(raw)
         .iter()
         .filter_map(|c| paths::resolve(c, dir, places.home.as_deref(), ppm_data))
         .any(|p| places.protects_as(&p, glob))
 }
 
-/// Judges a shell command line run in `cwd`.
+/// Judges a shell command line run in `cwd` (a POSIX shell's; tests).
+#[cfg(test)]
 pub(crate) fn check_command(
     settings: &GuardSettings,
     places: &Places,
@@ -368,7 +369,8 @@ pub(crate) fn check_command_in(
         }
         let program = command::program_name(&simple.words[0]);
         if settings.block_ppm_db && program != "ppm" && !only_lists(&program) {
-            if simple.words.iter().chain(&simple.assigns).any(|w| path_protected(places, w, simple.is_quoted(w), &simple.dir, ppm_data)) {
+            let program_globs = expands_patterns(&program);
+            if simple.words.iter().chain(&simple.assigns).any(|w| path_protected(places, w, !program_globs && simple.is_quoted(w), &simple.dir, ppm_data)) {
                 return Some(Refusal::LiveDatabase);
             }
             // A search over a whole data folder reads its database too.

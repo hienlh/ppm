@@ -20,16 +20,17 @@ pub(crate) struct Simple {
     pub assigns: Vec<String>,
     /// Words of its line that were written wholly in quotes and never bare: a POSIX shell expands no glob in them.
     pub quoted: Vec<String>,
-    /// It runs in PowerShell (the PowerShell tool, or a `powershell -Command` wrapper), whose cmdlets expand
-    /// wildcards in a quoted path too (`Get-Content '<folder>/ppm.d*'`).
-    pub powershell: bool,
+    /// Its quotes do not stop a wildcard: it runs in PowerShell (the PowerShell tool, or a `powershell -Command` wrapper),
+    /// whose cmdlets expand wildcards in a quoted path too (`Get-Content '<folder>/ppm.d*'`), or in `cmd`, whose
+    /// commands expand them themselves (`copy "<folder>\ppm.d*" x`).
+    pub quotes_keep_globs: bool,
 }
 
 impl Simple {
-    /// Whether a `*` or `[` in `word` is text because of its quotes: it was written wholly in quotes (and nowhere bare
-    /// in the same line), outside PowerShell.
+    /// Whether a `*` or `[` in `word` is text because of its quotes: it was written wholly in quotes with nothing the
+    /// shell still expands (and nowhere bare in the same line), in a shell whose quotes stop a wildcard.
     pub(crate) fn is_quoted(&self, word: &str) -> bool {
-        !self.powershell && self.quoted.iter().any(|q| q == word)
+        !self.quotes_keep_globs && self.quoted.iter().any(|q| q == word)
     }
 }
 
@@ -57,11 +58,13 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// Every simple command `command` runs, in order, starting in `cwd`.
+#[cfg(test)]
 pub(crate) fn simple_commands(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<Simple> {
     simple_commands_in(command, cwd, home, false)
 }
 
-/// `simple_commands` of a line written for PowerShell when `powershell` (the PowerShell tool's command).
+/// `simple_commands` of a line written for PowerShell when `powershell` (the PowerShell tool's command): its quotes do
+/// not stop a wildcard.
 pub(crate) fn simple_commands_in(command: &str, cwd: &Path, home: Option<&Path>, powershell: bool) -> Vec<Simple> {
     let mut out = Vec::new();
     let mut dir = cwd.to_path_buf();
@@ -192,7 +195,7 @@ fn one(mut words: Vec<String>, quoted: &[String], dir: &mut PathBuf, home: Optio
             }
             "cmd" => {
                 if let Some(line) = rest_after(&words, |w| matches!(w.to_ascii_lowercase().as_str(), "/c" | "/k" | "/r")) {
-                    expand(&line, dir, home, depth + 1, false, out);
+                    expand(&line, dir, home, depth + 1, true, out);
                 }
                 return;
             }
@@ -288,7 +291,7 @@ fn one(mut words: Vec<String>, quoted: &[String], dir: &mut PathBuf, home: Optio
                 return;
             }
             _ => {
-                out.push(Simple { words, dir: dir.clone(), assigns, quoted: quoted.to_vec(), powershell: ps });
+                out.push(Simple { words, dir: dir.clone(), assigns, quoted: quoted.to_vec(), quotes_keep_globs: ps });
                 return;
             }
         }

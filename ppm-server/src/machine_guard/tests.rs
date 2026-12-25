@@ -179,6 +179,17 @@ fn a_quoted_expression_in_a_data_folder_is_no_glob() {
         ("D:/w", "bash -c 'cat ~/.ppm/ppm.d*'"),
         // PowerShell cmdlets expand a wildcard in a quoted path too.
         ("D:/w", "powershell -Command \"Get-Content 'C:\\Users\\PC\\.ppm\\ppm.d*'\""),
+        // A command substitution inside double quotes still runs, and globs.
+        ("D:/w", "sqlite3 \"$(ls ~/.ppm/*.db)\" .dump"),
+        ("D:/w", "cat `ls ~/.ppm/ppm.d*`"),
+        ("D:/w", "cat $(echo ~/.ppm/ppm.d*) x"),
+        // A redirection or a list stuck to the word does not hide its glob.
+        ("D:/w", "cat ~/.ppm/ppm.d*>/tmp/x"),
+        ("D:/w", "Get-Content ~/.ppm/ppm.d*,x"),
+        ("D:/w", "Get-Content (Get-Item ~/.ppm/ppm.d*) -Raw"),
+        // cmd's quotes stop no wildcard; find expands its pattern itself.
+        ("D:/w", "cmd /c copy \"C:\\Users\\PC\\.ppm\\ppm.d*\" D:\\x"),
+        ("D:/w", "cd ~/.ppm && find . -name 'ppm.d*' -exec cat {} +"),
     ];
     for (cwd, command) in refused {
         assert_eq!(judge(&s, cwd, command), Some(Refusal::LiveDatabase), "{cwd}: {command}");
