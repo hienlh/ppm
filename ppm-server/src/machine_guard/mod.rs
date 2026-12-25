@@ -164,9 +164,14 @@ enum Glob {
     Text,
 }
 
-/// Programs that expand a pattern themselves, quoted or not (`find . -name 'ppm.d*'`, `copy "x\ppm.d*"`).
+/// Programs that expand a pattern themselves, quoted or not (`find . -name 'ppm.d*'`, `copy "x\ppm.d*"`, archivers
+/// given `'x/ppm.d*'`).
 fn expands_patterns(program: &str) -> bool {
-    matches!(program, "find" | "fd" | "fdfind" | "copy" | "xcopy" | "robocopy" | "type" | "del" | "erase" | "move" | "forfiles" | "where")
+    matches!(
+        program,
+        "find" | "fd" | "fdfind" | "copy" | "xcopy" | "robocopy" | "type" | "del" | "erase" | "move" | "forfiles" | "where" | "zip" | "7z"
+            | "7za" | "7zr" | "rar" | "winrar"
+    )
 }
 
 /// `ppm.db`, `ppm-rs.db`, `ppm.dev.db`, and their `-wal`/`-shm`/`-journal` files.
@@ -213,9 +218,12 @@ fn only_lists(program: &str) -> bool {
     matches!(program, "ls" | "dir" | "get-childitem" | "gci" | "stat" | "du" | "test-path" | "get-item" | "gi")
 }
 
-/// Programs that read every file under a folder they are given.
+/// Programs that read every file under a folder they are given (finders included: what they find, they hand on).
 fn searches(program: &str) -> bool {
-    matches!(program, "grep" | "rg" | "ag" | "findstr" | "select-string" | "sls" | "tar" | "zip" | "7z" | "robocopy" | "xcopy" | "cp" | "copy-item")
+    matches!(
+        program,
+        "grep" | "rg" | "ag" | "findstr" | "select-string" | "sls" | "tar" | "zip" | "7z" | "robocopy" | "xcopy" | "cp" | "copy-item" | "find" | "fd" | "fdfind" | "forfiles"
+    )
 }
 
 /// Cargo subcommands that compile the crate.

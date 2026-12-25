@@ -190,6 +190,11 @@ fn a_quoted_expression_in_a_data_folder_is_no_glob() {
         // cmd's quotes stop no wildcard; find expands its pattern itself.
         ("D:/w", "cmd /c copy \"C:\\Users\\PC\\.ppm\\ppm.d*\" D:\\x"),
         ("D:/w", "cd ~/.ppm && find . -name 'ppm.d*' -exec cat {} +"),
+        // Archivers expand a quoted wildcard themselves.
+        ("D:/w", "7z a x.7z 'C:/Users/PC/.ppm/ppm.d*'"),
+        ("D:/w", "zip x.zip \"C:/Users/PC/.ppm/ppm.d*\""),
+        // A finder given a data folder reads what it finds there.
+        ("D:/elsewhere", "find C:/Users/PC/.ppm -name 'ppm.d*' -exec cat {} +"),
     ];
     for (cwd, command) in refused {
         assert_eq!(judge(&s, cwd, command), Some(Refusal::LiveDatabase), "{cwd}: {command}");
