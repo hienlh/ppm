@@ -3388,6 +3388,55 @@ mod tests {
         assert_eq!(card_count(&db_path), 2);
     }
 
+    /// A distinct second card about a task whose card still waits is held in the filing transaction, and filed when its
+    /// turn comes as a released report, its queue row marked filed with the card.
+    #[test]
+    fn a_distinct_second_card_on_a_task_is_held_then_filed_as_released() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000;
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO task_statuses(id,project_key,name,base_group,closed_as,position) VALUES('todo',?1,'To do','not_started',NULL,0)",
+            [&caller.project_key],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,created_at,updated_at) VALUES('t1',?1,76,'Ship it','todo','later','should',0,0)",
+            [&caller.project_key],
+        )
+        .unwrap();
+        let send = |conn: &mut Connection, raw: Value, filing: &Filing, at: i64| {
+            let args = normalize_report_args(raw.as_object().unwrap());
+            assert_eq!(field_error(&args), None);
+            execute_report_tx(conn, &home, &caller, &args, "needs_decision", &[], true, None, at, &HashMap::new(), filing).unwrap()
+        };
+        let first = send(&mut conn, json!({"kind":"needs_decision","title":"Ship the release?","does":"Ships it now.","task":"demo/76"}), &Filing::Fresh, now);
+        let first_id = serde_json::from_str::<Value>(&first.body).unwrap()["cardId"].as_str().unwrap().to_owned();
+        let second = json!({"kind":"needs_decision","title":"Which changelog line goes first?","does":"Puts it first.","task":"demo/76",
+            "distinct":true,"distinct_reason":"A separate question about the changelog"});
+        let held = send(&mut conn, second.clone(), &Filing::Fresh, now + 1_000);
+        assert!(held.ok, "{}", held.body);
+        let answer: Value = serde_json::from_str(&held.body).unwrap();
+        assert_eq!(answer["queued"], true, "{}", held.body);
+        assert_eq!(card_count(&db_path), 1, "held, not filed");
+
+        // A report that must become a card now is never held.
+        let now_card = send(&mut conn, json!({"kind":"needs_decision","title":"Tag the release too?","does":"Tags it.","task":"demo/76",
+            "distinct":true,"distinct_reason":"Tagging is its own question"}), &Filing::NeverHold, now + 2_000);
+        assert!(serde_json::from_str::<Value>(&now_card.body).unwrap()["cardId"].is_string(), "{}", now_card.body);
+
+        conn.execute("UPDATE assistant_cards SET status='answered' WHERE id=?1", [&first_id]).unwrap();
+        conn.execute("UPDATE assistant_cards SET status='answered' WHERE kind='needs_decision' AND title='Tag the release too?'", []).unwrap();
+        let released = super::super::card_queue::claim_due(&conn, true, now + 3_000, "2025-12-06").unwrap();
+        assert_eq!(released.len(), 1);
+        let filed = send(&mut conn, released[0].args.clone(), &Filing::Released(released[0].id.clone()), now + 3_001);
+        let card_id = serde_json::from_str::<Value>(&filed.body).unwrap()["cardId"].as_str().unwrap().to_owned();
+        let (outcome, card): (String, String) = conn
+            .query_row("SELECT outcome, released_card FROM assistant_card_queue WHERE id=?1", [&released[0].id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((outcome.as_str(), card.as_str()), ("filed", card_id.as_str()));
+    }
+
     #[test]
     fn draft_hash_matches_sha256_of_to_newline_text() {
         let got = draft_sha256("team@example.com", "Deploying now.");
