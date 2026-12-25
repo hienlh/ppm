@@ -85,6 +85,7 @@ pub(crate) mod memory_guard;
 pub(crate) mod machine_guard;
 mod smart_approval;
 mod overnight;
+mod papers;
 #[cfg(test)]
 mod test_alloc;
 #[cfg(all(test, unix))]
@@ -131,6 +132,8 @@ pub struct Server {
     assistant_tokens:assistant::mcp::Tokens,
     assistant_provenance:assistant::provenance::TurnProvenance,
     assistant_approvals:assistant::approval_broker::Broker,
+    /// The signed paper each chat presented in its running turn (`papers::hold`), in memory only.
+    paper_holds:papers::Holds,
     full_mode:assistant::full_mode::FullMode,
     /// Files the user sent an Assistant session from Telegram, readable there unasked (in memory only).
     sent_file_grants:assistant::sent_file_grants::SentFileGrants,
@@ -512,6 +515,7 @@ async fn run() -> storage::Result<()> {
         assistant_tokens:Default::default(),
         assistant_provenance:Default::default(),
         assistant_approvals:Default::default(),
+        paper_holds:Default::default(),
         full_mode:Default::default(),
         sent_file_grants:Default::default(),
         assistant_saves:Default::default(),
@@ -1328,6 +1332,7 @@ pub(crate) fn open_offline_server(
         assistant_tokens: Default::default(),
         assistant_provenance: Default::default(),
         assistant_approvals: Default::default(),
+        paper_holds: Default::default(),
         full_mode: Default::default(),
         sent_file_grants: Default::default(),
         assistant_saves: Default::default(),
@@ -1454,6 +1459,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         assistant_tokens: Default::default(),
         assistant_provenance: Default::default(),
         assistant_approvals: Default::default(),
+        paper_holds: Default::default(),
         full_mode: Default::default(),
         sent_file_grants: Default::default(),
         assistant_saves: Default::default(),

@@ -181,22 +181,29 @@ pub(crate) async fn call_run(s: &Server, session: &str, args: &Value) -> Answer 
         touches_private: false,
         always_ask: planned.always_ask.map(|w| format!("{w} — asks even in Full mode")),
     };
-    let verdict = broker::request(s, ASSISTANT_PROJECT, session, ask).await;
+    // A paper the user signed in advance (`paper_use` this turn) answers it when it names exactly this call.
+    let (verdict, paper) = broker::request_with_paper(s, ASSISTANT_PROJECT, session, ask).await;
     let Verdict::Approved { auto } = verdict else { return Err(not_approved(&planned.label, &verdict)) };
     let route = settings_route::in_process(s.clone());
     let res = route(planned.method, planned.path.clone(), planned.body.clone()).await;
+    if let Some(spent) = &paper {
+        let note = (!res.ok).then(|| res.error_text());
+        crate::papers::gate::finish(s, spent, res.ok, note).await;
+    }
     if !res.ok {
         return Err(Refusal::Text(format!("{} did not run: {}", planned.label, res.error_text())));
     }
     let (session_owned, label, key) = (session.to_owned(), planned.label.clone(), format!("action:{}", text(args, "action").unwrap_or("")));
-    let approval = if auto { "full" } else { "card" };
+    // A paper is the user's own signature, given in advance: recorded as the user's approval, with the paper named.
+    let approval = if paper.is_some() { "user" } else if auto { "full" } else { "card" };
+    let paper_note = paper.as_ref().map(|p| format!("Signed paper {} (the user signed it in advance)", p.paper));
     let events = s.clone();
     let row = api::db(s.clone(), move |db| {
         let row = settings_log::record(
             db,
             &NewChange {
                 session_id: Some(session_owned), origin, approval, kind: "action", key, label, before: Value::Null, after: Value::Null, before_text: None,
-                after_text: Some("Done".into()), note: None, undoes: None,
+                after_text: Some("Done".into()), note: paper_note, undoes: None,
             },
             crate::notifications::now_ms(),
         )?;
@@ -205,14 +212,18 @@ pub(crate) async fn call_run(s: &Server, session: &str, args: &Value) -> Answer 
     })
     .await
     .ok();
-    Ok(json!({
+    let mut out = json!({
         "outcome": "done",
-        "approval": approval,
+        "approval": if paper.is_some() { "paper" } else { approval },
         "action": planned.label,
         "result": res.data.unwrap_or(Value::Null),
         "changeId": row.as_ref().map(|r| r["id"].clone()).unwrap_or(Value::Null),
         "note": "A one-off action: it cannot be undone with settings_undo.",
-    }))
+    });
+    if let Some(spent) = &paper {
+        out["paper"] = json!({"paper": spent.paper, "allows": spent.allows, "usesLeft": spent.uses_left});
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

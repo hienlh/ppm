@@ -135,6 +135,11 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-assistant__settings_install",
         "mcp__ppm-assistant__settings_install_status",
         "mcp__ppm-assistant__settings_run",
+        // Signed papers (`papers::tools`): proposing one always shows the user a card at the endpoint.
+        "mcp__ppm-assistant__paper_propose",
+        "mcp__ppm-assistant__paper_use",
+        "mcp__ppm-assistant__paper_list",
+        "mcp__ppm-assistant__paper_revoke",
         // ORG_ASSISTANT_TOOLS
         "mcp__ppm-assistant__org_overview",
         // SESSION_COLLAB_TOOLS (mcp__ppm-sessions__*)

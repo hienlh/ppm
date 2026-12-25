@@ -50,6 +50,7 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     let managers: Vec<Value> = serde_json::from_str(include_str!("manager-tools.json")).expect("manager tool definitions");
     tools.extend(managers);
     tools.push(serde_json::from_str(include_str!("terminal-type-tool.json")).expect("terminal_type definition"));
+    tools.extend(crate::papers::tools::definitions());
     if include_settings {
         let settings: Vec<Value> = serde_json::from_str(include_str!("settings-tools.json")).expect("settings tool definitions");
         tools.extend(settings);
@@ -443,6 +444,14 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             // Held open until the user answers the card (or Full mode answers it for a direct action).
             match super::settings_actions::call_run(&s, &caller, &p["arguments"]).await {
                 Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| crate::papers::tools::TOOLS.contains(&n)) => {
+            // paper_propose is held open until the user answers its card; the others answer at once.
+            match crate::papers::tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, Some("papers")), false),
                 Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
                 Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
             }

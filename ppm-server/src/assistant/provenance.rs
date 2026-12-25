@@ -102,6 +102,11 @@ const OWN_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &[
     "settings_install",
     "settings_install_status",
     "settings_run",
+    // The paper book holds only what PPM wrote and the user signed.
+    "paper_propose",
+    "paper_use",
+    "paper_list",
+    "paper_revoke",
 ];
 
 const PROVIDER_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &["TodoWrite", "ToolSearch", "AskUserQuestion"];

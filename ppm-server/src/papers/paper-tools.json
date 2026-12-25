@@ -1,0 +1,74 @@
+[
+  {
+    "name": "paper_propose",
+    "title": "Ask the user to sign a paper in advance",
+    "description": "Ask the user to sign, in advance, one exact action a later turn may then run without a card, even a turn PPM opens on its own (a schedule, a wake-up). Always shows the user a card, Full mode included; only the user's own press signs it, and a turn PPM opened on its own cannot propose one. A paper names one call and locks its tool and arguments, the chat that may present it (this one), a time window of at most 7 days and 1 to 5 uses. In this version a paper may allow only settings_run with action claude_limit_reset (accountId, grantId optional: left out, any grant of that account) or codex_reset_credit (accountId). Deploying to production, public releases, writing or deleting real data, the vault, widening permissions and changing rules are never signed in advance. Returns the paper's number (P-…).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tool": {"type": "string", "enum": ["settings_run"], "description": "The tool the paper allows."},
+        "call": {
+          "type": "object",
+          "description": "The call's arguments the paper locks: {action, accountId, grantId?}.",
+          "properties": {
+            "action": {"type": "string", "enum": ["claude_limit_reset", "codex_reset_credit"]},
+            "accountId": {"type": "string"},
+            "grantId": {"type": "string", "description": "claude_limit_reset: lock one grant; leave out to allow whichever grant the account has then."}
+          },
+          "required": ["action", "accountId"],
+          "additionalProperties": false
+        },
+        "validFrom": {"type": "string", "description": "ISO 8601 time with offset when the paper opens; now when left out."},
+        "validUntil": {"type": "string", "description": "ISO 8601 time with offset when the paper stops being usable; at most 7 days from now."},
+        "uses": {"type": "integer", "minimum": 1, "maximum": 5, "description": "How many calls it allows; 1 when left out."},
+        "reason": {"type": "string", "description": "One line the user reads on the card: why sign it."}
+      },
+      "required": ["tool", "call", "validUntil", "reason"],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+  },
+  {
+    "name": "paper_use",
+    "title": "Present a signed paper for the next call",
+    "description": "Present a paper the user signed, for the call you make next in this turn. PPM checks the paper itself (this chat, its time window, uses left, not revoked) and holds it; then, where PPM would have asked, the one call the paper names exactly runs without a card and one use is spent. Any other call, or the same call with different arguments, asks (or is refused) as usual and spends nothing. The paper is let go when this turn ends. Runs nothing itself.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paper": {"type": "string", "description": "The paper's number, P-…"},
+        "reason": {"type": "string", "description": "One line for the paper's book: why now."}
+      },
+      "required": ["paper"],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+  },
+  {
+    "name": "paper_list",
+    "title": "Read the paper book",
+    "description": "List the papers the user signed in advance (usable ones, or all with all: true), each with what it allows, the chat it is for, its window, uses left and who signed it when. With paper: one paper and the last lines of its book (presented, spent, done, failed, refused, revoked).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "all": {"type": "boolean", "description": "Include revoked, used-up and expired papers."},
+        "paper": {"type": "string", "description": "One paper's number, to read its book."}
+      },
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "openWorldHint": false}
+  },
+  {
+    "name": "paper_revoke",
+    "title": "Revoke a signed paper",
+    "description": "Revoke a paper the user signed, so it can no longer be used. It only takes a power away, so it asks nobody; it is written in the paper's book.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paper": {"type": "string", "description": "The paper's number, P-…"}
+      },
+      "required": ["paper"],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+  }
+]
