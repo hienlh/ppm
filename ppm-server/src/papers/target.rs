@@ -65,27 +65,50 @@ pub(crate) struct Target {
     pub label: String,
 }
 
-fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// The target of a real call, or None when no paper may stand for it (most calls). `tool` is the tool name the place
-/// that asks sees (`settings_run`), `input` its arguments. The call's own grant is part of it.
+/// that asks sees (`settings_run`, `Bash`, `PowerShell`, `ppm:session_collab`), `input` its arguments.
 pub(crate) fn of_call(tool: &str, input: &Value) -> Option<Target> {
+    if on_the_spot(tool, input).is_some() {
+        return None;
+    }
+    let bare = bare_tool(tool);
+    if super::target_shell::is_shell_tool(bare) {
+        return super::target_shell::of_call(bare, input);
+    }
+    if bare == SESSION_COLLAB {
+        return session_message_of_call(input);
+    }
     let t = for_paper(tool, input).ok()?;
-    // The pane's own validation of the whole call: one it would refuse has no target either.
+    // The pane's own validation of the whole call: one it would refuse has no target either. The call's own grant is
+    // part of it.
     crate::assistant::settings_actions::plan(input).ok()?;
     Some(t)
 }
 
-/// The target a paper may lock for `tool` with `args`, or why no paper may stand for it. Unlike a real call, the grant
-/// may be left out: the user often signs before the account's grant id is known.
+/// The session-tool card name a chat-to-chat message asks under (`collab/approvals.rs`).
+pub(crate) const SESSION_COLLAB: &str = "session_collab";
+
+/// What a paper may allow, for the tool description and refusals.
+const ONLY: &str = "A paper may allow only: settings_run with action claude_limit_reset or codex_reset_credit; a shell command that sends a message out with a draft file; `gh pr merge` once CI is green; or send_to_session with an exact message.";
+
+/// The target a paper may lock for `tool` with `args`, or why no paper may stand for it. `args` is either what the
+/// proposal names or the stored target itself (the check that a stored row is still one PPM signs).
 pub(crate) fn for_paper(tool: &str, args: &Value) -> Result<Target, String> {
     if let Some(kind) = on_the_spot(tool, args) {
         return Err(format!("No paper may allow {}: the user signs that only when it happens.", kind.label()));
     }
-    const ONLY: &str = "In this version a paper may allow only settings_run with action claude_limit_reset or codex_reset_credit.";
-    if bare_tool(tool) != crate::assistant::settings_actions::RUN_TOOL {
+    let bare = bare_tool(tool);
+    if super::target_shell::is_shell_tool(bare) || bare == super::target_shell::SHELL {
+        return super::target_shell::for_paper(bare, args);
+    }
+    if matches!(bare, SESSION_COLLAB | "send_to_session") {
+        return session_message_for_paper(args);
+    }
+    if bare != crate::assistant::settings_actions::RUN_TOOL {
         return Err(ONLY.into());
     }
     let action = text(args, "action").filter(|a| SIGNABLE_SETTINGS_ACTIONS.contains(a)).ok_or(ONLY)?;
@@ -105,23 +128,71 @@ pub(crate) fn for_paper(tool: &str, args: &Value) -> Result<Target, String> {
     Ok(Target { kind: "settings_action", locked: json!({"tool": tool, "action": action, "accountId": account, "grantId": grant}), label })
 }
 
-/// Whether the paper's locked target covers this call's: the same tool, action and account; a grant the paper names
-/// must be the call's grant, and a paper that names none takes the call's grant as it comes (the grant id is often
-/// not known when the user signs). Anything else differing is no match: "nearly the same" never passes.
+/// Whether the paper's locked target covers this call's. Anything differing is no match: "nearly the same" never passes.
+/// - A Settings action: the same tool, action and account; a grant the paper names must be the call's grant, and a
+///   paper that names none takes the call's grant as it comes (the grant id is often not known when the user signs).
+/// - A shell command: the same shell and kind and the very same command (and, for a merge, the same repo and PR).
+/// - A message to a chat: the same chat and the same text (its sha256).
 pub(crate) fn covers(paper: &Value, call: &Value) -> bool {
     let same = |k: &str| paper[k].is_string() && paper[k] == call[k];
-    if !(same("tool") && same("action") && same("accountId")) {
+    if !same("tool") {
         return false;
     }
-    match &paper["grantId"] {
-        Value::Null => true,
-        g => *g == call["grantId"],
+    match paper["tool"].as_str() {
+        Some(super::target_shell::SHELL) => {
+            same("shell") && same("kind") && same("command") && (paper["kind"] != "merge" || (same("repo") && paper["pr"].is_u64() && paper["pr"] == call["pr"]))
+        }
+        Some(SESSION_COLLAB) => same("target") && same("textSha256"),
+        _ => {
+            if !(same("action") && same("accountId")) {
+                return false;
+            }
+            match &paper["grantId"] {
+                Value::Null => true,
+                g => *g == call["grantId"],
+            }
+        }
     }
+}
+
+/// A message to one chat (`send_to_session`, or one a chat with more permissions gets), locked to that chat and to the
+/// sha256 of its exact text. The proposal names `sessionId` and `message`; a stored target names `target` and
+/// `textSha256`.
+fn session_message_for_paper(args: &Value) -> Result<Target, String> {
+    let target = text(args, "sessionId").or_else(|| text(args, "target")).ok_or("`sessionId` is required: the chat the message goes to.")?;
+    if target.len() > 200 || !target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("`sessionId` is not a chat id.".into());
+    }
+    let sha = match (args["message"].as_str(), text(args, "textSha256")) {
+        (Some(m), _) if !m.trim().is_empty() => super::store::sha256_hex(m),
+        (None, Some(h)) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => h.to_ascii_lowercase(),
+        _ => return Err("`message` is required: the exact text the paper allows.".into()),
+    };
+    let short: String = target.chars().take(8).collect();
+    Ok(Target {
+        kind: "session_message",
+        locked: json!({"tool": SESSION_COLLAB, "target": target, "textSha256": sha}),
+        label: format!("Send chat {short} one exact message (sha256 {})", &sha[..12]),
+    })
+}
+
+/// A chat-to-chat message card (`kind` message or escalation) as a paper sees it.
+fn session_message_of_call(input: &Value) -> Option<Target> {
+    if !matches!(input["kind"].as_str(), Some("message" | "escalation")) {
+        return None;
+    }
+    let message = input["message"].as_str()?;
+    session_message_for_paper(&json!({"sessionId": input["targetSessionId"], "message": message})).ok()
 }
 
 /// Which on-the-spot kind a call is, if any: PPM's floor, checked before any paper is looked at.
 pub(crate) fn on_the_spot(tool: &str, input: &Value) -> Option<OnTheSpot> {
     let bare = bare_tool(tool);
+    if super::target_shell::is_shell_tool(bare) {
+        if let Some(command) = text(input, "command") {
+            return super::target_shell::on_the_spot(command, bare == "PowerShell");
+        }
+    }
     match bare {
         "db_execute" | "db_write" | "db_write_rows" => return Some(OnTheSpot::RealDataWrite),
         "settings_run" => {
@@ -144,7 +215,7 @@ pub(crate) fn on_the_spot(tool: &str, input: &Value) -> Option<OnTheSpot> {
 
 /// The tool name without its server prefix: `mcp__ppm-assistant__settings_run` and `ppm_assistant:settings_run` are
 /// both `settings_run`.
-fn bare_tool(tool: &str) -> &str {
+pub(crate) fn bare_tool(tool: &str) -> &str {
     let after_mcp = tool.rsplit("__").next().unwrap_or(tool);
     after_mcp.rsplit(':').next().unwrap_or(after_mcp)
 }

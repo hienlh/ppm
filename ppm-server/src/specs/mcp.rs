@@ -338,6 +338,11 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::collab::set_mode::call(s, project, session, args).await
                         } else if tool == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
                             crate::collab::set_model::call(s, project, session, args).await
+                        } else if crate::papers::tools::SESSION_TOOLS.contains(&tool) {
+                            Ok(match crate::papers::tools::call_session(&s, &session, tool, &args).await {
+                                Ok(v) => text_result(&serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+                                Err(e) => text_result(&e, true),
+                            })
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }
@@ -457,6 +462,10 @@ impl SessionToolGate {
             crate::collab::set_mode::tool_on(ai, is_assistant, is_manager)
         } else if name == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
             crate::collab::set_model::tool_on(ai, is_assistant, is_manager)
+        } else if crate::papers::tools::SESSION_TOOLS.contains(&name) {
+            // A paper does nothing until the user signs one, so these are on unless the user turned them off. The
+            // Assistant has `paper_use` on its own server.
+            !is_assistant && ai["ppm_tools"][name] != false
         } else {
             crate::collab::enabled(ai, name)
         }

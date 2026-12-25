@@ -32,3 +32,18 @@ CREATE TABLE IF NOT EXISTS approval_paper_uses(
   note TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_approval_paper_uses_paper ON approval_paper_uses(paper_id, at);
+-- Blind checks (`papers/blind.rs`): a chat's independent verdict on one pull request at one commit, which a merge
+-- paper for a pull request touching money or rules needs before it is used.
+CREATE TABLE IF NOT EXISTS approval_blind_checks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  commit_sha TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK(verdict IN ('match','differs','unsure')),
+  checker_chat TEXT NOT NULL,
+  cases_json TEXT,
+  sources_json TEXT,
+  note TEXT,
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_approval_blind_checks_pr ON approval_blind_checks(repo, pr, commit_sha);

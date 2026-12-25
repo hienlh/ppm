@@ -20,6 +20,10 @@ struct Held {
 pub(crate) struct Holds(Arc<Mutex<HashMap<String, Held>>>);
 
 impl Holds {
+    /// Whether no chat holds a paper: then every place that asks goes on at once, as it did before papers.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
     pub(crate) fn hold(&self, chat: &str, paper: &str, now: i64) {
         self.0.lock().unwrap().insert(chat.to_owned(), Held { paper: paper.to_owned(), at: now });
     }

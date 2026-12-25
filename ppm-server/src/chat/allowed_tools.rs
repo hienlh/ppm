@@ -82,8 +82,9 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
     "mcp__ppm-db__db_execute",
 ];
 
-/// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`), plus ppm-rs's own `overnight_propose` (ppm/162).
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 45] = [
+/// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`), plus ppm-rs's own `overnight_propose` (ppm/162)
+/// and the signed-paper tools `paper_use` and `blind_check_submit` (ppm/482).
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 47] = [
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",
@@ -143,6 +144,9 @@ pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 45] = [
     "mcp__ppm-sessions__memory_wait",
     // OVERNIGHT_TOOLS (1, ppm-rs only)
     "mcp__ppm-sessions__overnight_propose",
+    // Signed papers (2, ppm-rs only): presenting a paper and recording a blind check change nothing by themselves.
+    "mcp__ppm-sessions__paper_use",
+    "mcp__ppm-sessions__blind_check_submit",
 ];
 
 /// Exact 10 `SPEC_TOOLS` on `ppm-specs` (pin `b22b8718`).

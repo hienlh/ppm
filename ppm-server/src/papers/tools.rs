@@ -1,12 +1,14 @@
 //! The PPM Assistant's paper tools (`ppm-assistant`):
 //! - `paper_propose` (card, always asks, Full mode included): the user signs a paper on the card; only that press,
 //!   from one of the user's own channels, writes it. A turn PPM opened on its own cannot propose (the broker refuses).
-//! - `paper_use` (direct): presents a paper for the call that comes next in this turn. It runs nothing itself.
+//!   The paper names the chat that may present it: this one, or a chat of a project (`chat`).
+//! - `paper_use` (direct): presents a paper for the call that comes next in this turn. It runs nothing itself. Every
+//!   chat has it on `ppm-sessions` too ([`call_session`]), with `blind_check_submit`.
 //! - `paper_list` (direct): reads the book.
 //! - `paper_revoke` (direct): revokes a paper; it only takes a power away.
 //!
 //! There is no tool that edits, moves or copies a paper.
-use super::{gate, store, target};
+use super::{gate, store};
 use crate::assistant::approval_broker::{self as broker, Ask, Verdict};
 use crate::assistant::settings_write::{not_approved, Answer, Refusal};
 use crate::{api, Server};
@@ -55,56 +57,14 @@ pub(crate) fn parse_time(v: &Value, key: &str) -> Result<Option<i64>, String> {
     }
 }
 
-/// The terms of a proposal, worked out before the card: the target, the window and the uses.
-struct Terms {
-    target: target::Target,
-    from: i64,
-    until: i64,
-    uses: i64,
-    reason: String,
-}
-
-fn terms(args: &Value, now: i64) -> Result<Terms, String> {
-    let tool = text(args, "tool").ok_or("`tool` is required: the tool the paper allows (settings_run).")?;
-    // `call`, not `arguments`: a card reads `arguments` as Codex's wrapping of the whole input.
-    let target = target::for_paper(tool, &args["call"])?;
-    let from = parse_time(&args["validFrom"], "validFrom")?.unwrap_or(now).max(now);
-    let until = parse_time(&args["validUntil"], "validUntil")?.ok_or("`validUntil` is required: when the paper stops being usable (at most 7 days).")?;
-    let uses = match &args["uses"] {
-        Value::Null => 1,
-        v => v.as_i64().ok_or("`uses` must be a whole number from 1 to 5.")?,
-    };
-    if let Some(why) = store::invalid_terms(from, until, uses, now) {
-        return Err(why);
-    }
-    let reason = text(args, "reason").ok_or("`reason` is required: why the user should sign it, in one line.")?;
-    Ok(Terms { target, from, until, uses, reason: reason.chars().take(300).collect() })
-}
-
-fn summary(t: &Terms, chat: &str) -> Value {
-    let short: String = chat.chars().take(8).collect();
-    json!({
-        "headline": format!("Sign a paper: {}", t.target.label),
-        "facts": [
-            {"label": "Allows", "value": t.target.label},
-            {"label": "Only for", "value": format!("this Assistant chat ({short})")},
-            {"label": "From", "value": store::iso(t.from)},
-            {"label": "Until", "value": store::iso(t.until)},
-            {"label": "Uses", "value": t.uses.to_string()},
-            {"label": "Why", "value": t.reason},
-            {"label": "Sign it", "value": "On this card in the PPM Assistant's chat, or on Telegram. An answer from anywhere else signs nothing."},
-            {"label": "Asks because", "value": "A signed paper lets a later turn do exactly this without asking you, even one PPM opened on its own — asks even in Full mode", "tone": "warning"},
-        ],
-    })
-}
-
 async fn propose(s: &Server, caller: &str, args: &Value) -> Answer {
     let now = crate::notifications::now_ms();
-    let t = terms(args, now).map_err(|e| Refusal::Text(format!("{e} Nothing was signed.")))?;
+    // `call`, not `arguments`: a card reads `arguments` as Codex's wrapping of the whole input.
+    let (t, summary) = super::propose::prepare(s, caller, args, now).await.map_err(|e| Refusal::Text(format!("{e} Nothing was signed.")))?;
     let ask = Ask {
         tool: PROPOSE,
         input: args.clone(),
-        summary: summary(&t, caller),
+        summary,
         connection_id: None,
         touches_private: false,
         always_ask: Some("a signed paper lets a later turn act without asking — asks even in Full mode".into()),
@@ -119,7 +79,7 @@ async fn propose(s: &Server, caller: &str, args: &Value) -> Answer {
     let signed = api::db(s.clone(), move |db| {
         let now = crate::notifications::now_ms();
         let p = store::NewPaper {
-            target: &t.target, chat_id: &caller, valid_from: t.from.max(now), valid_until: t.until, uses: t.uses, reason: Some(&t.reason),
+            target: &t.target, chat_id: &t.chat, valid_from: t.from.max(now), valid_until: t.until, uses: t.uses, reason: Some(&t.reason),
             proposed_by: &caller, signed_via: &by, request_id: None,
         };
         Ok(store::sign(db, &p, now)?.map(|paper| store::view(&paper, now)))
@@ -128,9 +88,30 @@ async fn propose(s: &Server, caller: &str, args: &Value) -> Answer {
     .map_err(failed)?;
     let mut view = signed.map_err(|e| Refusal::Text(format!("{e} Nothing was signed.")))?;
     view["outcome"] = json!("signed");
-    view["note"] = json!("When the time comes, call paper_use with this number in the turn that does the work, then make exactly that call. Any other call asks as usual.");
+    view["note"] = json!("When the time comes, the chat named on the paper calls paper_use with this number in the turn that does the work, then makes exactly that call. Any other call asks as usual.");
     Ok(view)
 }
+
+/// The paper tools every chat has on `ppm-sessions`: `paper_use` and `blind_check_submit`, for chat `caller` (from its
+/// token). An error is a text for the AI.
+pub(crate) async fn call_session(s: &Server, caller: &str, name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        USE => present(s, caller, args).await.map_err(|e| match e {
+            Refusal::Text(t) => t,
+            Refusal::NotApproved(v) => v.to_string(),
+        }),
+        super::blind::SUBMIT_TOOL => {
+            let v = super::blind::parse(args).map_err(|e| format!("{e} Nothing was recorded."))?;
+            let (checker, now, rec) = (caller.to_owned(), crate::notifications::now_ms(), v.clone());
+            let id = api::db(s.clone(), move |db| Ok(super::blind::record(db, &rec, &checker, now)?)).await.map_err(|e| e.1)?;
+            Ok(super::blind::answer(&v, id))
+        }
+        _ => Err(format!("Unknown paper tool: {}", name.chars().take(40).collect::<String>())),
+    }
+}
+
+/// The session tools [`call_session`] answers.
+pub(crate) const SESSION_TOOLS: [&str; 2] = [USE, super::blind::SUBMIT_TOOL];
 
 async fn present(s: &Server, caller: &str, args: &Value) -> Answer {
     let Some(id) = text(args, "paper").and_then(store::normalize_id) else {
