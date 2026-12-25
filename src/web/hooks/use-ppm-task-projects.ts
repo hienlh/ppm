@@ -1,6 +1,6 @@
 /**
  * Projects as the task views see them: every registered project with its switch, manager and
- * counts, and one project's task settings (statuses, members, fields, check interval). Both are
+ * counts, and one project's task settings (statuses, members, fields). Both are
  * re-read when PPM says a project's tasks or settings changed.
  */
 import { useCallback, useEffect, useRef, useState } from "react";

@@ -57,11 +57,6 @@ export const PPM_TASK_LIMITS = {
   reason: 500,
 } as const;
 
-/** Handed-off work is checked this often by default; a project may pick within the bounds. */
-export const CHECK_INTERVAL_DEFAULT_MIN = 30;
-export const CHECK_INTERVAL_MIN_MIN = 5;
-export const CHECK_INTERVAL_MAX_MIN = 240;
-
 export interface TaskLink {
   kind: LinkKind;
   /** Canonical: a Jira key, `owner/repo#n` for a PR, a session id, a URL. */

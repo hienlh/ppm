@@ -1339,11 +1339,7 @@ async fn call_project(
             Resolve::Refuse(msg) => return Ok(refuse_res(&msg)),
         };
         let proj = &scope[0];
-        let (enabled, interval): (bool, i64) = tx.query_row(
-            "SELECT enabled, check_interval_min FROM task_projects WHERE project_key=?",
-            [&proj.key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let enabled: bool = tx.query_row("SELECT enabled FROM task_projects WHERE project_key=?", [&proj.key], |r| r.get(0))?;
         let has_manager: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",
             [&proj.key],
@@ -1433,7 +1429,7 @@ async fn call_project(
         };
         let lines = vec![
             format!(
-                "project {}: Tasks {}; {}; handed-off work checked every {interval} min",
+                "project {}: Tasks {}; {}",
                 mcp_format::clean(&proj.name, 100),
                 if enabled { "on" } else { "off" },
                 if has_manager {
@@ -2419,16 +2415,6 @@ async fn call_project_update(
             }
         }
 
-        if let Some(interval) = a.get("check_interval_min") {
-            match run_step(&tx, |c| {
-                config::set_check_interval_with(c, &proj.key, interval, &actor)
-            }) {
-                Ok(()) => done.push(format!("check interval {} min", js_val_str(interval))),
-                Err(e) if e.0.is_client_error() => return fail_partial(tx, &done, &e.1),
-                Err(e) => return Err(e),
-            }
-        }
-
         if done.is_empty() {
             return Ok(refuse_res("Nothing to change: name at least one change."));
         }
@@ -2667,7 +2653,7 @@ mod tests {
                     "name":"ppm_task_project_update",
                     "arguments":{
                         "add_members":[{"name":"Alice","github_login":"alice"}],
-                        "check_interval_min":999
+                        "delete_fields":["no_such_field"]
                     }
                 }
             }),
@@ -2681,11 +2667,17 @@ mod tests {
         let count: i64 = db
             .query_row("SELECT count(*) FROM task_members WHERE name='Alice'", [], |r| r.get(0))
             .unwrap();
-        let interval: i64 = db
-            .query_row("SELECT check_interval_min FROM task_projects WHERE project_key=?", [&alpha_path], |r| r.get(0))
-            .unwrap();
         assert_eq!(count, 1);
-        assert_eq!(interval, 30);
+
+        // How often handed-off work is checked is no setting any more: nothing reads it.
+        let (_, res) = post_mcp(
+            &app,
+            "tok-mgr",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ppm_task_project_update","arguments":{"check_interval_min":15}}}),
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], true, "{res}");
+        assert!(res["result"]["content"][0]["text"].as_str().unwrap().contains("Nothing to change"), "{res}");
     }
 
     #[tokio::test]

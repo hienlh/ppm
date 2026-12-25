@@ -72,14 +72,19 @@ function canonicalizeJson(v) {
 const SCHEMA_HINT_PREFIX = "\n\nThis tool's input schema was not in your prompt when you called it. The input schema is: ";
 
 function scrub(text, ids = {}) {
-  let out = String(text ?? "");
+  // TS still names how often handed-off work is checked; ppm-rs has no such setting (docs/deviations.md).
+  let out = String(text ?? "")
+    .replace(/; handed-off work checked every \d+ min/, "")
+    .replace(", how often handed-off work is checked)", ")");
   const hintIdx = out.indexOf(SCHEMA_HINT_PREFIX);
   if (hintIdx !== -1) {
     const tail = out.slice(hintIdx + SCHEMA_HINT_PREFIX.length);
     const jsonEnd = tail.lastIndexOf("}");
     if (jsonEnd !== -1) {
       try {
-        const canonical = JSON.stringify(canonicalizeJson(JSON.parse(tail.slice(0, jsonEnd + 1))));
+        const schema = JSON.parse(tail.slice(0, jsonEnd + 1));
+        delete schema.properties?.check_interval_min;
+        const canonical = JSON.stringify(canonicalizeJson(schema));
         out = out.slice(0, hintIdx) + SCHEMA_HINT_PREFIX + canonical + tail.slice(jsonEnd + 1);
       } catch {}
     }
@@ -172,7 +177,7 @@ async function runSide(side) {
   // ---- Scenario 1: ppm_task_project + ppm_task_project_update (manager, ordinary refusal, partial apply, assistant) ----
   const s1MgrInitial = await mgrWs.callTools("s1-proj-read", [["ppm_task_project", {}]]);
   const s1WorkerRefused = await workerWs.callTools("s1-worker-proj-upd", [
-    ["ppm_task_project_update", { check_interval_min: 15, reason: "nope" }],
+    ["ppm_task_project_update", { add_members: [{ name: "Eve" }], reason: "nope" }],
   ]);
   const s1MgrUpd = await mgrWs.callTools("s1-mgr-proj-upd", [
     [
@@ -182,7 +187,6 @@ async function runSide(side) {
         add_members: [{ name: "Alice", github_login: "alice" }],
         add_statuses: [{ name: "In review", group: "active" }],
         upsert_fields: [{ key: "priority", label: "Priority", type: "select", options: ["P0", "P1"] }],
-        check_interval_min: 15,
       },
     ],
     ["ppm_task_project", {}],
@@ -192,7 +196,7 @@ async function runSide(side) {
       "ppm_task_project_update",
       {
         update_members: [{ member: "Alice", slack_user_id: "U1" }],
-        check_interval_min: 999,
+        delete_fields: ["no_such_field"],
       },
     ],
   ]);
@@ -213,7 +217,6 @@ async function runSide(side) {
     mgrUpd: scrubResults(s1MgrUpd.results, ids),
     partialFail: scrubResults(s1PartialFail.results, ids),
     asstProj: scrubResults(s1AsstProj.results, ids),
-    checkIntervalMin: alphaSettings.project.checkIntervalMin,
     memberNames: alphaSettings.members.map((m) => ({ name: m.name, gh: m.githubLogin, slack: m.slackUserId })),
     statusNames: alphaSettings.statuses.map((s) => `${s.name}:${s.baseGroup}`),
     fieldKeys: alphaSettings.fieldDefs.map((f) => f.key),
@@ -500,7 +503,7 @@ async function runSide(side) {
   // Register script for the upcoming real unattended watch turn on watchAsstId.
   const watchScript = [
     `VAULTTOOL: ${JSON.stringify({ name: "ppm_task_update", input: { project: "alpha", task: "alpha/2", revision: 3, reason: "Unattended watch update", notes: "Updated while away" } })}`,
-    `VAULTTOOL: ${JSON.stringify({ name: "ppm_task_project_update", input: { project: "alpha", check_interval_min: 20 } })}`,
+    `VAULTTOOL: ${JSON.stringify({ name: "ppm_task_project_update", input: { project: "alpha", add_members: [{ name: "Bob" }] } })}`,
   ].join("\n");
   await fetch("http://127.0.0.1:8295/script-rule", {
     method: "POST",
@@ -576,7 +579,7 @@ async function runSide(side) {
     watchToolResults: scrubResults(s6WatchToolResults, ids),
     awayCard: scrubAwayCard(awayCard),
     task2LatestHistory: scrubHistory(task2HistAfterAway.slice(0, 1), ids),
-    checkIntervalMin: alphaSettingsAfterAway.project.checkIntervalMin,
+    memberNames: alphaSettingsAfterAway.members.map((m) => m.name),
   };
 
   mgrWs.close();

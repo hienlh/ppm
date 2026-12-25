@@ -211,7 +211,7 @@ mod tests {
         let settings_only = build_card(&[UnattendedChange {
             history_id: None,
             project_key: "/p/alpha".into(),
-            summary: "alpha settings: check interval 20 min".into(),
+            summary: "alpha settings: added member Bob".into(),
             task_id: None,
             task_ref: None,
         }]);
@@ -221,7 +221,7 @@ mod tests {
         );
         assert_eq!(
             settings_only.body,
-            "Made in a turn PPM started, not one you wrote in:\n- alpha settings: check interval 20 min (a settings change: cannot be undone)"
+            "Made in a turn PPM started, not one you wrote in:\n- alpha settings: added member Bob (a settings change: cannot be undone)"
         );
         assert_eq!(settings_only.task_changes_more, 0);
 
@@ -237,7 +237,7 @@ mod tests {
             UnattendedChange {
                 history_id: None,
                 project_key: "/p/alpha".into(),
-                summary: "alpha settings: check interval 20 min".into(),
+                summary: "alpha settings: added member Bob".into(),
                 task_id: None,
                 task_ref: None,
             },
@@ -247,7 +247,7 @@ mod tests {
             "PPM Assistant made 2 task changes while you were away"
         );
         assert!(mixed.body.contains("- alpha/2 \"Ship docs\": updated · undo #14"));
-        assert!(mixed.body.contains("- alpha settings: check interval 20 min (a settings change: cannot be undone)"));
+        assert!(mixed.body.contains("- alpha settings: added member Bob (a settings change: cannot be undone)"));
         assert!(mixed.body.contains("for example \"undo #14\""));
 
         // 3. Overflow past MAX_LISTED (25).
@@ -351,7 +351,7 @@ mod tests {
 
         let r3 = post_mcp(
             &app,
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ppm_task_project_update","arguments":{"project":"alpha","check_interval_min":20}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ppm_task_project_update","arguments":{"project":"alpha","add_members":[{"name":"Bob"}]}}}),
         )
         .await;
         assert_ne!(r3["result"]["isError"], true, "{r3}");
@@ -390,7 +390,7 @@ mod tests {
         assert!(changes[0]["historyId"].as_i64().is_some());
         assert_eq!(changes[1]["summary"], "alpha/1 \"Away task\": updated");
         assert!(changes[1]["historyId"].as_i64().is_some());
-        assert_eq!(changes[2]["summary"], "alpha settings: check interval 20 min");
+        assert_eq!(changes[2]["summary"], "alpha settings: added member Bob");
         assert!(changes[2]["historyId"].is_null());
 
         // Visible via GET /api/assistant/cards.

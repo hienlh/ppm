@@ -188,7 +188,7 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
   },
   ppm_task_project_update: {
     label: "Change task settings",
-    note: "Adds or edits a project's members, statuses and custom fields, and how often handed-off work is checked.",
+    note: "Adds or edits a project's members, statuses and custom fields.",
   },
   ppm_task_notify_manager: {
     label: "Tell the manager now",

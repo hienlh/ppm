@@ -1,6 +1,6 @@
 /**
- * Task settings for one project: the switch, how often handed-off work is checked, statuses,
- * members and custom fields. Every change saves on its own (the server applies a settings write
+ * Task settings for one project: the switch, statuses, members and custom
+ * fields. Every change saves on its own (the server applies a settings write
  * all or nothing) and the dialog shows what the server answered. A bottom sheet below `md`.
  */
 import { useEffect, useState } from "react";
@@ -9,9 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { usePpmTaskProjectSettings } from "@/hooks/use-ppm-task-projects";
-import { CHECK_INTERVAL_DEFAULT_MIN, CHECK_INTERVAL_MAX_MIN, CHECK_INTERVAL_MIN_MIN } from "../../../../shared/ppm-tasks";
 import type { TaskProjectSettingsUpdate } from "../../../../shared/ppm-tasks-api";
-import { CommitInput } from "./task-settings-parts";
 import { TaskStatusesEditor } from "./task-statuses-editor";
 import { TaskMembersEditor } from "./task-members-editor";
 import { TaskFieldsEditor } from "./task-fields-editor";
@@ -35,7 +33,6 @@ export function TaskProjectSettingsDialog({ open, onOpenChange, project, initial
   const apply = (update: TaskProjectSettingsUpdate) => {
     save(update).catch((e: Error) => toast.error(`Could not save: ${e.message}`));
   };
-  const interval = settings?.project.checkIntervalMin ?? CHECK_INTERVAL_DEFAULT_MIN;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent data-task-settings-dialog={project}
@@ -64,20 +61,6 @@ export function TaskProjectSettingsDialog({ open, onOpenChange, project, initial
                 </span>
                 <Switch checked={settings.project.enabled} onCheckedChange={(enabled) => apply({ enabled })} aria-label={`Tasks for ${project}`} />
               </label>
-              <div className="flex flex-wrap items-center gap-2 text-sm text-text">
-                Check handed-off work every
-                <CommitInput label="Check interval in minutes" className="w-16 text-center" value={String(interval)}
-                  onCommit={(v) => {
-                    const n = Math.round(Number(v));
-                    if (!Number.isFinite(n) || n < CHECK_INTERVAL_MIN_MIN || n > CHECK_INTERVAL_MAX_MIN) {
-                      toast.error(`Pick ${CHECK_INTERVAL_MIN_MIN} to ${CHECK_INTERVAL_MAX_MIN} minutes`);
-                      return;
-                    }
-                    apply({ checkIntervalMin: n });
-                  }} />
-                minutes
-                <p className="w-full text-xs text-text-3">A chat a task was handed to is checked until the task has a result. A stalled chat, or one that finished without reporting, wakes the manager.</p>
-              </div>
             </div>
           )}
           {settings && section === "statuses" && <TaskStatusesEditor statuses={settings.statuses} save={apply} />}
