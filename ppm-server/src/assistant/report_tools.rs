@@ -2487,20 +2487,22 @@ fn execute_report_tx(
     // that card (`supersedes`, `update` or `distinct`); `report_duplicates` has the rules. After the identical-card
     // check above, so sending the very same card twice still just returns the first.
     let mut duplicate_check: Option<Value> = None;
-    // A card of a series that already has a card waiting goes into line without the guard's question, unless its title
-    // is nearly the same as a waiting one (`card_queue`): that is the same question asked again.
-    let joins_a_series = *filing == Filing::Fresh
-        && files.is_none()
-        && payload_val.get("images").is_none()
-        && super::card_queue::skips_duplicate_guard(
+    // A card of a series that already has a card waiting is not asked what it is to that card: it goes into line behind
+    // it. The guard still compares it with every other open card, and asks when its title nearly repeats a card of its
+    // own series (`card_queue`): that is the same question asked again.
+    let series_card = if *filing == Filing::Fresh && files.is_none() && payload_val.get("images").is_none() {
+        super::card_queue::series_card_to_skip(
             &tx,
             &assistant_settings(&tx),
             &caller.project_key,
             &caller.session_id,
             args,
             payload_val.get("aboutTask").and_then(|t| t["taskId"].as_str()),
-        )?;
-    if withdraw_enabled && !released && !joins_a_series {
+        )?
+    } else {
+        None
+    };
+    if withdraw_enabled && !released {
         let distinct_reason = (args.get("distinct") == Some(&json!(true)))
             .then(|| args.get("distinct_reason").and_then(Value::as_str))
             .flatten();
@@ -2513,6 +2515,7 @@ fn execute_report_tx(
             .and_then(Value::as_str)
             .and_then(|chat| super::card_open_chat::about_chat(&tx, &caller.project_key, &caller.session_id, chat));
         let request = super::report_duplicates::Request {
+            except: series_card.as_deref(),
             kind: requested,
             title: &title,
             task: payload_val.get("aboutTask"),

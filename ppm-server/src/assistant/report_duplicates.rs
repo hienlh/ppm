@@ -143,6 +143,10 @@ fn words(title: &str) -> HashSet<String> {
 /// they share fewer than two words.
 pub fn title_likeness(a: &str, b: &str) -> f64 {
     let (wa, wb) = (words(a), words(b));
+    // The same words, however few ("Ship it?" twice), are the same title.
+    if !wa.is_empty() && wa == wb {
+        return 1.0;
+    }
     let shared = wa.intersection(&wb).count();
     if shared < 2 {
         return 0.0;
@@ -207,6 +211,8 @@ pub fn find_related(cards: &[Value], new: &NewCard<'_>, threshold: f64) -> Vec<R
 
 /// What the call asked: filed against its open siblings.
 pub struct Request<'a> {
+    /// An open card left out of the comparison: the card of the series this one joins the line behind (`card_queue`).
+    pub except: Option<&'a str>,
     pub kind: &'a str,
     pub title: &'a str,
     pub task: Option<&'a Value>,
@@ -285,7 +291,7 @@ pub fn evaluate(db: &Connection, caller: &ManagerRow, assistant_settings: &Value
     }
     let Some(class) = class_of(req.kind) else { return pass() };
     let new = NewCard { class, title: req.title, task: req.task, chat: req.chat };
-    let found = find_related(&open_cards_of_manager(db, &caller.project_key, None)?, &new, title_threshold(assistant_settings));
+    let found = find_related(&open_cards_of_manager(db, &caller.project_key, req.except)?, &new, title_threshold(assistant_settings));
     if found.is_empty() {
         return pass();
     }

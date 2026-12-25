@@ -155,8 +155,8 @@ pub fn hold_in_tx(
     })
 }
 
-/// Whether a report skips the duplicate guard: it will be held behind a card of its series, and its title is not nearly
-/// the same as the waiting card's or a held one's. Called by filing, inside its transaction, before the guard.
+/// Whether a report skips the duplicate guard's question about its series: it will be held behind a card of its series,
+/// and its title is not nearly the same as the waiting card's or a held one's.
 pub fn skips_duplicate_guard(
     db: &Connection,
     assistant_settings: &Value,
@@ -173,6 +173,25 @@ pub fn skips_duplicate_guard(
         titles.push(open);
     }
     Ok(!titles.iter().any(|t| super::report_duplicates::title_likeness(title, t) >= NEAR_DUPLICATE))
+}
+
+/// The open card of the series a report joins the line behind, for the duplicate guard to leave out (it still compares
+/// the report with every other open card); `None` when the report does not skip it. Called by filing, inside its
+/// transaction, before the guard. A series with no open card (only held ones) has nothing to leave out.
+pub fn series_card_to_skip(
+    db: &Connection,
+    assistant_settings: &Value,
+    project_key: &str,
+    session_id: &str,
+    args: &Map<String, Value>,
+    task_id: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    if !skips_duplicate_guard(db, assistant_settings, project_key, session_id, args, task_id)? {
+        return Ok(None);
+    }
+    let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+    let Some(key) = series_key(project_key, session_id, title, task_id) else { return Ok(None) };
+    Ok(open_in_series(db, project_key, &key)?.map(|(id, _)| id))
 }
 
 /// Called by filing, inside the transaction that files a released report's card.
@@ -221,6 +240,11 @@ fn rank(priority: &Value) -> (u8, u8) {
 /// After a restart: rows let through whose card was never filed (filing marks its row in the same transaction) wait
 /// again, so none is lost.
 pub fn recover(db: &Connection) -> rusqlite::Result<usize> {
+    // A queue table made by an earlier build lacks the column that remembers a manager was told.
+    let has_told: bool = db.query_row("SELECT count(*) FROM pragma_table_info('assistant_card_queue') WHERE name='told_at'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_told {
+        db.execute_batch("ALTER TABLE assistant_card_queue ADD COLUMN told_at INTEGER")?;
+    }
     db.execute("UPDATE assistant_card_queue SET released_at=NULL WHERE released_at IS NOT NULL AND outcome IS NULL", [])
 }
 
@@ -325,7 +349,7 @@ pub fn stale_notices(db: &Connection, now: i64) -> rusqlite::Result<Vec<Notice>>
 pub fn refused_notice(session_id: &str, id: &str, title: &str, why: &str) -> Notice {
     Notice {
         session_id: session_id.to_owned(),
-        text: format!("PPM: your held decision card \"{title}\" ({id}) could not be filed when its turn came, so the user has not seen it: {why}. File it again, fixed, if it still matters."),
+        text: format!("PPM: your held decision card \"{title}\" ({id}) could not be filed when its turn came, so the user has not seen it: {}. File it again, fixed, if it still matters.", why.trim_end_matches('.')),
     }
 }
 
@@ -411,20 +435,25 @@ pub fn withdraw_held(db: &Connection, session_id: &str, args: &Map<String, Value
 async fn release(s: &Server) {
     let now = jiff::Timestamp::now().as_millisecond();
     let today = jiff::Zoned::now().date().to_string();
+    // Notices are read after the claim (a card let through now is not "still waiting") and apart from it, so a notice
+    // that cannot be read never stops the queue.
     let claimed = api::db(s.clone(), move |db| {
         let on = enabled(&super::report_tools::assistant_settings(db));
-        let mut notices = drop_closed(db, now)?;
-        notices.extend(stale_notices(db, now)?);
-        Ok((claim_due(db, on, now, &today)?, notices))
+        Ok(claim_due(db, on, now, &today)?)
     })
     .await;
+    match api::db(s.clone(), move |db| {
+        let mut notices = drop_closed(db, now)?;
+        notices.extend(stale_notices(db, now)?);
+        Ok(notices)
+    })
+    .await
+    {
+        Ok(notices) => notices.into_iter().for_each(|n| spawn_tell(s, n)),
+        Err(e) => log_warn!("assistant-cards", "could not read the held cards to tell managers about: {}", e.1),
+    }
     let claimed = match claimed {
-        Ok((claimed, notices)) => {
-            for notice in notices {
-                tell_manager(s, notice).await;
-            }
-            claimed
-        }
+        Ok(claimed) => claimed,
         Err(e) => {
             log_warn!("assistant-cards", "could not read the held decision cards: {}", e.1);
             return;
@@ -446,10 +475,18 @@ async fn release(s: &Server) {
         };
         log_warn!("assistant-cards", "a held decision card was not filed when its turn came: {outcome}");
         let title = item.args["title"].as_str().unwrap_or("").to_owned();
-        tell_manager(s, refused_notice(&item.session_id, &item.id, &title, &outcome)).await;
+        let notice = refused_notice(&item.session_id, &item.id, &title, &outcome);
+        // Recorded before the manager is told, so a restart in between never files and tells twice.
         let id = item.id.clone();
         let _ = api::db(s.clone(), move |db| Ok(record_outcome(db, &id, None, &outcome)?)).await;
+        spawn_tell(s, notice);
     }
+}
+
+/// Tells a manager chat without holding up the queue: opening a chat can take a while.
+fn spawn_tell(s: &Server, notice: Notice) {
+    let s = s.clone();
+    tokio::spawn(async move { tell_manager(&s, notice).await });
 }
 
 /// Puts a notice in its manager chat as a note from PPM, behind any turn running there.

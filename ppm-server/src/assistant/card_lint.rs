@@ -272,17 +272,21 @@ pub fn gate(args: &Map<String, Value>, session_id: &str, assistant_settings: &Va
     }
     let found = check(&card);
     let advice = (!found.advise.is_empty()).then(|| bullets(&found.advise));
-    if found.refuse.is_empty() {
-        forget_refusals(session_id);
-        return Gate::File(advice);
-    }
     if card.kind == "urgent" {
+        // An urgent card neither counts towards a decision card's refusals nor resets them.
+        if found.refuse.is_empty() {
+            return Gate::File(advice);
+        }
         let mut lines = found.refuse;
         lines.extend(found.advise);
         return Gate::File(Some(format!(
             "Shown to the user at once (an urgent card is never held back), but PPM's card check found what makes it hard to answer without asking back:\n{}\nFix it in place now with `report_update`.",
             bullets(&lines)
         )));
+    }
+    if found.refuse.is_empty() {
+        forget_refusals(session_id);
+        return Gate::File(advice);
     }
     if refusals_now(session_id, now) >= PASS_AFTER_REFUSALS {
         forget_refusals(session_id);

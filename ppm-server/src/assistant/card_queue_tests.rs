@@ -218,6 +218,9 @@ fn a_card_joining_a_series_skips_the_duplicate_question_unless_it_repeats_one() 
     send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu trên DR?", Some("t-508"), NOW);
     // Another question about the same task goes straight into line.
     assert!(skips_duplicate_guard(&db, &on, PROJECT, MANAGER, &report("Ai dựng máy pilot cho HAL?"), Some("t-508")).unwrap());
+    // The guard leaves out only that card: it still compares the report with every other open card.
+    assert_eq!(series_card_to_skip(&db, &on, PROJECT, MANAGER, &report("Ai dựng máy pilot cho HAL?"), Some("t-508")).unwrap().as_deref(), Some("c1"));
+    assert_eq!(series_card_to_skip(&db, &on, PROJECT, MANAGER, &report("HAL: máy pilot đặt ở đâu trên DR"), Some("t-508")).unwrap(), None);
     // Nearly the same title as the waiting card: the same question again, the guard asks.
     assert!(!skips_duplicate_guard(&db, &on, PROJECT, MANAGER, &report("HAL: máy pilot đặt ở đâu trên DR"), Some("t-508")).unwrap());
     // Nearly the same as a held one, too.

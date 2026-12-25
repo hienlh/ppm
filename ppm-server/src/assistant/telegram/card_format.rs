@@ -813,6 +813,14 @@ mod tests {
     }
 
     #[test]
+    fn the_weekly_card_figures_are_a_line_of_their_own() {
+        let mut hidden = 0;
+        let lines = digest_lines(&json!({"projects": [], "cardStats": {"line": "Cards last week: re-asks 19/100 <b>"}}), &mut hidden);
+        assert!(lines.iter().any(|l| l == "\n📊 Cards last week: re-asks 19/100 &lt;b&gt;"), "{lines:?}");
+        assert!(!digest_lines(&json!({"projects": []}), &mut hidden).iter().any(|l| l.contains("📊")));
+    }
+
+    #[test]
     fn hidden_characters_are_shown_and_tab_and_newline_are_left() {
         assert_eq!(escape_hidden_characters("a\u{202e}b\tc\nd\u{200b}"), "a⟨U+202E⟩b\tc\nd⟨U+200B⟩");
     }
