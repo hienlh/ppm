@@ -219,6 +219,11 @@ impl CardOutbound {
         if !self.rings_now(card) && self.safe_quiet_end().is_some() {
             return;
         }
+        // The first mark (3 minutes) only says since when the card waits; the phone rings once, at the 20-minute
+        // reminder. A card that rings now (urgent, a schedule's chat nobody is at) still rings at the first mark.
+        if is_first_overdue_mark(card) && !self.rings_now(card) {
+            return;
+        }
         sink.overdue(card);
     }
 
@@ -429,6 +434,12 @@ impl CardOutbound {
             timer();
         }
     }
+}
+
+/// Whether an overdue change is a card's first mark: `waiting_cards::mark_overdue` wrote `overdueRound` 0 at
+/// `APPROVAL_OVERDUE_MS`, before any reminder. A card with no round written (an older row) rings as before.
+fn is_first_overdue_mark(card: &Value) -> bool {
+    card["payload"]["overdueRound"].as_u64() == Some(0)
 }
 
 /// Replays the scenarios in `tests/contracts/card-outbound-traces` (golden traces from the pinned TypeScript gate,
@@ -687,6 +698,39 @@ mod card_outbound_trace {
             }
         };
     }
+    /// One reminder per card (ppm/343): the first overdue mark (round 0, 3 minutes) does not ring the phone, the
+    /// 20-minute reminder (round 1) does; an urgent card and a card the phone answers ring at the first mark too; a row
+    /// with no round written rings as it always did.
+    #[test]
+    fn the_first_overdue_mark_is_silent_and_the_reminder_rings() {
+        let got = replay(
+            r#"{"start": 1000000, "steps": [
+                {"op": "attach"},
+                {"op": "card", "label": "a", "kind": "approval"},
+                {"op": "event", "card": "a", "change": "created"},
+                {"op": "event", "card": "a", "change": "overdue", "fields": {"payload": {"waitingSince": 1000000, "overdueRound": 0}}},
+                {"op": "event", "card": "a", "change": "overdue", "fields": {"payload": {"waitingSince": 1000000, "overdueRound": 1}}},
+                {"op": "card", "label": "u", "kind": "urgent"},
+                {"op": "event", "card": "u", "change": "created"},
+                {"op": "event", "card": "u", "change": "overdue", "fields": {"payload": {"waitingSince": 1000000, "overdueRound": 0}}},
+                {"op": "card", "label": "p", "kind": "approval"},
+                {"op": "event", "card": "p", "change": "created"},
+                {"op": "phone", "labels": ["p"]},
+                {"op": "event", "card": "p", "change": "overdue", "fields": {"payload": {"waitingSince": 1000000, "overdueRound": 0}}},
+                {"op": "card", "label": "o", "kind": "approval"},
+                {"op": "event", "card": "o", "change": "created"},
+                {"op": "event", "card": "o", "change": "overdue"}
+            ]}"#,
+        );
+        let rang = |step: usize| got[step]["calls"].as_array().unwrap().iter().any(|c| !c["overdue"].is_null());
+        assert!(got[2]["calls"].as_array().unwrap().iter().any(|c| c["send"] == json!(["a"])), "the card itself went out: {got}");
+        assert!(!rang(3), "the 3-minute mark is silent: {}", got[3]);
+        assert!(rang(4), "the 20-minute reminder rings: {}", got[4]);
+        assert!(rang(7), "an urgent card rings at the first mark: {}", got[7]);
+        assert!(rang(11), "a card the phone answers rings at the first mark: {}", got[11]);
+        assert!(rang(14), "a row with no round written rings as before: {}", got[14]);
+    }
+
     scenario!(card_outbound_trace_gate, "gate");
     scenario!(card_outbound_trace_no_catch_up, "no-catch-up");
     scenario!(card_outbound_trace_held_desk, "held-desk");

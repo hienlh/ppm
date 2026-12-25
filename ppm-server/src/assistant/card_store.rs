@@ -266,7 +266,8 @@ pub const CARD_FOLLOWUP_ROUNDS_MAX: usize = 10;
 /// replied to anyway. A round with an `id` already kept is replaced in place (its answer came, or it ended without one), so
 /// rounds stay in the order the replies were sent; any other is added after them, and only the newest
 /// `CARD_FOLLOWUP_ROUNDS_MAX` are kept. An answered round (no `state`) is also the card's `followUp`. A card with no answer
-/// (a done report) gets the rounds alone: no answer is made up for it. False for an open card or one that is gone.
+/// (a done report) gets the rounds alone: no answer is made up for it. False for an open card or one that is gone (a
+/// question asked on a card that still waits is kept in its reply requests instead, `card_question_reply`).
 pub fn set_follow_up(db: &Connection, id: &str, follow_up: &Value, now: i64) -> rusqlite::Result<bool> {
     edit_rounds(db, id, now, |mut rounds| {
         let round_id = follow_up["id"].as_str().filter(|s| !s.is_empty());

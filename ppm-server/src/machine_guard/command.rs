@@ -5,7 +5,7 @@
 //! `Invoke-Expression`, `Start-Process`), leading variable assignments are dropped (`CARGO_TARGET_DIR=… cargo …`), and a
 //! `cd` earlier in the line moves the directory of the commands after it. A command hidden in a way this does not open
 //! (a script file, a string built at run time) is not seen: the guard stops mistakes, it is not a sandbox.
-use crate::memory_guard::heavy_gate::command_segments;
+use crate::memory_guard::heavy_gate::command_segments_quoted;
 use std::path::{Path, PathBuf};
 
 /// How deep wrappers are opened (`cmd /c "powershell -c \"bash -c …\""`).
@@ -18,6 +18,20 @@ pub(crate) struct Simple {
     pub dir: PathBuf,
     /// The variable assignments written in front of it (`DB=~/.ppm/ppm.db sqlite3 …`): their values are paths too.
     pub assigns: Vec<String>,
+    /// Words of its line that were written wholly in quotes and never bare: a POSIX shell expands no glob in them.
+    pub quoted: Vec<String>,
+    /// Its quotes do not stop a wildcard: it runs in PowerShell (the PowerShell tool, or a `powershell -Command` wrapper),
+    /// whose cmdlets expand wildcards in a quoted path too (`Get-Content '<folder>/ppm.d*'`), or in `cmd`, whose
+    /// commands expand them themselves (`copy "<folder>\ppm.d*" x`).
+    pub quotes_keep_globs: bool,
+}
+
+impl Simple {
+    /// Whether a `*` or `[` in `word` is text because of its quotes: it was written wholly in quotes with nothing the
+    /// shell still expands (and nowhere bare in the same line), in a shell whose quotes stop a wildcard.
+    pub(crate) fn is_quoted(&self, word: &str) -> bool {
+        !self.quotes_keep_globs && self.quoted.iter().any(|q| q == word)
+    }
 }
 
 /// A program's own name: last path part, lowercased, without `.exe`/`.cmd`/`.bat`/`.ps1` or group parentheses.
@@ -44,31 +58,45 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// Every simple command `command` runs, in order, starting in `cwd`.
+#[cfg(test)]
 pub(crate) fn simple_commands(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<Simple> {
+    simple_commands_in(command, cwd, home, false)
+}
+
+/// `simple_commands` of a line written for PowerShell when `powershell` (the PowerShell tool's command): its quotes do
+/// not stop a wildcard.
+pub(crate) fn simple_commands_in(command: &str, cwd: &Path, home: Option<&Path>, powershell: bool) -> Vec<Simple> {
     let mut out = Vec::new();
     let mut dir = cwd.to_path_buf();
-    expand(command, &mut dir, home, 0, &mut out);
+    expand(command, &mut dir, home, 0, powershell, &mut out);
     out
 }
 
-fn expand(command: &str, dir: &mut PathBuf, home: Option<&Path>, depth: usize, out: &mut Vec<Simple>) {
+fn expand(command: &str, dir: &mut PathBuf, home: Option<&Path>, depth: usize, ps: bool, out: &mut Vec<Simple>) {
     if depth > MAX_DEPTH {
         return;
     }
-    for segment in command_segments(command) {
+    for segment in command_segments_quoted(command) {
+        // A text both quoted and bare somewhere in the line counts as bare: the bare one may be a glob.
+        let mut quoted: Vec<String> = Vec::new();
+        for (word, is_quoted) in &segment {
+            if *is_quoted && !segment.iter().any(|(w, q)| !q && w == word) && !quoted.contains(word) {
+                quoted.push(word.clone());
+            }
+        }
         // `a & b` in cmd and a lone `&` in PowerShell's call operator: both separate or prefix commands.
         let mut current: Vec<String> = Vec::new();
-        for word in segment {
+        for (word, _) in segment {
             if word == "&" {
                 if !current.is_empty() {
-                    one(std::mem::take(&mut current), dir, home, depth, out);
+                    one(std::mem::take(&mut current), &quoted, dir, home, depth, ps, out);
                 }
                 continue;
             }
             current.push(word);
         }
         if !current.is_empty() {
-            one(current, dir, home, depth, out);
+            one(current, &quoted, dir, home, depth, ps, out);
         }
     }
 }
@@ -107,7 +135,8 @@ fn decode_encoded_command(b64: &str) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
-fn one(mut words: Vec<String>, dir: &mut PathBuf, home: Option<&Path>, depth: usize, out: &mut Vec<Simple>) {
+#[allow(clippy::too_many_arguments)]
+fn one(mut words: Vec<String>, quoted: &[String], dir: &mut PathBuf, home: Option<&Path>, depth: usize, ps: bool, out: &mut Vec<Simple>) {
     // A group's parentheses or braces stuck to the first and last word.
     if let Some(first) = words.first_mut() {
         *first = first.trim_start_matches(['(', '{']).to_owned();
@@ -166,7 +195,7 @@ fn one(mut words: Vec<String>, dir: &mut PathBuf, home: Option<&Path>, depth: us
             }
             "cmd" => {
                 if let Some(line) = rest_after(&words, |w| matches!(w.to_ascii_lowercase().as_str(), "/c" | "/k" | "/r")) {
-                    expand(&line, dir, home, depth + 1, out);
+                    expand(&line, dir, home, depth + 1, true, out);
                 }
                 return;
             }
@@ -176,7 +205,7 @@ fn one(mut words: Vec<String>, dir: &mut PathBuf, home: Option<&Path>, depth: us
                     l == "-e" || l == "-ec" || (l.len() > 3 && "-encodedcommand".starts_with(&l))
                 }) {
                     if let Some(text) = words.get(at + 1).and_then(|b| decode_encoded_command(b)) {
-                        expand(&text, dir, home, depth + 1, out);
+                        expand(&text, dir, home, depth + 1, true, out);
                     }
                     return;
                 }
@@ -190,14 +219,14 @@ fn one(mut words: Vec<String>, dir: &mut PathBuf, home: Option<&Path>, depth: us
                     line_of(&rest)
                 });
                 if let Some(line) = line {
-                    expand(&line, dir, home, depth + 1, out);
+                    expand(&line, dir, home, depth + 1, true, out);
                 }
                 return;
             }
             "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => {
                 // `-c`, `-lc`, `-ic`, `-xc`: any short flag group holding `c`.
                 if let Some(line) = words.iter().position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c')).and_then(|at| words.get(at + 1).cloned()) {
-                    expand(&line, dir, home, depth + 1, out);
+                    expand(&line, dir, home, depth + 1, false, out);
                 }
                 return;
             }
@@ -209,14 +238,14 @@ fn one(mut words: Vec<String>, dir: &mut PathBuf, home: Option<&Path>, depth: us
                     .cloned()
                     .collect();
                 if let Some(line) = line_of(&rest) {
-                    expand(&line, dir, home, depth + 1, out);
+                    expand(&line, dir, home, depth + 1, false, out);
                 }
                 return;
             }
             "invoke-expression" | "iex" => {
                 let rest: Vec<String> = words[1..].iter().filter(|w| !w.eq_ignore_ascii_case("-command")).cloned().collect();
                 if !rest.is_empty() {
-                    expand(&rest.join(" "), dir, home, depth + 1, out);
+                    expand(&rest.join(" "), dir, home, depth + 1, true, out);
                 }
                 return;
             }
@@ -246,7 +275,7 @@ fn one(mut words: Vec<String>, dir: &mut PathBuf, home: Option<&Path>, depth: us
                 }
                 if let Some(file) = file {
                     let line = format!("{} {}", join_words(&[file]), args.unwrap_or_default());
-                    expand(&line, &mut start_dir, home, depth + 1, out);
+                    expand(&line, &mut start_dir, home, depth + 1, ps, out);
                 }
                 return;
             }
@@ -262,7 +291,7 @@ fn one(mut words: Vec<String>, dir: &mut PathBuf, home: Option<&Path>, depth: us
                 return;
             }
             _ => {
-                out.push(Simple { words, dir: dir.clone(), assigns });
+                out.push(Simple { words, dir: dir.clone(), assigns, quoted: quoted.to_vec(), quotes_keep_globs: ps });
                 return;
             }
         }

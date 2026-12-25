@@ -23,6 +23,7 @@ export const KEYS_SAVED_ELSEWHERE = [
   "auto_readonly_commands", "act_on_own", "permission_mode", "db_write_connections", "settings_tools",
   "report_file_dirs", "rule_changes_need_approval", "card_button_ai", "report_expiry_days",
   "ai_messaging_level", "ai_messaging_per_hour",
+  "full_mode_uncapped", "full_mode_escalation", "telegram_script_approval",
 ] as const;
 type KeySavedElsewhere = (typeof KEYS_SAVED_ELSEWHERE)[number];
 

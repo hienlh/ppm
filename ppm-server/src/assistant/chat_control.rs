@@ -317,6 +317,15 @@ pub(crate) async fn answer_approval_on_server(
         return Some("stale".into());
     }
     let approved = answer["approved"] == true;
+    // A chat's deferred script schedule, pressed away from PPM: only when the user chose to allow script schedules from
+    // Telegram (`full_mode_options::TELEGRAM_SCRIPTS`); it is answered as in PPM, and the chat is told.
+    if crate::collab::deferred::is_deferred_id(request_id) {
+        if !super::full_mode_options::on_now(server, super::full_mode_options::TELEGRAM_SCRIPTS).await {
+            return Some("stale".into());
+        }
+        let body = json!({"answer": if approved { "allow_once" } else { "deny" }});
+        return Some(if crate::collab::deferred_live::answer(server, request_id, &body).await.is_ok() { "answered" } else { "stale" }.into());
+    }
     // Vault and db_execute cards always require typing a password into PPM.
     if server.vault.broker.has(request_id) || server.db_approvals.has(request_id) {
         return Some("stale".into());

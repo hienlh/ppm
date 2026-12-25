@@ -127,16 +127,21 @@ impl Places {
 
     /// Whether a resolved, normalized path is the live database (or a glob that could name it) or in its backups.
     fn protects(&self, path: &str) -> bool {
+        self.protects_as(path, Glob::Expands)
+    }
+
+    /// `protects`, where `glob` says whether a `*`, `?` or `[` in the name is a pattern the shell expands or plain text.
+    fn protects_as(&self, path: &str, glob: Glob) -> bool {
         // Git Bash's `/c/…` names the same file as `c:/…` (on Windows `norm_str` has already turned it).
         if let Some(drive) = paths::git_bash_drive(path) {
-            if self.protects_exact(&drive) {
+            if self.protects_exact(&drive, glob) {
                 return true;
             }
         }
-        self.protects_exact(path)
+        self.protects_exact(path, glob)
     }
 
-    fn protects_exact(&self, path: &str) -> bool {
+    fn protects_exact(&self, path: &str, glob: Glob) -> bool {
         if self.backup_trees.iter().any(|t| paths::within(path, t)) {
             return true;
         }
@@ -144,11 +149,29 @@ impl Places {
         if !self.data_dirs.iter().any(|d| d == parent) {
             return false;
         }
-        if name.contains(['*', '?', '[']) {
+        if glob == Glob::Expands && name.contains(['*', '?', '[']) {
             return glob_could_name_database(name);
         }
         is_database_name(name)
     }
+}
+
+/// Whether the glob characters of a path are a pattern (what the shell or the program expands) or plain text (a word in
+/// quotes the shell leaves alone, such as a `sed` expression).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Glob {
+    Expands,
+    Text,
+}
+
+/// Programs that expand a pattern themselves, quoted or not (`find . -name 'ppm.d*'`, `copy "x\ppm.d*"`, archivers
+/// given `'x/ppm.d*'`).
+fn expands_patterns(program: &str) -> bool {
+    matches!(
+        program,
+        "find" | "fd" | "fdfind" | "copy" | "xcopy" | "robocopy" | "type" | "del" | "erase" | "move" | "forfiles" | "where" | "zip" | "7z"
+            | "7za" | "7zr" | "rar" | "winrar"
+    )
 }
 
 /// `ppm.db`, `ppm-rs.db`, `ppm.dev.db`, and their `-wal`/`-shm`/`-journal` files.
@@ -157,7 +180,8 @@ fn is_database_name(name: &str) -> bool {
 }
 
 fn glob_could_name_database(pattern: &str) -> bool {
-    let Ok(glob) = globset::Glob::new(pattern) else { return true };
+    // A pattern the shell cannot read (`[^` with no `]`) stays the literal text in bash and PowerShell.
+    let Ok(glob) = globset::Glob::new(pattern) else { return is_database_name(pattern) };
     let matcher = glob.compile_matcher();
     ["ppm.db", "ppm-rs.db", "ppm.dev.db", "ppm-rs.db-wal", "ppm.db-shm"].iter().any(|n| matcher.is_match(n))
 }
@@ -194,9 +218,12 @@ fn only_lists(program: &str) -> bool {
     matches!(program, "ls" | "dir" | "get-childitem" | "gci" | "stat" | "du" | "test-path" | "get-item" | "gi")
 }
 
-/// Programs that read every file under a folder they are given.
+/// Programs that read every file under a folder they are given (finders included: what they find, they hand on).
 fn searches(program: &str) -> bool {
-    matches!(program, "grep" | "rg" | "ag" | "findstr" | "select-string" | "sls" | "tar" | "zip" | "7z" | "robocopy" | "xcopy" | "cp" | "copy-item")
+    matches!(
+        program,
+        "grep" | "rg" | "ag" | "findstr" | "select-string" | "sls" | "tar" | "zip" | "7z" | "robocopy" | "xcopy" | "cp" | "copy-item" | "find" | "fd" | "fdfind" | "forfiles"
+    )
 }
 
 /// Cargo subcommands that compile the crate.
@@ -300,20 +327,36 @@ fn sets_ppm_home(command: &str) -> bool {
     })
 }
 
-/// Whether one path a tool or command names is protected by the database rule.
-fn path_protected(places: &Places, raw: &str, dir: &Path, ppm_data: Option<&Path>) -> bool {
+/// Whether one word of a command names a path the database rule protects. `literal`: the word is text the shell and the
+/// program leave alone (`Simple::is_quoted`, and no program that expands patterns itself), so its glob characters are
+/// text; a piece of any other word is judged as a glob.
+fn path_protected(places: &Places, raw: &str, literal: bool, dir: &Path, ppm_data: Option<&Path>) -> bool {
+    let glob = if literal { Glob::Text } else { Glob::Expands };
     paths::candidates(raw)
         .iter()
         .filter_map(|c| paths::resolve(c, dir, places.home.as_deref(), ppm_data))
-        .any(|p| places.protects(&p))
+        .any(|p| places.protects_as(&p, glob))
 }
 
-/// Judges a shell command line run in `cwd`.
+/// Judges a shell command line run in `cwd` (a POSIX shell's; tests).
+#[cfg(test)]
 pub(crate) fn check_command(
     settings: &GuardSettings,
     places: &Places,
     cwd: &Path,
     command: &str,
+    is_ppm_server_dir: &dyn Fn(&Path, bool) -> bool,
+) -> Option<Refusal> {
+    check_command_in(settings, places, cwd, command, false, is_ppm_server_dir)
+}
+
+/// `check_command` for a line a PowerShell shell runs when `powershell` (its quotes do not stop a wildcard).
+pub(crate) fn check_command_in(
+    settings: &GuardSettings,
+    places: &Places,
+    cwd: &Path,
+    command: &str,
+    powershell: bool,
     is_ppm_server_dir: &dyn Fn(&Path, bool) -> bool,
 ) -> Option<Refusal> {
     if !settings.any_on() || command.trim().is_empty() {
@@ -325,7 +368,7 @@ pub(crate) fn check_command(
     }
     let home = places.home.as_deref();
     let ppm_data = if sets_ppm_home(command) { None } else { places.live_data.as_deref() };
-    for simple in command::simple_commands(command, cwd, home) {
+    for simple in command::simple_commands_in(command, cwd, home, powershell) {
         if simple.words.is_empty() || allowed(&simple, &settings.allow) {
             continue;
         }
@@ -334,7 +377,8 @@ pub(crate) fn check_command(
         }
         let program = command::program_name(&simple.words[0]);
         if settings.block_ppm_db && program != "ppm" && !only_lists(&program) {
-            if simple.words.iter().chain(&simple.assigns).any(|w| path_protected(places, w, &simple.dir, ppm_data)) {
+            let program_globs = expands_patterns(&program);
+            if simple.words.iter().chain(&simple.assigns).any(|w| path_protected(places, w, !program_globs && simple.is_quoted(w), &simple.dir, ppm_data)) {
                 return Some(Refusal::LiveDatabase);
             }
             // A search over a whole data folder reads its database too.
@@ -360,7 +404,7 @@ pub(crate) fn codex_command_line(raw: &Value) -> String {
 pub(crate) fn check_tool(settings: &GuardSettings, places: &Places, cwd: &Path, tool: &str, input: &Value) -> Option<Refusal> {
     if crate::memory_guard::heavy_gate::is_shell_tool(tool) {
         let command = input["command"].as_str().unwrap_or("");
-        return check_command(settings, places, cwd, command, &is_ppm_server_dir);
+        return check_command_in(settings, places, cwd, command, tool == "PowerShell", &is_ppm_server_dir);
     }
     if !settings.block_ppm_db {
         return None;

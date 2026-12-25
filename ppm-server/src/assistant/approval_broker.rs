@@ -204,9 +204,10 @@ pub(crate) async fn try_full_mode(
     let canon = s.chats.assistant_canonical(session);
     let sid = session.to_owned();
     let canon_db = canon.clone();
-    let (full, db_writable, provider) = api::db(s.clone(), move |db| {
+    let (full, uncapped, db_writable, provider) = api::db(s.clone(), move |db| {
         let settings = super::settings::current(db).unwrap_or(Value::Null);
         let full = super::save_listeners::full_mode(&settings);
+        let uncapped = super::full_mode_options::on(&settings, super::full_mode_options::UNCAPPED);
         let writable = db_write_connections(&settings);
         let provider: Option<String> = db
             .query_row(
@@ -215,11 +216,11 @@ pub(crate) async fn try_full_mode(
                 |r| r.get(0),
             )
             .optional()?;
-        Ok((full, writable, provider))
+        Ok((full, uncapped, writable, provider))
     })
     .await
     .unwrap_or_default();
-    if s.full_mode.verdict(&canon, full, origin, action, &db_writable, crate::notifications::now_ms()) == FullVerdict::Run {
+    if s.full_mode.verdict_with(&canon, full, origin, action, &db_writable, crate::notifications::now_ms(), uncapped) == FullVerdict::Run {
         let origin_str = origin.map_or("ws", TurnOrigin::channel);
         crate::session_trace::record_server_event(
             s,
@@ -239,7 +240,7 @@ pub(crate) async fn try_full_mode(
 /// Asks the session's user; resolves once they answer or the request ends without an answer. In a turn PPM started on
 /// its own it asks nobody and refuses (checked when the tool asks, so a message the user types into that turn makes it
 /// theirs again); in Full mode a card PPM may answer itself is approved without being shown, after that check.
-pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) -> Verdict {
+pub(crate) async fn request(s: &Server, project: &str, session: &str, mut ask: Ask) -> Verdict {
     let origin = s.chats.turn_origin(project, session);
     if origin.is_some_and(TurnOrigin::is_unattended) {
         return Verdict::Unavailable(UNATTENDED_REFUSAL.into());
@@ -253,6 +254,13 @@ pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) 
     };
     if try_full_mode(s, session, origin, &action).await {
         return Verdict::Approved { auto: true };
+    }
+    // A script schedule is allowed only in PPM, unless the user chose to allow them from Telegram too
+    // (`full_mode_options::TELEGRAM_SCRIPTS`, off by default): then its card is an ordinary one, whole summary included.
+    if ask.summary.get("reviewInPpm").is_some() && super::full_mode_options::on_now(s, super::full_mode_options::TELEGRAM_SCRIPTS).await {
+        if let Some(summary) = ask.summary.as_object_mut() {
+            summary.remove("reviewInPpm");
+        }
     }
     let review_in_ppm = ask.summary["reviewInPpm"].as_str().is_some_and(|r| !r.is_empty());
     let (id, mut rx) = match s.assistant_approvals.admit(session, review_in_ppm, crate::notifications::now_ms()) {

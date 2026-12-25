@@ -404,6 +404,23 @@ impl TaskWordsDeps for LiveTaskWordsDeps {
     }
 }
 
+/// What a chat waits on once an approval card is shown in it, or `None` when the card holds nothing: a deferred
+/// script schedule offered off PPM lets the chat go on, so the chat is not waiting on it.
+pub(crate) fn shown_card_waits_on(request_id: &str, card: &serde_json::Value) -> Option<TaskWaitingFor> {
+    if crate::collab::deferred::is_deferred_id(request_id) {
+        return None;
+    }
+    Some(if card_store::truthy(&card["isQuestion"]) {
+        TaskWaitingFor::Question
+    } else {
+        TaskWaitingFor::Approval
+    })
+}
+
+#[cfg(test)]
+#[path = "task_words_followup_tests.rs"]
+mod tests;
+
 pub fn start(s: Server) {
     let tracker = TRACKER
         .get_or_init(|| TaskWordsFollowups::new(Arc::new(LiveTaskWordsDeps(s.clone()))))
@@ -446,13 +463,10 @@ pub fn start(s: Server) {
                     Ok(Lifecycle::Migrated { old_session_id, new_session_id }) => {
                         tracker.on_migrated(&old_session_id, &new_session_id);
                     }
-                    Ok(Lifecycle::ApprovalShown { session_id, card, .. }) => {
-                        let waiting = if card_store::truthy(&card["isQuestion"]) {
-                            TaskWaitingFor::Question
-                        } else {
-                            TaskWaitingFor::Approval
-                        };
-                        tracker.on_card_shown(&session_id, waiting);
+                    Ok(Lifecycle::ApprovalShown { session_id, request_id, card }) => {
+                        if let Some(waiting) = shown_card_waits_on(&request_id, &card) {
+                            tracker.on_card_shown(&session_id, waiting);
+                        }
                     }
                     // A deferred card (`review_in_ppm`) holds nothing: the chat goes on, so it is not waiting on it.
                     Ok(Lifecycle::PpmOnlyCardShown { session_id, kind, .. }) if kind != "review_in_ppm" => {

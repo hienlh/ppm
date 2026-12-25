@@ -126,6 +126,10 @@ pub trait Cards: Send + Sync {
     fn amend_answer(&self, id: &str, patch: Value) -> BoxFut<bool>;
     /// Brings back a card its author withdrew: only from `dismissed`, only when it was withdrawn, compare-and-set.
     fn restore(&self, id: &str) -> BoxFut<Transition>;
+    /// Marks a card still waiting as asked about (`card_question_reply`); false when it no longer waits.
+    fn mark_asked(&self, _id: &str) -> BoxFut<bool> {
+        Box::pin(async { false })
+    }
 }
 
 pub trait Env: Send + Sync {
@@ -926,7 +930,10 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
     // to it: the card is closed and never comes back with its choices. Provider approval/question cards still supersede
     // their outstanding provider request as before.
     let mut answered = false;
-    if card["status"] == "open" && card["payload"]["answerInPpm"] != "review_in_ppm" {
+    // A question on a decision card still waiting leaves it waiting: its answer comes back under the question on this card
+    // (`card_question_reply`), and the buttons stay. Any other reply answers the card as below.
+    let asked = super::card_question_reply::keeps_card_open(&card, text) && cards.mark_asked(id).await;
+    if !asked && card["status"] == "open" && card["payload"]["answerInPpm"] != "review_in_ppm" {
         let note = format!("You replied {}", actor.where_());
         let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":actor.channel,"at":now,"note":note,"delivery":"pending"}))).await;
         if moved.ok {
@@ -1020,6 +1027,10 @@ mod tests {
                 let moved = restore(&mut db.lock().unwrap(), &id, now).unwrap();
                 Transition { ok: moved.ok, card: moved.card }
             })
+        }
+        fn mark_asked(&self, id: &str) -> BoxFut<bool> {
+            let (db, id, now) = (self.db.clone(), id.to_owned(), self.now.load(Ordering::SeqCst));
+            Box::pin(async move { crate::assistant::card_question_reply::mark_asked(&db.lock().unwrap(), &id, now).unwrap() })
         }
     }
 

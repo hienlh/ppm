@@ -148,11 +148,13 @@ pub(crate) enum Outcome {
 
 /// Maps an Assistant `ppm:session_collab` approval payload to the Full-mode session tool name
 /// (`FULL_MODE_SESSION_TOOLS` in `assistant-full-mode.ts`, `assistantFullModeAllows` in `collab-env.ts`).
-/// Only `create` and `message` cards are answered by Full mode; pair-limit, escalation, and schedule cards keep asking.
-fn full_mode_session_tool(input: &Value) -> Option<&'static str> {
+/// `create` and `message` cards are answered by Full mode; an escalation card (a message to a chat with more permissions)
+/// too when the user turned `full_mode_escalation` on (off by default); pair-limit and schedule cards keep asking.
+fn full_mode_session_tool(input: &Value, escalation: bool) -> Option<&'static str> {
     match input["kind"].as_str() {
         Some("create") => Some("create_session"),
         Some("message") => Some("send_to_session"),
+        Some("escalation") if escalation => Some("send_to_session"),
         _ => None,
     }
 }
@@ -171,7 +173,9 @@ pub(crate) async fn request(
         };
     }
     if project == crate::assistant::sessions::PROJECT {
-        if let Some(tool) = full_mode_session_tool(&input) {
+        let escalation = input["kind"] == "escalation"
+            && crate::assistant::full_mode_options::on_now(s, crate::assistant::full_mode_options::ESCALATION).await;
+        if let Some(tool) = full_mode_session_tool(&input, escalation) {
             let mut rest = input.clone();
             if let Some(map) = rest.as_object_mut() {
                 map.remove("kind");
@@ -405,12 +409,17 @@ mod tests {
 
     #[test]
     fn full_mode_session_tool_matches_only_create_and_message() {
-        assert_eq!(full_mode_session_tool(&json!({"kind": "create"})), Some("create_session"));
-        assert_eq!(full_mode_session_tool(&json!({"kind": "message"})), Some("send_to_session"));
+        assert_eq!(full_mode_session_tool(&json!({"kind": "create"}), false), Some("create_session"));
+        assert_eq!(full_mode_session_tool(&json!({"kind": "message"}), false), Some("send_to_session"));
         for kind in ["escalation", "pair_limit", "schedule", "other"] {
-            assert_eq!(full_mode_session_tool(&json!({"kind": kind})), None, "{kind}");
+            assert_eq!(full_mode_session_tool(&json!({"kind": kind}), false), None, "{kind}");
         }
-        assert_eq!(full_mode_session_tool(&json!({})), None);
+        assert_eq!(full_mode_session_tool(&json!({}), false), None);
+        // The user's `full_mode_escalation` switch adds the escalation card, and only it.
+        assert_eq!(full_mode_session_tool(&json!({"kind": "escalation"}), true), Some("send_to_session"));
+        for kind in ["pair_limit", "schedule", "other"] {
+            assert_eq!(full_mode_session_tool(&json!({"kind": kind}), true), None, "{kind}");
+        }
     }
 
     async fn first_pending(s: &Server, session: &str) -> String {

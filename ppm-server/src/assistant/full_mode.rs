@@ -277,6 +277,22 @@ impl FullMode {
         db_writable: &HashSet<i64>,
         now_ms: i64,
     ) -> Verdict {
+        self.verdict_with(session, full_mode_on, origin, action, db_writable, now_ms, false)
+    }
+
+    /// `verdict`, with no limit on how many actions run without a card when `uncapped` (the user's
+    /// `full_mode_uncapped` switch, off by default): the hard limits and the user-turn rule still ask.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verdict_with(
+        &self,
+        session: &str,
+        full_mode_on: bool,
+        origin: Option<TurnOrigin>,
+        action: &FullModeAction<'_>,
+        db_writable: &HashSet<i64>,
+        now_ms: i64,
+        uncapped: bool,
+    ) -> Verdict {
         if !full_mode_on {
             return Verdict::Ask("the Assistant is in Ask mode".into());
         }
@@ -289,10 +305,10 @@ impl FullMode {
         let mut state = self.0.lock().unwrap();
         state.recent.retain(|t| now_ms - t < HOUR_MS);
         let used = state.per_turn.get(session).copied().unwrap_or(0);
-        if used >= PER_TURN {
+        if !uncapped && used >= PER_TURN {
             return Verdict::Ask(format!("{PER_TURN} actions already ran without a card in this turn"));
         }
-        if state.recent.len() >= PER_HOUR {
+        if !uncapped && state.recent.len() >= PER_HOUR {
             return Verdict::Ask(format!("{PER_HOUR} actions already ran without a card in the last hour"));
         }
         state.per_turn.insert(session.to_owned(), used + 1);
@@ -433,6 +449,25 @@ mod tests {
         assert_eq!(run(&f, "other", 0), Verdict::Run, "another session has its own turn");
         f.turn_ended("s");
         assert_eq!(run(&f, "s", 0), Verdict::Run);
+    }
+
+    /// With the user's `full_mode_uncapped` switch on, the eleventh action of a turn and the thirty-first of an hour run
+    /// too; a hard limit and a turn PPM started still ask.
+    #[test]
+    fn uncapped_full_mode_runs_past_the_turn_and_hour_counts_but_keeps_its_limits() {
+        let f = FullMode::default();
+        let empty = json!({});
+        let writable = HashSet::new();
+        let action = plain_action("project_update", &empty, None);
+        for i in 0..(PER_HOUR + 5) {
+            assert_eq!(f.verdict_with("s1", true, Some(TurnOrigin::Ws), &action, &writable, i as i64, true), Verdict::Run, "action {i}");
+        }
+        let asks = plain_action("settings_set", &empty, Some("it changes what an AI may do"));
+        assert!(matches!(f.verdict_with("s1", true, Some(TurnOrigin::Ws), &asks, &writable, 0, true), Verdict::Ask(_)));
+        assert!(matches!(f.verdict_with("s1", true, Some(TurnOrigin::Watch), &action, &writable, 0, true), Verdict::Ask(_)));
+        assert!(matches!(f.verdict_with("s1", false, Some(TurnOrigin::Ws), &action, &writable, 0, true), Verdict::Ask(_)));
+        // Off (the default), the same count asks.
+        assert!(matches!(f.verdict("s1", true, Some(TurnOrigin::Ws), &action, &writable, 0), Verdict::Ask(_)));
     }
 
     #[test]

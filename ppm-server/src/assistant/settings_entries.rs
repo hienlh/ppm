@@ -42,10 +42,11 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out, which `write_assistant` therefore
 /// leaves out when unchanged. The instructions, providers and MCP servers are kept too when left out (ppm/398), but
 /// `write_assistant` still sends them as stored.
-const KEPT_WHEN_UNNAMED: [&str; 24] = [
+const KEPT_WHEN_UNNAMED: [&str; 27] = [
     "digest", "quiet_hours", "timezone", "timezone_secondary", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai",
     "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget", "ai_messaging_level", "ai_messaging_per_hour",
+    "full_mode_uncapped", "full_mode_escalation", "telegram_script_approval",
 ];
 
 fn row(db: &Connection, key: &str) -> Value {
@@ -405,6 +406,22 @@ fn assistant_rows() -> Vec<Entry> {
         )
         .when(|_, after| after == &json!(false), "when it lifts the limit")
         .reason("It stops a runaway Assistant from flooding manager chats, and pauses it until you write"),
+        // Full mode asking less (`full_mode_options`): each off by default and each change on a card, either way.
+        assistant_row(
+            "full_mode_uncapped", "Full mode: no limit on actions without a card (normally 10 a turn, 30 an hour)", card, BOOL(),
+            |s| s["full_mode_uncapped"].clone(), |s, v| s["full_mode_uncapped"] = v.clone(),
+        )
+        .reason("It decides how much the Assistant does without a card in a turn you started"),
+        assistant_row(
+            "full_mode_escalation", "Full mode: message a chat with more permissions without a card", card, BOOL(),
+            |s| s["full_mode_escalation"].clone(), |s, v| s["full_mode_escalation"] = v.clone(),
+        )
+        .reason("It lets the Assistant hand work to chats that may do more than it may"),
+        assistant_row(
+            "telegram_script_approval", "Allow script schedules from Telegram, not only in PPM", card, BOOL(),
+            |s| s["telegram_script_approval"].clone(), |s, v| s["telegram_script_approval"] = v.clone(),
+        )
+        .reason("A script schedule runs code unattended; on Telegram you see its summary, not the whole script in PPM"),
         assistant_row(
             "ai_messaging_level", "Which chats may message other AI chats (off / managers to me / between managers too)", direct,
             Spec::Enum {
@@ -1016,6 +1033,25 @@ mod tests {
         let body = (entry(&db, "assistant.unattended_budget").write)(&db, &json!(true)).body;
         assert_eq!(body["unattended_budget"], true);
         assert_eq!(body["instructions"], "hi", "the rest of the row travels with the change");
+    }
+
+    /// The three switches that let Full mode ask less are off until the user turns one on, and every change of them, on
+    /// or off, waits for a card (they touch approvals and permissions).
+    #[test]
+    fn full_mode_switches_are_off_by_default_and_every_change_asks() {
+        let db = scratch();
+        for key in ["full_mode_uncapped", "full_mode_escalation", "telegram_script_approval"] {
+            let e = entry(&db, &format!("assistant.{key}"));
+            assert_eq!(e.tier, Tier::Card, "{key}");
+            assert!(e.card_reason.is_some(), "{key}");
+            assert_eq!((e.read)(&db), json!(false), "{key}: off unless switched on");
+            assert_eq!(change_tier(&e, &json!(false), &json!(true)), Tier::Card, "{key}: on asks");
+            assert_eq!(change_tier(&e, &json!(true), &json!(false)), Tier::Card, "{key}: off asks too");
+            store(&db, "assistant", json!({"instructions":"hi"}));
+            let body = (e.write)(&db, &json!(true)).body;
+            assert_eq!(body[key], true, "{key}");
+            assert_eq!(body["instructions"], "hi", "{key}: the rest of the row travels with the change");
+        }
     }
 
     #[test]

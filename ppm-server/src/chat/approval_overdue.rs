@@ -8,10 +8,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// When a card still unanswered is told again, counted from when it was shown: after the first reminder at
-/// `APPROVAL_OVERDUE_MS`, at 20 minutes and at an hour (TS `APPROVAL_OVERDUE_REPEATS_MS`). Each rings, quiet hours
-/// aside. One reminder was not enough: on 03/12/2026 a card waited an hour after its only one.
-pub(crate) const APPROVAL_OVERDUE_REPEATS_MS: [u64; 2] = [20 * 60_000, 60 * 60_000];
+/// When a card still unanswered is told again, counted from when it was shown: after the first mark at
+/// `APPROVAL_OVERDUE_MS` (silent on the phone, unless the card is urgent or nobody is at its chat), once at 20 minutes,
+/// which rings. Until 25/12/2026 the 3-minute mark rang too and an hour rang again: the user found two or three
+/// reminders per card too many (ppm/343). The 3-minute ring was what failed on 03/12/2026 (a card waited an hour after
+/// it), so the one ring left is the later one.
+pub(crate) const APPROVAL_OVERDUE_REPEATS_MS: [u64; 1] = [20 * 60_000];
 
 pub(crate) type TimerFn = Box<dyn FnOnce() + Send>;
 
