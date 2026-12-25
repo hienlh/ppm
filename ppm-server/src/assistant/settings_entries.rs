@@ -42,9 +42,9 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out, which `write_assistant` therefore
 /// leaves out when unchanged. The instructions, providers and MCP servers are kept too when left out (ppm/398), but
 /// `write_assistant` still sends them as stored.
-const KEPT_WHEN_UNNAMED: [&str; 27] = [
+const KEPT_WHEN_UNNAMED: [&str; 28] = [
     "digest", "quiet_hours", "timezone", "timezone_secondary", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
-    "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai",
+    "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai", "card_lint",
     "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget", "ai_messaging_level", "ai_messaging_per_hour",
     "full_mode_uncapped", "full_mode_escalation", "telegram_script_approval",
 ];
@@ -381,6 +381,7 @@ fn assistant_rows() -> Vec<Entry> {
             |s, v| s["waiting_task_reminders"] = v.clone(),
         ),
         assistant_row("card_button_ai", "Check card buttons with Claude Haiku", direct, BOOL(), |s| s["card_button_ai"].clone(), |s, v| s["card_button_ai"] = v.clone()),
+        assistant_row("card_lint", "Check that cards say what I need to do", direct, BOOL(), |s| s["card_lint"].clone(), |s, v| s["card_lint"] = v.clone()),
         assistant_row(
             "report_expiry_days",
             "Done and failed reports leave Waiting on you after (days, 0 = never)",

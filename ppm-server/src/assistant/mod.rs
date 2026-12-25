@@ -156,6 +156,7 @@ pub(crate) mod card_question_reply;
 pub(crate) mod full_mode_options;
 pub(crate) mod report_cleanup;
 pub(crate) mod card_button_check;
+pub(crate) mod card_lint;
 pub(crate) mod card_glossary;
 pub(crate) mod held_file;
 pub(crate) mod child_rules;

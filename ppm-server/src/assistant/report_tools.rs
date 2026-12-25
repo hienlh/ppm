@@ -1803,6 +1803,12 @@ async fn call_report_inner(
         return super::report_update::call_update(s, session_id, Value::Object(update)).await;
     }
 
+    // The fixed-rule card check runs first: it costs nothing, and a card it sends back never reaches the AI check.
+    let lint_note = match super::card_lint::gate(&args, &caller.session_id, &assistant, jiff::Timestamp::now().as_millisecond()) {
+        super::card_lint::Gate::Refuse(refusal) => return Ok(text_result(&refusal, true)),
+        super::card_lint::Gate::File(note) => note,
+    };
+
     let check_key = super::card_button_check::report_key(&caller.session_id, args.get("title").and_then(Value::as_str).unwrap_or(""));
     let check_note = match button_check(&s, &args, &caller.project_key, &check_key, &assistant).await {
         ButtonCheck::Refuse(refusal) => return Ok(text_result(&refusal, true)),
@@ -1901,11 +1907,14 @@ async fn call_report_inner(
         card_store::announce(&s, &card, waiting_moved, change).await;
     }
 
-    let body = match (&check_note, outcome.ok) {
-        (Some(note), true) => with_note(&outcome.body, note),
-        _ => outcome.body,
-    };
-    Ok(text_result(&body, !outcome.ok))
+    let ok = outcome.ok;
+    let mut body = outcome.body;
+    if ok {
+        for note in [check_note.as_deref(), lint_note.as_deref()].into_iter().flatten() {
+            body = with_note(&body, note);
+        }
+    }
+    Ok(text_result(&body, !ok))
 }
 
 /// A report that became a rewrite of the card `plan.target`: the other cards `supersedes` named are withdrawn as replaced
