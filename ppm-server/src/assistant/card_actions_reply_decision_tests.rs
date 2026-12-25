@@ -338,9 +338,10 @@ async fn closed_decisions_and_reports_can_be_cleared_without_overwriting_answers
     assert_closed(&rig);
 }
 
-/// A question typed on a decision card still waiting (ppm/343, ppm/478 §5.2): the card stays in "Waiting on you" with its
+/// A question typed on a decision card still waiting (ppm/343, ppm/478): the card stays in "Waiting on you" with its
 /// buttons, the words go to the manager followed like any reply, and the manager's answer is kept under the question on
-/// this card. PPM files no answer card, and a press still decides.
+/// this card, in its reply requests. PPM files no answer card, nothing reads the card as answered, and a press still
+/// decides.
 #[tokio::test]
 async fn a_question_on_a_waiting_decision_card_is_answered_on_that_card() {
     for channel in ["ppm", "telegram"] {
@@ -363,13 +364,15 @@ async fn a_question_on_a_waiting_decision_card_is_answered_on_that_card() {
             settle_in(&db, &request, &[], Some(&why), "turn", &|t: &str| t.to_owned(), 1002).unwrap().filed
         };
         assert!(filed.is_none(), "{channel}: no answer card: the answer is on the card");
-        let round = json!({"id":"r","reply":"Cách A là gì?","repliedAt":1000,"text":"A là bản 1.4, chạy ổn từ tháng 11.","truncated":false,"at":1002});
-        assert!(crate::assistant::card_store::set_follow_up(&rig.db.lock().unwrap(), "c", &round, 1002).unwrap(), "a waiting card asked about keeps its rounds");
         let card = rig.get("c").await.unwrap();
         assert_eq!(card["status"], "open");
-        assert_eq!(card["followUps"][0]["reply"], "Cách A là gì?");
-        assert_eq!(card["followUps"][0]["text"], "A là bản 1.4, chạy ổn từ tháng 11.");
+        assert!(card["answer"].is_null() && card["followUps"].is_null(), "nothing reads it as answered");
+        assert_eq!(card["replyRequests"][0]["reply"], "Cách A là gì?");
+        assert_eq!(card["replyRequests"][0]["result"], "A là bản 1.4, chạy ổn từ tháng 11.");
+        assert_eq!(card["replyRequests"][0]["state"], "result");
         assert_eq!(card["payload"]["options"].as_array().unwrap().len(), 2, "the buttons stay");
+        // It still counts as waiting for its manager, who can withdraw or replace it.
+        assert_eq!(crate::assistant::report_tools::open_cards_of_manager(&rig.db.lock().unwrap(), "/p", None).unwrap().len(), 1);
         // Still decided by a press, as any waiting card.
         choose_card_option("c", &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.unwrap();
         assert_eq!(rig.get("c").await.unwrap()["status"], "answered");
@@ -386,10 +389,6 @@ async fn an_answer_on_a_waiting_decision_card_closes_it_as_before() {
     requests::create(&rig.db.lock().unwrap(), "c", "r", "mgr-1", &json!({"channel":"ppm"}), "OK", 1000).unwrap();
     let filed = filed_for_reply(&rig, "Done, merged.");
     assert_ne!(filed, "c", "an answer card, as before");
-    // A card no one asked about while it waited keeps no rounds while it waits.
-    let open = decision();
-    let round = json!({"id":"x","text":"t","truncated":false,"at":1});
-    assert!(!crate::assistant::card_store::set_follow_up(&open.db.lock().unwrap(), "c", &round, 2).unwrap());
 }
 
 /// A question on a card its manager withdrew is not kept waiting: it asks to confirm as any reply to a closed card, and

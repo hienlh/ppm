@@ -2,15 +2,16 @@
 //!
 //! A typed reply used to take its card out of "Waiting on you", and the manager answered in a new card
 //! (`card_owed_answer`). When the reply was a question, that made a chain: in the two weeks to 24/12/2026, 795 cards (26%)
-//! were answers to a question on another card, and 31 in 100 of those were asked about again (ppm/478, §5.2). Now a reply
-//! that is a question, on a needs_decision or urgent card still waiting, leaves the card open: the question and the
-//! manager's answer sit under it as a round (`card_reply_requests`, shown by the web's follow-up thread and sent to
-//! Telegram under the card as `card_followup` does), PPM files no answer card for it, and the buttons stay. The manager can
+//! were answers to a question on another card, and 31 in 100 of those were asked about again (ppm/478). Now a reply that
+//! is a question, on a needs_decision or urgent card still waiting, leaves the card open: the question and the manager's
+//! answer sit under it in its reply requests (`card_reply_requests`, shown by the web's follow-up thread and sent to
+//! Telegram under the card by the reply outbox, as `card_followup` does), PPM files no answer card for it, and the buttons
+//! stay. The card's own answer and rounds stay empty while it waits, so nothing reads it as answered. The manager can
 //! rewrite the card's head with what became clear (`report_update`, or a report that `supersedes` it). Any other reply, a
 //! card the user already answered or one that was withdrawn, keeps the old way.
 //!
-//! The card carries `payload.askOnCard` from the first such question on: that is what lets its rounds be kept while it is
-//! open, and what tells `card_owed_answer` the answer belongs on it.
+//! The card carries `payload.askOnCard` from the first such question on: that is what tells `card_owed_answer` the
+//! answer belongs on it.
 use rusqlite::{params, Connection};
 use serde_json::Value;
 
@@ -19,10 +20,11 @@ pub(crate) const ASK_FLAG: &str = "askOnCard";
 /// Kinds a question keeps waiting: the manager's decision cards.
 const KINDS: [&str; 2] = ["needs_decision", "urgent"];
 
-/// Question words at the start of a reply (English, Vietnamese). Not "do" or "will": "Do it now" is an answer.
-const STARTS: [&str; 24] = [
-    "why ", "what ", "how ", "when ", "where ", "which ", "who ", "is it ", "is that ", "are ", "can ", "could ", "should ", "does ", "did ",
-    "would ", "sao ", "tại sao", "vì sao", "có phải", "bao giờ", "khi nào", "ở đâu", "cái gì",
+/// Question words at the start of a reply (English, Vietnamese). Not "do", "will", "can", "could", "should" or
+/// "would": "Can you go with A" is an answer.
+const STARTS: [&str; 19] = [
+    "why ", "what ", "how ", "when ", "where ", "which ", "who ", "is it ", "is that ", "does ", "did ", "sao ", "tại sao", "vì sao",
+    "có phải", "bao giờ", "khi nào", "ở đâu", "cái gì",
 ];
 /// Question phrases anywhere in a reply (Vietnamese).
 const ANYWHERE: [&str; 8] = ["là gì", "thế nào", "như nào", "ra sao", "bao nhiêu", "nghĩa là sao", "để làm gì", "khác gì"];
@@ -91,7 +93,7 @@ mod tests {
         ] {
             assert!(is_question(q), "{q}");
         }
-        for a in ["OK", "ok làm đi", "Chọn A", "duyệt", "Go ahead.", "Do it now", "Không cần, giữ nguyên", "làm luôn nhé", "", "  "] {
+        for a in ["OK", "ok làm đi", "Chọn A", "duyệt", "Go ahead.", "Do it now", "Can you go with A", "Không cần, giữ nguyên", "làm luôn nhé", "", "  "] {
             assert!(!is_question(a), "{a}");
         }
     }

@@ -266,8 +266,8 @@ pub const CARD_FOLLOWUP_ROUNDS_MAX: usize = 10;
 /// replied to anyway. A round with an `id` already kept is replaced in place (its answer came, or it ended without one), so
 /// rounds stay in the order the replies were sent; any other is added after them, and only the newest
 /// `CARD_FOLLOWUP_ROUNDS_MAX` are kept. An answered round (no `state`) is also the card's `followUp`. A card with no answer
-/// (a done report) gets the rounds alone: no answer is made up for it. False for an open card (unless the user asked a
-/// question on it while it waits) or one that is gone.
+/// (a done report) gets the rounds alone: no answer is made up for it. False for an open card or one that is gone (a
+/// question asked on a card that still waits is kept in its reply requests instead, `card_question_reply`).
 pub fn set_follow_up(db: &Connection, id: &str, follow_up: &Value, now: i64) -> rusqlite::Result<bool> {
     edit_rounds(db, id, now, |mut rounds| {
         let round_id = follow_up["id"].as_str().filter(|s| !s.is_empty());
@@ -327,10 +327,6 @@ fn cap_rounds(mut rounds: Vec<Value>) -> Vec<Value> {
     rounds
 }
 
-/// The cards that keep rounds of reply and answer: any that no longer waits, and one still waiting that the user asked a
-/// question on.
-const ROUNDS_KEPT: &str = "(status!='open' OR json_extract(payload_json,'$.askOnCard')=1)";
-
 /// Reads a card's rounds, lets `edit` change them (and name the latest answered one), and writes them back in one
 /// transaction, so two rounds landing together are both kept. `edit` returns None to change nothing.
 fn edit_rounds(
@@ -340,11 +336,8 @@ fn edit_rounds(
     edit: impl FnOnce(Vec<Value>) -> Option<(Vec<Value>, Option<Value>)>,
 ) -> rusqlite::Result<bool> {
     let tx = db.unchecked_transaction()?;
-    // A card still waiting keeps no rounds, except one the user asked a question on (`card_question_reply`): its question and
-    // the answer sit under it while it waits.
-    let stored: Option<Option<String>> = tx
-        .query_row(&format!("SELECT answer_json FROM assistant_cards WHERE id=? AND {ROUNDS_KEPT}"), [id], |r| r.get(0))
-        .optional()?;
+    let stored: Option<Option<String>> =
+        tx.query_row("SELECT answer_json FROM assistant_cards WHERE id=? AND status!='open'", [id], |r| r.get(0)).optional()?;
     let Some(stored) = stored else { return Ok(false) };
     let answer: Value = stored.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
     let rounds = super::cards::rounds_of(answer.get("followUps"), answer.get("followUp"));
@@ -352,11 +345,11 @@ fn edit_rounds(
     let rounds = Value::Array(cap_rounds(rounds)).to_string();
     let changed = match latest {
         Some(latest) => tx.execute(
-            &format!("UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{{}}'),'$.followUps',json(?),'$.followUp',json(?)),updated_at=? WHERE id=? AND {ROUNDS_KEPT}"),
+            "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUps',json(?),'$.followUp',json(?)),updated_at=? WHERE id=? AND status!='open'",
             params![rounds, latest.to_string(), now, id],
         )?,
         None => tx.execute(
-            &format!("UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{{}}'),'$.followUps',json(?)),updated_at=? WHERE id=? AND {ROUNDS_KEPT}"),
+            "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUps',json(?)),updated_at=? WHERE id=? AND status!='open'",
             params![rounds, now, id],
         )?,
     };
