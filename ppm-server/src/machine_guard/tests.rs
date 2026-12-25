@@ -145,6 +145,51 @@ fn scratch_databases_listings_and_ppm_itself_pass() {
     assert_eq!(judge(&off, "D:/w", "sqlite3 ~/.ppm/ppm.db"), None);
 }
 
+/// A `sed`/`grep` expression run in a data folder is no path: its `[`, `*` and `?` are text, not a glob that could
+/// name the database. The first line is the command a chat was refused for on 25/12 while counting cards in ppm.log.
+#[test]
+fn a_quoted_expression_in_a_data_folder_is_no_glob() {
+    let s = both();
+    let passes = [
+        (
+            "C:/Users/PC/.ppm",
+            r#"grep '\[assistant-cards\]' ppm.log | sed -E 's/^\[[^]]*\] \[[A-Z]+\] \[assistant-cards\] //' | sed -E 's/[0-9a-f]{8}(-[0-9a-f-]+)?/X/g; s/project=[^ ]+/project=P/g; s/session=[^ ]+/session=S/g' | sed -E 's/"[^"]*"/"T"/g' | cut -c1-110 | sort | uniq -c | sort -rn | head -50"#,
+        ),
+        ("C:/Users/PC/.ppm", r#"grep -c 'x' ppm.log | sed 's/"[^"]*"/"T"/g'"#),
+        ("D:/w", r#"cd ~/.ppm && grep card ppm.log | sed 's/[0-9a-f]\{8\}/X/g'"#),
+        ("C:/Users/PC/.ppm", "grep -E 'ppm.*' ppm.log"),
+        ("C:/Users/PC/.ppm", "grep -o \"card [^ ]*\" ppm.log"),
+        // A pattern bash cannot read stays text: `[^x` with no `]`.
+        ("C:/Users/PC/.ppm", "cat [^x"),
+    ];
+    for (cwd, command) in passes {
+        assert_eq!(judge(&s, cwd, command), None, "{cwd}: {command}");
+    }
+    let refused = [
+        ("D:/w", "cat ~/.ppm/ppm.db*"),
+        ("D:/w", "cat ~/.ppm/*"),
+        ("C:/Users/PC/.ppm", "cp ppm.db /tmp/x"),
+        ("C:/Users/PC/.ppm", "cp ppm.d? /tmp/x"),
+        // A word only partly in quotes keeps its bare glob: bash expands the `*`.
+        ("D:/w", "cat \"$HOME\"/.ppm/*"),
+        // A quoted word naming the database itself is still the database.
+        ("D:/w", "cat 'C:/Users/PC/.ppm/ppm.db'"),
+        ("D:/w", "sqlite3 \"$HOME/.ppm/ppm.db\" .tables"),
+        // A bare glob inside a wrapper's script is opened like any other.
+        ("D:/w", "bash -c 'cat ~/.ppm/ppm.d*'"),
+        // PowerShell cmdlets expand a wildcard in a quoted path too.
+        ("D:/w", "powershell -Command \"Get-Content 'C:\\Users\\PC\\.ppm\\ppm.d*'\""),
+    ];
+    for (cwd, command) in refused {
+        assert_eq!(judge(&s, cwd, command), Some(Refusal::LiveDatabase), "{cwd}: {command}");
+    }
+    let p = places();
+    let cwd = Path::new("D:/w");
+    let quoted_wildcard = "Get-Content 'C:\\Users\\PC\\.ppm\\ppm.d*'";
+    assert_eq!(check_tool(&s, &p, cwd, "PowerShell", &json!({"command": quoted_wildcard})), Some(Refusal::LiveDatabase));
+    assert_eq!(check_tool(&s, &p, cwd, "Bash", &json!({"command": "cat 'C:/Users/PC/.ppm/ppm.d*'"})), None, "bash reads a quoted * as text");
+}
+
 #[test]
 fn the_allow_list_exempts_the_simple_command_that_names_it() {
     let s = GuardSettings { allow: vec!["sqlite3 ~/.ppm/ppm.db .schema".into(), "cargo check --offline".into()], ..both() };
