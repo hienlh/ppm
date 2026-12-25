@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 const PROJECT: &str = "demo";
 
-fn open(s: &Server) -> Connection {
+fn open(s: &Server) -> crate::storage::Db {
     crate::storage::open_db_file(&s.home, &s.db_file, Some(s.db_id)).unwrap()
 }
 
@@ -48,7 +48,8 @@ fn raise_cards(s: &Server) -> Vec<(String, String, String, String)> {
     let mut st = db
         .prepare("SELECT id,title,body,status FROM assistant_cards WHERE json_extract(payload_json,'$.raise.project')=?1")
         .unwrap();
-    st.query_map([PROJECT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+    let cards = st.query_map([PROJECT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect();
+    cards
 }
 fn plan(s: &Server, field: &str, value: Value) -> Result<SetPlan, String> {
     plan_set(&open(s), &json!({"changes": [{"key": format!("overnight.projects.{PROJECT}.{field}"), "value": value}]}))
