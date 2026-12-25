@@ -54,6 +54,7 @@
     "session_status": "Part of working with other chats; the delegate line and send_to_session's description cover it.",
     "message_assistant": "Manager chats only; its description says when (the Assistant must act, not the user), and the entry has no room left.",
     "message_manager": "Manager chats only; its description says when (another project must act), and the entry has no room left.",
+    "overnight_propose": "Manager chats only, and only as the answer to PPM's Overnight planning message, which names it.",
     "report_withdraw": "Follows report_to_assistant.",
     "report_update": "Follows report_to_assistant.",
     "report_reply": "Answers a durable card reply; IDs are attached to manager context.",
