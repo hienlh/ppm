@@ -1889,7 +1889,8 @@ mod tests {
                 assert!(compare_semver(&target, VERSION) < 0, "{channel:?} offered {target} over {VERSION}");
             }
         }
-        let later_beta = "0.28.0-beta.999";
+        // A beta past whatever this build is: the test must not depend on the version being a beta itself.
+        let later_beta = "99.0.0-beta.1";
         assert!(compare_semver(later_beta, VERSION) > 0);
         assert_eq!(channel_target(UpdateChannel::Beta, Some("0.27.5"), Some(later_beta)).as_deref(), Some(later_beta));
         assert_eq!(channel_target(UpdateChannel::Stable, Some("0.27.5"), Some(later_beta)).as_deref(), Some("0.27.5"));
