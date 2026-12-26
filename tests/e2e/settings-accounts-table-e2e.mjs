@@ -125,15 +125,28 @@ async function open(viewport, path) {
   return { ctx, page };
 }
 const shot = (page, name) => page.screenshot({ path: join(shots, name + ".png") });
+// Whatever fails, the page as it stood is kept.
+let failPage = null;
+process.on("uncaughtException", async (e) => {
+  console.error(e);
+  if (failPage) await failPage.screenshot({ path: join(shots, "fail.png") }).catch(() => {});
+  process.exit(1);
+});
 const noSideScroll = async (page) => page.locator('[data-testid="accounts-table"]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
 
 // ── Desktop: the Settings window maximized, then the window narrowed to 1024 and 900 px ──
 {
   const { ctx, page } = await open({ width: 1440, height: 900 }, "/?openSettings=accounts");
-  await page.getByRole("toolbar", { name: "Settings title bar" }).dblclick({ position: { x: 200, y: 10 } });
+  failPage = page;
   const table = page.locator('[data-testid="accounts-table"][data-provider="claude"]');
-  try { await table.locator('[data-testid="account-row"]').first().waitFor({ timeout: 20_000 }); } catch (e) { await shot(page, "fail-desktop"); throw e; }
-  await page.waitForTimeout(500);
+  await table.locator('[data-testid="account-row"]').first().waitFor({ timeout: 20_000 });
+  // Maximize the Settings window (Alt+Enter on its title bar), so its width follows the viewport.
+  const bar = page.getByRole("toolbar", { name: "Settings title bar" });
+  await bar.focus();
+  await page.keyboard.press("Alt+Enter");
+  await page.waitForTimeout(600);
+  const tableWidth = async () => Math.round(await table.evaluate((el) => el.clientWidth));
+  console.log("[1440] table width", await tableWidth());
   assert.equal(await table.getAttribute("data-tier"), "wide", "1440: every column");
   assert.equal(await page.getByTestId("accounts-summary-usable").innerText().then((t) => t.split("\n")[0].trim().startsWith("3 of 7")), true, "summary: 3 of 7 usable");
   assert.match(await page.getByTestId("accounts-summary-needs").innerText(), /^2/, "summary: 2 need you");
@@ -184,6 +197,7 @@ const noSideScroll = async (page) => page.locator('[data-testid="accounts-table"
   for (const [w, tier] of [[1024, "mid"], [900, "narrow"]]) {
     await page.setViewportSize({ width: w, height: 800 });
     await page.waitForTimeout(600);
+    console.log(`[${w}] table width`, await tableWidth());
     assert.equal(await table.getAttribute("data-tier"), tier, `${w}: ${tier} columns`);
     assert.equal(await table.getByText("Fable weekly", { exact: true }).count(), 0, `${w}: Fable moves into the opened row`);
     assert.equal(await table.locator('[data-account-id="work"] [data-testid="account-chats-chip"]').count(), 1, `${w}: chats beside the name`);
@@ -211,6 +225,7 @@ const noSideScroll = async (page) => page.locator('[data-testid="accounts-table"
 // ── Phone 390 px: two-line rows, details in a bottom sheet, Add account at the bottom ──
 {
   const { ctx, page } = await open({ width: 390, height: 844 }, "/?openSettings=accounts");
+  failPage = page;
   const list = page.getByTestId("accounts-phone-list");
   try { await list.waitFor({ timeout: 20_000 }); } catch (e) { await shot(page, "fail-phone"); throw e; }
   await page.waitForTimeout(500);
@@ -232,6 +247,7 @@ const noSideScroll = async (page) => page.locator('[data-testid="accounts-table"
 // ── AI Provider page: the accounts line says what the summary says and opens the Accounts tab ──
 {
   const { ctx, page } = await open({ width: 1440, height: 900 }, "/?openSettings=ai-provider");
+  failPage = page;
   const line = page.getByTestId("accounts-status-callout");
   await line.waitFor({ timeout: 20_000 });
   await page.waitForTimeout(800);
