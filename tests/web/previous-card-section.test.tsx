@@ -19,7 +19,14 @@ const request = (id: string, reply: string) => ({ id, cardId: "x", state: "pendi
 const a = make("a", "First question", { status: "dismissed", replyRequests: [request("r1", "Why this one?")] as Card["replyRequests"] });
 const b = make("b", "The manager's answer", { payload: { replyTo: { cardId: "a", replyId: "r1", title: "First question" } }, replyRequests: [request("r2", "And the second?")] as Card["replyRequests"] });
 const c = make("c", "Second answer", { status: "open", payload: { replyTo: { cardId: "b", replyId: "r2", title: "The manager's answer" }, filedByPpm: true } });
-const byId: Record<string, Card> = { a, b, c };
+// A card the manager filed in place of one the user had typed questions on (`supersedes`, no reply link), then answered in turn.
+const typed = (id: string, reply: string, minutesAgo: number) => ({ ...request(id, reply), cardId: "s1", state: "closed", createdAt: NOW - minutesAgo * 60_000 });
+const s1 = make("s1", "Release notes", { status: "dismissed", replyRequests: [
+  typed("q9", "Ủa đợt này ko có new feature gì à?", 9), typed("q8", "Còn bản sửa lỗi?", 8),
+] as Card["replyRequests"] });
+const s2 = make("s2", "Release notes, again", { status: "answered", payload: { supersedes: [{ id: "s1", title: "Release notes" }] }, replyRequests: [request("r9", "OK, but name them")] as Card["replyRequests"] });
+const d = make("d", "Named", { status: "open", payload: { replyTo: { cardId: "s2", replyId: "r9", title: "Release notes, again" } } });
+const byId: Record<string, Card> = { a, b, c, s1, s2, d };
 
 function stubFetch(failFor: string[] = []) {
   const asked: string[] = [];
@@ -93,6 +100,42 @@ test("a chain of three can be walked back and forth, each card with the reply th
     await press("[data-previous-card-newer]");
     expect($("[data-previous-card-shown]")!.getAttribute("data-previous-card-shown")).toBe("b");
     expect(asked).toEqual(["b", "a"]); // going back to a newer one loads nothing
+  } finally { await view.unmount(); }
+});
+
+test("a card that replaced an older one leads back to it, with every question typed on it and when", async () => {
+  const asked = stubFetch();
+  const view = await mount(<PreviousCardSection card={s2} />);
+  const $$ = (q: string) => [...view.container.querySelectorAll<HTMLElement>(q)];
+  try {
+    expect(view.container.querySelector("[data-previous-card-toggle]")!.textContent).toContain("Release notes");
+    await act(async () => { view.container.querySelector<HTMLElement>("[data-previous-card-toggle]")!.click(); });
+    await settle();
+    expect(view.container.querySelector("[data-previous-card-shown]")!.getAttribute("data-previous-card-shown")).toBe("s1");
+    const replies = $$("[data-previous-card-reply]").map(e => e.textContent ?? "");
+    expect(replies.length).toBe(2);
+    expect(replies[0]).toContain("Ủa đợt này ko có new feature gì à?");
+    expect(replies[1]).toContain("Còn bản sửa lỗi?");
+    for (const r of replies) expect(r).toMatch(/Your reply · \S/);
+    expect(asked).toEqual(["s1"]);
+  } finally { await view.unmount(); }
+});
+
+test("a chain that mixes answers and replacements walks back to its first card", async () => {
+  const asked = stubFetch();
+  const view = await mount(<PreviousCardSection card={d} />);
+  const $ = (q: string) => view.container.querySelector<HTMLElement>(q);
+  const press = async (q: string) => { await act(async () => { $(q)!.click(); }); await settle(); };
+  try {
+    await press("[data-previous-card-toggle]");
+    expect($("[data-previous-card-shown]")!.getAttribute("data-previous-card-shown")).toBe("s2");
+    // the link names one reply: only that one is shown
+    expect(view.container.querySelectorAll("[data-previous-card-reply]").length).toBe(1);
+    expect($("[data-previous-card-reply]")!.textContent).toContain("OK, but name them");
+    await press("[data-previous-card-older]");
+    expect($("[data-previous-card-shown]")!.getAttribute("data-previous-card-shown")).toBe("s1");
+    expect($("[data-previous-card-older]")).toBeNull();
+    expect(asked).toEqual(["s2", "s1"]);
   } finally { await view.unmount(); }
 });
 
