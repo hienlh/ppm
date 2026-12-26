@@ -3094,7 +3094,8 @@ mod tests {
         let (_dir, home, db_path, caller) = setup_file_db();
         let mut conn = Connection::open(&db_path).unwrap();
         let mut file = |title: &str, text: String| {
-            let raw = json!({"kind":"needs_decision","title":title,"draft":{"to":"#releases","text":text},"does":"Posts the notes."});
+            // Three unrelated cards from one chat: each says it is its own matter, so the duplicate guard lets it through.
+            let raw = json!({"kind":"needs_decision","title":title,"draft":{"to":"#releases","text":text},"does":"Posts the notes.","distinct":true,"distinct_reason":"A separate note for a separate channel."});
             let args = normalize_report_args(raw.as_object().unwrap());
             assert_eq!(field_error(&args), None);
             let out = execute_report_tx(&mut conn, &home, &caller, &args, "needs_decision", &[], true, None, 1_765_000_000_000, &HashMap::new(), &Filing::NeverHold).unwrap();

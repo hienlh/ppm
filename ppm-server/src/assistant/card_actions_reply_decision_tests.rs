@@ -366,19 +366,20 @@ async fn a_question_typed_on_a_card_answers_it_and_the_answer_comes_as_a_new_lin
 #[tokio::test]
 async fn a_long_draft_is_approved_in_ppm_refused_on_telegram_and_a_hidden_value_refused_everywhere() {
     let err = |r: Result<Sent, Fail>| match r { Err(f) => f.error, Ok(_) => panic!("the press went through") };
-    let long = json!({"draft": {"to": "#releases", "text": "Line of the release notes.\n".repeat(140)}, "does": "Posts the notes."});
+    let long = json!({"draft": {"to": "#releases", "text": "Line of the release notes.\n".repeat(140), "sha256": SHA}, "does": "Posts the notes."});
     let rig = decision_with(long.clone());
     assert_eq!(rig.get("c").await.unwrap()["okOffered"], true, "PPM offers the OK");
     let phone = actor_of(&json!({"channel":"telegram","telegramChatId":"42"}));
-    assert_eq!(err(ok_card("c", &json!({}), phone, &rig, &rig, &rig).await), PRESS_TOO_LONG_FOR_TELEGRAM);
-    let sent = ok_card("c", &json!({}), actor_of(&json!({"channel":"ppm"})), &rig, &rig, &rig).await;
+    let press = json!({"draftSha256": SHA});
+    assert_eq!(err(ok_card("c", &press, phone, &rig, &rig, &rig).await), PRESS_TOO_LONG_FOR_TELEGRAM);
+    let sent = ok_card("c", &press, actor_of(&json!({"channel":"ppm"})), &rig, &rig, &rig).await;
     assert!(matches!(&sent, Ok(s) if s.card["status"] == "answered"), "approved in PPM");
 
-    let rig = decision_with(json!({"draft": {"to": "#releases", "text": "Deploy with token=abcdefghijklmnop please."}, "does": "Posts it."}));
+    let rig = decision_with(json!({"draft": {"to": "#releases", "text": "Deploy with token=abcdefghijklmnop please.", "sha256": SHA}, "does": "Posts it."}));
     let card = rig.get("c").await.unwrap();
     assert!(card["okOffered"].is_null() && card["okWithheld"] == "hidden", "the card says why: {card}");
     for channel in ["ppm", "telegram"] {
-        assert_eq!(err(ok_card("c", &json!({}), actor_of(&json!({"channel":channel,"telegramChatId":"42"})), &rig, &rig, &rig).await), PRESS_HIDDEN, "{channel}");
+        assert_eq!(err(ok_card("c", &json!({"draftSha256": SHA}), actor_of(&json!({"channel":channel,"telegramChatId":"42"})), &rig, &rig, &rig).await), PRESS_HIDDEN, "{channel}");
     }
 }
 
