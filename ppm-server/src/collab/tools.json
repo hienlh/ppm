@@ -2655,5 +2655,48 @@
       "destructiveHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "paper_use",
+    "title": "Present a signed paper for the next call",
+    "description": "Present a paper the user signed in advance (P-…, its number came with the work) for the call you make next in this turn. PPM checks the paper itself: it must name this chat, be inside its time window, have uses left and not be revoked. Then, where PPM would have asked (a card, or the refusal in a turn PPM opened on its own), the one call the paper names exactly runs without asking and one use is spent, once what it needs still holds: a message's draft file unchanged; a merge's PR open with every check green at its head commit, and another chat's blind check when the PR touches money or rules. Make the call exactly as signed: any other call, or the same with different words or flags, asks (or is refused) as usual and spends nothing. The paper is let go when this turn ends. Runs nothing itself.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paper": {"type": "string", "description": "The paper's number, P-…"},
+        "reason": {"type": "string", "description": "One line for the paper's book: why now."}
+      },
+      "required": ["paper"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "blind_check_submit",
+    "title": "Record a blind check of a pull request",
+    "description": "Record your independent check of one pull request at one commit, when you were asked to check it blind: you worked out the expected results yourself from the requirement and the rule or source document alone (not from the ticket's expected answers, not from the PR's code), then compared them with the PR's tests or output. verdict: match (every case agrees), differs (at least one does not) or unsure. List each case you checked and the source each answer comes from. PPM records it under this chat; a merge paper for a PR touching money or rules needs a `match` at the PR's head commit from a chat that neither holds the paper nor proposed it. A new commit needs a new check.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {"type": "string", "description": "owner/name"},
+        "pr": {"type": "integer", "minimum": 1},
+        "commit": {"type": "string", "description": "The full 40-character sha of the PR's head commit you checked."},
+        "verdict": {"type": "string", "enum": ["match", "differs", "unsure"]},
+        "cases": {"type": "array", "minItems": 1, "maxItems": 100, "description": "Each case: its input, your expected result, the PR's result."},
+        "sources": {"type": "array", "minItems": 1, "maxItems": 50, "description": "The rules or documents your expected results come from."},
+        "note": {"type": "string"}
+      },
+      "required": ["repo", "pr", "commit", "verdict", "cases", "sources"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
   }
 ]

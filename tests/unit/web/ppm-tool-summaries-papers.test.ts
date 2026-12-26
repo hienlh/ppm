@@ -39,10 +39,19 @@ describe("signed paper tool lines", () => {
       .toBe(`Paper revoked · ${PAPER} · ${ALLOWS}`);
   });
 
+  it("a chat presents a paper and records a blind check on the session server, under both names", () => {
+    const held = JSON.stringify({ outcome: "held", paper: PAPER, allows: "Merge PR #412 in nxsys/nxsys-backend", usesLeft: 0 });
+    expect(line("mcp__ppm-sessions__paper_use", { paper: PAPER }, held)).toBe(`Paper presented · ${PAPER} · Merge PR #412 in nxsys/nxsys-backend [0 uses left]`);
+    const check = { repo: "nxsys/nxsys-backend", pr: 412, commit: "0123456789abcdef0123456789abcdef01234567", verdict: "match", cases: [{}], sources: ["HMRC"] };
+    expect(line("mcp__ppm-sessions__blind_check_submit", check)).toBe("Record a blind check · nxsys/nxsys-backend #412 · matches · 0123456");
+    expect(line("ppm_sessions:blind_check_submit", { server: "ppm_sessions", tool: "blind_check_submit", arguments: { ...check, verdict: "differs" } }, JSON.stringify({ outcome: "recorded", id: 3 })))
+      .toBe("Blind check recorded · nxsys/nxsys-backend #412 · differs · 0123456");
+  });
+
   it("every paper tool has a line of its own, and odd input or output never shows 'undefined'", () => {
     for (const tool of PAPER_TOOLS) {
       expect(ppmToolHasOwnLine(tool)).toBe(true);
-      for (const name of [`mcp__ppm-assistant__${tool}`, `ppm_assistant:${tool}`]) {
+      for (const name of [`mcp__ppm-assistant__${tool}`, `ppm_assistant:${tool}`, `mcp__ppm-sessions__${tool}`, `ppm_sessions:${tool}`]) {
         for (const output of [undefined, "[1,2]", JSON.stringify({ paper: 7, allows: null, usesLeft: -1, papers: "x" }), "Error: refused"]) {
           const text = line(name, { id: 7, paper: 3, call: 5, all: "yes" }, output, output === "Error: refused");
           expect(text).not.toContain("undefined");

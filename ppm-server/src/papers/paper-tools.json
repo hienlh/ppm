@@ -2,20 +2,26 @@
   {
     "name": "paper_propose",
     "title": "Ask the user to sign a paper in advance",
-    "description": "Ask the user to sign, in advance, one exact action a later turn may then run without a card, even a turn PPM opens on its own (a schedule, a wake-up). Always shows the user a card, Full mode included; only the user's own press signs it, and a turn PPM opened on its own cannot propose one. A paper names one call and locks its tool and arguments, the chat that may present it (this one), a time window of at most 7 days and 1 to 5 uses. In this version a paper may allow only settings_run with action claude_limit_reset (accountId, grantId optional: left out, any grant of that account) or codex_reset_credit (accountId). Deploying to production, public releases, writing or deleting real data, the vault, widening permissions and changing rules are never signed in advance. Returns the paper's number (P-…).",
+    "description": "Ask the user to sign, in advance, one exact action a chat may later run without a card, even in a turn PPM opens on its own. Always a card, Full mode included; only the user's press in this chat or on Telegram signs; not from a turn PPM opened on its own. A paper locks one call, the chat that may present it (this one, or `chat`), at most 7 days and 1 to 5 uses. It may allow: (1) settings_run claude_limit_reset (accountId, grantId optional) or codex_reset_credit (accountId); (2) shell, a message: one plain command (ASCII letters, digits, space and - _ . / : = + ' @ \" only) sending one draft file, call.draftFile its full path: `gh pr comment|issue comment <N> --repo <o/n> --body-file <file>`, or `gh pr review <N> --repo <o/n> --comment --body-file <file>` (no curl: a webhook address or bot token is a secret); PPM locks the command and the file's sha256; (3) shell, a merge: `gh pr merge <N> --repo <o/n>` with only --squash/--merge/--rebase/--delete-branch/--match-head-commit <full sha>, never into main, master, prod, production, release or live; when used PPM checks every CI check passed at the head and GitHub calls it ready, and merges only that commit; call.blindCheck true when it touches money or rules (then another chat's blind_check_submit `match` is needed; also when the repo's .ppm/papers.json lists a changed path); in a Codex chat the command must name --match-head-commit; (4) send_to_session: one exact call.message to call.sessionId. Production deploys, public releases, real data writes or deletes, the vault, widening permissions and rule changes are never signed in advance. Returns the paper's number (P-…), which the named chat presents with paper_use.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "tool": {"type": "string", "enum": ["settings_run"], "description": "The tool the paper allows."},
+        "tool": {"type": "string", "enum": ["settings_run", "shell", "send_to_session"], "description": "What the paper allows."},
+        "chat": {"type": "string", "description": "The chat that may present the paper (a session id of a project's chat, as session_status names it); this Assistant chat when left out."},
         "call": {
           "type": "object",
-          "description": "The call's arguments the paper locks: {action, accountId, grantId?}.",
+          "description": "What the paper locks. settings_run: {action, accountId, grantId?}. shell: {command, shell?, draftFile? (a message), blindCheck? (a merge)}. send_to_session: {sessionId, message}.",
           "properties": {
             "action": {"type": "string", "enum": ["claude_limit_reset", "codex_reset_credit"]},
             "accountId": {"type": "string"},
-            "grantId": {"type": "string", "description": "claude_limit_reset: lock one grant; leave out to allow whichever grant the account has then."}
+            "grantId": {"type": "string", "description": "claude_limit_reset: lock one grant; leave out to allow whichever grant the account has then."},
+            "command": {"type": "string", "description": "shell: the exact command; nearly the same never passes."},
+            "shell": {"type": "string", "enum": ["bash", "powershell"], "description": "shell: the shell it runs in; bash when left out."},
+            "draftFile": {"type": "string", "description": "shell message: the full path of the draft file the command sends."},
+            "blindCheck": {"type": "boolean", "description": "shell merge: the PR touches money or rules, so another chat's blind check is required."},
+            "sessionId": {"type": "string", "description": "send_to_session: the chat the message goes to."},
+            "message": {"type": "string", "description": "send_to_session: the exact text."}
           },
-          "required": ["action", "accountId"],
           "additionalProperties": false
         },
         "validFrom": {"type": "string", "description": "ISO 8601 time with offset when the paper opens; now when left out."},
@@ -31,7 +37,7 @@
   {
     "name": "paper_use",
     "title": "Present a signed paper for the next call",
-    "description": "Present a paper the user signed, for the call you make next in this turn. PPM checks the paper itself (this chat, its time window, uses left, not revoked) and holds it; then, where PPM would have asked, the one call the paper names exactly runs without a card and one use is spent. Any other call, or the same call with different arguments, asks (or is refused) as usual and spends nothing. The paper is let go when this turn ends. Runs nothing itself.",
+    "description": "Present a paper the user signed, for the call you make next in this turn. PPM checks the paper itself (this chat, its time window, uses left, not revoked) and holds it; then, where PPM would have asked, the one call the paper names exactly runs without a card and one use is spent, once what it needs still holds (a draft file unchanged; a PR open with every check green at its head). Any other call, or the same call with different arguments, asks (or is refused) as usual and spends nothing. The paper is let go when this turn ends. Runs nothing itself.",
     "inputSchema": {
       "type": "object",
       "properties": {

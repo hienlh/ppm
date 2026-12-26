@@ -1130,6 +1130,18 @@ impl Chats {
         tool: &str,
         rule: &super::remembered_approvals::MatchedRule,
     ) {
+        let event = json!({
+            "type": "auto_approved",
+            "requestId": request_id,
+            "tool": tool,
+            "ruleId": rule.id,
+            "label": rule.label,
+        });
+        self.emit_auto_event(project, id, event);
+    }
+    /// An `auto_approved` event of chat `id` (its original or canonical id): a remembered rule's, or a signed paper's
+    /// (`papers::gate::auto_approved_event`).
+    pub(crate) fn emit_auto_event(&self, project: &str, id: &str, mut event: Value) {
         let handle = self.handle(&format!("{project}/{id}")).or_else(|| {
             let prefix = format!("{project}/");
             self.entries()
@@ -1139,13 +1151,6 @@ impl Chats {
                 .map(|(_, h)| h)
         });
         if let Some(h) = handle {
-            let mut event = json!({
-                "type": "auto_approved",
-                "requestId": request_id,
-                "tool": tool,
-                "ruleId": rule.id,
-                "label": rule.label,
-            });
             // TS `noteAutoApproved`: kept for a device that replays the turn (`bufferAndBroadcast`).
             {
                 let mut state = h.state.lock().unwrap();
@@ -8852,6 +8857,23 @@ impl Turn {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
+                            // A signed paper this chat presented for exactly this call (`paper_use`): it runs without a card,
+                            // and without the refusal a turn PPM opened on its own gets, once the machine guard and the
+                            // Overnight fence above let it. A merge runs pinned to the commit PPM checked (`updatedInput`). A
+                            // command that may be heavy keeps the ordinary road, so it still waits for the machine's queue.
+                            let may_be_heavy = crate::memory_guard::heavy_gate::is_shell_tool(tool_name)
+                                && crate::memory_guard::heavy_queue::shell_request(&tool["tool_input"], tool["tool_use_id"].as_str(), &self.cwd, tool["cwd"].as_str(), &self.id, &self.project, "claude").is_some();
+                            if !may_be_heavy && tool_name != "AskUserQuestion" {
+                                if let Some(spent) = crate::papers::gate::spend_for_call(&self.server, &self.id, tool_name, &tool["tool_input"], crate::papers::conditions::Pin::Command).await {
+                                    let mut out = json!({"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":format!("Signed paper {}", spent.paper)});
+                                    if spent.updated_command.is_some() {
+                                        out["updatedInput"] = crate::papers::gate::updated_input(&tool["tool_input"], &spent);
+                                    }
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":out}}})).await?;
+                                    self.emit(crate::papers::gate::auto_approved_event(id, tool_name, &spent));
+                                    continue;
+                                }
+                            }
                             if !limit_hook && super::allowed_tools::is_preapproved_ppm_mcp_tool(tool_name, attached_ppm_mcp) {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
@@ -10765,6 +10787,28 @@ impl Turn {
                                             rpc.call("turn/steer", json!({"threadId":canonical,"expectedTurnId":turn,"input":[{"type":"text","text":text,"text_elements":[]}]})).await?;
                                         }
                                         continue;
+                                    }
+                                }
+                                // A signed paper this chat presented for exactly this command (`paper_use`), once the machine
+                                // guard let it: it runs without a card or the refusal a turn PPM opened on its own gets. Codex's
+                                // answer cannot change the command, so a merge paper is used here only when the signed command
+                                // pins its commit (`--match-head-commit`). A command that may be heavy keeps the ordinary road.
+                                // A raw word list is never matched: joined back into one line, its words could read as a
+                                // different command than the one that runs. Bypass runs the command anyway: no use is spent.
+                                let paper_command = match crate::assistant::shell_decision::unwrap_codex_command(&p["command"]) {
+                                    Some(u) => Some((if matches!(u.shell, crate::assistant::shell_decision::ShellKind::PowerShell) { "PowerShell" } else { "Bash" }, u.script)),
+                                    None => p["command"].as_str().map(|c| (crate::assistant::shell_decision::codex_shell_tool_name(&p["command"]), c.to_owned())),
+                                };
+                                if let (Some((paper_tool, paper_command)), true, false) = (paper_command, method.contains("ommand") && !matches!(answer, CodexApprovalAnswer::Mcp(_)), codex_guard_only) {
+                                    let paper_input = json!({"command": paper_command});
+                                    let may_be_heavy = crate::memory_guard::heavy_queue::shell_request(&paper_input, None, &self.cwd, p["cwd"].as_str(), &self.id, &self.project, "codex").is_some();
+                                    if !may_be_heavy {
+                                        if let Some(spent) = crate::papers::gate::spend_for_call(&self.server, &self.id, paper_tool, &paper_input, crate::papers::conditions::Pin::None).await {
+                                            rpc.send(&json!({"id":f["id"],"result":answer.result(true)})).await?;
+                                            let request = p["itemId"].as_str().or(p["callId"].as_str()).unwrap_or("").to_owned();
+                                            self.emit(crate::papers::gate::auto_approved_event(&request, paper_tool, &spent));
+                                            continue;
+                                        }
                                     }
                                 }
                                 if codex_guard_only && !matches!(answer, CodexApprovalAnswer::Mcp(_)) {

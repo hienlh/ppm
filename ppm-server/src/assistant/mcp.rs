@@ -634,6 +634,9 @@ mod tests {
             "session_schedule_propose_script",
             "session_schedule_claim",
             "overnight_propose",
+            // The Assistant presents papers with its own server's `paper_use`.
+            "paper_use",
+            "blind_check_submit",
         ];
         let sessions: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json"))
             .expect("collab/tools.json definitions");

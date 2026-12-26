@@ -82,6 +82,8 @@
     "org_member_add": "The agent org chart; the org entry explains it.",
     "session_set_mode": "Rare; its description is enough.",
     "session_set_model": "Rare; its description is enough.",
-    "memory_wait": "The delegated-chat entry and the memory guard's refusal say when to use it."
+    "memory_wait": "The delegated-chat entry and the memory guard's refusal say when to use it.",
+    "paper_use": "Only with a paper number the work came with; its description says what it does.",
+    "blind_check_submit": "Only when asked to check a pull request blind; its description says how."
   }
 }
