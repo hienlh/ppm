@@ -33,7 +33,7 @@ function bucket(key: UsageWindow["key"], label: string, b: LimitBucket | undefin
   };
 }
 
-const groupOf = (b: ScopedLimitBucket) => b.group ?? b.label.split(" · ")[0];
+const groupOf = (b: ScopedLimitBucket): string => b.group ?? b.label.split(" · ")[0] ?? b.label;
 const capGroup = (name: string): AgyGroup => (/gemini/i.test(name) ? "gemini" : "claudeGpt");
 
 export function antigravityWindows(a: AntigravityAccountRecord, read: UsageInfo | undefined, now = Date.now()): UsageWindow[] {

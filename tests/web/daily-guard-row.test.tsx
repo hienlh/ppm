@@ -115,7 +115,8 @@ describe("the three sections", () => {
       expect(text).not.toContain("dailyGuardState");
       expect(text).not.toContain("UTC weekdays");
     }
-    expect(read("claude-accounts-section.tsx")).toContain("entry.usage.dailyGuard");
+    // The Claude table reads it per row from that row's usage entry (`entryOf(row)?.usage.dailyGuard`).
+    expect(read("claude-accounts-section.tsx")).toContain("usage.dailyGuard");
     expect(read("account-card.tsx")).not.toContain("UTC weekdays");
     expect(Object.keys(shared)).not.toContain("dailyGuardState");
   });

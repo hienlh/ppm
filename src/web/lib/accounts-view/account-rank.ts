@@ -44,11 +44,12 @@ export function priorityForMove(
   const hasEquals = others.includes(me.priority);
   // Priorities on the side we move toward, nearest first.
   const ahead = others.filter((p) => (p - me.priority) * sign > 0).sort((a, b) => (a - b) * sign);
+  const nearest = ahead[0];
   let target: number | null = null;
   if (hasEquals && !others.includes(me.priority + sign)) target = me.priority + sign;
   // Past the neighbour; when the next group sits right behind it there is no whole number in
   // between, so it shares the neighbour's rank instead (still one rank nearer the front).
-  else if (ahead.length > 0) target = others.includes(ahead[0] + sign) ? ahead[0] : ahead[0] + sign;
+  else if (nearest !== undefined) target = others.includes(nearest + sign) ? nearest : nearest + sign;
   if (target === null || target > range.max || target < range.min) return null;
   return target;
 }
