@@ -42,6 +42,7 @@ mod cli;
 mod logs;
 mod ops;
 mod session_trace;
+mod storage_retention;
 mod files;
 #[cfg(any(target_os = "macos", test))]
 mod darwin_plist;
@@ -686,6 +687,8 @@ async fn run() -> storage::Result<()> {
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(session_trace::schedule_cleanup((*root).clone()));
+    // Card files and session baselines: pruned shortly after start and every day.
+    tokio::spawn(storage_retention::schedule((*root).clone()));
     tokio::spawn(proxy::schedule_cleanup((*root).clone()));
     ops::memory_diagnostics::start((*root).clone());
     chat_session_processes::start((*root).clone(), db_path.clone());

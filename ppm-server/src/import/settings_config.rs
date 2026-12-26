@@ -38,6 +38,8 @@ const CORE_SETTINGS_KEYS: &[&str] = &[
     "smart_approvals",
     "hard_limits_in_bypass",
     "session_trace",
+    "card_files",
+    "session_baselines",
     "share_host",
     "tunnel",
     "update_channel",

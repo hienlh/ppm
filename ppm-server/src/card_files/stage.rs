@@ -20,8 +20,6 @@ pub const CARD_FILE_MAX_BYTES: u64 = 500 * 1024 * 1024;
 pub const REPORT_FILE_PATH_MAX: usize = 1024;
 pub const TELEGRAM_UPLOAD_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const VAULT_SCAN_BYTES: usize = 8 * 1024 * 1024;
-const CARD_FILE_TTL_MS: i64 = 30 * 24 * 60 * 60_000;
-const CARD_FILES_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 const SECRET_NAMES: &[&str] = &[
     ".netrc",
@@ -518,55 +516,6 @@ pub fn remove_card_file(home: &Path, id: &str) {
     let _ = fs::remove_dir_all(super::open::view_dir(home, id));
 }
 
-pub fn prune_card_files(home: &Path, now_ms: i64) {
-    let dir = home.join("card-files");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
-    let mut kept: Vec<(String, i64, u64)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".part") {
-            if let Ok(st) = entry.metadata() {
-                if let Ok(mtime) = st.modified() {
-                    let ms = mtime
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(now_ms);
-                    if now_ms - ms > 60 * 60_000 {
-                        let _ = fs::remove_file(entry.path());
-                    }
-                }
-            }
-            continue;
-        }
-        let Some(id) = name.strip_suffix(".bin") else {
-            continue;
-        };
-        if !valid_id(id) {
-            continue;
-        }
-        if let Ok(st) = entry.metadata() {
-            let ms = st
-                .modified()
-                .ok()
-                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(now_ms);
-            kept.push((id.to_owned(), ms, st.len()));
-        }
-    }
-    kept.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut total = 0u64;
-    for (id, at, size) in kept {
-        total = total.saturating_add(size);
-        if now_ms - at <= CARD_FILE_TTL_MS && total <= CARD_FILES_MAX_BYTES {
-            continue;
-        }
-        remove_card_file(home, &id);
-    }
-}
-
 pub fn stage_report_files(
     home: &Path,
     paths: &[String],
@@ -575,7 +524,9 @@ pub fn stage_report_files(
     places: &Places,
     scrubber: &TurnSecretScrubber,
 ) -> StagedFiles {
-    prune_card_files(home, jiff::Timestamp::now().as_millisecond());
+    // The limits themselves are applied by `storage_retention` (it knows which cards are open); a half-written copy is not
+    // anyone's, so it goes here.
+    super::retention::remove_stale_parts(home, jiff::Timestamp::now().as_millisecond());
     let mut by_path: HashMap<String, Result<CardFile, String>> = HashMap::new();
     let mut copied = Vec::new();
     let mut real_seen: HashMap<PathBuf, CardFile> = HashMap::new();

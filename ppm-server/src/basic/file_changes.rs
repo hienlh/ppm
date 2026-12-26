@@ -29,6 +29,7 @@ mod turn_revert;
 pub(crate) mod capture;
 pub(crate) mod codex_patch;
 pub(crate) mod shell;
+pub(crate) mod retention;
 
 pub fn routes() -> Router<Server> {
     const B: &str = "/api/project/{name}/chat/sessions/{id}/file-changes";

@@ -6,14 +6,28 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Loader2, RefreshCw } from "@/lib/icons";
-import { getStorageOverview } from "@/lib/api-settings";
+import { getStorageOverview, updateCardFilesLimits, updateSessionBaselinesLimits } from "@/lib/api-settings";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { formatBytes } from "@/lib/format-bytes";
 import { formatRelativeDate } from "@/lib/format-date";
 import { QueryAuditSection } from "./query-audit-section";
 import { SectionHeader } from "./settings-rows";
+import { StorageRetentionBlock } from "./storage-retention-block";
 import { StorageSessionTraceBlock } from "./storage-session-trace-block";
-import type { StorageBackups, StorageOverview, StorageSessionTrace } from "../../../shared/storage-settings";
+import {
+  BASELINES_MIN_RETENTION_DAYS,
+  BASELINES_MIN_SIZE_MB,
+  CARD_FILES_MIN_RETENTION_DAYS,
+  CARD_FILES_MIN_SIZE_MB,
+  type StorageBackups,
+  type StorageCardFiles,
+  type StorageOverview,
+  type StorageSessionBaselines,
+  type StorageSessionTrace,
+} from "../../../shared/storage-settings";
+
+const CARD_FILES_RULES = { minDays: CARD_FILES_MIN_RETENTION_DAYS, minSizeMb: CARD_FILES_MIN_SIZE_MB, sizeOptional: false };
+const BASELINES_RULES = { minDays: BASELINES_MIN_RETENTION_DAYS, minSizeMb: BASELINES_MIN_SIZE_MB, sizeOptional: true };
 
 /** A label/value row; the value wraps anywhere because paths are one long unbreakable word. */
 function Fact({ label, value }: { label: string; value: string }) {
@@ -51,9 +65,19 @@ export function StorageSettingsSection() {
   useEffect(() => { void load(); }, [load]);
   // Trace limits changed elsewhere (another device, `ppm settings trace set`).
   useSettingsChanged("session-trace", () => void load());
+  useSettingsChanged("card-files", () => void load());
+  useSettingsChanged("session-baselines", () => void load());
 
   const onTraceSaved = useCallback((sessionTrace: StorageSessionTrace) => {
     setOverview((prev) => (prev ? { ...prev, sessionTrace } : prev));
+  }, []);
+
+  const onCardFilesSaved = useCallback((cardFiles: StorageCardFiles) => {
+    setOverview((prev) => (prev ? { ...prev, cardFiles } : prev));
+  }, []);
+
+  const onBaselinesSaved = useCallback((sessionBaselines: StorageSessionBaselines) => {
+    setOverview((prev) => (prev ? { ...prev, sessionBaselines } : prev));
   }, []);
 
   return (
@@ -112,6 +136,39 @@ export function StorageSettingsSection() {
             <SectionHeader title="Session trace">Every chat turn's inputs and events, kept for debugging.</SectionHeader>
             <StorageSessionTraceBlock trace={overview.sessionTrace} onSaved={onTraceSaved} />
           </section>
+
+          {/* Only the Rust server reports these two folders. */}
+          {overview.cardFiles && (
+            <section className="space-y-3">
+              <SectionHeader title="Card files">Videos, images and documents that cards carry, copied so the card still shows them later.</SectionHeader>
+              <StorageRetentionBlock
+                name="Card files"
+                folder={overview.cardFiles}
+                countLabel={`${overview.cardFiles.fileCount.toLocaleString()} files`}
+                oldestLabel="Oldest file"
+                rules={CARD_FILES_RULES}
+                hint="Files of closed cards go first once either limit is passed; an open card's files stay a while longer."
+                save={updateCardFilesLimits}
+                onSaved={onCardFilesSaved}
+              />
+            </section>
+          )}
+
+          {overview.sessionBaselines && (
+            <section className="space-y-3">
+              <SectionHeader title="File-review copies">What each chat's files looked like before it changed them, so Review can show and undo the change.</SectionHeader>
+              <StorageRetentionBlock
+                name="File-review copies"
+                folder={overview.sessionBaselines}
+                countLabel={`${overview.sessionBaselines.sessionCount.toLocaleString()} chats`}
+                oldestLabel="Longest idle chat last wrote"
+                rules={BASELINES_RULES}
+                hint="A chat's copies go with the chat, or after this many days without a write. A chat that is open is never pruned."
+                save={updateSessionBaselinesLimits}
+                onSaved={onBaselinesSaved}
+              />
+            </section>
+          )}
         </>
       )}
 
