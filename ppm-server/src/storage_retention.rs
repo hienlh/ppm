@@ -207,13 +207,13 @@ fn body_object(body: &Bytes) -> Result<Map<String, Value>, Failure> {
 fn field(body: &Map<String, Value>, name: &str, current: i64, min: i64, max: i64) -> Result<i64, Failure> {
     match body.get(name) {
         None => Ok(current),
-        Some(v) => whole(v).filter(|n| (min..=max).contains(n)).ok_or_else(|| bad(&format!("{name} must be a whole number from {min} to {max}"))),
+        Some(v) => whole(v).filter(|n| (min..=max).contains(n)).ok_or_else(|| bad(format!("{name} must be a whole number from {min} to {max}"))),
     }
 }
 
 fn reject_unknown(body: &Map<String, Value>) -> Result<(), Failure> {
     match body.keys().find(|k| !matches!(k.as_str(), "retention_days" | "max_size_mb")) {
-        Some(k) => Err(bad(&format!("Unknown field {k}"))),
+        Some(k) => Err(bad(format!("Unknown field {k}"))),
         None => Ok(()),
     }
 }
