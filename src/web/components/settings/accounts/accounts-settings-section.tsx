@@ -105,9 +105,9 @@ export function AccountsSettingsSection() {
       {active === "claude" ? (
         <ClaudeAccountsSection focusAccountId={focusId} onCount={(c) => reportCount("claude", c)} />
       ) : active === "codex" ? (
-        <CodexAccountsSection />
+        <CodexAccountsSection focusAccountId={focusId} onCount={(c) => reportCount("codex", c)} />
       ) : (
-        <AntigravityAccountsSection />
+        <AntigravityAccountsSection focusAccountId={focusId} onCount={(c) => reportCount("antigravity", c)} />
       )}
     </div>
   );
