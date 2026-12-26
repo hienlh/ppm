@@ -152,6 +152,8 @@ const lineOf = async (pg, name, states) => {
   assert.ok(!text.includes("undefined") && !text.includes("mcp__ppm-sessions__"), `${name}: ${text}`);
   return [row, text];
 };
+// The label and the detail are separate parts of the line: each is checked on its own, and a miss names the line.
+const hasParts = (text, ...parts) => assert.ok(parts.every((p) => text.includes(p)), `expected ${JSON.stringify(parts)} in: ${text}`);
 const results = [];
 const pass = (name, detail = {}) => { results.push({ name, ...detail }); console.log("PASS " + name); };
 
@@ -173,7 +175,7 @@ try {
   assert.ok((await lineOf(page, "ext_run", ["error"]))[1].includes("Run extension command"));
   assert.ok((await lineOf(page, "design_create", ["done"]))[1].includes("Created design"));
   assert.ok(existsSync(join(alpha, "..", "alpha-wt", "README.md")), "the worktree was added at once");
-  assert.ok((await lineOf(page, "git_worktree", ["done"]))[1].includes("Added worktree · alpha-wt · wt"));
+  hasParts((await lineOf(page, "git_worktree", ["done"]))[1], "Added worktree", "alpha-wt · wt");
   pass("direct tools read their answers");
 
   since = (await requests()).length;
@@ -198,7 +200,7 @@ try {
   await lineOf(page, "git_worktree", ["running"]);
   await shot(page, "desktop-card-running");
   await card.getByRole("button", { name: "Allow once" }).click();
-  assert.ok((await lineOf(page, "git_worktree", ["done"]))[1].includes("Removed worktree · alpha-wt"));
+  hasParts((await lineOf(page, "git_worktree", ["done"]))[1], "Removed worktree", "alpha-wt");
   assert.ok(!existsSync(join(alpha, "..", "alpha-wt")), "removed once allowed");
   pass("a card-gated remove runs after Allow");
 
@@ -227,7 +229,7 @@ try {
   assert.ok(a.height <= 28.5, `phone buttons keep the chip row's height (got ${a.height})`);
   await shot(phone, "phone-card");
   await deny.tap();
-  assert.ok((await lineOf(phone, "ext_install", ["error"]))[1].includes("Install extension · ppm-ext-hello"));
+  hasParts((await lineOf(phone, "ext_install", ["error"]))[1], "Install extension", "ppm-ext-hello");
   assert.ok(!existsSync(join(rsHome, "extensions", "node_modules", "ppm-ext-hello")), "nothing installed");
   await shot(phone, "phone-lines");
   pass("phone: lines fit, Deny installs nothing");
