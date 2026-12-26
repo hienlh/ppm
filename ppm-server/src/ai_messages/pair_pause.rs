@@ -101,9 +101,9 @@ pub(crate) async fn reopen_expired(s: &Server) {
                 done.push(v);
             }
         }
-        // A pause with no card (it could not be filed) lifts too.
+        // A pause whose card was not open (it could not be filed, or the user dismissed it) lifts too.
         db.execute(
-            "UPDATE ai_message_pairs SET consecutive=0, closed_at=NULL, last_from=NULL WHERE closed_at IS NOT NULL AND closed_at<=?1 AND card_id IS NULL",
+            "UPDATE ai_message_pairs SET consecutive=0, closed_at=NULL, card_id=NULL, last_from=NULL WHERE closed_at IS NOT NULL AND closed_at<=?1",
             [now - minutes * 60_000],
         )?;
         Ok(done)

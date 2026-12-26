@@ -465,6 +465,10 @@ async fn call_inner(
                 if !pairs::is_paused(db, pairs::ASSISTANT, &member, now)? {
                     return Ok(None);
                 }
+                // The secret check runs after this one here: words that look like a secret are never kept on the card.
+                if !super::secret_guard::find_secrets(&text).is_empty() {
+                    return Ok(Some(None));
+                }
                 Ok(Some(pairs::hold(db, pairs::ASSISTANT, &member, &sender, crate::assistant::sessions::PROJECT, "PPM Assistant", &text, now)?))
             })
             .await?;
