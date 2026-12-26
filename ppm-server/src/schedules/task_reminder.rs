@@ -126,13 +126,14 @@ pub fn link_of(db: &Connection, task_id: Option<&str>) -> Value {
 
 /// Deletes the reminders of every task that is closed, deleted or gone; the ids of the schedules removed.
 pub fn drop_finished(db: &Connection) -> rusqlite::Result<Vec<i64>> {
-    db.prepare(
-        "DELETE FROM schedules WHERE task_id IS NOT NULL AND NOT EXISTS (
-           SELECT 1 FROM tasks t JOIN task_statuses s ON s.id=t.status_id WHERE t.id=schedules.task_id AND t.deleted_at IS NULL AND s.base_group<>'closed')
-         RETURNING id",
-    )?
-    .query_map([], |r| r.get::<_, i64>(0))?
-    .collect()
+    const FINISHED: &str = "FROM schedules WHERE task_id IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM tasks t JOIN task_statuses s ON s.id=t.status_id WHERE t.id=schedules.task_id AND t.deleted_at IS NULL AND s.base_group<>'closed')";
+    // Asked by a read first: a DELETE takes the database's write lock even when it deletes nothing, and this runs after
+    // every task write and schedule change.
+    if !crate::storage::write_guard::any_row(db, &format!("SELECT 1 {FINISHED}"))? {
+        return Ok(Vec::new());
+    }
+    db.prepare(&format!("DELETE {FINISHED} RETURNING id"))?.query_map([], |r| r.get::<_, i64>(0))?.collect()
 }
 
 /// Runs the cleanup and tells open windows when anything went.
@@ -310,6 +311,28 @@ fn code_fail(status: StatusCode, code: &str, message: &str) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleanup_that_finds_nothing_never_asks_for_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        let holder = Connection::open(dir.path().join("ppm-rs.db")).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (gone, waited) = crate::storage::busy_wait::with_limit(std::time::Duration::from_millis(200), || drop_finished(&db));
+        holder.execute_batch("COMMIT").unwrap();
+        assert_eq!(gone.unwrap(), Vec::<i64>::new());
+        assert_eq!(waited, std::time::Duration::ZERO, "it did not wait for the lock");
+
+        // A reminder whose task is gone is deleted, and named.
+        db.execute(
+            "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,task_id) VALUES('r','0 9 * * *','claude','/p','x','session','no-such-task')",
+            [],
+        )
+        .unwrap();
+        let id: i64 = db.query_row("SELECT id FROM schedules", [], |r| r.get(0)).unwrap();
+        assert_eq!(drop_finished(&db).unwrap(), vec![id]);
+        assert_eq!(drop_finished(&db).unwrap(), Vec::<i64>::new());
+    }
 
     #[test]
     fn reads_task_references() {

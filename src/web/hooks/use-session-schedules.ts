@@ -1,13 +1,14 @@
 /**
  * The session schedules of one chat, for its footer chip. Asked for once per chat and again on
  * every `schedules:changed` (any write to `/api/schedules`, and each delivery or pause the server
- * makes), so the chip follows a schedule the AI adds mid-turn without polling.
+ * makes; bursts and hidden pages are handled by `watchSchedules`), so the chip follows a schedule
+ * the AI adds mid-turn without polling.
  *
  * The server matches the chat under every id it had, so the id the tab holds is enough.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api-client";
-import { SCHEDULES_CHANGED_EVENT } from "./use-schedules";
+import { watchSchedules } from "./use-schedules";
 import type { ScheduleView } from "../../types/scheduler";
 
 export function useSessionSchedules(sessionId: string | null | undefined) {
@@ -28,10 +29,7 @@ export function useSessionSchedules(sessionId: string | null | undefined) {
 
   useEffect(() => {
     setSchedules([]);
-    void refetch();
-    const onChanged = () => { void refetch(); };
-    window.addEventListener(SCHEDULES_CHANGED_EVENT, onChanged);
-    return () => window.removeEventListener(SCHEDULES_CHANGED_EVENT, onChanged);
+    return watchSchedules(refetch);
   }, [refetch]);
 
   return { schedules, refetch };

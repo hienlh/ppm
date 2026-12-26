@@ -1,19 +1,19 @@
 /**
  * Every schedule as the Schedules window lists it (`GET /api/schedules`), shared by the rail's
  * button, the drawer's tile and the window or tab, so one fetch feeds all of them. The feed runs
- * while anything that shows schedules is mounted (`useSchedulesFeed`): it reads once, re-reads on
- * every `schedules:changed` (any write, from any device or the Assistant), polls every 30 s while
- * the page is visible for runs that start and end on their own, and moves `now` on every 30 s so
- * "in 8h 10m" and the 24-hour count stay true without a fetch.
+ * while anything that shows schedules is mounted (`useSchedulesFeed`): it reads once, then again
+ * only when the server says the schedules changed (`watchSchedules`: any write, a run that starts
+ * or ends, from any device or the Assistant), and moves `now` every 30 s so "in 8h 10m" and the
+ * 24-hour count stay true without a fetch. It never polls: the list is about 300 KB.
  */
 import { useEffect } from "react";
 import { create } from "zustand";
 import { api } from "@/lib/api-client";
-import { SCHEDULES_CHANGED_EVENT } from "@/hooks/use-schedules";
+import { watchSchedules } from "@/hooks/use-schedules";
 import { railSummary } from "../../shared/schedule-attention";
 import type { ScheduleOverview } from "../../types/scheduler";
 
-const POLL_MS = 30_000;
+const CLOCK_MS = 30_000;
 
 interface SchedulesOverviewState {
   list: ScheduleOverview[];
@@ -69,19 +69,11 @@ let stop: (() => void) | null = null;
 
 function startFeed(): () => void {
   const { refetch } = useSchedulesOverviewStore.getState();
-  void refetch();
-  const onChanged = () => { void refetch(); };
-  const poll = setInterval(() => {
-    if (document.visibilityState === "visible") void refetch();
-    else useSchedulesOverviewStore.setState({ now: Date.now() });
-  }, POLL_MS);
-  const onVisible = () => { if (document.visibilityState === "visible") void refetch(); };
-  window.addEventListener(SCHEDULES_CHANGED_EVENT, onChanged);
-  document.addEventListener("visibilitychange", onVisible);
+  const stopWatching = watchSchedules(refetch);
+  const clock = setInterval(() => useSchedulesOverviewStore.setState({ now: Date.now() }), CLOCK_MS);
   return () => {
-    clearInterval(poll);
-    window.removeEventListener(SCHEDULES_CHANGED_EVENT, onChanged);
-    document.removeEventListener("visibilitychange", onVisible);
+    stopWatching();
+    clearInterval(clock);
   };
 }
 
