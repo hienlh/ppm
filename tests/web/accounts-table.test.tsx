@@ -120,7 +120,9 @@ describe("table", () => {
     const c = view.container;
     expect(c.querySelector('[data-testid="accounts-table"]')!.getAttribute("data-tier")).toBe("mid");
     expect(c.textContent).not.toContain("Fable weekly");
-    expect(c.querySelector('[data-account-id="work"] [data-testid="account-name"]')!.parentElement!.querySelector('[data-testid="account-chats-chip"]')).not.toBeNull();
+    // The chip moves out of its column into the account cell's second line, so the name keeps its own line.
+    expect(c.querySelector('[data-account-id="work"] [data-testid="account-name"]')!.parentElement!.querySelector('[data-testid="account-chats-chip"]')).toBeNull();
+    expect(c.querySelector('[data-account-id="work"] [data-testid="account-chats-chip"]')).not.toBeNull();
     await view.unmount();
   });
 });

@@ -67,18 +67,22 @@ export function AccountTableRow({ row, layout, open, onToggleOpen, actions, chat
       data-state={row.state}
     >
       {layout.columns.includes("rank") && <span className="text-center font-mono text-xs text-text-subtle" data-testid="account-rank">{row.rank ?? ""}</span>}
-      <div className="min-w-0">
+      {/* The name keeps its line (with its state); every other chip goes on the second line, before plan · email,
+          so a narrow window never squeezes the name away or pushes a chip over the next column. */}
+      <div className="min-w-0 overflow-hidden py-1.5">
         <div className={`flex min-w-0 items-center gap-1.5 text-[13px] font-medium ${dim ? "text-text-subtle" : ""}`}>
-          <span className="truncate" data-testid="account-name">{row.name}</span>
+          <span className="min-w-[3rem] truncate" data-testid="account-name">{row.name}</span>
           <AccountStatePill row={row} />
+        </div>
+        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-text-subtle">
           {actions.renderRowChips?.(row)}
           {row.usageError && !problem && (
             <span title={row.usageError} aria-label={row.usageError} data-testid="account-read-failed"><TriangleAlert className="size-3.5 shrink-0 text-warning" /></span>
           )}
-          {layout.chatsAsChip && <AccountChatsChip row={row} chats={chats} asPill />}
+          {layout.chatsAsChip && <span onClick={stop} className="shrink-0"><AccountChatsChip row={row} chats={chats} asPill /></span>}
           {layout.resetsAsChip && <FreeResetsChip row={row} />}
+          <span className="min-w-0 truncate">{[row.plan, row.email].filter(Boolean).join(" · ") || "\u00a0"}</span>
         </div>
-        <div className="mt-0.5 truncate text-[11px] text-text-subtle">{[row.plan, row.email].filter(Boolean).join(" · ") || "\u00a0"}</div>
       </div>
       {problem
         ? <ProblemCell row={row} actions={actions} span={windowCols.length} />

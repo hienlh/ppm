@@ -194,13 +194,27 @@ const noSideScroll = async (page) => page.locator('[data-testid="accounts-table"
   await call("PATCH", "/api/accounts/spare", { status: "disabled" });
   console.log("[ok] 1440");
 
+  // The design's 1024 and 900 px are the Settings *window's* widths: the app's own sidebar sits beside the maximized
+  // window, so the viewport is set to whatever makes the window that wide.
+  const settingsWindow = page.locator('[data-window-kind="settings"]');
+  const windowWidth = async () => Math.round(await settingsWindow.evaluate((el) => el.getBoundingClientRect().width));
   for (const [w, tier] of [[1024, "mid"], [900, "narrow"]]) {
-    await page.setViewportSize({ width: w, height: 800 });
-    await page.waitForTimeout(600);
-    console.log(`[${w}] table width`, await tableWidth());
+    for (let i = 0, vw = w + (1440 - (await windowWidth())); i < 3; i++) {
+      await page.setViewportSize({ width: vw, height: 800 });
+      await page.waitForTimeout(500);
+      const got = await windowWidth();
+      if (got === w) break;
+      vw += w - got;
+    }
+    console.log(`[${w}] window width`, await windowWidth(), "table width", await tableWidth());
+    assert.ok(Math.abs((await windowWidth()) - w) <= 2, `the Settings window is ${w} px wide`);
     assert.equal(await table.getAttribute("data-tier"), tier, `${w}: ${tier} columns`);
     assert.equal(await table.getByText("Fable weekly", { exact: true }).count(), 0, `${w}: Fable moves into the opened row`);
-    assert.equal(await table.locator('[data-account-id="work"] [data-testid="account-chats-chip"]').count(), 1, `${w}: chats beside the name`);
+    assert.equal(await table.locator('[data-account-id="work"] [data-testid="account-chats-chip"]').count(), 1, `${w}: chats under the name`);
+    // Every name stays readable: none squeezed to nothing by the chips beside it.
+    for (const width of await table.locator('[data-testid="account-name"]').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().width))) {
+      assert.ok(width >= 40, `${w}: a name is ${width}px wide`);
+    }
     if (tier === "narrow") {
       assert.ok(await table.locator('[data-account-id="night"] [data-testid="account-resets-chip"]').count() === 1, "900: free resets as a chip");
       assert.equal(await page.getByTestId("accounts-summary").getAttribute("data-compact"), "1", "900: summary 2 × 2");

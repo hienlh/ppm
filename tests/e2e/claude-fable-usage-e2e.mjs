@@ -123,8 +123,12 @@ const shoot = async (name, viewport) => {
     await line.waitFor({ timeout: 10_000 });
     texts.push(await line.innerText());
     assert.equal(await detail.locator('[data-testid="account-limit"][data-window="fable"]').count(), 1, `${id}: the Fable weekly bar it speaks of`);
-    // The details end inside the pane that holds them.
-    const fits = await detail.evaluate((el) => { const p = el.closest('[data-testid="accounts-pane"]'); const a = el.getBoundingClientRect(), b = p.getBoundingClientRect(); return a.left >= b.left - 1 && a.right <= b.right + 1; });
+    // The details end inside what holds them: the Accounts pane on a desktop, the screen in a phone's bottom sheet.
+    const fits = await detail.evaluate((el) => {
+      const p = el.closest('[data-testid="accounts-pane"]');
+      const a = el.getBoundingClientRect(), b = p ? p.getBoundingClientRect() : { left: 0, right: window.innerWidth };
+      return a.left >= b.left - 1 && a.right <= b.right + 1;
+    });
     assert.ok(fits, `${id}: details fit the pane`);
     lastDetail = detail;
     if (viewport.width <= 600) await closeSheet(page);
