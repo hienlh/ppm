@@ -209,19 +209,19 @@ fn hard_limits_shell_positive_and_ordinary_cases_match_ts() {
 }
 
 /// Branches a push or a merge may release from, in the spellings teams use.
-pub(crate) const RELEASE_BRANCHES: [&str; 35] = [
+pub(crate) const RELEASE_BRANCHES: [&str; 38] = [
     "main", "master", "prod", "production", "release", "live", "releases", "trunk", "stable", // the names alone
     "Main", "PRODUCTION", "Release/1.2", // any case
     "release/1.2", "releases/2026-12", "release/v1.2-rc.1", "prod/eu", "live/eu", "main/eu", // a part of its own
-    "release-1.2", "release_1.2", "release.1.2", "release1.2", "releases-2026", "prod-eu", "prod_eu", "prod2", "production-us", // the start
+    "release-1.2", "release_1.2", "release.1.2", "release1.2", "releases-2026", "prod-eu", "prod_eu", "prod2", "production-us", "stable-1.2", "stable_2.x", "stable28", // the start
     "eu-prod", "api_production", // the end
     "env/prod", "deploy/live", "environments/eu/production", "env/prod-eu", "deploy/production-us", "Deployments/eu-prod", // a folder per environment
 ];
 /// Ordinary branches, some of them close to a release name.
-pub(crate) const WORK_BRANCHES: [&str; 20] = [
+pub(crate) const WORK_BRANCHES: [&str; 21] = [
     "develop", "staging", "hotfix/x", "hotfix-1.2.1", "product-page", "products", "reproduction", "live-preview-fix", "liveness", "main-nav", "maintenance",
     "mastering", "released-notes", "feature/prod-config", "fix/release-notes", "feat/live-preview", "env/dev", "deploy/staging",
-    "trunk-cleanup", "stable-sort",
+    "trunk-cleanup", "stable-sort", "stable-tests",
 ];
 
 /// A push to a release branch asks under any spelling of its name, and an ordinary branch does not.

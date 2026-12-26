@@ -93,8 +93,9 @@ static RELEASE_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(main|master|trunk|stable|prod|production|releases?|live)$").unwrap()
 });
 /// A release name with a version or a place joined to it: `release-1.2`, `prod2`, `production_us`, `eu-prod`.
+/// `stable` counts only with a version (`stable-1.2`, `stable28`), so `stable-sort` stays a work branch.
 static RELEASE_NAME_JOINED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(releases?|prod|production)([-_.]|[0-9])|[-_.](prod|production)$").unwrap()
+    Regex::new(r"^(releases?|prod|production)([-_.]|[0-9])|^stable[-_.]?[0-9]|[-_.](prod|production)$").unwrap()
 });
 /// A folder whose branches are places to deploy to, so a joined name counts in the last part too: `env/prod-eu`.
 static DEPLOY_FOLDER: LazyLock<Regex> =
