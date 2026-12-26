@@ -207,7 +207,7 @@ async fn socket_commands_refuse_in_ai_chat() {
     let mut chat = CliClient::with_chat_token(ctx(dir.path(), None), Some("chat-token".into()));
     assert_eq!(chat.socket_refusal(), Some(SOCKET_REFUSAL));
     // `ppm chat send`, `resume` and `stop` open the socket through `socket_endpoint`: refused before anything is asked.
-    let err = chat.socket_endpoint().await.unwrap_err();
+    let err = chat.socket_endpoint().await.err().expect("a chat client is refused the socket");
     assert!(matches!(err, ClientError::ServerRefused(ref m) if m == SOCKET_REFUSAL), "{err}");
     for tool in ["send_to_session", "create_session", "session_status"] {
         assert!(SOCKET_REFUSAL.contains(tool), "{tool}");
