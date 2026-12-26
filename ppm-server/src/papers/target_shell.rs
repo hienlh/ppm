@@ -221,14 +221,18 @@ pub(crate) fn message_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let parts: Vec<&str> = path.split('/').collect();
+    // `.` and `..` would let curl reach another path of the same host.
+    if parts.iter().any(|p| matches!(*p, "." | "..")) {
+        return false;
+    }
     let word = |p: &str, extra: &[u8]| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || extra.contains(&b));
     const TEAMS: &str = ".webhook.office.com";
     match host {
-        "hooks.slack.com" => parts.len() == 4 && parts[0] == "services" && parts[1..].iter().all(|p| word(*p, b"")),
+        "hooks.slack.com" => parts.len() == 4 && parts[0] == "services" && parts[1..].iter().copied().all(|p| word(p, b"")),
         "discord.com" | "discordapp.com" => parts.len() == 4 && parts[0] == "api" && parts[1] == "webhooks" && !parts[2].is_empty() && parts[2].bytes().all(|b| b.is_ascii_digit()) && word(parts[3], b""),
         "api.telegram.org" => parts.len() == 2 && parts[0].len() > 3 && parts[0].starts_with("bot") && word(&parts[0][3..], b":") && parts[1] == "sendMessage",
         h if h.len() > TEAMS.len() && h.ends_with(TEAMS) && word(&h[..h.len() - TEAMS.len()], b"") => {
-            parts.len() >= 2 && parts[0] == "webhookb2" && parts[1..].iter().all(|p| word(*p, b"@."))
+            parts.len() >= 2 && parts[0] == "webhookb2" && parts[1..].iter().copied().all(|p| word(p, b"@."))
         }
         _ => false,
     }
@@ -247,8 +251,9 @@ pub(crate) fn of_call(bare: &str, input: &Value) -> Option<Target> {
     Some(Target { kind: "message", locked: json!({"tool": SHELL, "shell": shell, "kind": "message", "command": command}), label: "Send a message".into() })
 }
 
+/// A branch a merge paper may name: letters, digits and `-_./` only, so it goes into a GitHub address as it is.
 fn branch_shaped(b: &str) -> bool {
-    !b.is_empty() && b.len() <= 250 && !b.contains("..") && b.bytes().all(|c| c.is_ascii_graphic() && !matches!(c, b'~' | b'^' | b':' | b'\\' | b'?' | b'*' | b'['))
+    !b.is_empty() && b.len() <= 250 && !b.contains("..") && !b.starts_with('/') && b.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'))
 }
 
 fn short(command: &str) -> String {

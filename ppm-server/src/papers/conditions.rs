@@ -156,9 +156,12 @@ async fn fetch_declared(repo: &str, base: &str) -> Result<Option<Vec<String>>, S
 /// The `.ppm/papers.json` on `base` of `repo` on GitHub, read through `gh`; none when the branch has no such file.
 #[cfg(not(test))]
 async fn fetch_declared(repo: &str, base: &str) -> Result<Option<Vec<String>>, String> {
-    let path = format!("repos/{repo}/contents/{PROJECT_FILE}?ref={base}");
+    // `ref` as a field of a GET, so gh encodes it; the branch is GitHub's own name for the PR's base, which exists while
+    // the PR is open, so a 404 here is the file missing from it.
+    let path = format!("repos/{repo}/contents/{PROJECT_FILE}");
+    let reference = format!("ref={base}");
     let mut cmd = crate::hidden_spawn::tokio_command("gh");
-    cmd.args(["api", "-H", "Accept: application/vnd.github.raw+json", &path]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.args(["api", "-X", "GET", "-H", "Accept: application/vnd.github.raw+json", &path, "-f", &reference]).stdin(std::process::Stdio::null()).kill_on_drop(true);
     let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| "gh took longer than 30 seconds to answer".to_owned())?
@@ -262,7 +265,8 @@ pub(crate) async fn check(s: &Server, paper: &Paper, command: Option<&str>, pin:
             // The paths declared when the user signed, and any declared since on the base branch or in the folder: the
             // chat's own folder cannot narrow them.
             let locked: Vec<String> = paper.target["declaredPaths"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-            let globs = all_declared(repo, paper.target["base"].as_str().unwrap_or(""), &path, &locked).await?;
+            // A paper that needs a blind check anyway does not wait on GitHub for the declaration.
+            let globs = if paper.target["blindCheck"] == true { locked } else { all_declared(repo, paper.target["base"].as_str().unwrap_or(""), &path, &locked).await? };
             if needs_blind_check(&paper.target, &view, &globs) {
                 let mut excluded = holders.to_vec();
                 excluded.extend([paper.chat_id.clone(), paper.proposed_by.clone()]);

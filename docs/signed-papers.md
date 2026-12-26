@@ -110,6 +110,12 @@ Smart hard limits' production, delete, secret and permission kinds). Tested to n
   cannot name its copy of the draft, so the paper is not used (no use is spent).
 - Whether Codex's command string quotes exactly the arguments it runs on Windows is not proven; the plain set keeps the
   words PPM reads and the words a shell passes the same for the commands papers allow.
+- A webhook address or a Telegram bot token in a signed `curl` command is itself a secret, and it shows on the card, in
+  the paper book and on Telegram. Prefer `gh` comments; hiding the secret part is still to come.
+- `curl -q` reads no config file, but nothing stops `gh` reading its own (`~/.config/gh`, `GH_HOST`, `GH_TOKEN`) or a
+  shell alias: a chat that can write those can still change what a signed `gh` command does.
+- Papers signed before these rules (a `curl` without `-q`, a merge with `--subject` or `--body`) no longer match: they
+  fail safe, and the card is shown as before.
 - A paper names a chat by the id given at signing; a Codex chat renamed later is still matched through its ids.
 - The paper tools on `ppm-sessions` are not in Settings → Tools' switch list (`chat/tool-names.json`): they stay on.
 - The Assistant cannot use a paper in an unattended turn for `send_to_session` to a non-manager chat: `collab/send.rs`
