@@ -1,7 +1,7 @@
 ---
 phase: 1
 title: "Phase 1: chat-cli-token"
-status: todo
+status: implemented (chưa build/test, chờ Mac)
 priority: P1
 effort: "1d"
 dependencies: []
@@ -47,3 +47,7 @@ Mỗi chat AI (Claude, Codex, Antigravity, Assistant) nhận một chat token ri
 
 ## Assistant
 Không có setting mới. Danh sách route là code, không phải setting (YAGNI).
+
+## Trạng thái
+- Đã viết code và test, chưa build (máy này không chạy cargo). Báo cáo: `plans/reports/261226-fullstack-p1-chat-cli-token.md`.
+- Khác kế hoạch: module là `chat_cli_token.rs` / `chat_cli_token_routes.rs` (không phải `chat_token_routes.rs`); `cli/hello` không cần trong danh sách vì route đó nằm ngoài `protect`; header `X-PPM-AI-Chat` chưa đổi sang `Caller` (để phase sau).

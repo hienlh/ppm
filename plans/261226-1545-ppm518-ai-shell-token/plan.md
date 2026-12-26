@@ -31,7 +31,7 @@ created: 2026-12-26
 ## Phases
 | # | Phase | Status |
 |---|-------|--------|
-| 1 | [Phần 1 · Chat token cho shell AI](./phase-01-chat-cli-token.md) | Pending |
+| 1 | [Phần 1 · Chat token cho shell AI](./phase-01-chat-cli-token.md) | Implemented, chờ build/test trên Mac |
 | 2 | [Phần 1 · Đóng cửa CLI và guard](./phase-02-cli-doors-and-guards.md) | Pending |
 | 3 | [Phần 1 · Chặn lộ token hẹp](./phase-03-narrow-token-leaks.md) | Pending |
 | 4 | [Phần 1 · Tool MCP thay CLI, thẻ, instructions](./phase-04-mcp-replacements-and-cards.md) | Pending |
