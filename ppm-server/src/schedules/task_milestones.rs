@@ -552,23 +552,23 @@ mod tests {
     fn a_pass_over_many_times_works_out_each_chat_once() {
         let (_dir, db, _) = scratch();
         let now = jiff::Timestamp::now().as_millisecond();
-        many_times(&db, 60, now);
+        many_times(&db, 20, now);
 
         reset_probes();
         let started = std::time::Instant::now();
         let first = reconcile(&db, now).unwrap();
         let took = started.elapsed();
-        assert_eq!(first.created.len(), 60, "{first:?}");
-        // Sixty times, one working chat, one manager: the AI config is read once and each chat is resolved once.
+        assert_eq!(first.created.len(), 20, "{first:?}");
+        // Twenty times (the most one chat may hold), one working chat, one manager: the AI config is read once and each chat is resolved once.
         assert_eq!(probe(&probes::AI_LOADS), 1, "the AI config is read once per pass, not once per time");
         assert_eq!(probe(&probes::RESOLVES), 1, "the working chat resolves once (the manager is never asked)");
-        eprintln!("pass over 60 new times: {took:?}, ai loads {}, resolves {}", probe(&probes::AI_LOADS), probe(&probes::RESOLVES));
+        eprintln!("pass over 20 new times: {took:?}, ai loads {}, resolves {}", probe(&probes::AI_LOADS), probe(&probes::RESOLVES));
 
         // A pass that finds everything scheduled still looks at each unfired schedule's chat, with the same single read.
         reset_probes();
         let started = std::time::Instant::now();
         assert_eq!(reconcile(&db, now).unwrap(), Changes::default());
-        eprintln!("steady pass over 60 scheduled times: {:?}, ai loads {}, resolves {}", started.elapsed(), probe(&probes::AI_LOADS), probe(&probes::RESOLVES));
+        eprintln!("steady pass over 20 scheduled times: {:?}, ai loads {}, resolves {}", started.elapsed(), probe(&probes::AI_LOADS), probe(&probes::RESOLVES));
         assert_eq!(probe(&probes::AI_LOADS), 1);
         assert_eq!(probe(&probes::RESOLVES), 1);
     }
