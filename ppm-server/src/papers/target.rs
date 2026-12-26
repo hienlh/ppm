@@ -166,16 +166,31 @@ fn session_message_for_paper(args: &Value) -> Result<Target, String> {
         return Err("`sessionId` is not a chat id.".into());
     }
     let sha = match (args["message"].as_str(), text(args, "textSha256")) {
+        // The secret guard stands whatever a paper says: such a message is shown to the user each time, never signed
+        // in advance (and a card never carries a secret).
+        (Some(m), _) if crate::collab::assistant_guards::looks_like_secret(m, &[]) => {
+            return Err("The message looks like it carries a secret (a key, token or password), so no paper may allow it: PPM shows such a message to the user each time.".into())
+        }
         (Some(m), _) if !m.trim().is_empty() => super::store::sha256_hex(m),
         (None, Some(h)) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => h.to_ascii_lowercase(),
         _ => return Err("`message` is required: the exact text the paper allows.".into()),
     };
+    // The mode the target chat ran in when the user signed (read by PPM when proposing, never taken from the AI): the
+    // message goes only while it still runs in that mode (`gate::same_mode`). A paper signed before modes were locked
+    // names none.
+    let mode = match &args["targetMode"] {
+        Value::Null => None,
+        Value::String(m) if !m.is_empty() && m.len() <= 40 && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => Some(m.clone()),
+        _ => return Err("`targetMode` must be a permission mode.".into()),
+    };
     let short: String = target.chars().take(8).collect();
-    Ok(Target {
-        kind: "session_message",
-        locked: json!({"tool": SESSION_COLLAB, "target": target, "textSha256": sha}),
-        label: format!("Send chat {short} one exact message (sha256 {})", &sha[..12]),
-    })
+    let mut locked = json!({"tool": SESSION_COLLAB, "target": target, "textSha256": sha});
+    let mut label = format!("Send chat {short} one exact message (sha256 {})", &sha[..12]);
+    if let Some(mode) = mode {
+        label.push_str(&format!(" while it runs in {mode}"));
+        locked["targetMode"] = json!(mode);
+    }
+    Ok(Target { kind: "session_message", locked, label })
 }
 
 /// A chat-to-chat message card (`kind` message or escalation) as a paper sees it.

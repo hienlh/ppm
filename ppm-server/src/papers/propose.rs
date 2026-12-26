@@ -113,10 +113,31 @@ async fn resolve(s: &Server, tool: &str, call: &Value, chat: &str) -> Result<(Va
         card.body = Some(json!({"label": format!("Text of {name}, exactly"), "text": draft, "format": "text"}));
         return Ok((out, card));
     }
-    if bare == "send_to_session" {
-        let message = call["message"].as_str().unwrap_or("");
-        card.facts.push(json!({"label": "To chat", "value": text(call, "sessionId").unwrap_or("")}));
+    if matches!(bare, "send_to_session" | target::SESSION_COLLAB) {
+        // The user reads the exact text on the card: a proposal names it, never only its hash.
+        let (Some(message), Some(to)) = (call["message"].as_str().filter(|m| !m.trim().is_empty()), text(call, "sessionId").or_else(|| text(call, "target"))) else {
+            return Err("`call` must name `sessionId` and the exact `message`.".into());
+        };
+        let to = to.to_owned();
+        card.facts.push(json!({"label": "To chat", "value": to}));
         card.body = Some(json!({"label": "Message, exactly", "text": message, "format": "text"}));
+        // The mode the chat would run the message in now, read here and locked with the paper (never what the AI says):
+        // if the chat runs in another mode when the paper is used, it is not used.
+        let states = s.chats.chat_target_states();
+        let mode = api::db(s.clone(), move |db| super::gate::message_target_mode(db, &states, &to)).await.map_err(|e| e.1)?;
+        let mut out = call.clone();
+        match mode {
+            Some(mode) => {
+                card.facts.push(json!({"label": "While it runs in", "value": mode, "tone": "warning"}));
+                out["targetMode"] = json!(mode);
+            }
+            None => {
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("targetMode");
+                }
+            }
+        }
+        return Ok((out, card));
     }
     Ok((call.clone(), card))
 }
@@ -147,16 +168,28 @@ fn summary(t: &Terms, card: Card, caller: &str, chat_label: &str) -> Value {
 pub(crate) async fn prepare(s: &Server, caller: &str, args: &Value, now: i64) -> Result<(Terms, Value), String> {
     let tool = text(args, "tool").ok_or("`tool` is required: settings_run, shell or send_to_session.")?;
     let chat = text(args, "chat").unwrap_or(caller).to_owned();
-    let chat_label = if chat == caller {
-        String::new()
+    let (chat_label, project) = if chat == caller {
+        (String::new(), String::new())
     } else {
         let id = chat.clone();
         let project = api::db(s.clone(), move |db| Ok(crate::ai_messages::message_assistant::chat_project(db, &id)?)).await.map_err(|e| e.1)?;
         let project = project.filter(|p| p != crate::assistant::ASSISTANT_PROJECT).ok_or("`chat` names no chat of a registered project.")?;
-        format!("chat {} in {project}", short(&chat))
+        (format!("chat {} in {project}", short(&chat)), project)
     };
     let (call, card) = resolve(s, tool, &args["call"], &chat).await?;
     let t = terms(args, tool, &call, &chat, now)?;
+    // A paper the named chat could never use (another guard always stops it, or PPM never asks for it) is not offered.
+    let (holder_chat, target) = (chat.clone(), t.target.clone());
+    let assistant = chat == caller;
+    let never = api::db(s.clone(), move |db| {
+        let holder = super::usable::Holder { chat: &holder_chat, assistant, project: &project };
+        Ok(super::usable::never_usable(db, &holder, &target)?)
+    })
+    .await
+    .map_err(|e| e.1)?;
+    if let Some(why) = never {
+        return Err(why);
+    }
     let summary = summary(&t, card, caller, &chat_label);
     Ok((t, summary))
 }

@@ -256,7 +256,14 @@ pub(crate) async fn request_with_paper(s: &Server, project: &str, session: &str,
     if let Some(spent) = crate::papers::gate::spend_for(s, session, ask.tool, &ask.input).await {
         return (Verdict::Approved { auto: true }, Some(spent));
     }
-    (ask_user(s, project, session, ask).await.0, None)
+    // A paper the chat held and did not use here says in its book what stopped the call (found before asking: the
+    // turn may end while the card waits).
+    let held = crate::papers::gate::held_for_refusal(s, session, ask.tool).map(|held| (held, ask.tool, ask.input.clone()));
+    let verdict = ask_user(s, project, session, ask).await.0;
+    if let (Some((held, tool, input)), Verdict::Denied(why) | Verdict::Timeout(why) | Verdict::Withdrawn(why) | Verdict::Unavailable(why)) = (held, &verdict) {
+        crate::papers::gate::record_refusal(s, held, tool, &input, &format!("{}: {why}", verdict.outcome())).await;
+    }
+    (verdict, None)
 }
 
 /// Asks the user and never takes a paper: the verdict, and the channel the answer came by when a device answered

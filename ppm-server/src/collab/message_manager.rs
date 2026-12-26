@@ -222,6 +222,8 @@ pub(crate) async fn send_as(s: &Server, caller: &str, any_chat: bool, target: &s
         Err(e) => return Ok(refused(format!("The message could not be sent: {}", e.1))),
     };
     let target_json = json!({"project": m.to_project, "sessionId": to.id, "title": to.title});
+    // The signed paper the escalation card below may run on: its book says how the message ended.
+    let mut paper = super::send::PaperUse::new(s);
     // A target that runs with more permissions than the sender: the user decides, as for `send_to_session`.
     if rank(&to.mode) > rank(&from.mode) {
         if !ask_user {
@@ -231,7 +233,9 @@ pub(crate) async fn send_as(s: &Server, caller: &str, any_chat: bool, target: &s
         }
         // One card per message: an AI-to-AI message has no "allow for this session" to remember.
         let card = json!({"kind":"escalation","targetSessionId":to.id,"targetTitle":to.title,"senderMode":from.mode,"targetMode":to.mode,"message":m.text});
-        if let Err(reason) = super::approvals::ask(s, &me.project_name, &from.original, card, false).await {
+        let (asked, spent) = super::approvals::ask_with_paper(s, &me.project_name, &from.original, card, false).await;
+        paper.took(spent);
+        if let Err(reason) = asked {
             let mut out = refused(format!("\"{}\" runs with more permissions than your chat, so the user was asked first. {reason}", to.title));
             out["target"] = target_json;
             return Ok(out);
@@ -264,6 +268,7 @@ pub(crate) async fn send_as(s: &Server, caller: &str, any_chat: bool, target: &s
     };
     let delivered = crate::chat::socket::deliver_collab(s.clone(), to.project.clone(), to.original.clone(), &delivery, &from.original, body, &to.mode, None).await;
     let (mid, why) = (id.clone(), delivered.as_ref().err().map(|e| e.1.clone()));
+    paper.settle(why.is_none(), why.clone()).await;
     // Bookkeeping only: the message went (or did not) whatever this write does, so its failure is logged, not answered.
     if let Err(e) = api::db(s.clone(), move |db| {
         match why {

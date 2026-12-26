@@ -21,8 +21,17 @@ merge once CI is green, a message to a chat.
 |---|---|---|
 | `settings_action` | `settings_run` `claude_limit_reset` (account, grant optional) or `codex_reset_credit` (account) | — |
 | `message` | the exact shell command (recipient and place are in it) and the sha256 of the one draft file it sends | the draft file hashes the same; Claude: PPM sends its own copy of the text it just checked (`<PPM home>/paper-drafts`, through `updatedInput`), so the file cannot be swapped before the send |
-| `merge` | exactly `gh pr merge <N> --repo <owner/name>` with `--squash`/`--merge`/`--rebase`/`--delete-branch`/`--subject`/`--body`/`--match-head-commit <full sha>` (never `--admin`, `--auto`), repo, PR, the base and head branches GitHub named at signing, and the money and rules paths the project declared then | PR open on those branches, every check passed at the head commit (none reported is not green), GitHub's `mergeStateStatus` `CLEAN` (or `HAS_HOOKS`), a blind check when needed; Claude: PPM adds `--match-head-commit <checked sha>` through `updatedInput` and checks the result is still the one merge; Codex cannot change a command, so there the signed command must already pin the commit |
-| `session_message` | the target chat and the sha256 of the exact text (`send_to_session`, a message or escalation card) | — |
+| `merge` | exactly `gh pr merge <N> --repo <owner/name>` with `--squash`/`--merge`/`--rebase`/`--delete-branch`/`--match-head-commit <full sha>` (never `--admin`, `--auto`, `--subject`, `--body`), repo, PR, the base and head branches GitHub named at signing, and the money and rules paths the project declared then | PR open on those branches, every check passed at the head commit (none reported is not green), GitHub's `mergeStateStatus` `CLEAN` (or `HAS_HOOKS`), a blind check when needed; Claude: PPM adds `--match-head-commit <checked sha>` through `updatedInput` and checks the result is still the one merge; Codex cannot change a command, so there the signed command must already pin the commit |
+| `session_message` | the target chat and the sha256 of the exact text (`send_to_session`, a message or escalation card) | the chat may be named by any id it goes by (the id PPM gave it, a Codex thread id, an Antigravity ACP id): signed under one, sent under another, it is the same chat (`gate::chat_aliases`) |
+
+- A message paper also locks the permission mode the target chat would run the message in when the paper is proposed
+  (`targetMode`, read by PPM with `permission_mode::target_mode`, as the card of such a message shows it; whatever the
+  AI names is replaced). When the paper is used, PPM reads the mode again (`gate::same_mode`): another mode, and the
+  paper is not used and its book gets `refused` with both modes. The signing card shows it ("While it runs in").
+  Papers signed before this name no mode and are not held to one. A proposal must name the exact text, never only
+  its sha256, so the user reads what they sign.
+- A message whose text looks like a secret (`collab::assistant_guards::looks_like_secret`) can never be signed: PPM
+  shows such a message to the user each time.
 
 - Every shell command a paper locks is one plain command line of a few ASCII characters (`target_shell::plain_command`:
   letters, digits, the space and `-_./:=+'`; bash also `@` and `"`; PowerShell also `\`), with no empty word and no word
@@ -67,9 +76,40 @@ Smart hard limits' production, delete, secret and permission kinds). Tested to n
   Bypass's own allow) and Codex's command approvals (after the machine guard; not in Bypass, which runs the command
   anyway, and never for a command sent as a raw word list, which joined back could read as another command). A
   command that may be heavy keeps the ordinary road, so it still waits for the machine's queue.
-- `collab/approvals.rs request` (a message or escalation card of `send_to_session`).
+- `collab/approvals.rs request` (a message or escalation card of `send_to_session`), through
+  `gate::spend_and_announce`, which spends the paper and tells the chat the call ran on it.
+- The PPM Assistant's `send_to_session` to a chat that is not a project's manager chat, in a turn PPM opened on its own
+  (`collab/send.rs`): without a held paper it is refused as before (`UNATTENDED_MANAGERS_ONLY`); with one, the secret
+  guard and the one-hour duplicate guard still stand, then `gate::spend_and_announce` must spend it for exactly that text
+  to exactly that chat, or the message is refused as before. A target whose account would refuse the turn is refused
+  before the use is spent.
+- Whichever road spent it (this one or a card's), the book gets `spent`, then `done` once the message is delivered, or
+  `failed` with why: delivery failed, the target's mode changed before the send, or the pair limit stopped it after an
+  escalation card was answered by the paper (`collab/send.rs` `PaperUse`).
 - Not `collab/deferred_live.rs`: only script-schedule proposals pass there, which no paper may allow yet.
 - When no chat holds a paper, none of this is worked out.
+
+## Every refusal while a paper is held goes in its book (`gate::note_refusal`)
+
+A chat that holds a paper and is refused a call a paper could name (a shell command, a message to a chat, a Settings
+action) gets a `refused` line in that paper's book with the guard's reason: the Assistant's broker (any answer but
+yes), the session tools' cards (`collab/approvals.rs`, any refusal), the Assistant's message guards in `collab/send.rs`
+(paused pair, secret, duplicate, budget, account, managers only), the session tools' call limits and a target PPM
+cannot find, the refusal of a card in a turn PPM opened on its own (`chat/socket.rs`, Claude, Codex and Antigravity),
+the Overnight fence and the machine guard. The held paper is found when the guard runs, so a line written a moment
+later, or after a card waited, still lands after the turn let the paper go. The line names only what a paper locks (a
+message's chat and the sha256 of its text), never the text. When the held paper did not match the call, the book also
+has the paper's own reason (`the paper allows only …`); that reason is the only line for a shell command a later rule
+refuses (Smart, a remembered rule, the judge, the Codex Assistant's read-only shell, the user's "no" on its card).
+
+## Refused when proposed: a paper the chat could never use (`papers/usable.rs`)
+
+`paper_propose` refuses before any card a paper whose chat could never use it, so the user never signs one that does
+nothing: a Settings action for a chat that is not a PPM Assistant chat; a message to a chat the holder cannot message at
+all (itself, an unknown chat, an Assistant chat, another project's chat from a project chat); the Assistant's message to
+a project's manager chat (it never asks, so a paper would never be used); a shell paper for a chat other than Claude or
+Codex (only their commands are checked against a paper); a merge paper for a Codex chat whose signed command does not
+pin `--match-head-commit <sha>`.
 
 ## Tools
 
@@ -114,8 +154,9 @@ Smart hard limits' production, delete, secret and permission kinds). Tested to n
   shown as before.
 - A paper names a chat by the id given at signing; a Codex chat renamed later is still matched through its ids.
 - The paper tools on `ppm-sessions` are not in Settings → Tools' switch list (`chat/tool-names.json`): they stay on.
-- The Assistant cannot use a paper in an unattended turn for `send_to_session` to a non-manager chat: `collab/send.rs`
-  refuses that before any card.
+- A message sent on a paper whose delivery then fails still uses up that use; the book says `failed` and why.
+- `paper_propose` does not refuse a project chat's message paper that would never be asked for (the target runs with no
+  more permissions than the sender, so no card comes up): modes can change before the paper is used.
 
 ## Later waves
 

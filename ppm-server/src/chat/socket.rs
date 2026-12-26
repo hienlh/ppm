@@ -5959,9 +5959,17 @@ impl Turn {
     /// outcome) asks the user nothing. A card there would ring on Telegram with nobody having asked, one tap from
     /// acting on another chat's words. The provider hears a plain denial before Smart, a remembered rule or a card;
     /// the turn's context already told the model why.
-    fn refuse_unattended_card(&self, tool: &str) {
+    fn refuse_unattended_card(&self, tool: &str, input: &Value) {
         let tool: String = tool.chars().take(60).collect();
         log_info!("chat", "session={} approval for {tool} refused without asking: {}", self.id, crate::assistant::full_mode::UNATTENDED_REFUSAL);
+        self.note_paper_refusal(&tool, input, crate::assistant::full_mode::UNATTENDED_REFUSAL);
+    }
+    /// A paper this chat holds and did not use for a call PPM refused says why in its book (`papers::gate::note_refusal`).
+    fn note_paper_refusal(&self, tool: &str, input: &Value, why: &str) {
+        // Found now, written after: the turn may end (and let the paper go) before the line is written.
+        let Some(held) = crate::papers::gate::held_for_refusal(&self.server, &self.id, tool) else { return };
+        let (s, tool, input, why) = (self.server.clone(), tool.to_owned(), input.clone(), why.to_owned());
+        tokio::spawn(async move { crate::papers::gate::record_refusal(&s, held, &tool, &input, &why).await });
     }
     /// A card, whose request is already in the trace when `trace` is false (Smart traced it first).
     fn approval_with(&self, mut event:Value, extension:bool, trace:bool) {
@@ -8679,6 +8687,7 @@ impl Turn {
                             let response=match crate::machine_guard::refusal_for(&self.server,input["tool_name"].as_str().unwrap_or(""),&input["tool_input"],&cwd).await{
                                 Some(refusal)=>{
                                     log_warn!("machine-guard","session={} refused a {} call ({})",self.id,input["tool_name"].as_str().unwrap_or(""),refusal.rule());
+                                    self.note_paper_refusal(input["tool_name"].as_str().unwrap_or(""),&input["tool_input"],&refusal.message());
                                     json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":refusal.message()}})
                                 }
                                 None=>json!({}),
@@ -8752,7 +8761,7 @@ impl Turn {
                                 }
                             }
                             if turn_origin.is_unattended() {
-                                self.refuse_unattended_card(tool_name);
+                                self.refuse_unattended_card(tool_name, &f["request"]["input"]);
                                 let message = if tool_name == "AskUserQuestion" { "User skipped the question" } else { "Denied by user" };
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"deny","message":message}}})).await?;
                                 continue;
@@ -8829,6 +8838,7 @@ impl Turn {
                             // Bypass included, because nobody is awake to answer a card.
                             if !limit_hook {
                                 if let Some(reason) = crate::overnight::hook::check_claude(&self.server, &self.id, tool_name, &tool["tool_input"], tool["cwd"].as_str()).await {
+                                    self.note_paper_refusal(tool_name, &tool["tool_input"], &reason);
                                     conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}}}})).await?;
                                     continue;
                                 }
@@ -8973,7 +8983,7 @@ impl Turn {
                                 ev["rule"] = json!({"label": r.label, "project": !cwd_str.is_empty()});
                             }
                             if turn_origin.is_unattended() {
-                                self.refuse_unattended_card(tool_name);
+                                self.refuse_unattended_card(tool_name, &tool["tool_input"]);
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"User denied tool execution"}}}})).await?;
                                 continue;
                             }
@@ -10781,6 +10791,7 @@ impl Turn {
                                     let line = crate::machine_guard::codex_command_line(&p["command"]);
                                     if let Some(refusal) = crate::machine_guard::refusal_for(&self.server, "Bash", &json!({"command": line}), &cwd).await {
                                         log_warn!("machine-guard", "session={} refused a codex command ({})", self.id, refusal.rule());
+                                        self.note_paper_refusal(crate::assistant::shell_decision::codex_shell_tool_name(&p["command"]), &json!({"command": line}), &refusal.message());
                                         rpc.send(&json!({"id":f["id"],"result":answer.result(false)})).await?;
                                         if !turn.is_empty() {
                                             let text = format!("[PPM machine guard] Your last command was declined. {}", refusal.message());
@@ -10882,7 +10893,7 @@ impl Turn {
                                 if let Some(item)=p["itemId"].as_str().filter(|item|!item.is_empty()){approval_items.insert(key.clone(),item.to_owned());}
                                 let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input});
                                 if codex_turn_origin.is_unattended() {
-                                    self.refuse_unattended_card(tool_label);
+                                    self.refuse_unattended_card(tool_label, &card_input);
                                     rpc.send(&json!({"id":f["id"],"result":answer.result(false)})).await?;
                                     continue;
                                 }
@@ -11843,7 +11854,7 @@ impl Turn {
                             }
                             let (tool, input) = acp_tool_card(&params["toolCall"]);
                             if unattended_turn {
-                                self.refuse_unattended_card(&tool);
+                                self.refuse_unattended_card(&tool, &input);
                                 if live.client.rpc.respond(req_id, permission_outcome(&options, false)).await.is_err() {
                                     keep_alive = false;
                                 }

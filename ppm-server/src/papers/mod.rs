@@ -7,7 +7,9 @@
 //! - `conditions`: what must still hold when a paper is used (the draft unchanged, CI green at the head commit, a
 //!   blind check for money or rules); `blind`: the blind-check records.
 //! - `hold`: the paper a chat presented in its running turn.
-//! - `gate`: the one check the places that ask run first (`spend_for`, `spend_for_call`).
+//! - `gate`: the one check the places that ask run first (`spend_for`, `spend_for_call`, `spend_and_announce`), and
+//!   `note_refusal`, which every guard that refuses a call while a paper is held calls.
+//! - `usable`: whether the chat a proposed paper names could ever use it (checked before the card).
 //! - `propose`, `tools`: the PPM Assistant's `paper_propose`, `paper_use`, `paper_list` and `paper_revoke`, and every
 //!   chat's `paper_use` and `blind_check_submit` on `ppm-sessions`.
 pub(crate) mod blind;
@@ -19,6 +21,7 @@ pub(crate) mod store;
 pub(crate) mod target;
 pub(crate) mod target_shell;
 pub(crate) mod tools;
+pub(crate) mod usable;
 
 pub(crate) use hold::Holds;
 

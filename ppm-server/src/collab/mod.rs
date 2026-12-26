@@ -23,6 +23,8 @@ pub(crate) mod route;
 pub(crate) mod turn_routing;
 #[cfg(test)]
 mod cross_project_routing_tests;
+#[cfg(test)]
+mod paper_send_tests;
 
 /// How long a session-tool call from an Antigravity chat may take (TS `AGY_ANSWER_WITHIN_MS`): agy ends
 /// every MCP call after 3 minutes and ACP cannot lengthen it, so its cards and waits give up before that.
@@ -184,10 +186,11 @@ pub(crate) fn is_unattended_assistant(s: &Server, orig: &str, canonical: &str) -
 pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, args:serde_json::Value)->Result<serde_json::Value,Failure>{
     use crate::mcp_http::text_result;
     if !s.collab_calls.take(&caller) {
-        return Ok(text_result(
-            "At most 30 session tool calls a minute; wait a little before the next.",
-            true,
-        ));
+        const TOO_MANY: &str = "At most 30 session tool calls a minute; wait a little before the next.";
+        if tool == "send_to_session" {
+            send::note_unsent(&s, &caller, &args, TOO_MANY).await;
+        }
+        return Ok(text_result(TOO_MANY, true));
     }
     if project == crate::assistant::sessions::PROJECT && tool == "create_session" {
         let canon = s.chats.assistant_canonical(&caller);
@@ -197,7 +200,11 @@ pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, arg
     }
     if tool!="session_status" {
         let Some(_slot)=s.collab_slots.acquire(&caller) else{
-            return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))
+            const BUSY: &str = "At most 3 session tool calls may run at once; wait for one to finish.";
+            if tool == "send_to_session" {
+                send::note_unsent(&s, &caller, &args, BUSY).await;
+            }
+            return Ok(text_result(BUSY,true))
         };
         if tool=="create_session"{
             create::call(s,project,caller,args).await
