@@ -88,7 +88,7 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   if (width < 768 && await win.getByRole("button", { name: "Back to the list" }).isVisible().catch(() => false)) await win.getByRole("button", { name: "Back to the list" }).click();
   const section = win.locator("[data-waiting-awaiting]");
   await section.waitFor();
-  const head = await section.locator("[data-waiting-awaiting-toggle]").innerText();
+  const head = await section.locator("[data-waiting-awaiting-toggle]").textContent();
   assert.ok(head.includes("Answered, waiting for the manager") && head.includes("2"), `folded, with its count: ${head}`);
   assert.equal(await section.locator("[data-awaiting-card]").count(), 0, "folded until opened");
   assert.equal(await win.locator("[data-waiting-item]").count(), 1, "the answered cards are not in the waiting list");
@@ -113,7 +113,7 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   await pg.reload();
   await win.waitFor({ timeout: 45000 });
   if (width < 768 && await win.getByRole("button", { name: "Back to the list" }).isVisible().catch(() => false)) await win.getByRole("button", { name: "Back to the list" }).click();
-  await waitFor("one left in the section", async () => (await win.locator("[data-waiting-awaiting-toggle]").innerText().catch(() => "")).includes("1"));
+  await waitFor("one left in the section", async () => (await win.locator("[data-waiting-awaiting-toggle]").textContent().catch(() => "")).includes("1"));
   assert.equal(await win.locator(`[data-awaiting-card="${idOf(2)}"]`).count(), 0, "answered by a card: gone from the section");
   await ctx.close();
 }
