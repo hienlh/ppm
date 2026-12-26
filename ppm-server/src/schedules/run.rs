@@ -330,6 +330,10 @@ async fn drive_codex(
     // A schedule's chat in a project gets its token for the `ppm` its shells run, as an opened chat does; held until
     // the app-server below is closed.
     let chat_token = target.project_name.as_deref().map(|project| s.chat_cli_tokens.open(&target.session_id, project));
+    // The chat token reaches only a few routes, so what a scheduled prompt once did through `ppm` (send to a chat,
+    // run an extension, make a worktree...) goes through PPM's session tools, attached below as an opened Codex chat and
+    // a scheduled Antigravity run get them. Held, like the token, until the app-server is closed.
+    let mut sessions_access: Option<crate::specs::mcp::Access> = None;
     let mut rpc: Option<crate::codex::Client> = None;
     let mut canonical: Option<String> = None;
     let mut buffer = Buffer::default();
@@ -400,6 +404,20 @@ async fn drive_codex(
         .await
         .map_err(|e| e.to_string())?;
         let rpc = rpc.insert(client);
+
+        // `ppm-sessions` for a schedule in a project (a folder has no project to scope the tools to). Its token goes in
+        // the thread's config as a header over the app-server's pipe, never in the environment its shells inherit.
+        if let Some(project) = target.project_name.as_deref().filter(|_| !s.minimal_mode) {
+            match crate::specs::mcp::Access::new_scoped(s, project, &target.session_id, false, true) {
+                Ok(access) => {
+                    params["config"]["mcp_servers.ppm_sessions"] = access.sessions_config();
+                    sessions_access = Some(access);
+                }
+                Err(e) => {
+                    log_warn!("scheduler", "schedule run={run_id}: no session tools for the codex run: {e}");
+                }
+            }
+        }
 
         // The scheduled prompt reaches the provider's ordinary MCP plan in the reference
         // (scheduler-runner.ts → chatService; a schedule's chat is never the Assistant's): the user's
@@ -497,7 +515,8 @@ async fn drive_codex(
                     {
                         let approval = crate::chat::codex_mcp_approval::codex_mcp_approval(req_method, p)
                             .expect("checked by the guard");
-                        rpc.send(&json!({"id": f["id"], "result": approval.response(false, false)}))
+                        let accept = super::codex_guard::accepts_mcp_calls(guard);
+                        rpc.send(&json!({"id": f["id"], "result": approval.response(accept, false)}))
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -584,6 +603,8 @@ async fn drive_codex(
     if let Some(client) = rpc.take() {
         client.close().await;
     }
+    // The session tools' token stops working only once the app-server that could call them is closed.
+    drop(sessions_access);
 
     let error = (!errors.is_empty()).then(|| errors.join("\n"));
     Ok(Outcome {
@@ -935,6 +956,9 @@ log_path = os.path.join(here, "log.jsonl")
 config_path = os.path.join(here, "config.json")
 def out(frame):
     print(json.dumps(frame), flush=True)
+# The names of the token variables the app-server was started with (never their values), and whether it holds a chat token.
+with open(os.path.join(here, "env.json"), "w", encoding="utf-8") as f:
+    json.dump({"names": sorted(k for k in os.environ if "TOKEN" in k), "chat_token": bool(os.environ.get("PPM_CHAT_TOKEN"))}, f)
 waiting = set()
 tid = None
 for line in sys.stdin:
@@ -1059,6 +1083,99 @@ for line in sys.stdin:
         assert!(!f3.iter().any(|f| f["method"] == "config/read"), "{f3:?}");
         let start3 = f3.iter().find(|f| f["method"] == "thread/start").expect("thread/start");
         assert_eq!(start3["params"]["approvalPolicy"], "untrusted", "the default machine guard brings Bypass commands to PPM");
+        // Only the guard made Bypass ask: the user's own MCP tool calls run, as they did unasked before the guard; an
+        // ordinary form is still refused.
+        let answer3 = |id: &str| f3.iter().find(|f| f["id"] == id && f["method"].is_null()).cloned().unwrap_or_else(|| panic!("no answer to {id}: {f3:?}"));
+        assert_eq!(answer3("ask-elicit")["result"], json!({"action": "accept", "content": {}, "_meta": null}));
+        assert_eq!(answer3("ask-question")["result"], json!({"answers": {"mcp_tool_call_approval_1": {"answers": ["Allow"]}}}));
+        assert_eq!(answer3("ask-form")["error"]["code"], -32601);
+    }
+
+    /// A scheduled Codex run in a project gets PPM's session tools (send_to_session, ext_run, git_worktree...) in its
+    /// thread config, their token as a header, as an opened Codex chat does; the app-server's environment carries the
+    /// chat token for its shells' `ppm` and no MCP token at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_codex_run_gets_session_tools_in_thread_config_and_no_mcp_token_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, proj, bin) = (dir.path().join("home"), dir.path().join("proj"), dir.path().join("bin"));
+        for d in [&home, &proj, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let server = crate::test_server(&home);
+        let sched_id: i64 = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('tools-proj',?,0)", [proj.to_str().unwrap()]).unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Tools Codex','0 9 * * *','codex',?,'GO','bypassPermissions',10000,1,'prompt')",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        let fake_codex = bin.join("fake-codex-tools.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+def out(frame):
+    print(json.dumps(frame), flush=True)
+with open(os.path.join(here, "env.json"), "w", encoding="utf-8") as f:
+    json.dump({"names": sorted(k for k in os.environ if "TOKEN" in k), "chat_token": bool(os.environ.get("PPM_CHAT_TOKEN"))}, f)
+tid = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(os.path.join(here, "log.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        out({"id": mid, "result": {}})
+    elif method in ("thread/start", "thread/resume"):
+        tid = msg["params"].get("threadId", "codex-tools-thr")
+        out({"id": mid, "result": {"thread": {"id": tid}}})
+    elif method == "turn/start":
+        out({"id": mid, "result": {"turn": {"id": "turn-1"}}})
+        out({"method": "turn/completed", "params": {"threadId": tid, "turn": {"status": "completed"}}})
+"#;
+        crate::test_fakes::write_fake(&fake_codex, script);
+        let (sched, run_id) = {
+            let db = server._db_anchor.lock().unwrap();
+            let sched = super::super::store::get(&db, sched_id).unwrap().unwrap();
+            db.execute(
+                "INSERT INTO schedule_runs(schedule_id, status, session_id, started_at) VALUES(?1, 'running', ?2, ?3)",
+                rusqlite::params![sched_id, sched["session_id"].as_str(), super::super::store::iso_now()],
+            )
+            .unwrap();
+            (sched, db.last_insert_rowid())
+        };
+        execute_with_clis(&server, &sched, run_id, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let status: String = {
+            let db = server._db_anchor.lock().unwrap();
+            db.query_row("SELECT status FROM schedule_runs WHERE id=?", [run_id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(status, "done");
+
+        let frames: Vec<Value> = std::fs::read_to_string(bin.join("log.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let start = frames.iter().find(|f| f["method"] == "thread/start").expect("thread/start");
+        let sessions = &start["params"]["config"]["mcp_servers.ppm_sessions"];
+        assert!(sessions["url"].as_str().is_some_and(|u| u.ends_with("/api/sessions-mcp")), "{sessions}");
+        assert!(sessions["http_headers"]["Authorization"].as_str().is_some_and(|h| h.starts_with("Bearer ") && h.len() > 7), "{sessions}");
+        let tools: Vec<&str> = sessions["enabled_tools"].as_array().map(|t| t.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        for tool in ["send_to_session", "create_session", "ext_run", "git_worktree", "design_create"] {
+            assert!(tools.contains(&tool), "{tool} missing: {tools:?}");
+        }
+
+        let env: Value = serde_json::from_str(&std::fs::read_to_string(bin.join("env.json")).unwrap()).unwrap();
+        let names: Vec<&str> = env["names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(names.iter().all(|n| !n.ends_with("_MCP_TOKEN")), "an MCP token reached the app-server's environment: {names:?}");
+        assert_eq!(env["chat_token"], true, "the run's shells carry the chat token for their `ppm`");
+        // Once the run is over neither token works any more.
+        assert_eq!(server.chat_cli_tokens.len(), 0);
+        let bearer = sessions["http_headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
+        assert!(!server.sessions_tokens.contains_test(&bearer), "the session tools' token outlived the run");
     }
 
     #[cfg(unix)]

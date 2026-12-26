@@ -25,6 +25,9 @@ impl Tokens {
         self.insert_test(token, project, session);
         self.1.lock().unwrap().insert(token.to_owned());
     }
+    pub(crate) fn contains_test(&self, token: &str) -> bool {
+        self.0.lock().unwrap().contains_key(token)
+    }
 }
 
 pub(crate) fn any_spec_enabled(ai: &Value) -> bool {

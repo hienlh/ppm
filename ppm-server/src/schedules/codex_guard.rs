@@ -33,6 +33,13 @@ pub(crate) fn is_call_approval(method: &str) -> bool {
     matches!(method, "execCommandApproval" | "applyPatchApproval" | "item/commandExecution/requestApproval" | "item/fileChange/requestApproval")
 }
 
+/// Whether a scheduled run accepts an approval Codex asks for one of the user's own MCP tool calls. Only when the guard
+/// alone made Bypass ask (`untrusted`): Bypass (`never`) ran those calls unasked before the guard, and the guard judges
+/// commands, not MCP tools. Every other mode declines them, as nobody answers a schedule's card.
+pub(crate) fn accepts_mcp_calls(policy: Policy) -> bool {
+    policy.guard_only
+}
+
 /// The `result` for a command or patch approval request `params` of a run in `cwd`.
 pub(crate) async fn answer(s: &Server, run_id: i64, cwd: &Path, method: &str, params: &Value, policy: Policy) -> Value {
     let legacy = !method.contains('/');
@@ -65,6 +72,15 @@ mod tests {
         assert_eq!(policy("acceptEdits", false, true), Policy { bring_calls: true, guard_only: false });
         let params = crate::codex::permission(None, None, false, policy("bypassPermissions", false, true).bring_calls).unwrap();
         assert_eq!(params["approvalPolicy"], "untrusted", "Bypass asks PPM about each command while the guard is on");
+    }
+
+    #[test]
+    fn bypass_schedule_accepts_user_mcp_calls_only_when_the_guard_alone_made_it_ask() {
+        assert!(accepts_mcp_calls(policy("bypassPermissions", false, true)));
+        // The Smart hard limits ask on purpose, and other modes never ran them unasked: declined, as before.
+        assert!(!accepts_mcp_calls(policy("bypassPermissions", true, true)));
+        assert!(!accepts_mcp_calls(policy("acceptEdits", false, true)));
+        assert!(!accepts_mcp_calls(policy("default", false, false)));
     }
 
     /// The default guard (`block_ppm_db` on) refuses a scheduled command that opens the live database in Bypass, and lets
