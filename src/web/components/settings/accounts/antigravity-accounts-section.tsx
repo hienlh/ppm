@@ -80,7 +80,7 @@ export function AntigravityAccountsSection({ focusAccountId, onCount }: {
   const more = [{ key: "read-all", label: "Read all usage now", icon: RefreshCw, onSelect: () => void g.load() }];
 
   return (
-    <div className="space-y-3" data-testid="antigravity-accounts">
+    <div className="flex flex-col gap-3" data-testid="antigravity-accounts">
       {rows.length > 0 && <AccountsSummaryStrip summary={summary} onNeedsYou={setOpenId} />}
       <AccountsToolbar strategy={g.strategy} onRotation={() => setRotationOpen(true)} onAdd={login.openAdd} more={more} onRefresh={() => void g.load()} refreshing={g.loading} />
       <AccountsPaneMessage message={g.msg ?? g.err} onDismiss={() => { g.setMsg(null); g.setErr(null); }} />

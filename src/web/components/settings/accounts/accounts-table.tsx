@@ -3,7 +3,8 @@
  * details right under it), and a footer saying how to read it. Columns follow the table's own width
  * (`accounts-table-layout.ts`); below phone width the phone list takes over.
  */
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef } from "react";
+import { AccountPhoneList } from "./account-phone-list";
 import { Info } from "@/lib/icons";
 import { useElementWidth } from "@/hooks/use-element-width";
 import type { AccountProvider, AccountRow } from "@/lib/accounts-view/account-row-model";
@@ -28,7 +29,7 @@ function HeaderRow({ layout, provider }: { layout: TableLayout; provider: Accoun
   );
 }
 
-export function AccountsTable({ provider, rows, openId, onOpenChange, actions, chatsOf, flashIds, phoneList, widthOverride }: {
+export function AccountsTable({ provider, rows, openId, onOpenChange, actions, chatsOf, flashIds, widthOverride }: {
   provider: AccountProvider;
   rows: AccountRow[];
   openId: string | null;
@@ -36,8 +37,6 @@ export function AccountsTable({ provider, rows, openId, onOpenChange, actions, c
   actions: AccountRowActions;
   chatsOf: (provider: AccountProvider, accountId: string) => RunningChat[];
   flashIds?: Set<string>;
-  /** What to draw below phone width (the two-line list with a bottom sheet). Without it the narrow table stays. */
-  phoneList?: ReactNode;
   /** Tests only: the width to lay out for, instead of measuring. */
   widthOverride?: number;
 }) {
@@ -65,7 +64,9 @@ export function AccountsTable({ provider, rows, openId, onOpenChange, actions, c
   const hasRank = layout.columns.includes("rank");
   return (
     <div ref={ref} className="w-full" data-testid="accounts-table" data-tier={layout.tier} data-provider={provider}>
-      {layout.tier === "phone" && phoneList ? phoneList : (
+      {layout.tier === "phone" ? (
+        <AccountPhoneList provider={provider} rows={rows} openId={openId} onOpenChange={onOpenChange} actions={actions} chatsOf={chatsOf} />
+      ) : (
         <div className="overflow-hidden rounded-xl border border-border bg-surface">
           <HeaderRow layout={layout} provider={provider} />
           {rows.map((row) => (

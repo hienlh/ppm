@@ -3,7 +3,9 @@
  * next refill (exact date and time), the free resets held, and what needs the user. "Needs you"
  * opens the first such account's row.
  */
+import { useRef } from "react";
 import { CheckCircle2, Clock, Ticket, TriangleAlert } from "@/lib/icons";
+import { useElementWidth } from "@/hooks/use-element-width";
 import type { AccountsSummary } from "@/lib/accounts-view/accounts-summary";
 import { formatDay, formatResetDateTime } from "@/lib/accounts-view/reset-date-time";
 
@@ -33,17 +35,20 @@ export function summaryCells(s: AccountsSummary): Cell[] {
   ];
 }
 
-export function AccountsSummaryStrip({ summary, onNeedsYou, compact }: {
+export function AccountsSummaryStrip({ summary, onNeedsYou, compact: compactProp }: {
   summary: AccountsSummary;
   /** Open the first account that needs the user. */
   onNeedsYou?: (accountId: string) => void;
-  /** 2 × 2, for narrow windows and phones. */
+  /** 2 × 2 (narrow windows and phones). Left out, it follows the strip's own width: under 720 px. */
   compact?: boolean;
 }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const width = useElementWidth(ref);
+  const compact = compactProp ?? (width > 0 && width < 720);
   const cells = summaryCells(summary);
   const first = summary.needsYou[0]?.accountId;
   return (
-    <div className={`grid overflow-hidden rounded-xl border border-border bg-surface ${compact ? "grid-cols-2" : "grid-cols-4"}`} data-testid="accounts-summary">
+    <div ref={ref} className={`grid overflow-hidden rounded-xl border border-border bg-surface ${compact ? "grid-cols-2" : "grid-cols-4"}`} data-testid="accounts-summary" data-compact={compact ? "1" : undefined}>
       {cells.map((c, i) => {
         const Icon = c.icon;
         const clickable = c.key === "needs" && first && onNeedsYou;

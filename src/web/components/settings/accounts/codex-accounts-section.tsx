@@ -80,7 +80,7 @@ export function CodexAccountsSection({ focusAccountId, onCount }: {
   ];
 
   return (
-    <div className="space-y-3" data-testid="codex-accounts">
+    <div className="flex flex-col gap-3" data-testid="codex-accounts">
       {rows.length > 0 && <AccountsSummaryStrip summary={summary} onNeedsYou={setOpenId} />}
       <AccountsToolbar
         strategy={c.strategy}

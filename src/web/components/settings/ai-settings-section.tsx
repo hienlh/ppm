@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-import { AlertTriangle, ExternalLink, RefreshCw, Trash2 } from "@/lib/icons";
+import { AlertTriangle, RefreshCw, Trash2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -15,7 +15,7 @@ import { getAISettings, updateAISettings, type AISettings } from "@/lib/api-sett
 import { api } from "@/lib/api-client";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { ProviderBadge } from "@/components/chat/provider-selector";
-import { openSettings } from "./open-settings";
+import { AccountsStatusCallout } from "./accounts/accounts-status-callout";
 import { CodexContextSettings } from "./codex-context-settings";
 import { McpSignInList } from "@/components/mcp-auth/mcp-sign-in-list";
 import { antigravityEffortOptions, antigravityModelSupportsXhigh, effortNotice, effortOptionsForModel, nearestSupportedEffort, noticeText, shownEffort } from "@/components/chat/model-thinking-selector-helpers";
@@ -396,20 +396,9 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
           </div>
         )}
 
-        {/* Codex / Antigravity sign-ins moved to the Accounts pane, next to the Claude ones — this tab is
-            about how the provider runs, not which accounts it has. */}
-        {(activeTab === "codex" || activeTab === "antigravity") && (
-          <button
-            type="button"
-            onClick={() => openSettings("accounts")}
-            className="w-full flex items-center justify-between gap-2 rounded-md border border-border px-2.5 py-2 text-left cursor-pointer hover:bg-surface-elevated transition-colors"
-          >
-            <span className={`${labelSize} text-text-secondary`}>
-              {activeTab === "antigravity" ? "Antigravity account & quota" : "Codex accounts & login"}
-            </span>
-            <ExternalLink className="size-3.5 text-text-subtle shrink-0" />
-          </button>
-        )}
+        {/* Sign-ins live on the Accounts page — this tab is about how the provider runs. One line says how
+            its accounts stand, with the way there. */}
+        <AccountsStatusCallout provider={activeTab} />
 
         {/* Default permission mode first, in the same place for every provider: Claude's own fields are
             long enough to push it out of sight at the bottom. */}

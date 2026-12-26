@@ -39,7 +39,10 @@ export function AccountsToolbar({ strategy, onRotation, onAdd, addLabel = "Add a
 }) {
   const ago = readAt ? formatLastUpdated(Date.parse(readAt)) : null;
   return (
-    <div className="flex items-center gap-2" data-testid="accounts-toolbar">
+    // On a phone the bar sits at the bottom of the pane, in the thumb's reach, with Add account widest
+    // (its parent is a flex column, so `order-last` moves it below the list).
+    <div className="flex items-center gap-2 max-md:sticky max-md:bottom-0 max-md:z-10 max-md:order-last max-md:-mx-1 max-md:border-t max-md:border-border/50 max-md:bg-background max-md:px-1 max-md:py-2"
+      data-testid="accounts-toolbar">
       {onRefresh && (
         <span className="flex min-w-0 items-center gap-1 text-[11px] text-text-subtle">
           {ago && <span className="truncate" data-testid="accounts-read-at">Usage read {ago}</span>}
@@ -53,7 +56,7 @@ export function AccountsToolbar({ strategy, onRotation, onAdd, addLabel = "Add a
       <Button size="sm" variant="outline" className={TEXT_BUTTON} onClick={onRotation} data-testid="accounts-rotation">
         <RotateCw className="size-3.5" />Rotation{strategy && STRATEGY_LABEL[strategy] ? `: ${STRATEGY_LABEL[strategy]}` : ""}
       </Button>
-      <Button size="sm" className={TEXT_BUTTON} onClick={onAdd} data-settings-field="accounts.sign_in" data-testid="accounts-add">
+      <Button size="sm" className={`${TEXT_BUTTON} max-md:order-first max-md:flex-1`} onClick={onAdd} data-settings-field="accounts.sign_in" data-testid="accounts-add">
         <Plus className="size-3.5" />{addLabel}
       </Button>
       {more.length > 0 && (
