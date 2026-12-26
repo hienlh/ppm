@@ -89,9 +89,14 @@ pub(crate) fn scan(home: &Path) -> Vec<SessionDir> {
             continue;
         }
         let mut bytes = 0u64;
-        let mut newest = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(ms_of).unwrap_or(0);
+        let mut newest = 0i64;
         // `history/`, `reviewed/` and `undo/` sit one level down; two is room to spare.
         measure(&entry.path(), 2, &mut bytes, &mut newest);
+        // The folder's own time says nothing about when something was last written in it, so it only stands in for a
+        // folder that holds no file at all.
+        if newest == 0 {
+            newest = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(ms_of).unwrap_or(0);
+        }
         out.push(SessionDir { id: name, bytes, last_ms: newest });
     }
     out
@@ -198,6 +203,22 @@ mod tests {
         assert_eq!(report, Report { removed: 1, freed: 30 });
         assert!(base.join("busy").join("history").join("aaaa.jsonl").exists());
         assert!(!base.join("stale").exists());
+    }
+
+    #[test]
+    fn a_folder_just_created_does_not_look_active_when_every_file_in_it_is_old_and_an_empty_one_uses_its_own_time() {
+        let home = tempfile::tempdir().unwrap();
+        let base = root(home.path());
+        // The folder itself was written now (its files were put there with old times), the files are 60 days old.
+        write(&base.join("stale").join("x.json"), 3, 60);
+        fs::create_dir_all(base.join("empty")).unwrap();
+        let dirs = scan(home.path());
+        let find = |id: &str| dirs.iter().find(|d| d.id == id).unwrap().clone();
+        let now = ms_of(std::time::SystemTime::now()).unwrap();
+        assert!(now - find("stale").last_ms > 59 * DAY_MS, "the newest file decides");
+        assert!(now - find("empty").last_ms < DAY_MS, "no file: the folder's own time");
+        assert_eq!(prune(home.path(), &none_open, now, 30, None), Report { removed: 1, freed: 3 });
+        assert!(base.join("empty").exists());
     }
 
     #[test]
