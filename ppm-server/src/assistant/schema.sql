@@ -179,10 +179,12 @@ CREATE TABLE IF NOT EXISTS ai_messages (
 );
 CREATE INDEX IF NOT EXISTS ai_messages_pending ON ai_messages(to_kind,state,created_at);
 CREATE INDEX IF NOT EXISTS ai_messages_sender ON ai_messages(from_session,created_at);
--- Consecutive AI messages between two chats with no message from the user in between (`ai_messages/pairs.rs`).
+-- Answers back and forth between two chats with no message from the user in between (`ai_messages/pairs.rs`):
+-- `last_from` and `last_subject` say who sent the last one and what about. A database from before them gets the
+-- two columns in `storage.rs` (`PAIR_COLUMNS`).
 CREATE TABLE IF NOT EXISTS ai_message_pairs (
  pair_key TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, consecutive INTEGER NOT NULL DEFAULT 0,
- last_at INTEGER, closed_at INTEGER, card_id TEXT
+ last_at INTEGER, closed_at INTEGER, card_id TEXT, last_from TEXT, last_subject TEXT
 );
 -- Decision cards PPM holds back so the user sees one card of a series (a task, or a numbered "3/8" run) at a time
 -- (`card_queue.rs`). A row is the manager's checked report; it becomes a card when the series' open card is answered,

@@ -140,13 +140,16 @@ pub(crate) async fn call(s: Server, session: String, raw: Value) -> Result<Value
         let quiet = crate::assistant::quiet_hours::in_quiet(now, &crate::assistant::quiet_hours::Quiet::from_settings(&settings), settings["timezone"].as_str());
         let has_main = crate::assistant::sessions::main_id(db).ok().flatten().is_some();
         let hint = wakes_hint(quiet, args.urgent, has_main);
-        Ok(Ok((outcome, paused_now.then(|| (m.from_session.clone(), m.from_title.clone())), hint)))
+        let held = super::pairs::held_card_after(db, &outcome, &m.from_session, super::pairs::ASSISTANT)?;
+        Ok(Ok((outcome, paused_now.then(|| (m.from_session.clone(), m.from_title.clone())), hint, held)))
     })
     .await?;
-    let (outcome, paused, hint) = match out {
+    let (outcome, paused, hint, held) = match out {
         Ok(o) => o,
         Err(e) => return Ok(text_result(&e, true)),
     };
+    // A message held on a pause card: the card shows it now.
+    super::pairs::announce_card(&s, held).await;
     if let Some((sid, title)) = paused {
         super::pairs::file_pause_card(&s, (&sid, &title), (super::pairs::ASSISTANT, "PPM Assistant")).await;
     }

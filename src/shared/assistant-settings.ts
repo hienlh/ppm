@@ -131,6 +131,12 @@ export interface AssistantSettings {
   ai_messaging_level?: "off" | "assistant" | "managers";
   /** AI messages each manager may send in an hour (1–30, default 8). */
   ai_messaging_per_hour?: number;
+  /** Answers back and forth two manager chats may trade before PPM pauses them (4–40, default 8; ppm/504). */
+  ai_pair_cap?: number;
+  /** The same for a manager chat and the Assistant (4–40, default 16). */
+  ai_pair_cap_assistant?: number;
+  /** Minutes until a paused pair goes on by itself (0 = only the user; 0–1440, default 60). */
+  ai_pair_reopen_minutes?: number;
   /**
    * Full mode asking less (Rust server, ppm/343), each off until the user turns it on and each change
    * shown on a card when the Assistant makes it: no limit on actions without a card (normally 10 a turn,

@@ -688,6 +688,7 @@ impl Relay {
                     rev: Some(card["payload"]["rev"].as_i64().unwrap_or(0)),
                     ..CardPress::default()
                 },
+                Op::ResumePair => CardPress { card_id: id.into(), op: "resume_pair".into(), ..CardPress::default() },
                 Op::Toggle | Op::SendChoices => CardPress {
                     card_id: id.into(),
                     op: if b.op == Op::Toggle { "toggle".into() } else { "send_choices".into() },
@@ -1793,6 +1794,10 @@ impl Deps for LiveDeps {
 pub struct LiveActions(pub Server);
 
 impl Actions for LiveActions {
+    fn resume_pair(&self, id: &str) -> BoxFut<Result<(), String>> {
+        let (s, id) = (self.0.clone(), id.to_owned());
+        Box::pin(async move { crate::ai_messages::pairs::resume(&s, &id, "telegram").await.map(|_| ()) })
+    }
     fn dismiss(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<(), Fail>> {
         let (s,id)=(self.0.clone(),id.to_owned());
         Box::pin(async move {

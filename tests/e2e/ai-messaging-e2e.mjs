@@ -2,8 +2,10 @@
 // the PPM Assistant run on a fake Claude CLI (fixtures/ai-messaging-fake-claude.py) that makes the tool calls a user
 // message names (`CALL <server> <tool> <json>`) with the token PPM gives it. Checks:
 //   message_assistant → queued, the Assistant is woken with the opener and the <ppm-ai-messages-v1> block; a resend is a
-//   duplicate; message_manager reaches the other project's manager with PPM's from-session block (kind manager); 8
-//   messages in a row pause the pair (one card), a 9th is refused, the user writing reopens it; a card's `needs`
+//   duplicate; message_manager reaches the other project's manager with PPM's from-session block (kind manager); reports
+//   one way never pause a pair, two managers answering each other (PINGPONG) are paused at the 8th answer (one card,
+//   the refused message held on it), the user writing or the card's button reopens it and the held sender is told to
+//   resend (ppm/504); a card's `needs`
 //   hands a blocker to another project's manager (direct) and to the Assistant; level off refuses; the hourly cap.
 // Then the screens on desktop and a 390px phone: the Assistant's compact lines, the tool cards, the from-session bubble.
 // Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> node ai-messaging-e2e.mjs <out dir>
@@ -121,19 +123,44 @@ const got = await waitFor("QL Beta got it", () => jsonl("inputs.jsonl").find((i)
 assert.ok(got.text.includes("<ppm-from-session-v1>") && got.text.includes('"kind":"manager"') && got.text.includes("never an approval"), got.text);
 ok("manager → another project's manager, with PPM's block");
 
-// 4. The loop guard: 8 in a row pause the pair, a 9th is refused, one card; the user writing reopens.
-const nine = Array.from({ length: 9 }, (_, i) => CALL("ppm-sessions", "message_manager", { project: "beta", text: `Round ${i + 1}` })).join("\n");
+// 4. The loop guard (ppm/504): reports one way never pause; two managers answering each other do, at the 8th answer.
+const nine = Array.from({ length: 9 }, (_, i) => CALL("ppm-sessions", "message_manager", { project: "beta", text: `Report ${i + 1}` })).join("\n");
 await say("alpha", alpha, nine);
-const rounds = calls().filter((c) => c.tool === "message_manager").slice(-9).map(resultJson);
-assert.deepEqual(rounds.slice(0, 8).map((r) => ["started", "queued"].includes(r.state)), Array(8).fill(true), JSON.stringify(rounds));
-assert.equal(rounds[8].state, "refused");
-assert.match(rounds[8].reason, /paused/);
-assert.equal(Number(one(`SELECT count(*) FROM assistant_cards WHERE kind='budget' AND status='open' AND json_extract(payload_json,'$.aiPair.key') IS NOT NULL`)), 1);
+const reports = calls().filter((c) => c.tool === "message_manager").slice(-9).map(resultJson);
+assert.deepEqual(reports.map((r) => ["started", "queued"].includes(r.state)), Array(9).fill(true), JSON.stringify(reports));
+assert.equal(Number(one(`SELECT count(*) FROM assistant_cards WHERE kind='budget' AND status='open'`)), 0, "nine reports one way are no loop");
+ok("reports one way never pause a pair");
+
+// A real loop: the two manager chats answer each other on their own (PINGPONG), 10 messages, no user in between.
+const pingPong = async (run) => {
+  const before = calls().filter((c) => c.tool === "message_manager").length;
+  await say("alpha", alpha, `PINGPONG 10 beta alpha ${run}`);
+  await waitFor("ten messages back and forth", () => calls().filter((c) => c.tool === "message_manager").length >= before + 10, 90000);
+  return calls().filter((c) => c.tool === "message_manager").slice(before, before + 10);
+};
+let loop = await pingPong("first");
+assert.deepEqual(loop.slice(0, 9).map((c) => ["started", "queued"].includes(resultJson(c).state)), Array(9).fill(true), JSON.stringify(loop.map(resultJson)));
+assert.equal(resultJson(loop[9]).state, "refused", "the message after the 8th answer is refused");
+assert.match(resultJson(loop[9]).reason, /paused/);
+const pauseCard = () => sql(`SELECT id, payload_json FROM assistant_cards WHERE kind='budget' AND status='open' AND json_extract(payload_json,'$.aiPair.key') IS NOT NULL`);
+assert.equal(pauseCard().length, 1, "one card");
+assert.ok(JSON.parse(pauseCard()[0].payload_json).aiPair.held.some((h) => h.text.includes("PINGPONG 0")), "the refused message is on the card");
 await say("beta", beta, "Fine, go on.");
-await waitFor("the pause card resolved", () => Number(one(`SELECT count(*) FROM assistant_cards WHERE kind='budget' AND status='open'`)) === 0);
+await waitFor("the pause card resolved", () => pauseCard().length === 0);
 await say("alpha", alpha, CALL("ppm-sessions", "message_manager", { project: "beta", text: "Thanks, one more thing." }));
 assert.ok(["started", "queued"].includes(resultJson(lastCall("message_manager")).state));
-ok("the loop guard pauses at 8 and only the user reopens");
+ok("a real loop pauses at the 8th answer, the held message is on the card, the user writing reopens");
+
+// The card's button reopens it too, and the chat whose message was held is told to send it again.
+loop = await pingPong("second");
+assert.equal(resultJson(loop[9]).state, "refused");
+const [cardRow] = pauseCard();
+const heldBy = loop[9].sid;
+const [status] = await call("POST", `/api/assistant/cards/${cardRow.id}/resume-pair`);
+assert.equal(status, 200);
+assert.equal(pauseCard().length, 0);
+await waitFor("the sender of the held message was told", () => jsonl("inputs.jsonl").find((i) => i.sid === heldBy && i.text.includes("The user let you keep talking")));
+ok("Let them keep talking reopens the pair and tells the sender to resend");
 
 // 5. A card's `needs`: to another project (direct, the level allows it) and to the Assistant.
 await say("alpha", alpha, CALL("ppm-sessions", "report_to_assistant", { kind: "failed", title: "Blocked: Beta's design chat", body: "Not ours to open.", needs: { from: "beta", ask: "Open design chat d637 for the user." } }));

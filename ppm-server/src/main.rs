@@ -690,6 +690,8 @@ async fn run() -> storage::Result<()> {
     // Pages and phones showing a task read its chats' states again when one starts, waits on a card or ends.
     tasks::live_state_events::start((*root).clone());
     collab::turn_routing::start((*root).clone());
+    // AI chats paused by their loop guard go on by themselves after the time the user set (`ai_pair_reopen_minutes`).
+    ai_messages::pairs::start((*root).clone());
     // Tasks marked as waiting on the user with nothing in front of the user: told to their manager once a day.
     tasks::wait_nudge::start((*root).clone());
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.

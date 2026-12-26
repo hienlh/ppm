@@ -19,6 +19,16 @@ pub(crate) fn routes() -> Router<Server> {
         .route("/api/assistant/cards/{id}/reply",post(reply_route))
         .route("/api/assistant/cards/{id}/dismiss",post(dismiss))
         .route("/api/assistant/cards/{id}/restore",post(restore))
+        .route("/api/assistant/cards/{id}/resume-pair",post(resume_pair_route))
+}
+
+/// "Let them keep talking" on a pause card between two AI chats (`ai_messages::pairs::resume`).
+async fn resume_pair_route(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
+    card_id(&id)?;
+    Ok(match crate::ai_messages::pairs::resume(&s,&id,"ppm").await{
+        Ok(card)=>(StatusCode::OK,api::ok(json!({"card":card}))),
+        Err(error)=>(StatusCode::CONFLICT,axum::Json(json!({"ok":false,"error":error}))),
+    })
 }
 
 type ActionReply=Result<(StatusCode,axum::Json<Value>),Failure>;

@@ -69,6 +69,10 @@ export const unsnoozeAssistantCard = (id: string) =>
 export const restoreAssistantCard = (id: string) =>
   api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/restore`);
 
+/** "Let them keep talking" on a pause card between two AI chats: reopens them and tells each sender to resend. */
+export const resumeAiPair = (id: string) =>
+  api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/resume-pair`);
+
 /** What a bulk dismissal of old reports did (or, as a dry run, would do). */
 export interface DismissReportsResult { count: number; ids: string[]; left: number; dryRun: boolean; batch?: string }
 

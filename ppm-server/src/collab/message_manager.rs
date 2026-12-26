@@ -163,22 +163,22 @@ pub(crate) async fn send_as(s: &Server, caller: &str, any_chat: bool, target: &s
             Some(m) => (m, "manager"),
             None if any_chat => match super::route::chat_as_sender(db, &caller_id)? {
                 Some(c) => (c, "session"),
-                None => return Ok(Err(refused("That chat is not one PPM knows."))),
+                None => return Ok(Err((refused("That chat is not one PPM knows."), None))),
             },
-            None => return Ok(Err(refused(NOT_A_MANAGER))),
+            None => return Ok(Err((refused(NOT_A_MANAGER), None))),
         };
         let Some((name, target_session)) = target_manager(db, &target_name)? else {
-            return Ok(Err(refused(format!("No project named \"{}\" is registered in PPM.", target_name.chars().take(60).collect::<String>()))));
+            return Ok(Err((refused(format!("No project named \"{}\" is registered in PPM.", target_name.chars().take(60).collect::<String>())), None)));
         };
         if name.eq_ignore_ascii_case(&me.project_name) {
-            return Ok(Err(refused("That is your own project; use send_to_session for its chats.")));
+            return Ok(Err((refused("That is your own project; use send_to_session for its chats."), None)));
         }
         let Some(target_session) = target_session else {
-            return Ok(Err(refused(format!("Project \"{name}\" has no manager chat; ask the PPM Assistant with message_assistant instead."))));
+            return Ok(Err((refused(format!("Project \"{name}\" has no manager chat; ask the PPM Assistant with message_assistant instead.")), None)));
         };
         if let Some(chat) = about.as_ref().and_then(|a| a.get("chat")).and_then(Value::as_str) {
             if chat_project(db, chat)?.as_deref() != Some(me.project_name.as_str()) {
-                return Ok(Err(refused("`about.chat` must be a chat of your own project")));
+                return Ok(Err((refused("`about.chat` must be a chat of your own project"), None)));
             }
         }
         let ai = crate::chat::prepare::config(db)?;
@@ -207,9 +207,10 @@ pub(crate) async fn send_as(s: &Server, caller: &str, any_chat: bool, target: &s
             // that never comes, so it is closed and the sender asked to try again.
             if let Outcome::Queued(id) = &outcome {
                 store::mark_failed(db, id, "the checks changed while it was being sent")?;
-                return Ok(Err(refused("The checks changed while the message was being sent; send it again.")));
+                return Ok(Err((refused("The checks changed while the message was being sent; send it again."), None)));
             }
-            return Ok(Err(outcome.to_json()));
+            let held = ai_messages::pairs::held_card_after(db, &outcome, &m.from_session, &ai_messages::guard::pair_member(&m))?;
+            return Ok(Err((outcome.to_json(), held)));
         }
         Ok(Ok((me, from, to, m)))
     })
@@ -218,7 +219,11 @@ pub(crate) async fn send_as(s: &Server, caller: &str, any_chat: bool, target: &s
     // report filed just before would otherwise be filed again).
     let (me, from, to, m) = match prepared {
         Ok(Ok(v)) => v,
-        Ok(Err(out)) => return Ok(out),
+        Ok(Err((out, held))) => {
+            // A message held on a pause card: the card shows it now.
+            ai_messages::pairs::announce_card(s, held).await;
+            return Ok(out);
+        }
         Err(e) => return Ok(refused(format!("The message could not be sent: {}", e.1))),
     };
     let target_json = json!({"project": m.to_project, "sessionId": to.id, "title": to.title});

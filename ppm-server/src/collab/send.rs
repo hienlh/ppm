@@ -455,14 +455,21 @@ async fn call_inner(
     };
     if is_assistant {
         if is_manager {
-            // The Assistant and this manager paused each other (`ai_messages::pairs`): only the user reopens it.
-            let (original, current) = (to.original.clone(), to.id.clone());
-            if api::db(s.clone(), move |db| {
-                let member = crate::ai_messages::pairs::manager_member(db, &[&original, &current])?;
-                Ok(crate::ai_messages::pairs::is_paused(db, crate::ai_messages::pairs::ASSISTANT, &member)?)
+            // The Assistant and this manager paused each other (`ai_messages::pairs`): the message is held on the pause
+            // card for the user to read, and the Assistant is told when the pause ends.
+            let (original, current, sender, text) = (to.original.clone(), to.id.clone(), from.original.clone(), message.to_owned());
+            let now = jiff::Timestamp::now().as_millisecond();
+            let paused = api::db(s.clone(), move |db| {
+                use crate::ai_messages::pairs;
+                let member = pairs::manager_member(db, &[&original, &current])?;
+                if !pairs::is_paused(db, pairs::ASSISTANT, &member, now)? {
+                    return Ok(None);
+                }
+                Ok(Some(pairs::hold(db, pairs::ASSISTANT, &member, &sender, crate::assistant::sessions::PROJECT, "PPM Assistant", &text, now)?))
             })
-            .await?
-            {
+            .await?;
+            if let Some(held) = paused {
+                crate::ai_messages::pairs::announce_card(&s, held).await;
                 return refused(crate::ai_messages::pairs::PAUSED_REFUSAL.into()).await;
             }
             let restart_text = restart_news_text_for(&from.id, &to.project);
@@ -733,9 +740,10 @@ async fn call_inner(
             }
             if is_assistant && is_manager {
                 let (original, current, now) = (to.original.clone(), to.id.clone(), jiff::Timestamp::now().as_millisecond());
+                let subject = crate::ai_messages::pairs::subject(args.get("about"));
                 let paused = api::db(s.clone(), move |db| {
                     let member = crate::ai_messages::pairs::manager_member(db, &[&original, &current])?;
-                    Ok(crate::ai_messages::pairs::count(db, crate::ai_messages::pairs::ASSISTANT, &member, now)?.then_some(member))
+                    Ok(crate::ai_messages::pairs::count(db, crate::ai_messages::pairs::ASSISTANT, &member, subject.as_deref(), now)?.then_some(member))
                 })
                 .await
                 .unwrap_or(None);

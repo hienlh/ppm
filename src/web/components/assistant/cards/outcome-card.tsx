@@ -5,15 +5,15 @@ import { ReportActions } from "./report-actions";
  * messages. The morning digest has its own card (`digest-card.tsx`).
  */
 import { useCardWindow } from "./card-window-context";
-import { CircleCheckIcon, Clock, ExternalLink, Pause, TriangleAlert, X, XCircle } from "@/lib/icons";
+import { CircleCheckIcon, Clock, ExternalLink, Pause, Play, TriangleAlert, X, XCircle } from "@/lib/icons";
 import { CardImages } from "./card-images";
 import { CardFiles } from "./card-files";
-import { dismissAssistantCard } from "@/lib/assistant-cards-api";
+import { dismissAssistantCard, resumeAiPair } from "@/lib/assistant-cards-api";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton, CardShell, CardText, type CardLook } from "./card-shell";
 import { openCardManagerChat, useCardAction } from "./use-card-action";
 import { CardTaskChanges } from "./card-task-items";
-import { isAiPairPause } from "@/lib/card-handed-to";
+import { aiPairHeld, isAiPairPause } from "@/lib/card-handed-to";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 
@@ -60,18 +60,45 @@ export function OutcomeCard({ card, onCard }: Props) {
 
 export function BudgetCard({ card, onCard }: Props) {
   const { busy, error, run } = useCardAction(onCard);
+  const pair = isAiPairPause(card.payload);
+  const { held, more } = aiPairHeld(card.payload);
+  const open = card.status === "open";
   return (
     <CardShell
       card={card}
-      look={{ label: isAiPairPause(card.payload) ? "AI chats paused" : "Assistant paused messaging", Icon: Pause, tone: "need" }}
+      look={{ label: pair ? "AI chats paused" : "Assistant paused messaging", Icon: Pause, tone: "need" }}
       error={error}
       actions={(
-        <CardButton variant="ghost" disabled={busy} onClick={() => void run(() => dismissAssistantCard(card.id, card.payload.rev ?? 0))}>
-          <X className="size-3.5" />Dismiss
-        </CardButton>
+        <>
+          {/* Two AI chats paused by their loop guard: one press lets them go on, and PPM tells them to resend. */}
+          {pair && open && (
+            <CardButton variant="primary" disabled={busy} onClick={() => void run(() => resumeAiPair(card.id))}>
+              <Play className="size-3.5" />{AI_PAIR_RESUME_LABEL}
+            </CardButton>
+          )}
+          <CardButton variant="ghost" disabled={busy} onClick={() => void run(() => dismissAssistantCard(card.id, card.payload.rev ?? 0))}>
+            <X className="size-3.5" />Dismiss
+          </CardButton>
+        </>
       )}
     >
       <p className="text-text-secondary">{card.body || card.title}</p>
+      {held.length > 0 && (
+        <div className="mt-2 space-y-1" data-testid="ai-pair-held">
+          <p className="text-xs font-medium text-text-subtle">Held while paused</p>
+          <ul className="space-y-1">
+            {held.map((h, i) => (
+              <li key={i} className="rounded-md bg-surface-elevated px-2 py-1 text-xs text-text-secondary">
+                <span className="font-medium text-text-primary">{h.title}:</span> <span className="whitespace-pre-wrap break-words">{h.text}</span>
+              </li>
+            ))}
+          </ul>
+          {more > 0 && <p className="text-xs text-text-subtle">…and {more} more</p>}
+        </div>
+      )}
     </CardShell>
   );
 }
+
+/** The pause card's button, the same words as on Telegram (`ai_messages::pairs::RESUME_LABEL`). */
+export const AI_PAIR_RESUME_LABEL = "Let them keep talking";

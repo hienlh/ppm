@@ -28,3 +28,18 @@ export function handedToLabel(payload: unknown, assistantName = "the Assistant")
 export function isAiPairPause(payload: unknown): boolean {
   return isObj(payload) && isObj(payload.aiPair);
 }
+
+/** One message PPM refused while two AI chats were paused, as the pause card keeps it. */
+export interface AiPairHeld { title: string; text: string }
+
+/** The messages held on a pause card (at most what the server kept) and how many more were left off. */
+export function aiPairHeld(payload: unknown): { held: AiPairHeld[]; more: number } {
+  const pair = isObj(payload) && isObj(payload.aiPair) ? payload.aiPair : null;
+  if (!pair) return { held: [], more: 0 };
+  const held = (Array.isArray(pair.held) ? pair.held : [])
+    .filter(isObj)
+    .map((h) => ({ title: oneLine(str(h.title) ?? "AI chat", 60), text: str(h.text) ?? "" }))
+    .filter((h) => h.text !== "");
+  const more = typeof pair.heldMore === "number" && pair.heldMore > 0 ? Math.floor(pair.heldMore) : 0;
+  return { held, more };
+}
