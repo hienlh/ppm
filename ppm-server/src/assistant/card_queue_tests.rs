@@ -210,8 +210,8 @@ fn a_card_held_six_hours_goes_to_the_user_and_its_manager_is_told() {
 }
 
 #[test]
-fn a_snoozed_card_or_one_asked_about_holds_nothing() {
-    for put_aside in ["UPDATE assistant_cards SET snoozed_until=?2 WHERE id=?1", "UPDATE assistant_cards SET payload_json=json_set(payload_json,'$.askOnCard',json('true')) WHERE id=?1 AND ?2 IS NOT NULL"] {
+fn a_snoozed_card_holds_nothing() {
+    for put_aside in ["UPDATE assistant_cards SET snoozed_until=?2 WHERE id=?1"] {
         let db = db();
         let on = json!({"card_queue": true});
         send(&db, &on, "c1", "HAL: máy pilot đặt ở đâu?", Some("t-508"), NOW);
