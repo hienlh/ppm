@@ -336,3 +336,83 @@ async fn closed_decisions_and_reports_can_be_cleared_without_overwriting_answers
     dismiss_card("c", &rig, &rig).await.unwrap();
     assert_closed(&rig);
 }
+
+/// A question typed on a card is a reply like any other: the card leaves Waiting on you at once and the answer comes as a
+/// new card that links back to it. The user chose this over keeping the card open with the answer under the question:
+/// each card stays one thing to decide, and the conversation is read back through the new card's link to the old one.
+#[tokio::test]
+async fn a_question_typed_on_a_card_answers_it_and_the_answer_comes_as_a_new_linked_card() {
+    for text in ["Ủa đợt này ko có new feature gì à?", "Sao lại chọn cái này nhỉ", "Deploy now, right?", "Còn cái nào khác không"] {
+        for kind in ["needs_decision", "urgent"] {
+            let rig = decision();
+            rig.db.lock().unwrap().execute("UPDATE assistant_cards SET kind=?1 WHERE id='c'", [kind]).unwrap();
+            let actor = actor_of(&json!({"channel":"ppm"}));
+            let sent = reply_to_card("c", &json!({"text": text}), actor, &rig, &rig, &rig).await.unwrap();
+            assert_eq!(sent.card["status"], "answered", "{kind} {text:?}: the card leaves Waiting on you");
+            assert!(sent.card["payload"]["askOnCard"].is_null(), "{kind} {text:?}: nothing keeps it open");
+            requests::create(&rig.db.lock().unwrap(), "c", "r", "mgr-1", &json!({"channel":"ppm"}), text, 1000).unwrap();
+            let filed = filed_for_reply(&rig, "Two new features this round.");
+            let card = rig.get(&filed).await.unwrap();
+            assert_eq!(card["status"], "open", "{kind} {text:?}: the answer is a new card");
+            assert_eq!(card["payload"]["replyTo"]["cardId"], "c", "{kind} {text:?}: linked to the card the question was typed on");
+            assert_eq!(card["payload"]["replyTo"]["replyId"], "r");
+        }
+    }
+}
+
+/// A press is judged where it was made: PPM shows a card whole however long it is, so a long draft is approved there;
+/// Telegram shows one message, so a press there on a draft too long for it is refused with where to press instead. A
+/// value hidden as a secret refuses the press everywhere, and each refusal names its own reason.
+#[tokio::test]
+async fn a_long_draft_is_approved_in_ppm_refused_on_telegram_and_a_hidden_value_refused_everywhere() {
+    let err = |r: Result<Sent, Fail>| match r { Err(f) => f.error, Ok(_) => panic!("the press went through") };
+    let long = json!({"draft": {"to": "#releases", "text": "Line of the release notes.\n".repeat(140)}, "does": "Posts the notes."});
+    let rig = decision_with(long.clone());
+    assert_eq!(rig.get("c").await.unwrap()["okOffered"], true, "PPM offers the OK");
+    let phone = actor_of(&json!({"channel":"telegram","telegramChatId":"42"}));
+    assert_eq!(err(ok_card("c", &json!({}), phone, &rig, &rig, &rig).await), PRESS_TOO_LONG_FOR_TELEGRAM);
+    let sent = ok_card("c", &json!({}), actor_of(&json!({"channel":"ppm"})), &rig, &rig, &rig).await;
+    assert!(matches!(&sent, Ok(s) if s.card["status"] == "answered"), "approved in PPM");
+
+    let rig = decision_with(json!({"draft": {"to": "#releases", "text": "Deploy with token=abcdefghijklmnop please."}, "does": "Posts it."}));
+    let card = rig.get("c").await.unwrap();
+    assert!(card["okOffered"].is_null() && card["okWithheld"] == "hidden", "the card says why: {card}");
+    for channel in ["ppm", "telegram"] {
+        assert_eq!(err(ok_card("c", &json!({}), actor_of(&json!({"channel":channel,"telegramChatId":"42"})), &rig, &rig, &rig).await), PRESS_HIDDEN, "{channel}");
+    }
+}
+
+/// A bare "ok" typed on a card that shows no OK where the user is answers nothing: PPM says how to approve it and the card
+/// keeps waiting (passing the word on would answer the card and bring the same draft back as a new card). On Telegram a
+/// draft too long for one message points to PPM; a hidden value is refused everywhere; anything more than "ok", and
+/// "Send anyway", still go to the manager.
+#[tokio::test]
+async fn a_bare_ok_on_a_card_without_its_ok_button_says_how_to_approve_and_leaves_it_waiting() {
+    let err = |r: Result<Sent, Fail>| match r { Err(f) => f.error, Ok(_) => panic!("the words went on") };
+    let reply_as = |channel: &str, text: &str, force: bool| {
+        (actor_of(&json!({"channel":channel,"telegramChatId":"42"})), json!({"text": text, "force": force}))
+    };
+    let long = json!({"draft": {"to": "#releases", "text": "Line of the release notes.\n".repeat(140)}, "does": "Posts the notes."});
+    for text in ["ok", "OK!", "oke", "duyệt"] {
+        let rig = decision_with(long.clone());
+        let (phone, body) = reply_as("telegram", text, false);
+        assert_eq!(err(reply_to_card("c", &body, phone, &rig, &rig, &rig).await), PRESS_TOO_LONG_FOR_TELEGRAM, "{text:?}");
+        assert_eq!(rig.get("c").await.unwrap()["status"], "open", "{text:?}: the card keeps waiting");
+        assert!(rig.forwards.lock().unwrap().calls.is_empty(), "{text:?}: nothing went to the manager");
+    }
+    let hidden = json!({"draft": {"to": "#releases", "text": "Deploy with token=abcdefghijklmnop please."}, "does": "Posts it."});
+    for channel in ["ppm", "telegram"] {
+        let rig = decision_with(hidden.clone());
+        let (actor, body) = reply_as(channel, "ok", false);
+        assert_eq!(err(reply_to_card("c", &body, actor, &rig, &rig, &rig).await), OK_WORD_HIDDEN, "{channel}");
+        assert_eq!(rig.get("c").await.unwrap()["status"], "open");
+    }
+    // More than a bare yes is a reply like any other; so is "Send anyway"; and in PPM the long draft has its OK button,
+    // so a typed "ok" there goes on as before.
+    for (channel, text, force, card) in [("telegram", "ok but fix the date first", false, &long), ("telegram", "ok", true, &long), ("ppm", "ok", false, &long)] {
+        let rig = decision_with(card.clone());
+        let (actor, body) = reply_as(channel, text, force);
+        let sent = reply_to_card("c", &body, actor, &rig, &rig, &rig).await;
+        assert!(matches!(&sent, Ok(s) if s.card["status"] == "answered"), "{channel} {text:?} force={force}");
+    }
+}

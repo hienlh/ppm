@@ -15,7 +15,7 @@
 //!
 //! The card store, the clock and the forward are injected, so a test replays the pinned TS scenarios against fakes.
 use super::card_images::{validate_reply_images, ValidImage};
-use super::card_ok::{card_ok_offered, OK_CARD_KINDS};
+use super::card_ok::{ok_withheld, OkWithheld, OK_CARD_KINDS};
 use super::telegram::card_format::{js_space, ok_does_text, ok_irreversible, one_line, units};
 use super::telegram::document_kind::{display_file_name, is_file_kind_label};
 use super::telegram::documents::{is_stored_telegram_file_path, SentFile};
@@ -495,18 +495,45 @@ fn sha256_ok(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The checks a pressed answer (OK or a choice) shares: a card that takes one, open, shown whole.
-fn press_refusal(card: &Value, now: i64, zone: Option<&str>, what: &str) -> Result<(), Fail> {
+/// Refusal for a press on a card that hid a value: no press can approve what the user could not see.
+pub const PRESS_HIDDEN: &str = "A part of this card was hidden as a secret, so it cannot be approved with a press. Answer it in words, or open the manager chat.";
+/// Refusal for a press from Telegram on a card too long for one message there: PPM shows it whole and takes the press.
+pub const PRESS_TOO_LONG_FOR_TELEGRAM: &str = "This card is too long to show whole on Telegram. Open it in PPM to read it all and press OK there.";
+
+/// What a bare "ok" typed on a decision with a hidden value is told: no word or press can approve it as it is.
+pub const OK_WORD_HIDDEN: &str = "\"OK\" cannot approve this card: a part of it was hidden as a secret, so it takes no OK, typed or pressed. Ask the manager in your own words to send it again without the hidden value, or open the manager chat.";
+
+/// How to approve a card the user typed a bare "ok" on, when its OK button is not offered where they are: a hidden value
+/// (nowhere), or a decision too long for one Telegram message (on Telegram; PPM shows its OK button). `None` lets the
+/// words go on as before.
+fn bare_ok_without_button(card: &Value, text: &str, actor: &Actor) -> Option<&'static str> {
+    if !OK_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) || card["payload"]["options"].as_array().is_some_and(|o| !o.is_empty()) {
+        return None;
+    }
+    if super::card_reply_pick::quick_pick(card, text).as_deref() != Some(super::card_reply_pick::OK_PICK) {
+        return None;
+    }
+    match ok_withheld(card)? {
+        OkWithheld::Hidden => Some(OK_WORD_HIDDEN),
+        OkWithheld::TooLong if actor.channel == "telegram" => Some(PRESS_TOO_LONG_FOR_TELEGRAM),
+        OkWithheld::TooLong => None,
+    }
+}
+
+/// The checks a pressed answer (OK or a choice) shares: a card that takes one, open, shown whole where it was pressed.
+/// PPM shows a card whole however long it is; Telegram only shows one message, so there a long decision is not pressable.
+fn press_refusal(card: &Value, actor: &Actor, now: i64, zone: Option<&str>, what: &str) -> Result<(), Fail> {
     if !OK_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) {
         return Err(fail(400, format!("This card does not take {what}")));
     }
     if card["status"] != "open" {
         return Err(already_answered(card.clone(), now, zone));
     }
-    if !card_ok_offered(card) {
-        return Err(fail(400, "This card is not shown in full here; open the manager chat to decide."));
+    match ok_withheld(card) {
+        Some(OkWithheld::Hidden) => Err(fail(400, PRESS_HIDDEN)),
+        Some(OkWithheld::TooLong) if actor.channel == "telegram" => Err(fail(400, PRESS_TOO_LONG_FOR_TELEGRAM)),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The error a press on a card rewritten since its buttons were drawn gets (`report_update`): the press named another
@@ -637,7 +664,7 @@ pub fn choice_text(label: &str) -> String {
 pub async fn ok_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor: Actor, cards: &C, env: &E, forward: &F) -> Result<Sent, Fail> {
     let zone = env.zone();
     let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
-    press_refusal(&card, env.now(), zone.as_deref(), "an OK")?;
+    press_refusal(&card, &actor, env.now(), zone.as_deref(), "an OK")?;
     if card["payload"]["options"].as_array().is_some_and(|o| !o.is_empty()) {
         return Err(fail(400, "This card asks you to pick one of its choices, not for an OK."));
     }
@@ -678,7 +705,7 @@ pub async fn ok_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor
 pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor: Actor, cards: &C, env: &E, forward: &F) -> Result<Sent, Fail> {
     let zone = env.zone();
     let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
-    press_refusal(&card, env.now(), zone.as_deref(), "a choice")?;
+    press_refusal(&card, &actor, env.now(), zone.as_deref(), "a choice")?;
     let options = card["payload"]["options"].as_array().cloned().unwrap_or_default();
     if options.is_empty() {
         return Err(fail(400, "This card offers no choices."));
@@ -913,6 +940,14 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
     // it answers an open card, and never one answered or closed meanwhile.
     let force = b["force"] == true;
     let confirm_age = !force && b["confirmAge"] == true;
+    // A bare "ok" typed on a card whose OK button is not offered where the user is. Words are never the OK, and passing
+    // them on answers the card, so the manager files the same draft again and the user is again left with nothing to
+    // press. PPM says how to approve it instead, and the card keeps waiting; "Send anyway" (`force`) still sends the words.
+    if !force && voice.is_none() && images.is_empty() && files.is_empty() && card["status"] == "open" {
+        if let Some(how) = bare_ok_without_button(&card, text, &actor) {
+            return Err(fail(400, how));
+        }
+    }
     if confirm_age && card["status"] != "open" {
         return Err(already_answered(card, now, zone.as_deref()));
     }

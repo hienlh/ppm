@@ -8,6 +8,7 @@
 import { useMemo, useRef, type RefObject } from "react";
 import { TriangleAlert, Lock } from "@/lib/icons";
 import { answerIsReady, decisionTiles, isTicked, sameAnswer, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { noPressReason } from "@/lib/card-no-press-reason";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
 import { multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardText } from "../cards/card-shell";
@@ -132,11 +133,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
           </FieldWithHint>
           <p className="text-[11px] text-text-secondary">Your own words go to the manager chat as written.</p>
           {tiles.length === 0 && (
-            <p className="text-xs text-text-secondary">
-              {draft ? "This draft is too long or holds a hidden value, so it cannot be approved here. Answer in words, or open the manager chat."
-                : card.payload.options?.length ? "These choices are too long or hold a hidden value, so they cannot be pressed here. Answer in words, or open the manager chat."
-                : "This card is not shown whole here. Answer in words, or open the manager chat."}
-            </p>
+            <p className="text-xs text-text-secondary" data-card-no-press="">{noPressReason(card, "Answer in words")}</p>
           )}
           {confirm && <DecisionConfirmStep question={confirm} tone={tone} busy={busy} onConfirm={onConfirm} onCancel={onCancelConfirm} returnFocusRef={sendRef} />}
           {!!card.replyRequests?.length && <CardFollowUpThread card={card} />}

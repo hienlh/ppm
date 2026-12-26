@@ -13,12 +13,14 @@ use serde_json::{json, Value};
 /// The id a pick names on a card with no options: its OK.
 pub const OK_PICK: &str = "ok";
 
-/// Whether a reply to this card may be answered with its buttons: an open decision whose whole decision is pressable. A
+/// Whether a reply to this card may be answered with its buttons on Telegram: an open decision whose whole decision is
+/// pressable there (it fits one message: PPM's `okOffered` alone also allows a card too long for the phone). A
 /// multi-select card is not: one button is not its answer, the user ticks and sends a set.
 pub fn offerable(card: &Value) -> bool {
     card["status"] == "open"
         && matches!(card["kind"].as_str(), Some("needs_decision" | "urgent"))
         && card["okOffered"] == true
+        && super::card_ok::card_ok_offered(card)
         && card["payload"]["multiple"] != true
 }
 

@@ -546,6 +546,8 @@ export interface AssistantCard {
    * them was hidden as a secret. Worked out by the server, on every surface alike.
    */
   okOffered?: boolean;
+  /** An open decision with no OK in PPM because a value in it was hidden as a secret (length never withholds it in PPM). */
+  okWithheld?: "hidden";
   /**
    * Whether the card went to Telegram: `sent`, `held` for the end of quiet hours, `skipped` (no
    * Telegram chat could be reached when it was made), `pending` before it was decided.

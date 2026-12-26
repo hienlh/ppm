@@ -84,7 +84,6 @@ pub const WITHDRAW_REASON_MAX: usize = 200;
 const HOUR_MS: i64 = 60 * 60_000;
 
 pub const WITHDRAW_OFF_NOTE: &str = "The user has not turned on card withdrawal (Settings → Tools → Cards), so `supersedes` and `task` are not available: leave them out.";
-pub const CHOICES_NOT_PRESSABLE_NOTE: &str = "These choices are too long to show whole on the user's phone, or a part of the card was hidden as a secret, so they are listed without buttons and the user must reply in words. Shorten the body or labels, or take the secret out, to give the user buttons.";
 pub const CHOICES_IN_TEXT_NOTE: &str = "This card lists choices in its text, so the user gets no button for them. Next time put each choice in `options` (2 to 6): each becomes a button the user can press.";
 pub const DIGEST_ITEMS_REQUIRED: &str = "A digest needs `items`: one short line each, at most 12. Pass `items: []` if there is nothing to report.";
 pub const DIGEST_BODY_REFUSED: &str = "`body` does not go with digest: only `items` reach the digest card. Put each line in `items` (at most 12, 200 characters each) and call again without `body`.";
@@ -2606,10 +2605,12 @@ fn execute_report_tx(
     let waiting = card_store::is_waiting(&card);
     announcements.push((card.clone(), waiting, "created"));
 
-    if options.is_some() && card["okOffered"] != true {
+    // A decision filed without its buttons somewhere says so at once, with the reason, so the chat fixes the card instead of
+    // sending it again as it was (the user is left with nothing to press, and each copy is one more card).
+    if let Some(missing) = super::card_ok::no_buttons_note(&card) {
         note = Some(match note {
-            Some(n) => format!("{n} {CHOICES_NOT_PRESSABLE_NOTE}"),
-            None => CHOICES_NOT_PRESSABLE_NOTE.into(),
+            Some(n) => format!("{n} {missing}"),
+            None => missing,
         });
     }
     if choices_in_text {
@@ -3084,6 +3085,28 @@ mod tests {
         let mut both = two(back.clone(), json!({"id":"wait","label":"Patch 1.5","does":"a"}));
         both["does"] = json!("Card-level");
         assert!(err(both).contains("each option carries its own"));
+    }
+
+    /// A draft card filed without an OK somewhere tells the filing chat at once why, so it fixes the card rather than
+    /// sending it again as it was: too long for Telegram (it can still be OK'd in PPM), or a value hidden as a secret.
+    #[test]
+    fn a_draft_card_without_ok_tells_the_filing_chat_why() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut file = |title: &str, text: String| {
+            let raw = json!({"kind":"needs_decision","title":title,"draft":{"to":"#releases","text":text},"does":"Posts the notes."});
+            let args = normalize_report_args(raw.as_object().unwrap());
+            assert_eq!(field_error(&args), None);
+            let out = execute_report_tx(&mut conn, &home, &caller, &args, "needs_decision", &[], true, None, 1_765_000_000_000, &HashMap::new(), &Filing::NeverHold).unwrap();
+            assert!(out.ok, "{}", out.body);
+            out.body
+        };
+        let long = file("Send the release notes?", "Line of the release notes.\n".repeat(140));
+        assert!(long.contains("too long for one Telegram message") && long.contains("press it in PPM"), "{long}");
+        let hidden = file("Send the deploy note?", "Deploy with token=abcdefghijklmnop please.".into());
+        assert!(hidden.contains("hidden as a secret") && hidden.contains("no OK button"), "{hidden}");
+        let fine = file("Send the short note?", "Two new features this round.".into());
+        assert!(!fine.contains("no OK button") && !fine.contains("too long for one Telegram message"), "{fine}");
     }
 
     #[test]

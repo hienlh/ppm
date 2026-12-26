@@ -9,6 +9,7 @@ import { BellRing, ExternalLink, Lock, TriangleAlert, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { QuestionOptionTile, type QuestionTone } from "@/components/chat/question-form-parts";
 import { cardOffersAnswers, decisionTiles, isOvernightCard, isTicked, sameAnswer, toggleOption, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { noPressReason } from "@/lib/card-no-press-reason";
 import { multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../../shared/assistant-cards";
 import { CardText, cardTime } from "../card-shell";
 import { CardImages } from "../card-images";
@@ -191,13 +192,7 @@ export function DecisionSetCard({
           />}
         </div>
         {tiles.length === 0 && (
-          <p className="text-xs text-text-subtle">
-            {draft
-              ? "This draft is too long or holds a hidden value, so it cannot be approved here. Answer in words, or open the manager chat."
-              : card.payload.options?.length
-                ? "These choices are too long or hold a hidden value, so they cannot be pressed here. Answer in words, or open the manager chat."
-                : "This card is not shown whole here. Answer in words, or open the manager chat."}
-          </p>
+          <p className="text-xs text-text-subtle" data-card-no-press="">{noPressReason(card, "Answer in words")}</p>
         )}
       </>
       )}
