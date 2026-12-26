@@ -130,6 +130,8 @@ ppm skills list --json
 
 ## Task 11: Hand a task to a PPM chat
 
+From the user's terminal. Inside a PPM chat these commands are refused: use the `create_session` and `send_to_session` tools instead.
+
 ```bash
 # Prints "Created session: <id>"
 ppm chat create -p my-app

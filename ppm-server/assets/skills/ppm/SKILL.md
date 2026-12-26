@@ -35,15 +35,17 @@ Invoke when the user asks to:
 
 ## Top Tasks
 
+Commands marked *(terminal)* go through the server and are for the user's terminal: inside a PPM chat they are refused, so use the PPM tools (see Rules of Thumb) or ask the user.
+
 1. **Is PPM running, and on which port?** → `ppm status --json` → `running`, `healthy`, `port`
 2. **Start server** → `ppm start` (use `--port <n>` to override)
-3. **List projects** → `ppm projects list`
-4. **Add project** → `ppm projects add <path>`
-5. **Ask a PPM chat to do something** → `ppm chat create -p <project>`, then `ppm chat send <session-id> "<message>"` (from a terminal; inside a PPM chat use the tools, see Rules of Thumb)
-6. **Git status of a project** → `ppm git status -p <project>`
+3. **List projects** → `ppm projects list` *(terminal)*
+4. **Add project** → `ppm projects add <path>` *(terminal)*
+5. **Ask a PPM chat to do something** → `ppm chat create -p <project>`, then `ppm chat send <session-id> "<message>"` *(terminal; inside a PPM chat: `create_session`, then `send_to_session`)*
+6. **Git status of a project** → `ppm git status -p <project>` *(terminal; inside a PPM chat run plain `git status` in the project folder)*
 7. **List DB connections** → `PPM_AI_CHAT=1 ppm db list --json`
 8. **Read or change data in a saved connection** → see Rules of Thumb
-9. **Read config** → `ppm config get <key>` (e.g. `port`, `auth.enabled`)
+9. **Read config** → `ppm config get <key>` (e.g. `port`, `auth.enabled`) *(terminal)*
 10. **Tail logs** → `ppm logs --tail 100`, `ppm logs -f` to follow, `ppm logs -l error` for errors only
 11. **Upgrade PPM** → `ppm upgrade` (or `--check` to only check)
 
@@ -64,7 +66,7 @@ Invoke when the user asks to:
   - The connection commands (`list`, `add`, `test`, `remove`, `driver`) work in both.
 - The HTTP API needs `Authorization: Bearer <token>` while auth is on (the default). The token is the access password the user signs in to PPM with: ask for it — `ppm config get auth.token` deliberately does not print it. Never turn auth off to get around this: PPM's tunnel can put it on the internet.
 - The config DB is **SQLite**. You may open `~/.ppm/ppm.db` read-only for inspection — see [references/db-schema.md](references/db-schema.md). It holds secrets (the access token among them): never print or send them.
-- Do NOT edit the config DB directly while the server is running; use `ppm config set` or the HTTP API.
+- Do NOT edit the config DB directly while the server is running; use `ppm config set` or the HTTP API (both for the user's terminal; inside a PPM chat, ask the user to change it in Settings).
 
 ## Links
 
@@ -76,16 +78,16 @@ Invoke when the user asks to:
 ## Error Handling
 
 - Server not running → `ppm status --json` shows `"running": false`; start with `ppm start`, and read `ppm logs --tail 50` if it does not come up.
-- Port conflict → `ppm config set port <n>` then `ppm restart`.
+- Port conflict → `ppm config set port <n>` then `ppm restart` (the user's terminal; from a PPM chat, ask the user).
 - `"state": "paused"` in `ppm status --json` (it crashed repeatedly) → read `ppm logs -l error`, then `ppm restart --force` to resume.
-- Missing config DB → `ppm init` creates defaults.
+- Missing config DB → `ppm init` creates defaults (the user's terminal only; a PPM chat is refused it).
 - Upgrade failure → re-run `ppm upgrade` or `npm i -g @hienlh/ppm@latest`.
 
 ## Scope Boundaries
 
 This skill covers the `ppm` CLI, its HTTP API, and its config DB. It does **not** cover:
 - Projects managed by PPM (those are user code, outside skill scope).
-- Third-party extensions (inspect via `ppm ext list`).
+- Third-party extensions (inspect via `ppm ext list` from the user's terminal, or `ext_list` inside a PPM chat).
 - The Claude Agent SDK internals (separate skill).
 
 <!-- Generated for PPM v0.26.48 at build time. Re-run `ppm export skill --install` to refresh. -->
