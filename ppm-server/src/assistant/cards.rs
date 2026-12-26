@@ -310,16 +310,19 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
     let include_expired=open && q.get("expired").is_some_and(|v|v=="1"||v=="true");
     // `?snoozed=1`: the snoozed cards instead, the soonest back first (the "Snoozed" section).
     let snoozed=open && q.get("snoozed").is_some_and(|v|v=="1"||v=="true");
+    // `?awaiting=1`: the cards the user answered in words whose answer the manager still owes (never counted as waiting).
+    let awaiting=open && !snoozed && q.get("awaiting").is_some_and(|v|v=="1"||v=="true");
     if project.as_ref().is_some_and(|s|s.is_empty()||s.encode_utf16().count()>200){return Err(api::bad("project is a project's name"));}
     api::db(s,move|db|{
         let select=crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key");
         let mut cards=if open{
             // Reports the user left past `report_expiry_days` are not in the default list; `?expired=1` keeps them.
-            let mut cards=if snoozed{super::card_snooze::list_snoozed(db)?}else{super::report_cleanup::list_waiting(db,jiff::Timestamp::now().as_millisecond(),include_expired)?};
+            let mut cards=if snoozed{super::card_snooze::list_snoozed(db)?}else if awaiting{super::card_awaiting_answer::list_awaiting(db)?}else{super::report_cleanup::list_waiting(db,jiff::Timestamp::now().as_millisecond(),include_expired)?};
             if let Some(project)=project{cards.retain(|c|c["projectName"]==project);}
             for card in &mut cards{super::card_open_chat::attach(db,card);super::card_reply_requests::attach(db,card)?;}
             // The snoozed list says when each card comes back, in the user's zone.
             if snoozed{return Ok(api::ok(json!({"cards":cards,"zone":super::card_snooze_service::user_zone(db)})));}
+            if awaiting{return Ok(api::ok(json!({"cards":cards})));}
             super::card_priority::attach(db,&mut cards,&jiff::Zoned::now().date().to_string())?;
             super::card_queue::attach_held_counts(db,&mut cards)?;
             return Ok(api::ok(json!({"cards":cards})));
