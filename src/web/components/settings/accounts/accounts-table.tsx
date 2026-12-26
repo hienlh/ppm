@@ -1,0 +1,92 @@
+/**
+ * A provider's accounts as one table: a header row, one row per account (one open at a time, its
+ * details right under it), and a footer saying how to read it. Columns follow the table's own width
+ * (`accounts-table-layout.ts`); below phone width the phone list takes over.
+ */
+import { useEffect, useRef, type ReactNode } from "react";
+import { Info } from "@/lib/icons";
+import { useElementWidth } from "@/hooks/use-element-width";
+import type { AccountProvider, AccountRow } from "@/lib/accounts-view/account-row-model";
+import { zoneLabel } from "@/lib/accounts-view/reset-date-time";
+import { AccountTableRow } from "./account-table-row";
+import { AccountDetailBody } from "./account-detail-body";
+import { tableLayout, windowHeader, type ColumnKey, type TableLayout } from "./accounts-table-layout";
+import type { AccountRowActions } from "./account-row-actions";
+import type { RunningChat } from "./use-running-chats";
+
+const HEADER: Partial<Record<ColumnKey, string>> = { rank: "#", account: "Account", resets: "Free resets", chats: "Chats", on: "On" };
+
+function HeaderRow({ layout, provider }: { layout: TableLayout; provider: AccountProvider }) {
+  return (
+    <div className="grid min-h-[30px] items-center gap-x-2.5 bg-muted/30 pl-3 pr-2.5" style={{ gridTemplateColumns: layout.template }} aria-hidden>
+      {layout.columns.map((c) => (
+        <span key={c} className={`text-[10.5px] font-medium uppercase tracking-wide text-text-subtle ${c === "rank" ? "text-center" : ""}`}>
+          {c === "5h" || c === "week" || c === "fable" ? windowHeader(provider, c) : HEADER[c] ?? ""}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+export function AccountsTable({ provider, rows, openId, onOpenChange, actions, chatsOf, flashIds, phoneList, widthOverride }: {
+  provider: AccountProvider;
+  rows: AccountRow[];
+  openId: string | null;
+  onOpenChange: (id: string | null) => void;
+  actions: AccountRowActions;
+  chatsOf: (provider: AccountProvider, accountId: string) => RunningChat[];
+  flashIds?: Set<string>;
+  /** What to draw below phone width (the two-line list with a bottom sheet). Without it the narrow table stays. */
+  phoneList?: ReactNode;
+  /** Tests only: the width to lay out for, instead of measuring. */
+  widthOverride?: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const measured = useElementWidth(ref);
+  // Before the first measurement assume a desktop table, so the first paint does not flash the phone list.
+  const width = widthOverride ?? (measured || 1000);
+  const layout = tableLayout(width, provider, rows);
+
+  // Esc closes the open row.
+  useEffect(() => {
+    if (!openId) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onOpenChange(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openId, onOpenChange]);
+
+  const hasRank = layout.columns.includes("rank");
+  return (
+    <div ref={ref} className="w-full" data-testid="accounts-table" data-tier={layout.tier} data-provider={provider}>
+      {layout.tier === "phone" && phoneList ? phoneList : (
+        <div className="overflow-hidden rounded-xl border border-border bg-surface">
+          <HeaderRow layout={layout} provider={provider} />
+          {rows.map((row) => (
+            <div key={row.id}>
+              <AccountTableRow
+                row={row}
+                layout={layout}
+                open={row.id === openId}
+                onToggleOpen={() => onOpenChange(row.id === openId ? null : row.id)}
+                actions={actions}
+                chats={chatsOf(provider, row.id)}
+                flash={flashIds?.has(row.id)}
+              />
+              {row.id === openId && (
+                <div className={`border-t border-primary/20 bg-muted/20 py-3 pr-3 ${hasRank ? "pl-11" : "pl-3"}`}>
+                  <AccountDetailBody row={row} actions={actions} />
+                </div>
+              )}
+            </div>
+          ))}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/40 px-3 py-2 text-[11.5px] text-text-subtle">
+            {hasRank && <span>Chats try #1 first; the rotation decides among equal numbers.</span>}
+            <span className="flex-1" />
+            <Info className="size-3" />
+            <span>Bars show % used. Dates are local time ({zoneLabel()}).{layout.columns.includes("fable") || provider !== "claude" ? "" : " Fable is in the opened row."}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
