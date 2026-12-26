@@ -20,6 +20,8 @@ const T0: i64 = 1_796_835_600_000;
 const MANAGER: &str = "manager-chat-9";
 const CHILD: &str = "child-chat-9";
 const PEER: &str = "peer-chat-9";
+/// The chats of the account-cap tests: the wake log is global, so they stay out of the other tests' chat.
+const HELD: &str = "held-chat-9";
 const KEY: &str = "/projects/demo";
 const PROMISE: &str = "The Mac build runs. I'll continue when it finishes.";
 
@@ -271,8 +273,8 @@ async fn a_busy_manager_hears_of_it_at_a_later_tick() {
 async fn a_chat_held_at_an_account_cap_is_woken_once_its_card_is_gone() {
     let (fake, runner) = rig();
     *fake.task.lock().unwrap() = Some("ppm/481".into());
-    message(&runner, CHILD, "Fix it.", "session");
-    held_at_a_cap(&runner, CHILD);
+    message(&runner, HELD, "Fix it.", "session");
+    held_at_a_cap(&runner, HELD);
     assert_eq!(runner.watch_snapshot().len(), 1, "a held chat stays on the list PPM watches");
     advance(&fake, 9 * MIN);
     runner.tick().await;
@@ -281,7 +283,7 @@ async fn a_chat_held_at_an_account_cap_is_woken_once_its_card_is_gone() {
     runner.tick().await;
     let notes = fake.notes.lock().unwrap().clone();
     let [(to, text)] = notes.as_slice() else { panic!("{notes:?}") };
-    assert_eq!(to, CHILD);
+    assert_eq!(to, HELD);
     assert!(text.starts_with(STALL_WAKE_HEAD), "{text}");
 }
 
@@ -290,9 +292,9 @@ async fn a_chat_held_at_an_account_cap_is_woken_once_its_card_is_gone() {
 async fn a_failed_turn_that_is_no_account_cap_stays_unwatched() {
     let (fake, runner) = rig();
     *fake.task.lock().unwrap() = Some("ppm/481".into());
-    message(&runner, CHILD, "Fix it.", "session");
+    message(&runner, HELD, "Fix it.", "session");
     runner.on_event(&Lifecycle::TurnEnded {
-        session_id: CHILD.into(),
+        session_id: HELD.into(),
         outcome: Outcome::Failed,
         final_text: None,
         error: Some("API error".into()),
@@ -312,11 +314,11 @@ async fn a_failed_turn_that_is_no_account_cap_stays_unwatched() {
 #[tokio::test]
 async fn the_manager_hears_of_a_cap_stop_the_lifecycle_did_not_carry() {
     let (fake, runner) = rig();
-    runner.on_account_held(CHILD, "lent reached its usage cap, so this chat stopped.");
+    runner.on_account_held(HELD, "lent reached its usage cap, so this chat stopped.");
     advance(&fake, MIN);
     runner.tick().await;
     let lines = fake.manager_lines.lock().unwrap().clone();
-    assert!(lines.iter().any(|l| l.contains(CHILD) && l.contains("usage cap")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains(HELD) && l.contains("usage cap")), "{lines:?}");
     advance(&fake, MIN);
     runner.tick().await;
     assert_eq!(fake.manager_lines.lock().unwrap().iter().filter(|l| l.contains("usage cap")).count(), 1, "told once");
