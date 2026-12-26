@@ -433,9 +433,9 @@ mod tests {
         }
         let db = scratch();
         let lists: [(&str, &str, &[&str]); 3] = [
-            ("claude", "c-1", &crate::accounts::CLAUDE_PATCH_FIELDS),
-            ("codex", "x-1", &crate::accounts::codex_accounts::PATCH_FIELDS),
-            ("antigravity", "g-1", &crate::antigravity::PATCH_FIELDS),
+            ("claude", "c-1", crate::accounts::CLAUDE_PATCH_FIELDS.as_slice()),
+            ("codex", "x-1", crate::accounts::codex_accounts::PATCH_FIELDS.as_slice()),
+            ("antigravity", "g-1", crate::antigravity::PATCH_FIELDS.as_slice()),
         ];
         for (provider, id, fields) in lists {
             for field in fields {

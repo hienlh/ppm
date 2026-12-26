@@ -103,6 +103,7 @@ pub(crate) fn running_on_text(db: &Connection, provider: &str, account: &str, ru
 pub(crate) async fn list(State(s): State<Server>) -> api::Reply {
     let running = running_now(&s);
     api::db(s, move |db| {
+        let db: &Connection = db;
         let ids: Vec<String> = running.iter().map(|r| r.session_id.clone()).collect();
         // Titles and providers are a nicety: a metadata read that fails still lists the chats.
         let meta = crate::basic::chat_status::load_metadata(db, &ids).unwrap_or_default();
