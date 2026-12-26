@@ -405,9 +405,13 @@ async fn drive_codex(
         // (scheduler-runner.ts → chatService; a schedule's chat is never the Assistant's): the user's
         // own servers ask, so each call reaches the decline below, and a config Codex cannot report
         // refuses the run before any thread opens.
-        crate::chat::codex_mcp_approval::plan_prompts(rpc, cwd, &mut params)
-            .await
-            .map_err(|refused| refused.refusal())?;
+        // In Bypass the approval policy asks only so the machine guard can judge each command; the user's own MCP
+        // servers keep running unasked there, as they did before the guard, since nobody answers a schedule's card.
+        if !guard.guard_only {
+            crate::chat::codex_mcp_approval::plan_prompts(rpc, cwd, &mut params)
+                .await
+                .map_err(|refused| refused.refusal())?;
+        }
 
         params["cwd"] = json!(cwd);
         if let Some(ref model) = codex_model {
