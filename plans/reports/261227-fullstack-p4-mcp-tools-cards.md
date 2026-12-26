@@ -58,7 +58,7 @@ Assistant giữ chat token chặt (chỉ route của `__assistant__`, tổng 4 r
 - `cli_reference.rs`: mục mới "Your shell reaches almost nothing through the server" (`SHELL_TOKEN_NOTE`) nói rõ chỉ `ppm logs issues` chạy, lệnh khác 403, đừng thử lại, chỉ người dùng màn hình PPM hoặc lệnh để họ gõ ở terminal của họ. Mục "Commands that go through the running server" không còn "(prefer these)", nói đó là danh sách để người dùng chạy. Test: `the_extension_worktree_and_design_commands_point_at_their_tools` kiểm câu này.
 - `approval.md`, `ops.md`, `read-tools.md`: bỏ mọi chỗ bảo Assistant dùng `ppm` trong shell cho việc qua server (đẩy tag, settings, việc tool bỏ sót); thay bằng "chỉ người dùng màn hình PPM". Golden phải ghi lại (đã nêu).
 
-Không thêm tool mới ở vòng này: không lệnh nào còn thiếu vừa nhỏ vừa an toàn mà không cần QL chọn mức bảo vệ.
+Vòng 4 (QL quyết): thêm 4 tool cho Assistant, xem mục dưới. Mọi chỗ còn thiếu khác trong bảng: **người dùng làm trong màn hình PPM**; nhóm đụng bí mật là **never** (`mcp …`, `proxy key generate`, `ppmbot token/revoke/connect`, `notify telegram connect/remove`).
 
 Bảng theo nhóm lệnh (tool của Assistant ở `assistant/*-tools.json` và `ppm-sessions`):
 | Nhóm lệnh | Tool làm cùng việc | Còn thiếu, cần quyết định (Assistant mất gì) |
@@ -74,22 +74,22 @@ Bảng theo nhóm lệnh (tool của Assistant ở `assistant/*-tools.json` và 
 | `theme get/set/list` | `settings_get/set` (theme) | `theme import/remove/rename` (theme riêng) |
 | `ai get/set` | `settings_get/set` (ai) | `ai providers/probe/models` |
 | `keybindings list/set/reset` | — | toàn bộ (phím tắt) |
-| `proxy get/set`, `device-name`, `settings files/query-audit/trace` | `settings_*` | `proxy key generate` (bí mật: nên là "never") |
-| `notify get/set/delay/ntfy/telegram/push test` | `settings_*`, `settings_run notification_test` | `notify telegram connect/remove/chats` (đăng nhập của người dùng) |
-| `telegram-bot …`, `ppmbot …` | `settings_*` (clawbot) một phần | `token/revoke/connect` (bí mật: nên là "never") |
-| `mcp list/add/edit/remove/import` | — (settings tools cố ý không chạm MCP servers) | toàn bộ; đề xuất "never" vì config MCP có thể chứa bí mật |
-| `accounts list/pick/verify/rename/priority/enable/disable/remove/settings` | `chat_account_status`, `settings_*` (accounts settings) | `pick/verify/rename/priority/enable/disable/remove` |
+| `proxy get/set`, `device-name`, `settings files/query-audit/trace` | `settings_*` | `proxy key generate`: **never** |
+| `notify get/set/delay/ntfy/telegram/push test` | `settings_*`, `settings_run notification_test` | `notify telegram connect/remove`: **never**; `notify telegram chats` → người dùng |
+| `telegram-bot …`, `ppmbot …` | `settings_*` (clawbot) một phần | `ppmbot token/revoke/connect`: **never** |
+| `mcp list/add/edit/remove/import` | — (settings tools cố ý không chạm MCP servers) | **never** (config MCP có thể chứa bí mật) |
+| `accounts list/pick/verify/rename/priority/enable/disable/remove/settings` | `chat_account_status`, `settings_*` (accounts settings), **`account_set_enabled`, `account_pick`** (vòng 4) | `verify/rename/priority/remove` → người dùng |
 | `ext list/install/run` | `ext_list`, `ext_install`, `ext_run` | `ext remove/enable/disable/dev` |
 | `lsp …`, `speech …`, `db driver …` | `settings_install`, `settings_set` (voice) | `speech learned list` (đọc) |
 | `vault status/lock` | `vault_list/read/propose` | `vault lock` |
-| `jira config/watch/results/track` | `jira_config_get` | `jira config set/test`, `jira watch …`, `jira results …`, `jira track` |
+| `jira config/watch/results/track` | `jira_config_get` (show), **`jira_config_test`** (vòng 4) | `jira config set/remove`, `jira watch …`, `jira results …`, `jira track` → người dùng |
 | `system processes/process/kill/signal/resources/services/service` | `system_resources`, `machines_status` | `system kill/signal` (vốn đã chặn header AI), `system services/service` |
 | `design list/create/share …` | `design_create`, `design_share_*` | `design list/rename/delete/history/restore/export` |
 | `logs issues` (vẫn chạy), `logs issues analyze/auto/dismiss/undismiss`, `logs report draft` | `ppm_logs_search` | `analyze/auto/dismiss/undismiss`, `report draft` |
 | `group-chat …`, `teams …` | — | toàn bộ (phần lớn vốn bị từ chối từ chat AI) |
 | `cloud link/unlink/alias` | — | vốn bị từ chối từ chat AI |
 | `forward list/start/stop` | `tunnels_status`, `port_forward_start/stop` | — |
-| `console-host status/off` | `remote_desktop_*` một phần | `console-host off` (tắt khẩn cấp) |
+| `console-host status/off` | `remote_desktop_*` một phần, **`console_host_off`** (vòng 4) | `console-host status` → người dùng (Settings → Remote Desktop) |
 | `spec list/status/new/approve/checks/run/stop/reset/call` | — (tool spec là của manager chat) | toàn bộ cho Assistant |
 
 ## Context thêm mỗi chat (vòng 3)
@@ -107,6 +107,38 @@ Bảng theo nhóm lệnh (tool của Assistant ở `assistant/*-tools.json` và 
 Từng tool (model-facing): `ext_list` 308, `ext_run` 856, `ext_install` 469, `git_worktree` 1 646, `design_create` 805, `session_stop` 528, `session_delete` 511.
 Chat đã bật tool session trước đây: thêm đúng 5 123 ký tự (~1 281 token). Chat mặc định: thêm 8 775 ký tự (~2 194 token), trong đó 3 652 ký tự là 3 tool vốn bật sẵn nhưng trước không được gắn vì không có server.
 
+## Assistant: 4 tool mới (vòng 4)
+| Tool | Làm gì (dùng lại) | Bảo vệ |
+|---|---|---|
+| `console_host_off` | `ops::console_host_status::turn_off` (đúng lời gọi của route `POST /api/console-host/off` và `ppm console-host off`) | card, **luôn hỏi kể cả Full mode** (`always_ask`), chỉ nhận lần bấm thật (`Approved { auto: false }`, như `remote_desktop_passkey_remove`) |
+| `account_set_enabled` | `PATCH /api/accounts/{id}` `{status: active|disabled}` (route của `ppm accounts enable/disable`) | card (Full mode theo luật chung); không đổi gì thì không hỏi |
+| `account_pick` | `POST /api/accounts/pick` (route của `ppm accounts pick`) | card |
+| `jira_config_test` | `POST /api/jira/config/{projectId}/test` (route của `ppm jira config test`) | direct (chỉ đọc) |
+
+- Không lộ token: tài khoản chỉ hiện `id`, `label`, `status` (`shown`); test kiểm output không có token hay email. Jira chỉ trả "connected" hoặc lỗi của route.
+- File: `assistant/console_account_jira_tools.rs` (170 dòng), `console-account-jira-tools.json`, test `console_account_jira_tools_tests.rs`. Đăng ký ở `assistant/mcp.rs` (định nghĩa + dispatch), `tool_policy.rs` (`OWN_MCP_TOOLS`), `provenance.rs` (3 tool trả lời bằng dữ liệu của PPM; `jira_config_test` thì không, vì lỗi là chữ của Jira), `cli_reference.rs` (`TOOLS_INSTEAD_OF_CLI` + test `the_console_account_and_jira_commands_point_at_their_tools`).
+- Thẻ web: tool của Assistant chỉ cần tên đọc được (quy định thẻ); thẻ duyệt dùng summary của server (headline, facts, warning).
+- Test (`assistant::console_account_jira_tools::tests`): `console_host_off_always_asks_and_full_mode_cannot_skip_it`, `console_host_off_does_nothing_on_a_no_and_reaches_the_service_on_a_yes` (máy test không có service: yes dừng ở "Could not switch the service off"), `account_set_enabled_turns_an_account_off_after_the_card_and_never_shows_a_token`, `account_set_enabled_declined_or_odd_changes_nothing`, `an_account_is_named_by_id_or_by_a_label_only_one_has`, `account_pick_waits_for_the_card`, `a_pick_reads_as_the_cli_prints_it_without_tokens`, `jira_config_test_reads_without_a_card_and_refuses_odd_input`, `a_working_jira_connection_says_so`, `every_tool_is_advertised_and_allowed_without_the_generic_card`.
+- "Thành công" của `account_pick` và `jira_config_test` chỉ kiểm bằng hàm thuần (`pick_answer`, `jira_answer`): đường thật cần kiểm usage của Anthropic hoặc một Jira https thật.
+
+## Assistant ppm usage, last 14 days
+QL đếm từ transcript Claude của Assistant (thư mục `C--Users-PC--ppm-assistant-ppm`, 3 transcript kể cả subagent) và rollout Codex có cwd của Assistant (không có). Chỉ tên `ppm <nhóm> <lệnh>` trong lời gọi Bash/PowerShell, không đọc nội dung tin nhắn.
+
+| Lệnh | Số lần | Kết quả |
+|---|---|---|
+| `ppm jira config` | 4 (test 2, show 1, không lệnh con 1) | đạt ngưỡng ≥3 → thêm `jira_config_test`; `show` đã có `jira_config_get` |
+| `ppm restart` | 2 | không cần server, không bị ảnh hưởng |
+| mọi lệnh khác | 0 | — |
+
+Luật: lệnh chạy ≥3 lần thì có tool, trừ khi đụng bí mật ("never": `mcp …`, `proxy key generate`, `ppmbot token/revoke/connect`, `notify telegram connect/remove`). `console_host_off`, `account_set_enabled`, `account_pick` thêm theo quyết định của QL, không theo số đếm. Mọi chỗ còn thiếu khác: người dùng làm trong màn hình PPM.
+
+## Ẩn `paper_use`/`blind_check_submit` (vòng 4)
+**deferred**: không có "chat đang giữ giấy" để quyết lúc liệt kê tool.
+- Một chat chỉ "giữ" giấy sau khi gọi `paper_use` (`papers::hold`, trong bộ nhớ); trước đó số giấy chỉ nằm trong tin nhắn giao việc. Ẩn `paper_use` khi chưa giữ giấy thì chat không bao giờ trình được giấy.
+- `blind_check_submit` do chat **khác** chat giữ giấy viết (`papers::blind`): chat đó không bao giờ giữ giấy, ẩn đi là hỏng luồng kiểm mù.
+- `tools/list` được Claude CLI đọc một lần mỗi tiến trình (CLI được giữ ấm qua nhiều lượt), và cổng hiện dùng một hàm `enabled` cho cả liệt kê lẫn gọi: muốn tách "liệt kê" khỏi "cho gọi" phải sửa endpoint, feature hints và test của chúng.
+- Muốn tiết kiệm ~3 650 ký tự này thì cần một dấu hiệu khác (ví dụ: có giấy nào đang hiệu lực trong project), QL quyết.
+
 ## Danh sách route của chat token (sau)
 `GET /api/logs/issues` và 3 route `chat changes` (turns, file-changes, diff). Bỏ: ext list/run, git worktree list/add/remove/prune, tag, continue, abort, design list/create. Hệ quả: lệnh alias của extension (`ppm <alias>`) và `ppm design list` trong shell chat giờ bị 403; `ext_run` thay alias, design list thì chat đọc thẳng thư mục `designs/`.
 
@@ -120,7 +152,7 @@ Rust:
 Web: `tests/unit/web/ppm-tool-summaries-cli-tools.test.ts` (output thật, lỗi, output/input lạ, tên Claude và Codex, nút mở chat, thẻ `tool_action`). Test coverage thẻ (`ppm-tool-card-coverage.test.ts`) tự đọc 7 tool mới từ `allowed_tools.rs`.
 
 ## Cần chạy trên Mac
-1. `cargo test` với các bộ lọc (bộ lọc nào ra 0 test là hỏng): `collab::cli_tools`, `collab::session_control_tools`, `collab::ext_tools`, `collab::turn_routing`, `collab::create`, `chat_cli_token_routes`, `terminal::tests`, `specs::mcp`, `assistant::cli_reference`, `assistant::telegram::deciding_input`, `assistant::mcp`, `chat::allowed_tools`, `chat::feature_hints`, `chat::claude_spawn`, `cli::ai_chat_shell`. Rồi cả bộ.
+1. `cargo test` với các bộ lọc (bộ lọc nào ra 0 test là hỏng): `assistant::console_account_jira_tools`, `assistant::provenance`, `collab::cli_tools`, `collab::session_control_tools`, `collab::ext_tools`, `collab::turn_routing`, `collab::create`, `chat_cli_token_routes`, `terminal::tests`, `specs::mcp`, `assistant::cli_reference`, `assistant::telegram::deciding_input`, `assistant::mcp`, `chat::allowed_tools`, `chat::feature_hints`, `chat::claude_spawn`, `cli::ai_chat_shell`. Rồi cả bộ.
 2. Golden instructions: `approval.md`, `ops.md`, `read-tools.md` đã đổi → `RECORD_INSTRUCTION_GOLDEN=1 cargo test every_instruction_block`, xem diff `tests/contracts/instructions-golden/variants.json`, commit. Không sửa tay.
 3. `bun test tests/unit/web/ppm-tool-summaries-cli-tools.test.ts tests/unit/web/ppm-tool-card-coverage.test.ts`, các test web của thẻ collab (`tests/web/design-share-tools-card.test.tsx`, `session-set-model-card.test.tsx`), rồi `bun test tests/unit`.
 4. `tsc --noEmit` (bun x tsc, không `npx tsc`).
@@ -137,6 +169,7 @@ Web: `tests/unit/web/ppm-tool-summaries-cli-tools.test.ts` (output thật, lỗi
 7. Web: `[present, past]: [string, string]` với `noUncheckedIndexedAccess`; thu hẹp `answer?.x` trong `Array.isArray`/`isObj`.
 8. `cli_tools::ask_first`: `chat_target_states()` (HashMap) chuyển vào closure `api::db` rồi `target_mode(db, &ai, &chats, &original, provider)`; struct literal `FullModeAction { tool, input, connection_id, touches_private, always_ask }` (đủ trường tại commit này); `try_full_mode(s, &original, origin, &action)`.
 9. `design_create_tool.rs`: tách từ `cli_tools.rs`, import `opt_text`, `project_for`… là `pub(super)` của module anh em.
+10. `console_account_jira_tools.rs`: `[one] => Ok(*one)` trên `&[&Value]`; closure `api::db` trả `Ok(query_row(..).optional()?)`; `crate::jira::routes()` (module `jira` riêng của crate root, thấy được cả crate); test seed tài khoản bằng `crate::schedules::secrets::encrypt` vì route list giải mã sign-in.
 
 ## Test có thể đỏ vì lý do ngoài code
 - `git_worktree_*` cần `git` trên PATH; thư mục tạm đã `canonicalize` (macOS `/var` → `/private/var`), vì route remove so đường dẫn đúng như git in ra.
@@ -146,12 +179,10 @@ Web: `tests/unit/web/ppm-tool-summaries-cli-tools.test.ts` (output thật, lỗi
 - Terminal tests đọc màn hình shell thật (`echo "[$PPM_CHAT_TOKEN]"`), chờ tối đa 10 s.
 
 ## Câu hỏi mở
-1. ~~`ext_run` luôn hỏi~~ QL đã quyết (vòng 2): theo mode của chat, đã làm.
-2. Assistant: các dòng "cần quyết định" trong bảng trên. Đề xuất "never" cho `mcp …`, `proxy key generate`, `ppmbot token/revoke/connect` (bí mật); các nhóm còn lại (keybindings, accounts pick/priority, ext enable/disable/remove, design rename/delete, jira watch, spec, console-host off) cần QL chọn có tool (mức direct/card) hay để người dùng tự làm.
-3. Context: chat mặc định thêm ~2 194 token (xem bảng). Có muốn ẩn `paper_use`/`blind_check_submit` khỏi chat không có giấy ký nào (tiết kiệm ~3 650 ký tự), hay giữ?
-4. `session_stop`/`session_delete` theo chuỗi spawn không phân biệt project: chat con mở ở project khác (create_session chéo project) vẫn dừng/xoá được. Đúng ý?
-5. `ppm design list` không có tool thay. Có cần `design_list`, hay đọc `designs/` là đủ?
+1. Ẩn tool giấy: cần một dấu hiệu khác "chat đang giữ giấy" (xem mục deferred). Có làm không?
+2. `session_stop`/`session_delete` theo chuỗi spawn không phân biệt project: chat con mở ở project khác (create_session chéo project) vẫn dừng/xoá được. Đúng ý?
+3. `ppm design list` không có tool thay. Có cần `design_list`, hay đọc `designs/` là đủ?
 
 **Status:** DONE_WITH_CONCERNS
 **Summary:** 7 tool thay CLI trên ppm-sessions (thẻ chỉ khi chat không ở Bypass), dòng thẻ web, instructions, danh sách lệnh Assistant mất và số đo context; chưa compile/test vì chỉ chạy được trên Mac.
-**Concerns/Blockers:** Câu hỏi mở 2–5 cần QL quyết; golden instructions phải ghi lại trên Mac.
+**Concerns/Blockers:** Câu hỏi mở 1–3; golden instructions phải ghi lại trên Mac; ẩn tool giấy deferred.

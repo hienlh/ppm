@@ -1,0 +1,78 @@
+[
+  {
+    "name": "console_host_off",
+    "title": "Switch the Remote Desktop service off",
+    "description": "The emergency stop of `ppm console-host off`: switch off the Remote Desktop service that reaches the sign-in, lock and UAC screens. Remote Desktop falls back to the old path, and switching the service back on needs an administrator. Always shows the user a card, in Full mode too; nothing happens without a yes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "account_set_enabled",
+    "title": "Turn a Claude account on or off",
+    "description": "What `ppm accounts enable` / `disable` does: chats stop (or start again) using one of the user's Claude accounts. Name it by its id or its label, as chat_account_status lists them. Shows the user a card first; a call that changes nothing asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "The account's id, or its label when only one account has it."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "true to let chats use it again, false to stop them."
+        }
+      },
+      "required": ["account", "enabled"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "account_pick",
+    "title": "Pick the next Claude account",
+    "description": "What `ppm accounts pick` does: ask PPM's account strategy which Claude account serves the next chat, moving the rotation on as a new chat would. Shows the user a card first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jira_config_test",
+    "title": "Test a project's Jira connection",
+    "description": "What `ppm jira config test` does: try the Jira connection saved for one project and say whether it works, or Jira's error. Never shows the token. Read the saved settings with jira_config_get.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "The registered project whose Jira connection to test (see projects_list)."
+        }
+      },
+      "required": ["project"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  }
+]

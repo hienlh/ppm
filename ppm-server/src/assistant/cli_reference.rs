@@ -110,6 +110,18 @@ const TOOLS_INSTEAD_OF_CLI: &[(&str, &[&str])] = &[
         &["design_create"],
     ),
     (
+        "The Remote Desktop service's emergency stop (instead of `ppm console-host off`)",
+        &["console_host_off"],
+    ),
+    (
+        "Claude accounts (instead of `ppm accounts enable`, `disable`, `pick`)",
+        &["account_set_enabled", "account_pick", "chat_account_status"],
+    ),
+    (
+        "Jira (instead of `ppm jira config show`, `test`)",
+        &["jira_config_get", "jira_config_test"],
+    ),
+    (
         "Database connections (instead of `ppm db` add, edit, remove, test)",
         &["db_connection_save", "db_connection_delete", "db_connection_test"],
     ),
@@ -404,6 +416,18 @@ mod tests {
         let sessions = crate::specs::mcp::session_tool_names();
         for tool in ["ext_list", "ext_run", "ext_install", "git_worktree", "design_create"] {
             assert!(every.contains(&tool) && sessions.iter().any(|s| s == tool), "{tool}");
+        }
+    }
+
+    /// `ppm console-host off`, `ppm accounts enable/disable/pick` and `ppm jira config test` are refused from the
+    /// Assistant's shell: the reference names the Assistant tools that do the same.
+    #[test]
+    fn the_console_account_and_jira_commands_point_at_their_tools() {
+        let idx = render(&sample_instance(), Some("claude"), None);
+        let defs: Vec<Value> = serde_json::from_str(include_str!("console-account-jira-tools.json")).unwrap();
+        for def in &defs {
+            let tool = def["name"].as_str().unwrap();
+            assert!(idx.contains(tool), "{tool}");
         }
     }
 

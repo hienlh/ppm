@@ -68,4 +68,5 @@ Bảng trên.
   - Không thêm thẻ nơi lệnh CLI không có: `ext_run`, `ext_install`, `git_worktree` remove/prune/continue/abort/tag chạy thẳng khi chat ở Bypass (cả turn không người), mode khác thì thẻ; Assistant theo Full mode như với lệnh Bash tương ứng, `ext_install` luôn hỏi.
   - Assistant giữ chat token chặt. Báo cáo liệt kê mọi nhóm lệnh `ppm` giờ 403 với tool thay hoặc mục "cần quyết định"; instructions và `ppm_cli_reference` nói rõ shell chỉ còn `ppm logs issues` qua server.
   - Đo context: chat mặc định thêm ~8 775 ký tự (~2 194 token), 7 tool mới ~5 123 ký tự (~1 281 token).
+- Vòng 4 (QL quyết): Assistant có thêm `console_host_off` (card, luôn hỏi kể cả Full mode), `account_set_enabled` và `account_pick` (card), `jira_config_test` (direct); đếm dùng `ppm` 14 ngày ghi trong báo cáo; ẩn `paper_use`/`blind_check_submit` hoãn (không có dấu hiệu "đang giữ giấy" lúc liệt kê tool).
 - Cần trên Mac: `cargo test` (bộ lọc trong báo cáo), ghi lại golden instructions (`RECORD_INSTRUCTION_GOLDEN=1`), `bun test tests/unit/web`, `tsc`, e2e.

@@ -103,6 +103,12 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-assistant__system_resources",
         "mcp__ppm-assistant__machines_status",
         "mcp__ppm-assistant__jira_config_get",
+        // What `ppm console-host off`, `ppm accounts enable/disable/pick` and `ppm jira config test` did: the service's
+        // stop always asks on its own card, the account changes ask on theirs, the test only reads.
+        "mcp__ppm-assistant__console_host_off",
+        "mcp__ppm-assistant__account_set_enabled",
+        "mcp__ppm-assistant__account_pick",
+        "mcp__ppm-assistant__jira_config_test",
         "mcp__ppm-assistant__codex_quota_status",
         "mcp__ppm-assistant__codex_usage_curve",
         "mcp__ppm-assistant__background_work",

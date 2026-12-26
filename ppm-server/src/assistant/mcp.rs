@@ -41,6 +41,8 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.extend(passkeys);
     let system: Vec<Value> = serde_json::from_str(include_str!("system-tools.json")).expect("system tool definitions");
     tools.extend(system);
+    let cli_gaps: Vec<Value> = serde_json::from_str(include_str!("console-account-jira-tools.json")).expect("console, account and jira tool definitions");
+    tools.extend(cli_gaps);
     let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
     tools.extend(projects);
     let chats: Vec<Value> = serde_json::from_str(include_str!("chat-tools.json")).expect("chat tool definitions");
@@ -366,6 +368,13 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
         }
         Some("tools/call") if p["name"].as_str().is_some_and(|n| super::manager_tools::TOOLS.contains(&n)) => {
             match super::manager_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::console_account_jira_tools::TOOLS.contains(&n)) => {
+            match super::console_account_jira_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
                 Ok(value) => text_result(&bounded_json(value, None), false),
                 Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
                 Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
