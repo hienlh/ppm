@@ -183,12 +183,12 @@ async fn chat_token_revoked_on_chat_delete() {
     let token = held.token().to_owned();
     let gone = "/api/project/demo/chat/sessions/chat-1";
     assert_eq!(send(&app, Method::DELETE, gone, Some(token.as_str())).await.0, StatusCode::FORBIDDEN, "a chat cannot delete a chat");
-    let before = send(&app, Method::GET, "/api/extensions", Some(token.as_str())).await.0;
+    let before = send(&app, Method::GET, "/api/logs/issues", Some(token.as_str())).await.0;
     assert!(before != StatusCode::FORBIDDEN && before != StatusCode::UNAUTHORIZED, "{before}");
     let (status, body) = send(&app, Method::DELETE, gone, Some("test-token")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(server.chat_cli_tokens.resolve(&token), None, "the deleted chat's token still works");
-    assert_eq!(send(&app, Method::GET, "/api/extensions", Some(token.as_str())).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, Method::GET, "/api/logs/issues", Some(token.as_str())).await.0, StatusCode::UNAUTHORIZED);
     // The process that carried it lets go later: nothing comes back.
     drop(held);
     assert_eq!(server.chat_cli_tokens.len(), 0);

@@ -39,7 +39,7 @@ Invoke when the user asks to:
 2. **Start server** → `ppm start` (use `--port <n>` to override)
 3. **List projects** → `ppm projects list`
 4. **Add project** → `ppm projects add <path>`
-5. **Ask a PPM chat to do something** → `ppm chat create -p <project>`, then `ppm chat send <session-id> "<message>"`
+5. **Ask a PPM chat to do something** → `ppm chat create -p <project>`, then `ppm chat send <session-id> "<message>"` (from a terminal; inside a PPM chat use the tools, see Rules of Thumb)
 6. **Git status of a project** → `ppm git status -p <project>`
 7. **List DB connections** → `PPM_AI_CHAT=1 ppm db list --json`
 8. **Read or change data in a saved connection** → see Rules of Thumb
@@ -53,6 +53,11 @@ Invoke when the user asks to:
 - Commands exit non-zero on failure and print the reason to stderr. Capture both streams.
 - Many commands take `--json` (the CLI reference lists which); with it, stdout is the JSON alone. `projects list`, `chat list`, `schedule list` and `git` print text.
 - `ppm restart`, `ppm stop`, `ppm down` and `ppm upgrade` cut every running PPM chat — including the one you may be running in. Ask the user first.
+- Inside a PPM chat, the shell's `ppm` carries a narrow chat token (`PPM_CHAT_TOKEN`), not the user's: most commands that go through the server are refused there. Use the chat's PPM tools instead:
+  - `ppm chat send` / `resume` → `send_to_session`; `ppm chat create` → `create_session`; `ppm chat stop` → `session_stop`; `ppm chat delete` → `session_delete` (both only for chats this chat opened, or ones opened below them; never kill a chat's process);
+  - `ppm ext list` / `run` / `install` → `ext_list`, `ext_run`, `ext_install`;
+  - `ppm git worktree`, `ppm git continue` / `abort`, `ppm git tag` → `git_worktree`;
+  - `ppm design create` → `design_create`.
 - Data in a saved database connection:
   - Inside a PPM chat (PPM sets `PPM_AI_CHAT=1` for Claude, Codex and Antigravity alike), `db tables/schema/data/query/run` refuse. The chat has tools instead: `db_query` to read, `db_execute` to change (an Antigravity chat names them `mcp_ppm-db_db_query` and so on); the user can switch those off in Settings → Tools, and approves each write.
   - Outside PPM there are no such tools and `ppm db` runs, obeying neither. So run `PPM_AI_CHAT=1 ppm db list` first, leave alone any connection it hides (the user turned "Available to the AI chat" off for it), and ask before any write.

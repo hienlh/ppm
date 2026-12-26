@@ -55,6 +55,7 @@ function heading(input: SessionCollabApprovalInput): string {
   if (input.kind === "message") return `The Assistant wants to message a chat in ${input.projectName}`;
   if (input.kind === "browser") return "The AI wants to use PPM's web browser";
   if (input.kind === "design_share") return `The AI wants to share the design ${input.design}`;
+  if (input.kind === "tool_action") return TOOL_ACTION_HEADINGS[input.tool] ?? "The AI wants to change something in PPM";
   if (input.kind === "mode") {
     const who = input.askedBy === "assistant" ? "The Assistant" : input.askedBy === "manager" ? "The manager chat" : "A ppm command";
     return `${who} wants to give a chat more rights`;
@@ -62,6 +63,13 @@ function heading(input: SessionCollabApprovalInput): string {
   if (input.kind === "spec_manager") return `The manager chat asks to manage specs in ${input.projectName}`;
   return "The AI wants to message a session with more rights";
 }
+
+/** What a card of a tool that stands in for a `ppm` command asks, by tool; the server's summary says the rest. */
+const TOOL_ACTION_HEADINGS: Record<string, string> = {
+  ext_run: "The AI wants to run an extension command",
+  ext_install: "The AI wants to install an extension",
+  git_worktree: "The AI wants to change the repository",
+};
 
 const BYPASS_NOTE = "That chat runs every tool without asking: whatever it does after this message will not ask you first.";
 
@@ -136,7 +144,7 @@ export function CollabApprovalCard({ requestId, input, remember }: {
 
 function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
   // The server's own summary of the schedule, as the Assistant's schedule cards show it.
-  if (input.kind === "schedule" || input.kind === "org" || input.kind === "mode") return <SummaryBody summary={input.summary} />;
+  if (input.kind === "schedule" || input.kind === "org" || input.kind === "mode" || input.kind === "tool_action") return <SummaryBody summary={input.summary} />;
   if (input.kind === "create") {
     const work = workKindText(input);
     return (

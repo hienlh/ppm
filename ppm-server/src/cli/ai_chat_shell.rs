@@ -17,7 +17,7 @@ pub(crate) const ACCESS_TOKEN_REFUSAL: &str =
 
 /// Why the commands that talk to a running chat through its socket (`ppm chat send`, `resume`, `stop`) refuse in a chat.
 pub(crate) const SOCKET_REFUSAL: &str = "An AI chat's PPM token opens no chat socket, so `ppm chat send`, `resume` and \
-     `stop` do not work from a chat. Use the PPM tools instead: send_to_session, create_session, session_status.";
+     `stop` do not work from a chat. Use the PPM tools instead: send_to_session, create_session, session_status, session_stop.";
 
 /// The AI-chat marks a shell's environment carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

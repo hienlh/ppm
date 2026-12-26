@@ -199,6 +199,8 @@ pub(crate) async fn call(
             dock_current: true,
             read_hint: ReadHint::AssistantUi,
             cwd_override: Some(dir),
+            // The command is the user's to run (a sign-in, say): their terminal speaks for them, not for the Assistant.
+            chat_token_project: None,
         },
     )
     .await

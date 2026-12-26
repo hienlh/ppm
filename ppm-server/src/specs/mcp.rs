@@ -289,6 +289,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         text_result(&crate::collab::set_mode::off_message(&ai, is_assistant, is_manager), true)
                     } else if sessions && tool == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
                         text_result(&crate::collab::set_model::off_message(&ai, is_assistant, is_manager), true)
+                    } else if sessions && crate::collab::cli_tools::is_tool(tool) {
+                        text_result(crate::collab::cli_tools::ASSISTANT_STOPS_WITH_ITS_OWN, true)
                     } else {
                         text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
                     }
@@ -337,6 +339,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                                 Ok(v) => text_result(&serde_json::to_string_pretty(&v).unwrap_or_default(), false),
                                 Err(e) => text_result(&e, true),
                             })
+                        } else if crate::collab::cli_tools::is_tool(tool) {
+                            crate::collab::cli_tools::call(s, project, session, tool, args).await
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }
@@ -460,6 +464,9 @@ impl SessionToolGate {
             // A paper does nothing until the user signs one, so these are on unless the user turned them off. The
             // Assistant has `paper_use` on its own server.
             !is_assistant && ai["ppm_tools"][name] != false
+        } else if crate::collab::cli_tools::is_tool(name) {
+            // The commands these replace were never switchable; the Assistant keeps its own stop and delete.
+            crate::collab::cli_tools::tool_on(name, is_assistant)
         } else {
             crate::collab::enabled(ai, name)
         }
@@ -700,6 +707,34 @@ mod antigravity_vault_tests {
         let text = answered["result"]["content"][0]["text"].as_str().unwrap_or_default();
         assert!(!text.contains("Antigravity"), "{answered}");
         assert!(!text.contains("turned off"), "{answered}");
+    }
+
+    /// The tools that replace the `ppm` commands a chat's shell can no longer run are listed with every switch off; the
+    /// Assistant gets them but stop and delete, and a call of those is answered with its own chat tools' names.
+    #[tokio::test]
+    async fn every_chat_lists_the_cli_tools_and_the_assistant_keeps_its_own_stop_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            let path = s.home.join("alpha").to_string_lossy().into_owned();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?,0)", [path]).unwrap();
+        }
+        s.sessions_tokens.insert_test("tok-chat", "alpha", "chat-1");
+        s.sessions_tokens.insert_test("tok-asst", "__assistant__", "asst-1");
+        let app = Router::new().route("/api/sessions-mcp", post(sessions)).with_state(s.clone());
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        let chat = tool_names(&post_mcp(&app, "tok-chat", list.clone()).await);
+        let assistant = tool_names(&post_mcp(&app, "tok-asst", list).await);
+        for tool in crate::collab::cli_tools::TOOLS {
+            assert!(chat.iter().any(|n| n == tool), "a default chat lacks {tool}: {chat:?}");
+            let stop_or_delete = matches!(tool, "session_stop" | "session_delete");
+            assert_eq!(assistant.iter().any(|n| n == tool), !stop_or_delete, "{tool}: {assistant:?}");
+        }
+        let stop = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_stop","arguments":{"session_id":"chat-1"}}});
+        let refused = post_mcp(&app, "tok-asst", stop).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(refused["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("chat_stop"), "{refused}");
     }
 
     /// ppm/186 (Codex round 2): `rekey_session` moves an Access from the chat's own id to the provider's, but the session

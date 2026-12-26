@@ -1,7 +1,7 @@
 ---
 phase: 4
 title: "Phase 4: mcp-replacements-and-cards"
-status: todo
+status: implemented (chưa build/test, chờ Mac)
 priority: P1
 effort: "1.5d"
 dependencies: [1]
@@ -54,3 +54,14 @@ Lý do: P2 làm `ppm chat stop` từ chối trong chat AI (vì đi qua socket), 
 
 ## Assistant
 Bảng trên.
+
+## Trạng thái
+- Đã viết code và test, chưa build (máy này không chạy cargo, bun test, tsc). Báo cáo: `plans/reports/261227-fullstack-p4-mcp-tools-cards.md`.
+- 7 tool trên `ppm-sessions` (`collab/cli_tools.rs`, `ext_tools.rs`, `git_worktree_tools.rs`, `session_control_tools.rs`), gọi route thật trong tiến trình. Thẻ duyệt mới `kind: "tool_action"` (không Full mode, không nhớ), đọc được ở web, Telegram và bản sao của Assistant.
+- Khác kế hoạch:
+  - `git_worktree`: card cả khi `prune` và `tag` (bảng ghi "card khi xoá hoặc rebase"; chỉ dẫn của QL thêm prune, tag).
+  - Server `ppm-sessions` giờ gắn cho **mọi** chat (trước chỉ khi bật một tool session): tool thay CLI phải có ở chat mặc định. `collab::any_enabled` luôn đúng; 2 test cũ đổi theo.
+  - Danh sách route của chat token còn 4 (logs issues + 3 route chat changes). Bỏ cả `GET designs` (design list), như chỉ dẫn.
+  - Thêm (QL yêu cầu giữa chừng): terminal do `run_in_terminal` của chat mở mang `PPM_CHAT_TOKEN` của chat đó suốt đời terminal. Terminal người dùng mở, và `terminal_type` của Assistant, không đổi.
+  - e2e `tests/e2e/ppm-tool-cards-e2e.mjs` chưa có trên nhánh Rust: viết mới theo mẫu `card-open-chat-e2e.mjs`.
+- Cần trên Mac: `cargo test` (bộ lọc trong báo cáo), ghi lại golden instructions (`RECORD_INSTRUCTION_GOLDEN=1`), `bun test tests/unit/web`, `tsc`, e2e.

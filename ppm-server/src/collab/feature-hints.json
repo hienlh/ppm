@@ -3,13 +3,13 @@
   "hints": [
     {
       "id": "design",
-      "requires": ["create_session", "design_screenshot"],
-      "text": "UI mockups or samples (\"làm mẫu giao diện\") → run `ppm design create \"<title>\"`, then create_session {design: <slug>, task}; design_screenshot shows it. Not for the app's real UI code."
+      "requires": ["design_create", "create_session", "design_screenshot"],
+      "text": "UI mockups or samples (\"làm mẫu giao diện\") → design_create {title}, then create_session {design: <slug>, task}; design_screenshot shows it. Not for the app's real UI code."
     },
     {
       "id": "design",
-      "requires": ["create_session"],
-      "text": "UI mockups or samples (\"làm mẫu giao diện\") → run `ppm design create \"<title>\"`, then create_session {design: <slug>, task}. Not for the app's real UI code."
+      "requires": ["design_create", "create_session"],
+      "text": "UI mockups or samples (\"làm mẫu giao diện\") → design_create {title}, then create_session {design: <slug>, task}. Not for the app's real UI code."
     },
     {
       "id": "ask-user",
@@ -84,6 +84,12 @@
     "session_set_model": "Rare; its description is enough.",
     "memory_wait": "The delegated-chat entry and the memory guard's refusal say when to use it.",
     "paper_use": "Only with a paper number the work came with; its description says what it does.",
-    "blind_check_submit": "Only when asked to check a pull request blind; its description says how."
+    "blind_check_submit": "Only when asked to check a pull request blind; its description says how.",
+    "ext_list": "Stands in for `ppm ext list`; its description says so, and a chat that reaches for the command is refused with the tool's name.",
+    "ext_run": "Stands in for `ppm ext run`; its description says so.",
+    "ext_install": "Stands in for `ppm ext install`; its description says so.",
+    "git_worktree": "Stands in for `ppm git worktree`, `continue`, `abort` and `tag`; its description says so.",
+    "session_stop": "Stands in for `ppm chat stop` on a chat this one opened; its description and the CLI's refusal say so.",
+    "session_delete": "Stands in for `ppm chat delete` on a chat this one opened; its description says so."
   }
 }

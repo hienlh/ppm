@@ -50,9 +50,17 @@ export const REPORT_TO_ASSISTANT_TOOL = "report_to_assistant";
  */
 /** A manager writes to the PPM Assistant or to another project's manager chat (ppm/373). */
 export const AI_MESSAGE_TOOLS = ["message_assistant", "message_manager"] as const;
+/**
+ * The tools that stand in for the `ppm` commands a chat's shell can no longer run (its chat token reaches few routes):
+ * `ext_run`, `ext_install` and the worktree actions that change something ask on a card (`kind: "tool_action"`);
+ * `session_stop` and `session_delete` reach only the chats the caller opened. On for every chat, never switchable.
+ */
+export const CLI_REPLACEMENT_TOOLS = [
+  "ext_list", "ext_run", "ext_install", "git_worktree", "design_create", "session_stop", "session_delete",
+] as const;
 export const SESSION_SERVER_TOOLS = [
   ...SESSION_COLLAB_TOOLS, ...AI_MESSAGE_TOOLS, ...DESIGN_SHARE_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS, ...CHAT_MODEL_TOOLS, ...OPEN_FOR_USER_TOOLS,
-  ...MANAGER_SPEC_TOOLS,
+  ...MANAGER_SPEC_TOOLS, ...CLI_REPLACEMENT_TOOLS,
 ] as const;
 
 export const CLAUDE_SESSION_COLLAB_MCP_SERVER = "ppm-sessions";
@@ -66,7 +74,7 @@ export const CODEX_SESSION_COLLAB_MCP_SERVER = "ppm_sessions";
  */
 export const SESSION_COLLAB_APPROVAL = "ppm:session_collab";
 
-export type SessionCollabApprovalKind = "create" | "pair_limit" | "escalation" | "message" | "schedule" | "org" | "mode" | "design_share";
+export type SessionCollabApprovalKind = "create" | "pair_limit" | "escalation" | "message" | "schedule" | "org" | "mode" | "design_share" | "tool_action";
 
 /**
  * Where the mode a message or a new chat runs in came from, as a card states it. `project-default`:
@@ -281,7 +289,23 @@ export interface SessionCollabDesignShareApproval {
   reviewOnly: boolean;
 }
 
+/**
+ * A chat (or the PPM Assistant) asks before one of the tools that replace a `ppm` command changes something: running or
+ * installing an extension (`ext_run`, `ext_install`), removing or pruning worktrees, finishing or abandoning a stopped
+ * rebase, or tagging (`git_worktree`). The server's summary says what will happen. Answered once or not at all; never by
+ * Full mode or a remembered rule.
+ */
+export interface SessionCollabToolActionApproval {
+  kind: "tool_action";
+  /** `ext_run`, `ext_install` or `git_worktree`. */
+  tool: string;
+  /** The project it acts in, when it acts in one. */
+  projectName?: string | null;
+  summary: ApprovalSummary;
+}
+
 export type SessionCollabApprovalInput =
+  | SessionCollabToolActionApproval
   | SessionCollabModeApproval
   | SessionCollabDesignShareApproval
   | SessionCollabCreateApproval
@@ -321,7 +345,7 @@ export const isSessionCollabAnswer = (value: unknown): value is SessionCollabAns
 export function sessionCollabApprovalInput(tool: string, input: unknown): SessionCollabApprovalInput | null {
   if (tool !== SESSION_COLLAB_APPROVAL || !input || typeof input !== "object") return null;
   const kind = (input as { kind?: unknown }).kind;
-  if (kind === "schedule" || kind === "org" || kind === "mode") {
+  if (kind === "schedule" || kind === "org" || kind === "mode" || kind === "tool_action") {
     const summary = (input as { summary?: unknown }).summary;
     return summary && typeof summary === "object" && typeof (summary as { headline?: unknown }).headline === "string"
       ? input as SessionCollabApprovalInput : null;
@@ -351,10 +375,10 @@ const ONCE_OR_DENY: readonly SessionCollabAnswer[] = ["allow_once", "deny"];
  */
 export function sessionCollabAnswersFor(card: SessionCollabApprovalKind | SessionCollabApprovalInput): readonly SessionCollabAnswer[] {
   if (typeof card === "string") {
-    return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" || card === "mode" || card === "design_share" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
+    return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" || card === "mode" || card === "design_share" || card === "tool_action" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
   }
   if (card.kind === "pair_limit") return card.task ? SESSION_COLLAB_ANSWERS : ONCE_OR_DENY;
-  if (card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager" || card.kind === "design_share") return ONCE_OR_DENY;
+  if (card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager" || card.kind === "design_share" || card.kind === "tool_action") return ONCE_OR_DENY;
   return card.kind === "create" && (card.askedBy === "assistant" || !!card.moreRightsThanCreator) ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
 }
 

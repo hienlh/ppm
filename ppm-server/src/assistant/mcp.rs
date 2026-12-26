@@ -642,6 +642,9 @@ mod tests {
             // The Assistant presents papers with its own server's `paper_use`.
             "paper_use",
             "blind_check_submit",
+            // The Assistant stops and deletes chats with its own chat_stop and chat_delete, which ask.
+            "session_stop",
+            "session_delete",
         ];
         let sessions: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json"))
             .expect("collab/tools.json definitions");

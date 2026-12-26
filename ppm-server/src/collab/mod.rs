@@ -21,6 +21,10 @@ pub(crate) mod deferred;
 pub(crate) mod deferred_live;
 pub(crate) mod route;
 pub(crate) mod turn_routing;
+pub(crate) mod cli_tools;
+mod ext_tools;
+mod git_worktree_tools;
+pub(crate) mod session_control_tools;
 #[cfg(test)]
 mod cross_project_routing_tests;
 #[cfg(test)]
@@ -365,7 +369,12 @@ pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
     })
 }
 
-pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session","design_screenshot","design_share_create","design_share_list","design_share_revoke"].iter().any(|name|enabled(ai,name))}
+/// Whether a chat's turn carries the session tools server for its tools. Always: the tools standing in for the `ppm`
+/// commands a chat's shell can no longer run (`cli_tools`) are on for every chat, as those commands were. The switches
+/// of the collaboration tools still decide which of those are listed.
+pub(crate) fn any_enabled(_ai:&serde_json::Value)->bool{
+    true
+}
 
 /// What a session tool's card asks for, from its `kind`. Cards of a Codex create once carried the declared work kind
 /// there (`code`, `media`...) in place of `create`; such a card is still read as the create it is.

@@ -17,7 +17,8 @@ pub(crate) fn child_env(server: &Server, project: &str, chat_token: &crate::chat
     env
 }
 
-/// Whether the chat's turns carry PPM's session tools server (collaboration, schedules, vault, tasks, org; `memory_wait` alone does not attach it, as in TS).
+/// Whether the chat's turns carry PPM's session tools server (collaboration, schedules, vault, tasks, org, and the tools
+/// that replace the `ppm` commands a chat's shell cannot run, which attach it for every chat: see `collab::any_enabled`).
 pub(crate) fn sessions_on(db: &rusqlite::Connection, ai: &Value, project: &str, id: &str, design: bool, ext_bound: bool) -> bool {
     crate::assistant::report_tools::is_reporting_manager(db, id).unwrap_or(false)
         || crate::org::enabled(db).unwrap_or(false)
@@ -1034,18 +1035,19 @@ mod sessions_on_tests {
     use super::*;
     use serde_json::json;
 
-    /// TS `chat.service.ts` attaches the sessions server for a manager, the Assistant, a session/vault/task tool or the org chart,
-    /// never for `memory_wait` alone: a default chat's CLI starts without `ppm-sessions`.
+    /// Every chat's CLI starts with `ppm-sessions`, even with every switch off: it serves the tools that replace the `ppm`
+    /// commands a chat's shell can no longer run (`ext_run`, `git_worktree`, `session_stop`...). TS attached it only for a
+    /// manager, the Assistant, a session/vault/task tool or the org chart.
     #[test]
-    fn a_default_chat_gets_no_sessions_server_and_a_session_tool_switch_adds_it() {
+    fn a_default_chat_gets_the_sessions_server_for_the_cli_tools() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::storage::open(dir.path()).unwrap();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/tmp/demo',0)", []).unwrap();
         let id = "c1";
         db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Chat','2026-12-02T00:00:00.000Z')", [id]).unwrap();
-        assert!(crate::memory_guard::config::memory_wait_tool_on(&json!({})), "memory_wait is on by default");
-        assert!(!sessions_on(&db, &json!({}), "demo", id, false, false), "memory_wait alone must not attach ppm-sessions");
-        assert!(sessions_on(&db, &json!({"ppm_tools": {"session_status": true}}), "demo", id, false, false));
+        assert!(sessions_on(&db, &json!({}), "demo", id, false, false), "the CLI tools attach ppm-sessions");
+        let off = json!({"ppm_tools": {"session_status": false, "send_to_session": false, "create_session": false}});
+        assert!(sessions_on(&db, &off, "demo", id, false, false));
     }
 
     /// ppm/140: with the vault tools on and no other session tool, an Antigravity chat still gets `ppm-sessions`.
@@ -1056,7 +1058,8 @@ mod sessions_on_tests {
         assert!(antigravity_sessions_on(&only("vault_list"), true, false, false, "demo", false));
         assert!(antigravity_sessions_on(&only("session_status"), true, false, false, "demo", false));
         assert!(!antigravity_sessions_on(&only("vault_read"), false, false, false, "demo", false), "no ppm tools, no server");
-        assert!(!antigravity_sessions_on(&json!({"ppm_tools": {"vault_list": false, "vault_read": false, "vault_propose": false, "session_status": false, "send_to_session": false, "create_session": false}}), true, false, false, "demo", false));
+        // Every switch off still attaches it, for the tools that replace the `ppm` commands.
+        assert!(antigravity_sessions_on(&json!({"ppm_tools": {"vault_list": false, "vault_read": false, "vault_propose": false, "session_status": false, "send_to_session": false, "create_session": false}}), true, false, false, "demo", false));
     }
 }
 

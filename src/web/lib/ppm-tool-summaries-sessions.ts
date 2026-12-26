@@ -4,13 +4,15 @@
  * call's arguments and from what they answer (`session-history-tools.ts`, `turn-render.ts`,
  * `manager-report-env.ts`, `collab-schedules.ts`, `collab-schedule-proposals.ts`), the Assistant's
  * `ui_open_file_browser`, `session_set_mode` (`collab-set-mode.ts`) and `memory_wait`
- * (`collab-memory-wait.ts`).
+ * (`collab-memory-wait.ts`). The tools that replace `ppm` commands in a chat are read in
+ * `ppm-tool-summaries-cli-tools.ts`.
  */
 import {
   isObj, joinParts, jsonAnswer, labelFor, oneLine, plural, posInt, str, type PpmToolContext, type PpmToolSummary,
 } from "./ppm-tool-summary-types";
 import { cardRefList } from "../../shared/card-withdraw";
 import { modelDisplayName } from "./model-display-name";
+import { cliToolSummary } from "./ppm-tool-summaries-cli-tools";
 
 /** A search hit: `- <session id> · <provider> · …`, one per title or content match. */
 const SEARCH_HIT = /^- \S+ · \S+ · /;
@@ -436,6 +438,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "memory_wait": return memoryWait(ctx);
     case "open_for_user": return openForUser(ctx);
     case "overnight_propose": return overnightPropose(ctx);
-    default: return ctx.tool.startsWith("session_schedule_") ? schedule(ctx) : null;
+    // The tools that stand in for `ppm ext`, `ppm git worktree`, `ppm design create`, `ppm chat stop` and `delete`.
+    default: return ctx.tool.startsWith("session_schedule_") ? schedule(ctx) : cliToolSummary(ctx);
   }
 }

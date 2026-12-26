@@ -98,6 +98,18 @@ const TOOLS_INSTEAD_OF_CLI: &[(&str, &[&str])] = &[
         &["chat_stop", "chat_organize", "chat_delete", "chat_changes", "chat_changes_answer"],
     ),
     (
+        "Extensions (instead of `ppm ext` list, run, install)",
+        &["ext_list", "ext_run", "ext_install"],
+    ),
+    (
+        "Worktrees, a stopped rebase or merge, local tags (instead of `ppm git worktree`, `continue`, `abort`, `tag`)",
+        &["git_worktree"],
+    ),
+    (
+        "Designs (instead of `ppm design create`)",
+        &["design_create"],
+    ),
+    (
         "Database connections (instead of `ppm db` add, edit, remove, test)",
         &["db_connection_save", "db_connection_delete", "db_connection_test"],
     ),
@@ -205,7 +217,8 @@ pub(crate) fn header(instance: &PpmInstance, provider: Option<&str>) -> String {
         lines.push(format!("- {area}: {}", tools.join(", ")));
     }
     lines.extend([
-        "Run `ppm git` only for what the git tools leave out (worktrees, for instance).".into(),
+        "Your shell's `ppm` carries a narrow token: commands these tools replace are refused there, so do not retry them.".into(),
+        "Run `ppm git` only for what the git tools and git_worktree leave out.".into(),
         "`ppm git` stages, unstages and discards whole files; staging single blocks of a file is done in PPM's Source Control.".into(),
         "".into(),
         "## Commands that go through the running server (prefer these)".into(),
@@ -369,6 +382,22 @@ mod tests {
         assert!(db.contains("ppm db history <name>\n  Show the statements PPM recorded for a saved connection, newest first, secrets masked\n"), "{db}");
         let core = render(&sample_instance(), Some("claude"), Some("core"));
         assert!(core.contains("  --runs — Show the server's recent runs"), "{core}");
+    }
+
+    /// The Assistant's shell `ppm` no longer reaches the extension, worktree and design routes: the reference sends it to
+    /// the session tools that do the same through the server.
+    #[test]
+    fn the_extension_worktree_and_design_commands_point_at_their_tools() {
+        let idx = render(&sample_instance(), Some("claude"), None);
+        for tool in ["ext_list", "ext_run", "ext_install", "git_worktree", "design_create"] {
+            assert!(idx.contains(tool), "{tool}");
+        }
+        assert!(!idx.contains("(worktrees, for instance)"), "{idx}");
+        let every: Vec<&str> = TOOLS_INSTEAD_OF_CLI.iter().flat_map(|(_, t)| t.iter().copied()).collect();
+        let sessions = crate::specs::mcp::session_tool_names();
+        for tool in ["ext_list", "ext_run", "ext_install", "git_worktree", "design_create"] {
+            assert!(every.contains(&tool) && sessions.iter().any(|s| s == tool), "{tool}");
+        }
     }
 
     #[test]

@@ -8,30 +8,10 @@
 use crate::{api::Failure, chat_cli_token::Caller};
 use axum::http::{Method, StatusCode};
 
-/// `(method, route pattern)` a chat token may call.
+/// `(method, route pattern)` a chat token may call. Extensions (`ppm ext`), worktrees, a stopped rebase and local tags
+/// (`ppm git worktree/continue/abort/tag`) and designs (`ppm design create`) are not here: a chat does them with its
+/// session tools (`collab::cli_tools`), which ask the user where the command never did.
 pub(crate) const ROUTES: &[(&str, &str)] = &[
-    // `ppm ext list`
-    ("GET", "/api/extensions"),
-    // `ppm ext run` and an extension's own command alias
-    ("POST", "/api/extensions/commands/execute"),
-    // `ppm git worktree list`
-    ("GET", "/api/project/{name}/git/worktrees"),
-    // `ppm git worktree add`
-    ("POST", "/api/project/{name}/git/worktree/add"),
-    // `ppm git worktree remove`
-    ("POST", "/api/project/{name}/git/worktree/remove"),
-    // `ppm git worktree prune`
-    ("POST", "/api/project/{name}/git/worktree/prune"),
-    // `ppm git tag`
-    ("POST", "/api/project/{name}/git/tag"),
-    // `ppm git continue`: finishing a rebase (or merge) that stopped on a conflict
-    ("POST", "/api/project/{name}/git/operation/continue"),
-    // `ppm git abort`: abandoning that rebase
-    ("POST", "/api/project/{name}/git/operation/abort"),
-    // `ppm design list`
-    ("GET", "/api/project/{name}/designs"),
-    // `ppm design create`
-    ("POST", "/api/project/{name}/designs"),
     // `ppm logs issues` (read only)
     ("GET", "/api/logs/issues"),
     // `ppm chat changes list`: the turns of a chat of the same project
@@ -110,12 +90,50 @@ mod tests {
     #[test]
     fn a_listed_route_is_admitted_for_the_chats_own_project_only() {
         let own = chat("my proj");
-        assert!(admit(&Method::GET, "/api/project/my%20proj/git/worktrees", &own).is_ok());
-        assert!(admit(&Method::POST, "/api/project/my%20proj/designs", &own).is_ok());
-        assert!(admit(&Method::GET, "/api/extensions", &own).is_ok());
-        let other = admit(&Method::GET, "/api/project/other/git/worktrees", &own).unwrap_err();
+        assert!(admit(&Method::GET, "/api/project/my%20proj/chat/sessions/s-1/file-changes/turns", &own).is_ok());
+        assert!(admit(&Method::GET, "/api/logs/issues", &own).is_ok());
+        let other = admit(&Method::GET, "/api/project/other/chat/sessions/s-1/file-changes/diff", &own).unwrap_err();
         assert_eq!(other.0, StatusCode::FORBIDDEN);
         assert!(other.1.contains("own project"), "{}", other.1);
+    }
+
+    /// What a chat's session tools do (`ext_list`, `ext_run`, `ext_install`, `git_worktree`, `design_create`) its token no
+    /// longer reaches: the tools ask the user where the command did not.
+    #[test]
+    fn chat_token_allowlist_shrank_to_what_tools_do_not_cover() {
+        let own = chat("demo");
+        for (method, path) in [
+            (Method::GET, "/api/extensions"),
+            (Method::POST, "/api/extensions/commands/execute"),
+            (Method::POST, "/api/extensions/install"),
+            (Method::GET, "/api/project/demo/git/worktrees"),
+            (Method::POST, "/api/project/demo/git/worktree/add"),
+            (Method::POST, "/api/project/demo/git/worktree/remove"),
+            (Method::POST, "/api/project/demo/git/worktree/prune"),
+            (Method::POST, "/api/project/demo/git/tag"),
+            (Method::POST, "/api/project/demo/git/operation/continue"),
+            (Method::POST, "/api/project/demo/git/operation/abort"),
+            (Method::GET, "/api/project/demo/designs"),
+            (Method::POST, "/api/project/demo/designs"),
+            (Method::DELETE, "/api/project/demo/chat/sessions/s-1"),
+        ] {
+            let refused = admit(&method, path, &own).unwrap_err();
+            assert_eq!(refused.0, StatusCode::FORBIDDEN, "{method} {path}");
+            assert!(refused.1.contains("Use the PPM tool"), "{method} {path}: {}", refused.1);
+        }
+        let left: Vec<&str> = ROUTES.iter().map(|(_, p)| *p).collect();
+        assert_eq!(
+            left,
+            [
+                "/api/logs/issues",
+                "/api/project/{name}/chat/sessions/{id}/file-changes/turns",
+                "/api/project/{name}/chat/sessions/{id}/file-changes",
+                "/api/project/{name}/chat/sessions/{id}/file-changes/diff",
+            ]
+        );
+        for tool in crate::collab::cli_tools::TOOLS {
+            assert!(crate::specs::mcp::session_tool_names().iter().any(|t| t == tool), "{tool} serves what the token lost");
+        }
     }
 
     #[test]
