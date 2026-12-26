@@ -34,7 +34,8 @@ describe("phone", () => {
     expect(c.querySelectorAll('[data-testid="account-phone-row"]').length).toBe(7);
     expect(c.querySelector('[data-testid="account-row"]')).toBeNull();
     expect(c.querySelector('[data-account-id="oldpro"]')!.textContent).toContain("tap to sign in");
-    await click(c.querySelector('[data-testid="account-phone-row"][data-account-id="night"]'));
+    // The row's own full-width button opens it; the chats chip above it is a separate button.
+    await click(c.querySelector('[data-testid="account-phone-row"][data-account-id="night"] [data-testid="account-open"]'));
     const sheet = document.querySelector('[data-testid="account-sheet"]')!;
     expect(sheet).not.toBeNull();
     expect(sheet.querySelector('[data-testid="account-detail"]')!.getAttribute("data-account-id")).toBe("night");

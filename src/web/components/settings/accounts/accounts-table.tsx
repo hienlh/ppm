@@ -7,6 +7,7 @@ import { useEffect, useRef } from "react";
 import { AccountPhoneList } from "./account-phone-list";
 import { Info } from "@/lib/icons";
 import { useElementWidth } from "@/hooks/use-element-width";
+import { useIsMobile } from "@/hooks/use-is-mobile";
 import type { AccountProvider, AccountRow } from "@/lib/accounts-view/account-row-model";
 import { zoneLabel } from "@/lib/accounts-view/reset-date-time";
 import { AccountTableRow } from "./account-table-row";
@@ -42,9 +43,12 @@ export function AccountsTable({ provider, rows, openId, onOpenChange, actions, c
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const measured = useElementWidth(ref);
+  const mobile = useIsMobile();
   // Before the first measurement assume a desktop table, so the first paint does not flash the phone list.
   const width = widthOverride ?? (measured || 1000);
-  const layout = tableLayout(width, provider, rows);
+  // The phone list and its bottom sheet are for phones only: a narrow Settings window on a desktop keeps the
+  // narrow table, whose rows open in place (a full-screen sheet over a desktop would cover everything).
+  const layout = tableLayout(mobile || widthOverride !== undefined ? width : Math.max(width, 560), provider, rows);
 
   // Esc closes the open row and gives focus back to its button, unless the Esc was for a dialog or
   // menu on top (that one closes alone).
@@ -52,7 +56,8 @@ export function AccountsTable({ provider, rows, openId, onOpenChange, actions, c
     if (!openId) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"]')) return;
+      // The account's own phone sheet is a dialog too, and Esc is meant to close it.
+      if (document.querySelector('[role="dialog"]:not([data-testid="account-sheet"]),[role="alertdialog"],[role="menu"]')) return;
       const button = ref.current?.querySelector<HTMLElement>(`[data-account-id="${CSS.escape(openId)}"] [data-testid="account-open"]`);
       onOpenChange(null);
       button?.focus();

@@ -32,8 +32,11 @@ export function accountsStatusText(provider: AccountProvider, rows: AccountRow[]
   return { lead: `${NAME[provider]} accounts: ${s.usable.n} of ${s.usable.of} usable.`, rest };
 }
 
-function Callout({ provider, rows }: { provider: AccountProvider; rows: AccountRow[] }) {
-  const t = accountsStatusText(provider, rows);
+function Callout({ provider, rows, loading, error }: { provider: AccountProvider; rows: AccountRow[]; loading?: boolean; error?: string | null }) {
+  // Until the accounts (and their usage) are in, any count would be wrong: "No accounts", or "0 of 3 usable".
+  const t = error ? { lead: `Couldn't read ${NAME[provider]} accounts.`, rest: "" }
+    : loading ? { lead: `Reading ${NAME[provider]} accounts…`, rest: "" }
+    : accountsStatusText(provider, rows);
   const open = () => {
     openSettings("accounts");
     // An empty account id only picks the provider's tab.
@@ -49,21 +52,21 @@ function Callout({ provider, rows }: { provider: AccountProvider; rows: AccountR
 }
 
 function ClaudeCallout() {
-  const { accounts, usages, activeAccountId } = useAccountsData();
+  const { accounts, usages, activeAccountId, initialLoading } = useAccountsData();
   const rows = useMemo(() => claudeRows(accounts, usages, activeAccountId), [accounts, usages, activeAccountId]);
-  return <Callout provider="claude" rows={rows} />;
+  return <Callout provider="claude" rows={rows} loading={initialLoading && accounts.length === 0} />;
 }
 
 function CodexCallout() {
   const c = useCodexAccounts(() => {});
   const rows = useMemo(() => codexRows(c.accounts, c.usages as Record<string, CodexUsage>, null), [c.accounts, c.usages]);
-  return <Callout provider="codex" rows={rows} />;
+  return <Callout provider="codex" rows={rows} loading={c.loading} error={c.err} />;
 }
 
 function AntigravityCallout() {
   const g = useAntigravityAccounts();
   const rows = useMemo(() => antigravityRows(g.accounts, g.usages, null), [g.accounts, g.usages]);
-  return <Callout provider="antigravity" rows={rows} />;
+  return <Callout provider="antigravity" rows={rows} loading={g.loading} error={g.err} />;
 }
 
 /** The callout for a provider tab of the AI Provider page; nothing for a provider without accounts. */
