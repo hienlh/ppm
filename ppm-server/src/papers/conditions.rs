@@ -115,8 +115,60 @@ pub(crate) fn declared_globs(project_path: &str) -> Result<Option<Vec<String>>, 
     }
     let file = std::path::Path::new(project_path).join(PROJECT_FILE);
     let Ok(raw) = std::fs::read_to_string(&file) else { return Ok(None) };
+    globs_in(&raw)
+}
+
+fn globs_in(raw: &str) -> Result<Option<Vec<String>>, String> {
     let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|_| format!("{PROJECT_FILE} is not valid JSON"))?;
     Ok(v["blindCheck"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
+}
+
+/// Every money and rules path declared for a merge: on the PR's base branch on GitHub (which the chat cannot change
+/// from its folder), in the chat's project folder, and `also` (what the paper locked). Each found once.
+pub(crate) async fn all_declared(repo: &str, base: &str, project_path: &str, also: &[String]) -> Result<Vec<String>, String> {
+    let mut out = also.to_vec();
+    let remote = fetch_declared(repo, base).await?;
+    for g in remote.into_iter().flatten().chain(declared_globs(project_path)?.into_iter().flatten()) {
+        if !out.contains(&g) {
+            out.push(g);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+static FAKE_DECLARED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Tests stand in the `.ppm/papers.json` a repo's branch holds on GitHub.
+#[cfg(test)]
+pub(crate) fn fake_declared(repo: &str, base: &str, raw: &str) {
+    FAKE_DECLARED.lock().unwrap().insert(format!("{repo}@{base}"), raw.to_owned());
+}
+
+#[cfg(test)]
+async fn fetch_declared(repo: &str, base: &str) -> Result<Option<Vec<String>>, String> {
+    match FAKE_DECLARED.lock().unwrap().get(&format!("{repo}@{base}")) {
+        Some(raw) => globs_in(raw),
+        None => Ok(None),
+    }
+}
+
+/// The `.ppm/papers.json` on `base` of `repo` on GitHub, read through `gh`; none when the branch has no such file.
+#[cfg(not(test))]
+async fn fetch_declared(repo: &str, base: &str) -> Result<Option<Vec<String>>, String> {
+    let path = format!("repos/{repo}/contents/{PROJECT_FILE}?ref={base}");
+    let mut cmd = crate::hidden_spawn::tokio_command("gh");
+    cmd.args(["api", "-H", "Accept: application/vnd.github.raw+json", &path]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| "gh took longer than 30 seconds to answer".to_owned())?
+        .map_err(|e| format!("gh could not run: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        // No such file on that branch: nothing declared there. Anything else is not read as "nothing".
+        return if err.contains("404") { Ok(None) } else { Err(format!("gh could not read {PROJECT_FILE}: {}", err.lines().next().unwrap_or("").chars().take(200).collect::<String>())) };
+    }
+    globs_in(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// The path of the project a chat belongs to, as `projects` stores it.
@@ -207,13 +259,10 @@ pub(crate) async fn check(s: &Server, paper: &Paper, command: Option<&str>, pin:
             }
             let chat = paper.chat_id.clone();
             let path = api::db(s.clone(), move |db| Ok(project_path_of_chat(db, &chat)?)).await.map_err(|e| e.1)?.unwrap_or_default();
-            // The paths declared when the user signed, and any declared since: the chat's own folder cannot narrow them.
-            let mut globs: Vec<String> = paper.target["declaredPaths"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-            for g in declared_globs(&path)?.unwrap_or_default() {
-                if !globs.contains(&g) {
-                    globs.push(g);
-                }
-            }
+            // The paths declared when the user signed, and any declared since on the base branch or in the folder: the
+            // chat's own folder cannot narrow them.
+            let locked: Vec<String> = paper.target["declaredPaths"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+            let globs = all_declared(repo, paper.target["base"].as_str().unwrap_or(""), &path, &locked).await?;
             if needs_blind_check(&paper.target, &view, &globs) {
                 let mut excluded = holders.to_vec();
                 excluded.extend([paper.chat_id.clone(), paper.proposed_by.clone()]);

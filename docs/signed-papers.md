@@ -24,28 +24,35 @@ merge once CI is green, a message to a chat.
 | `merge` | exactly `gh pr merge <N> --repo <owner/name>` with `--squash`/`--merge`/`--rebase`/`--delete-branch`/`--subject`/`--body`/`--match-head-commit <full sha>` (never `--admin`, `--auto`), repo, PR, the base and head branches GitHub named at signing, and the money and rules paths the project declared then | PR open on those branches, every check passed at the head commit (none reported is not green), GitHub's `mergeStateStatus` `CLEAN` (or `HAS_HOOKS`), a blind check when needed; Claude: PPM adds `--match-head-commit <checked sha>` through `updatedInput` and checks the result is still the one merge; Codex cannot change a command, so there the signed command must already pin the commit |
 | `session_message` | the target chat and the sha256 of the exact text (`send_to_session`, a message or escalation card) | — |
 
-- Every shell command a paper locks is one plain command line: no `;`, `&`, `|`, redirection, `$`, backquote, brace,
-  glob, `~` or line break anywhere (and no backslash in bash), so nothing rides after the signed words or the pin.
+- Every shell command a paper locks is one plain command line of a few ASCII characters (`target_shell::plain_command`:
+  letters, digits, the space and `-_./:=+'`; bash also `@` and `"`; PowerShell also `\`), with no empty word and no word
+  ending in `\`. PPM and the shell then read the same words: no separator, redirection, substitution, glob, tab, line
+  break, Unicode blank, dash or quote, PowerShell `,`, `--%` or splat, so nothing rides after the signed words or the pin.
 - A message command is one fixed sender reading one draft file, nothing else: `gh pr comment`, `gh issue comment` or
-  `gh pr review --comment` with `--repo` and `--body-file`; or bash's `curl` posting `@<file>` to a messaging service's
-  `https://` address (Slack, Telegram, Discord, Teams, mail APIs…) with only `-X POST`, a `Content-Type` header and the
-  quiet and fail flags. No interpreter or script (its text would not be locked), no approving review, no other header (a
-  key would land on the card and in the book). Jira and Slack skill scripts cannot be signed yet.
+  `gh pr review --comment` with `--repo` and `--body-file`; or bash's `curl -q` (no `~/.curlrc`) posting `@<file>` to a
+  messaging service's message address, matched exactly (a Slack, Discord or Teams incoming webhook, Telegram
+  `sendMessage`), with only `-X POST`, a `Content-Type` header and the quiet and fail flags. No interpreter or script (its
+  text would not be locked), no approving review, no other header (a key would land on the card and in the book). Jira,
+  mail APIs and Slack skill scripts cannot be signed yet.
+- A merge takes no free text (`--subject`, `--body`): a value PPM reads as text is where a shell splitting words
+  differently could slip in `--admin`.
 - A merge into `main`, `master`, `prod`, `production`, `release` or `live` is signed on the spot, like a push there.
 - Only the exact command matches: other flags, another PR, another shell, extra words are no match.
 
 ## Blind checks (`papers/blind.rs`)
 
 - A merge needs one when the signer marked the PR (`blindCheck: true`: it touches money or rules) or it changes a path
-  the project declares in `.ppm/papers.json` (`{"blindCheck": ["src/payroll/**"]}`): the paths declared when the user
-  signed (locked with the paper) and any declared since, so the chat's own folder cannot narrow them. A PR that changes
+  the project declares in `.ppm/papers.json` (`{"blindCheck": ["src/payroll/**"]}`): the file on the PR's base branch on
+  GitHub (read with `gh api`), the one in the chat's project folder, and the paths declared when the user signed (locked
+  with the paper), so the chat's own folder cannot narrow them. A PR that changes
   `.ppm/papers.json` itself needs one. GitHub lists at most 100 files: a PR at that limit needs one whenever any path is
   declared.
 - A project with no declaration needs none, and the signing card says so loudly; for a Nxsys repo: "The Nxsys project has
   not declared its money and rules paths yet, so this merge needs no blind check."
 - Any chat records a verdict with `blind_check_submit` (repo, PR, full head sha, match/differs/unsure, cases, sources);
   PPM records the calling chat. A merge paper counts only a check by a chat other than the one presenting it, the one
-  named on it and the one that proposed it, and not one any of them opened (`chat_spawns`, at any depth); any `differs`
+  named on it and the one that proposed it, and not one any of them opened (`chat_spawns`, at any depth; a Codex chat's
+  row id and thread id count as the same chat); any `differs`
   or `unsure` from such a chat holds it back. A new commit needs a new check. PPM does not yet open the checking chat
   itself, and a chat holding another chat's session token could still write as it.
 
@@ -98,7 +105,11 @@ Smart hard limits' production, delete, secret and permission kinds). Tested to n
   A shell command's outcome is not written to the book (only `spent`).
 - A held paper lapses after 30 minutes even when PPM never saw the turn end.
 - Codex sends the draft file itself, checked a moment before: a writer in that moment could still swap it.
-- Reading the PR from GitHub (`gh pr view`, up to 30 seconds) holds that chat's tool call while it waits.
+- Reading the PR from GitHub (`gh pr view` and `gh api`, up to 30 seconds each) holds that chat's tool call while it waits.
+- A PPM home whose path holds a character outside the plain set (a `(`, say) makes Claude message papers fail closed: PPM
+  cannot name its copy of the draft, so the paper is not used (no use is spent).
+- Whether Codex's command string quotes exactly the arguments it runs on Windows is not proven; the plain set keeps the
+  words PPM reads and the words a shell passes the same for the commands papers allow.
 - A paper names a chat by the id given at signing; a Codex chat renamed later is still matched through its ids.
 - The paper tools on `ppm-sessions` are not in Settings → Tools' switch list (`chat/tool-names.json`): they stay on.
 - The Assistant cannot use a paper in an unattended turn for `send_to_session` to a non-manager chat: `collab/send.rs`

@@ -144,6 +144,21 @@ async fn the_money_paths_declared_when_signed_hold_even_if_the_project_file_goes
     assert!(last_note(&s, &id).contains("no blind check"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_base_branch_on_github_declares_money_paths_the_chat_cannot_remove() {
+    let (_dir, s) = server();
+    let repo = "acme/merge-remote-declared";
+    fake_pr(repo, 412, green_pr(SHA));
+    super::conditions::fake_declared(repo, "develop", "{\"blindCheck\": [\"src/payroll/**\"]}");
+    let (command, call) = merge_call(repo, "");
+    let id = sign(&s, "shell", call, DEV, 1);
+    present(&s, DEV, &id).await;
+    assert!(spend(&s, DEV, "Bash", &command, Pin::Command).await.is_none(), "develop on GitHub declares src/payroll, which the PR changes");
+    assert!(last_note(&s, &id).contains("no blind check"));
+    tools::call_session(&s, "checker-remote", super::blind::SUBMIT_TOOL, &json!({"repo": repo, "pr": 412, "commit": SHA, "verdict": "match", "cases": [1], "sources": ["HMRC"]})).await.unwrap();
+    assert!(spend(&s, DEV, "Bash", &command, Pin::Command).await.is_some());
+}
+
 #[test]
 fn a_merge_into_a_release_branch_cannot_be_signed() {
     let (_, call) = merge_call("acme/x", "");

@@ -1,18 +1,19 @@
 //! Shell commands a paper may stand for, each locked to the very command the user read on the card:
 //! - a message sent out (`kind: "message"`): one fixed sender reading one draft file, nothing else: `gh pr comment`,
-//!   `gh issue comment` or `gh pr review --comment` with `--body-file`, or `curl` posting `@<file>` to a messaging
-//!   service. No interpreter and no script: what runs is all on the card. The paper locks the command (who gets it, and
-//!   where, are in it) and the sha256 of that file; the file is hashed again when the paper is used.
+//!   `gh issue comment` or `gh pr review --comment` with `--body-file`, or `curl -q` posting `@<file>` to a messaging
+//!   service's message address. No interpreter and no script: what runs is all on the card. The paper locks the command
+//!   (who gets it, and where, are in it) and the sha256 of that file; the file is hashed again when the paper is used.
 //! - a pull request merged once CI is green (`kind: "merge"`): `gh pr merge <N> --repo <owner/name>` with a few safe
-//!   flags, locked to that repo and PR and to the base and head branches GitHub named when the user signed. A merge into
-//!   `main`, `master`, `prod`, `production`, `release` or `live` is signed on the spot, as a push there is.
+//!   flags and no free text, locked to that repo and PR and to the base and head branches GitHub named when the user
+//!   signed. A merge into `main`, `master`, `prod`, `production`, `release` or `live` is signed on the spot, as a push
+//!   there is.
 //!
-//! Both are one plain command line: no `;`, `&`, `|`, redirection, `$`, backquote, brace, glob or line break anywhere,
-//! so nothing can ride after the signed words (or after the commit PPM pins to a merge).
+//! Both are one plain command line of a few ASCII characters ([`plain_command`]), so PPM and the shell read the same
+//! words and nothing can ride after the signed ones (or after the commit PPM pins to a merge).
 //! What PPM's floor holds back comes first ([`on_the_spot`]): its own word list, then the Smart hard limits.
 use super::target::{OnTheSpot, Target};
 use crate::smart_approval::{
-    hard_limit_shell::{shell_hard_limits, MESSAGE_HOSTS},
+    hard_limit_shell::shell_hard_limits,
     shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP, MARK_UNREADABLE},
     shell_words::{split_commands_raw, Dialect},
     types::{is_secret_path, HardLimitCategory},
@@ -38,15 +39,23 @@ fn dialect(powershell: bool) -> Dialect {
     }
 }
 
-/// Whether `command` is one plain command line: nothing in it a shell reads as more than words and quotes. A
-/// backslash is a path separator in PowerShell and an escape in bash.
+/// Whether `command` is one plain command line, read the same by PPM and by the shell: only ASCII letters and digits,
+/// the space, and `-_./:=+'` (bash also `@` and `"`; PowerShell also `\`, its path separator). Everything else is
+/// refused rather than understood: separators, redirection, substitution, globs, `~`, line breaks, tabs, any other
+/// blank or dash or quote a shell may read differently from PPM, PowerShell's `,`, `%` (`--%`), `@` and `"`.
 pub(crate) fn plain_command(command: &str, powershell: bool) -> bool {
-    !command.is_empty()
-        && command.len() <= MAX_COMMAND
-        && !command.chars().any(|c| matches!(c, ';' | '&' | '|' | '<' | '>' | '`' | '$' | '(' | ')' | '{' | '}' | '*' | '?' | '!' | '~' | '[' | ']' | '\n' | '\r' | '\0') || (c == '\\' && !powershell))
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, ' ' | '-' | '_' | '.' | '/' | ':' | '=' | '+' | '\'')
+            || (!powershell && matches!(c, '@' | '"'))
+            || (powershell && c == '\\')
+    };
+    !command.is_empty() && command.len() <= MAX_COMMAND && command.chars().all(allowed)
 }
 
-/// The one command line `command` is, as written, or None when it is not plain or splits into more than one.
+/// The one command line `command` is, as written, or None when it is not plain, splits into more than one, or holds a
+/// word a shell may pass on differently (an empty word, which Windows PowerShell 5.1 drops; a word ending in `\`, which
+/// breaks the quoting of the next one).
 fn single_command(command: &str, powershell: bool) -> Option<Vec<String>> {
     if !plain_command(command, powershell) {
         return None;
@@ -57,7 +66,8 @@ fn single_command(command: &str, powershell: bool) -> Option<Vec<String>> {
     }
     let words = all.pop()?;
     let marker = |w: &String| [MARK_OPEN_SUBSHELL, MARK_OPEN_INLINE, MARK_CLOSE, MARK_TOO_DEEP, MARK_UNREADABLE].contains(&w.as_str());
-    (!words.is_empty() && !words.iter().any(marker)).then_some(words)
+    let odd = |w: &String| w.is_empty() || w.ends_with('\\') || marker(w);
+    (!words.is_empty() && !words.iter().any(odd)).then_some(words)
 }
 
 /// What PPM holds back for the user to sign on the spot: its own word list first (it names a release as a release),
@@ -117,21 +127,21 @@ fn options(words: &[String], valued: &[&str]) -> Option<Vec<(String, Option<Stri
 }
 
 /// `gh pr merge <N> --repo <owner/name>` with only these flags: `--squash`, `--merge`, `--rebase`, `--delete-branch`
-/// (and their one-letter forms), `--subject`/`--body` text and `--match-head-commit <full sha>`. `--admin` (past branch
-/// protection), `--auto` (merges later, whatever CI says then) and anything else are not a merge a paper stands for.
+/// (and their one-letter forms) and `--match-head-commit <full sha>`. No free text (`--subject`, `--body`): a value PPM
+/// reads as text is where a shell that splits words differently could slip a flag. `--admin` (past branch protection),
+/// `--auto` (merges later, whatever CI says then) and anything else are not a merge a paper stands for.
 pub(crate) fn parse_merge(command: &str, powershell: bool) -> Option<Merge> {
     let words = single_command(command, powershell)?;
     if words.len() < 4 || words[0] != "gh" || words[1] != "pr" || words[2] != "merge" {
         return None;
     }
-    const VALUED: [&str; 7] = ["--repo", "-R", "--match-head-commit", "--subject", "-t", "--body", "-b"];
+    const VALUED: [&str; 3] = ["--repo", "-R", "--match-head-commit"];
     const BARE: [&str; 8] = ["--squash", "-s", "--merge", "-m", "--rebase", "-r", "--delete-branch", "-d"];
     let (mut repo, mut pr, mut commit) = (None, None, None);
     for (flag, value) in options(&words[3..], &VALUED)? {
         match (flag.as_str(), value) {
             ("--repo" | "-R", Some(v)) if repo.is_none() => repo = Some(v),
             ("--match-head-commit", Some(v)) if commit.is_none() => commit = Some(v),
-            ("--subject" | "-t" | "--body" | "-b", Some(_)) => {}
             (f, None) if BARE.contains(&f) => {}
             (n, None) if !n.starts_with('-') && pr.is_none() => pr = Some(n.parse::<u64>().ok().filter(|n| (1..=99_999_999).contains(n))?),
             _ => return None,
@@ -174,12 +184,16 @@ pub(crate) fn message_draft(command: &str, powershell: bool) -> Result<String, S
             }
             file.ok_or_else(|| "it must send the draft with --body-file".into())
         }
-        // In PowerShell `curl` may be Invoke-WebRequest and `@` starts a splat: only bash's curl.
+        // In PowerShell `curl` may be Invoke-WebRequest and `@` starts a splat: only bash's curl. `-q` first, so curl
+        // reads no `~/.curlrc` a chat could have written extra outputs or addresses into.
         "curl" if !powershell => {
+            if words.get(1).map(String::as_str) != Some("-q") {
+                return Err("curl must start with -q, so it reads no ~/.curlrc".into());
+            }
             let (mut url, mut file) = (None, None);
             const VALUED: [&str; 7] = ["-X", "--request", "-H", "--header", "--data-binary", "--data", "-d"];
             const QUIET: [&str; 7] = ["-s", "--silent", "-S", "--show-error", "-sS", "-f", "--fail"];
-            for (flag, value) in options(&words[1..], &VALUED).ok_or("a flag has no value")? {
+            for (flag, value) in options(&words[2..], &VALUED).ok_or("a flag has no value")? {
                 match (flag.as_str(), value) {
                     ("-X" | "--request", Some(m)) if m == "POST" => {}
                     // Only the body's type: a header carrying a key would put it on the card and in the paper book.
@@ -191,12 +205,32 @@ pub(crate) fn message_draft(command: &str, powershell: bool) -> Result<String, S
                 }
             }
             let url = url.ok_or("curl must post to one https:// address")?;
-            if !MESSAGE_HOSTS.is_match(&url) {
-                return Err("the address is not a messaging service PPM knows".into());
+            if !message_url(&url) {
+                return Err("the address is not a messaging service's message address PPM knows (a Slack, Discord or Teams webhook, or Telegram sendMessage)".into());
             }
             file.ok_or_else(|| "curl must send the draft as @<file>".into())
         }
         _ => Err("a message paper allows only gh comments or reviews and curl to a messaging service: no interpreter or script, whose text the paper could not lock".into()),
+    }
+}
+
+/// Whether `url` posts one message to a messaging service: its host matched exactly and the path that host posts a
+/// message at (a Slack, Discord or Teams incoming webhook, Telegram's `sendMessage`). Any other method of those APIs
+/// (Telegram's `setWebhook`, say) is not a message.
+pub(crate) fn message_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let parts: Vec<&str> = path.split('/').collect();
+    let word = |p: &str, extra: &[u8]| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || extra.contains(&b));
+    const TEAMS: &str = ".webhook.office.com";
+    match host {
+        "hooks.slack.com" => parts.len() == 4 && parts[0] == "services" && parts[1..].iter().all(|p| word(*p, b"")),
+        "discord.com" | "discordapp.com" => parts.len() == 4 && parts[0] == "api" && parts[1] == "webhooks" && !parts[2].is_empty() && parts[2].bytes().all(|b| b.is_ascii_digit()) && word(parts[3], b""),
+        "api.telegram.org" => parts.len() == 2 && parts[0].len() > 3 && parts[0].starts_with("bot") && word(&parts[0][3..], b":") && parts[1] == "sendMessage",
+        h if h.len() > TEAMS.len() && h.ends_with(TEAMS) && word(&h[..h.len() - TEAMS.len()], b"") => {
+            parts.len() >= 2 && parts[0] == "webhookb2" && parts[1..].iter().all(|p| word(*p, b"@."))
+        }
+        _ => false,
     }
 }
 
@@ -270,7 +304,7 @@ pub(crate) fn for_paper(bare: &str, args: &Value) -> Result<Target, String> {
         });
     }
     if command.split_whitespace().take(3).collect::<Vec<_>>() == ["gh", "pr", "merge"] {
-        return Err("A merge paper allows only one plain `gh pr merge <N> --repo <owner/name>` with --squash, --merge, --rebase, --delete-branch, --subject, --body or --match-head-commit <full sha>; never --admin or --auto.".into());
+        return Err("A merge paper allows only one plain `gh pr merge <N> --repo <owner/name>` with --squash, --merge, --rebase, --delete-branch or --match-head-commit <full sha>; no --subject or --body text, never --admin or --auto.".into());
     }
     let sent = message_draft(command, powershell).map_err(|why| format!("Not a message a paper may lock: {why}."))?;
     let draft = &args["draft"];

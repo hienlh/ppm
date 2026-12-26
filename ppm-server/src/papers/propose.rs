@@ -80,7 +80,8 @@ async fn resolve(s: &Server, tool: &str, call: &Value, chat: &str) -> Result<(Va
                 let chat = chat.to_owned();
                 api::db(s.clone(), move |db| Ok(conditions::project_path_of_chat(db, &chat)?)).await.map_err(|e| e.1)?.unwrap_or_default()
             };
-            let globs = conditions::declared_globs(&path)?.unwrap_or_default();
+            // What the PR's base branch declares on GitHub, and the project folder.
+            let globs = conditions::all_declared(&m.repo, base, &path, &[]).await?;
             // Locked with the paper: the chat's own folder cannot narrow them before the paper is used.
             out["declaredPaths"] = json!(globs);
             card.facts.push(json!({"label": "Pull request", "value": format!("#{} {} in {}", m.pr, view["title"].as_str().unwrap_or("").chars().take(120).collect::<String>(), m.repo)}));

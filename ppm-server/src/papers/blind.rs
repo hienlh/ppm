@@ -64,9 +64,19 @@ pub(crate) fn record(db: &Connection, v: &Verdict, checker: &str, now: i64) -> r
 pub(crate) fn passes(db: &Connection, repo: &str, pr: u64, commit: &str, excluded: &[String]) -> rusqlite::Result<Result<String, String>> {
     let mut st = db.prepare("SELECT verdict, checker_chat FROM approval_blind_checks WHERE repo=?1 AND pr=?2 AND commit_sha=?3 ORDER BY at DESC, id DESC")?;
     let rows: Vec<(String, String)> = st.query_map(params![repo, pr, commit.to_ascii_lowercase()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    // Every id the excluded chats go by: a Codex chat's PPM row id and its thread id are the same chat.
+    let mut excluded_ids: Vec<String> = vec![];
+    for e in excluded {
+        for a in aliases(db, e)? {
+            if !excluded_ids.contains(&a) {
+                excluded_ids.push(a);
+            }
+        }
+    }
     let mut eligible: Vec<&(String, String)> = vec![];
     for row in &rows {
-        if !excluded.iter().any(|e| *e == row.1) && !opened_by(db, &row.1, excluded)? {
+        let own = aliases(db, &row.1)?;
+        if !own.iter().any(|a| excluded_ids.contains(a)) && !opened_by(db, &row.1, &excluded_ids)? {
             eligible.push(row);
         }
     }
@@ -86,14 +96,37 @@ fn opened_by(db: &Connection, chat: &str, excluded: &[String]) -> rusqlite::Resu
     use rusqlite::OptionalExtension;
     let mut at = chat.to_owned();
     for _ in 0..16 {
-        let Some(parent) = db.query_row("SELECT parent FROM chat_spawns WHERE child=?1", [&at], |r| r.get::<_, String>(0)).optional()? else { return Ok(false) };
-        if excluded.iter().any(|e| *e == parent) {
+        let mut parent = None;
+        for a in aliases(db, &at)? {
+            if let Some(p) = db.query_row("SELECT parent FROM chat_spawns WHERE child=?1", [&a], |r| r.get::<_, String>(0)).optional()? {
+                parent = Some(p);
+                break;
+            }
+        }
+        let Some(parent) = parent else { return Ok(false) };
+        if aliases(db, &parent)?.iter().any(|a| excluded.contains(a)) {
             return Ok(true);
         }
         at = parent;
     }
     // Deeper than any chain PPM opens: not taken as independent.
     Ok(true)
+}
+
+/// The ids one chat goes by in PPM's tables: its own, and for a Codex chat its PPM row id and its thread id.
+fn aliases(db: &Connection, id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut out = vec![id.to_owned()];
+    let mut st = db.prepare("SELECT id, thread_id FROM codex_sessions WHERE id=?1 OR thread_id=?1")?;
+    let rows = st.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+    for row in rows {
+        let (a, b) = row?;
+        for x in [Some(a), b].into_iter().flatten() {
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn short(id: &str) -> String {
@@ -115,7 +148,7 @@ mod tests {
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         crate::papers::ensure_schema(&db).unwrap();
-        db.execute_batch("CREATE TABLE chat_spawns(child TEXT PRIMARY KEY,parent TEXT NOT NULL);").unwrap();
+        db.execute_batch("CREATE TABLE chat_spawns(child TEXT PRIMARY KEY,parent TEXT NOT NULL); CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT);").unwrap();
         db
     }
 
@@ -167,5 +200,22 @@ mod tests {
         assert!(passes(&db, "nxsys/nxsys-backend", 11941, SHA, &excluded).unwrap().is_err(), "opened by the holder's child");
         record(&db, &verdict("match"), "stranger-child", 2).unwrap();
         assert_eq!(passes(&db, "nxsys/nxsys-backend", 11941, SHA, &excluded).unwrap(), Ok("stranger-child".into()));
+    }
+
+    #[test]
+    fn a_codex_chat_is_the_same_chat_under_its_thread_id() {
+        let db = db();
+        db.execute_batch(
+            "INSERT INTO codex_sessions VALUES('codex-row','thread-77'),('helper-row','thread-88');
+             INSERT INTO chat_spawns VALUES('helper-row','codex-row');",
+        )
+        .unwrap();
+        // The holder is named by its thread id; its own check, written under its row id, is still its own.
+        let excluded = ids(&["thread-77"]);
+        record(&db, &verdict("match"), "codex-row", 1).unwrap();
+        assert!(passes(&db, "nxsys/nxsys-backend", 11941, SHA, &excluded).unwrap().is_err());
+        // A chat it opened, writing under its thread id, is not independent either.
+        record(&db, &verdict("match"), "thread-88", 2).unwrap();
+        assert!(passes(&db, "nxsys/nxsys-backend", 11941, SHA, &excluded).unwrap().is_err());
     }
 }
