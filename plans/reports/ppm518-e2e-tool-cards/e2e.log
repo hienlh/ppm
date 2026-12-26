@@ -1,0 +1,27 @@
+(node:63315) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+[2026-12-26T20:07:48.686Z] [INFO] [codex] Codex CLI not found: no `codex` on this server's PATH that it may run
+[2026-12-26T20:07:48.687Z] [WARN] [ExtService] startup failed to spawn host: No such file or directory (os error 2)
+[2026-12-26T20:07:48.703Z] [WARN] [usage] codex/ambient: Codex CLI not found: no `codex` on this server's PATH that it may run
+[2026-12-26T20:07:49.456Z] [INFO] [accounts] session=5e89001e-e699-46da-b7de-ad806f1cd853 account selection completed in 0ms success=true
+[2026-12-26T20:07:49.671Z] [INFO] [chat] session=5e89001e-e699-46da-b7de-ad806f1cd853 turn started turn=62054c62-1a5f-4b6d-bdc7-990cee7889b5 delivery=e2e-1798315669418
+[2026-12-26T20:07:49.985Z] [INFO] [accounts] session=9620a738-b0b3-4993-a5bc-005efe87c5fa account selection completed in 1ms success=true
+[2026-12-26T20:07:50.127Z] [INFO] [chat] session=9620a738-b0b3-4993-a5bc-005efe87c5fa turn started turn=6552879e-e035-4015-aec2-1ae653d7f459 delivery=session-64abb840-6a83-4725-993b-2890d3dc4b23
+PASS direct tools read their answers
+[2026-12-26T20:07:50.247Z] [INFO] [accounts] session=5e89001e-e699-46da-b7de-ad806f1cd853 account selection completed in 0ms success=true
+[2026-12-26T20:07:50.249Z] [INFO] [chat] session=5e89001e-e699-46da-b7de-ad806f1cd853 turn started turn=5ca2ab62-ded3-446c-b198-74ad25b9c64e delivery=e2e-1798315670214
+[2026-12-26T20:07:50.291Z] [INFO] [sdk] session=9620a738-b0b3-4993-a5bc-005efe87c5fa warm CLI closed reason=chat_closed ageMs=304
+PASS stop and delete reach the chat this chat opened
+[2026-12-26T20:07:50.625Z] [INFO] [accounts] session=5e89001e-e699-46da-b7de-ad806f1cd853 account selection completed in 0ms success=true
+[2026-12-26T20:07:50.626Z] [INFO] [chat] session=5e89001e-e699-46da-b7de-ad806f1cd853 turn started turn=9c676326-57da-4efc-8638-07b4d9a3e7bf delivery=e2e-1798315670605
+[2026-12-26T20:07:50.648Z] [INFO] [assistant-cards] card 01b35702-a71b-491d-823b-702ed7722585 approval project=alpha
+PASS a card-gated remove runs after Allow
+[2026-12-26T20:07:51.415Z] [INFO] [accounts] session=5e89001e-e699-46da-b7de-ad806f1cd853 account selection completed in 0ms success=true
+[2026-12-26T20:07:51.418Z] [INFO] [chat] session=5e89001e-e699-46da-b7de-ad806f1cd853 turn started turn=17b73f33-3098-4a1c-9791-e61196dfb0bb delivery=e2e-1798315671383
+[2026-12-26T20:07:51.436Z] [INFO] [assistant-cards] card 5a91cbd0-a5c3-4db6-9075-d0348cd48be8 approval project=alpha
+PASS a stopped turn leaves the card's action undone
+[2026-12-26T20:07:53.205Z] [INFO] [accounts] session=5e89001e-e699-46da-b7de-ad806f1cd853 account selection completed in 0ms success=true
+[2026-12-26T20:07:53.347Z] [INFO] [chat] session=5e89001e-e699-46da-b7de-ad806f1cd853 turn started turn=d4214ef0-5fec-44a7-ac89-54761cd2aaa0 delivery=e2e-1798315673169
+[2026-12-26T20:07:53.395Z] [INFO] [assistant-cards] card 8d9fbb4b-3591-4a25-adc6-181705d1a9b0 approval project=alpha
+PASS phone: lines fit, Deny installs nothing
+ALL PASS
