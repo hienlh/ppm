@@ -113,9 +113,11 @@ pub(crate) fn session_tool(name: &str) -> Option<&str> {
         .or_else(|| name.strip_prefix("ppm_sessions."))
 }
 
-/// Whether a tool call acts on what the turn got: any `ppm-sessions` tool that is not read-only.
+/// Whether a tool call acts on what the turn got: any `ppm-sessions` tool that is not read-only. The tools that stand in
+/// for `ppm` commands (`cli_tools`: extensions, worktrees, designs, stopping a helper chat) never did, as the commands
+/// run in the shell never did: they hand nothing on.
 pub(crate) fn acts(tool: &str) -> bool {
-    session_tool(tool).is_some_and(|t| !READ_ONLY_TOOLS.contains(&t))
+    session_tool(tool).is_some_and(|t| !READ_ONLY_TOOLS.contains(&t) && !super::cli_tools::is_tool(t))
 }
 
 /// The from-session block PPM put last on `text`: its JSON, and the text before it.
@@ -501,5 +503,7 @@ mod tests {
         assert_eq!(session_tool("ppm_sessions:report_reply"), Some("report_reply"));
         assert_eq!(session_tool("Bash"), None);
         assert!(acts("mcp__ppm-sessions__create_session") && !acts("mcp__ppm-sessions__session_status") && !acts("Read"));
+        // A worktree or an extension command hands nothing on, as `ppm git worktree` in the shell never did.
+        assert!(!acts("mcp__ppm-sessions__git_worktree") && !acts("ppm_sessions:ext_run") && !acts("mcp__ppm-sessions__session_delete"));
     }
 }

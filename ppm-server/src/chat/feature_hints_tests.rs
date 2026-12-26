@@ -147,7 +147,7 @@ async fn an_ordinary_chat_is_told_its_features_and_told_again_only_when_they_cha
     let prepared = shared_context::prepare_for_turn(&r.server, turn(path, "claude", "user-chat-1", "làm vài mẫu giao diện cho trang X")).await;
     let ctx = prepared.shared_context.clone().unwrap_or_default();
     assert!(ctx.contains(HEADING), "{ctx}");
-    assert!(ctx.contains("ppm design create") && names(&ctx, "create_session") && names(&ctx, "design_screenshot"), "{ctx}");
+    assert!(names(&ctx, "design_create") && names(&ctx, "create_session") && names(&ctx, "design_screenshot"), "{ctx}");
     assert!(names(&ctx, "AskUserQuestion") && !names(&ctx, "report_to_assistant"), "an ordinary chat is no manager: {ctx}");
     shared_context::commit_turn(&r.server, &prepared).await;
 
@@ -159,7 +159,7 @@ async fn an_ordinary_chat_is_told_its_features_and_told_again_only_when_they_cha
     set_ai(&r, serde_json::json!({"share_provider_context": false, "ppm_tools": {"create_session": false, "design_screenshot": false, "send_to_session": true}}));
     let changed = shared_context::prepare_for_turn(&r.server, turn(path, "claude", "user-chat-1", "one more")).await;
     let ctx = changed.shared_context.unwrap_or_default();
-    assert!(ctx.contains(HEADING) && !names(&ctx, "create_session") && !ctx.contains("ppm design create"), "{ctx}");
+    assert!(ctx.contains(HEADING) && !names(&ctx, "create_session") && !names(&ctx, "design_create"), "{ctx}");
 }
 
 #[tokio::test]

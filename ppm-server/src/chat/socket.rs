@@ -7231,6 +7231,8 @@ impl Turn {
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
             restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref(),one_m}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
+        // Written only while a CLI of this turn starts, at those paths, and removed once it has answered `initialize`.
+        let mcp_files=spawn_plan.config_files();
         self.preview.lock().unwrap().ppm_servers=Some(super::feature_hints::Attached{
             tabs:spawn_plan.tab_access.is_some(),
             sessions:spawn_plan.spec_access.as_ref().is_some_and(|a|a.has_sessions()),
@@ -7290,7 +7292,7 @@ impl Turn {
                 cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
                 token:login.token.as_deref(),limit:&limit,one_m}).await?)
         }else{None};
-        let super::claude_spawn::Plan{args:mut spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,context_env,..}=spawn_plan;
+        let super::claude_spawn::Plan{args:mut spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,context_env,chat_token,..}=spawn_plan;
         let context_env=if long_ok {context_env} else {
             super::claude_spawn::args_without_1m(&mut spawn_args);
             super::claude_spawn::context_env("",false)
@@ -7301,7 +7303,7 @@ impl Turn {
         let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         // The "1M context" switch is said in the environment too (`context_env`): a CLI this turn starts gets the turn's own
         // entries.
-        let mut child_env = super::claude_spawn::child_env(&self.server, &self.project);
+        let mut child_env = super::claude_spawn::child_env(&self.server, &self.project, &chat_token);
         // A night's chat starts with no way to authenticate to a remote (Overnight); its fingerprint holds that too.
         child_env.extend(crate::overnight::hook::chat_env(&self.server, &self.id));
         let mut claude_env = child_env.clone();
@@ -7419,6 +7421,8 @@ impl Turn {
         let mut warm_window=adopted.as_ref().map_or_else(super::claude_warm::WarmWindow::new,|p|super::claude_warm::WarmWindow::of(p.started(),Some(p.cache_ttl_ms)));
         // What this CLI's top-level calls said about the prompt cache: the turn's usage row and the composer's clock.
         let mut call_facts=adopted.as_ref().map(|p|p.call_facts).unwrap_or_default();
+        // A CLI this turn spawns reads its MCP config files while it starts; the SDK host writes its own.
+        let mcp_reading=if !reused && host_options.is_none() {Some(mcp_files.for_start()?)} else {None};
         let (mut conn,mut warm_keep)=match adopted {
             Some(parked)=>(parked.conn,Some(parked.keep)),
             None=>(match &host_options{
@@ -7450,6 +7454,8 @@ impl Turn {
         self.preview.lock().unwrap().cli_models = init["models"].clone();
         super::claude_models::remember(&self.server.home, &init["models"]);
         }
+        // The CLI read its MCP config files before it answered: they hold tokens, and go now.
+        drop(mcp_reading);
         // The CLI is in this turn's mode from here until `set_permission_mode` moves it: its hooks and approval answers read
         // that per call, and so does the shell capture (through the flag).
         let live_bypass=self.preview.lock().unwrap().cli_bypass.clone();
@@ -7799,6 +7805,8 @@ impl Turn {
                     gate_gen = gate_gen.wrapping_add(1);
                     // The old CLI's calls never run nor answer: the heavy-job leases they took go with them.
                     self.server.memory_heavy_gate.release_session(&self.id, "CLI restarted");
+                    // The first CLI's MCP config files were removed once it started: written again, at the same paths, for this one.
+                    let mcp_reading=if host_options.is_none() {Some(mcp_files.for_start()?)} else {None};
                     conn=match &host_options{
                         Some(options)=>super::claude_spawn::open_turn_host(&self.server,&self.project,&self.id,&ai,restricted,login.token.as_deref(),
                             options,&hooks_init,Some(args.contains(&"--resume"))).await?,
@@ -7809,6 +7817,7 @@ impl Turn {
                     warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     let init = conn.initialize_with(hooks_init.clone()).await?;
+                    drop(mcp_reading);
                     self.preview.lock().unwrap().cli_models = init["models"].clone();
                     super::claude_models::remember(&self.server.home, &init["models"]);
                     conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), live_bypass.clone()));
@@ -9342,7 +9351,7 @@ impl Turn {
                             let keep=warm_keep.take().unwrap_or_else(||{
                                 let mut keep=super::claude_warm::Keep::new();
                                 keep.hold(extension_access);keep.hold(spec_access);keep.hold(db_access);keep.hold(design_access);
-                                keep.hold(tab_access);keep.hold(assistant_access);keep.hold(_spawn_guard.take());
+                                keep.hold(tab_access);keep.hold(assistant_access);keep.hold(Some(chat_token));keep.hold(_spawn_guard.take());
                                 keep
                             });
                             let ttl=warm_window.ttl(provider,login.token.as_deref());
@@ -10220,13 +10229,16 @@ impl Turn {
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
         }
-        let codex_env = self.server.chat_child_env(&self.project);
+        // The chat's token for the `ppm` its shells run, held as long as this turn's app-server runs.
+        let chat_token = self.server.chat_cli_tokens.open(&self.id, &self.project);
+        let mut codex_env = self.server.chat_child_env(&self.project);
+        codex_env.push(chat_token.env());
         #[cfg(test)]
         let fake_cli=test_cli_for(&self.cwd);
         #[cfg(not(test))]
         let fake_cli:Option<std::ffi::OsString>=None;
         let selected_cli = match fake_cli { Some(cli) => cli, None => crate::codex::managed::resolve(&self.server).await? };
-        let mut rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
+        let mut rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,home.as_deref().map(std::path::Path::new),&codex_env).await?;
         if msg["mediaPaths"].as_array().is_some_and(|p| !p.is_empty()) {
             let cfg = crate::codex::managed::settings(&self.server).await?;
             if cfg["codex_media_enabled"] == false { return Err(io::Error::other("Audio/video attachments are disabled in Settings")); }
@@ -10405,7 +10417,7 @@ impl Turn {
                             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
                             rpc.close().await;
                             // The same Codex the turn opened with (the managed one, or a test's stand-in).
-                            rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
+                            rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,Some(std::path::Path::new(&dir)),&codex_env).await?;
                             // The new app-server loads the new account's config: its MCP servers are read again.
                             if !is_assistant {
                                 if let Err(refused)=super::codex_mcp_approval::plan_prompts(&mut rpc,&self.cwd,&mut params).await {
@@ -11292,7 +11304,10 @@ impl Turn {
                 existing.as_ref().map(|e| e.brain_dir.as_path()),
             );
 
-            let agy_env = self.server.chat_child_env(&self.project);
+            // The chat's token for the `ppm` its shells run, kept with the ACP process (`LiveAcp`).
+            let chat_token = self.server.chat_cli_tokens.open(&self.id, &self.project);
+            let mut agy_env = self.server.chat_child_env(&self.project);
+            agy_env.push(chat_token.env());
             #[cfg(test)]
             let fake_cli = test_cli_for(&self.cwd).map(PathBuf::from);
             #[cfg(not(test))]
@@ -11583,6 +11598,7 @@ impl Turn {
                     if let Some(ref ta) = tab_access {
                         ta.rekey_session(&acp_session_id, &self.id);
                     }
+                    chat_token.rekey_session(&acp_session_id, &self.id);
                     self.server.devices.rekey(&self.id, &acp_session_id);
                     self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
                     self.emit(json!({
@@ -11602,6 +11618,7 @@ impl Turn {
                     if let Some(ref ta) = tab_access {
                         ta.rekey_session(&acp_session_id, &self.id);
                     }
+                    chat_token.rekey_session(&acp_session_id, &self.id);
                     self.server.devices.rekey(&self.id, &acp_session_id);
                 }
                 self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
@@ -11634,6 +11651,7 @@ impl Turn {
                 _spec_access: spec_access,
                 _db_access: db_access,
                 _tab_access: tab_access,
+                _chat_token: chat_token,
             });
         }
 
@@ -11839,6 +11857,20 @@ impl Turn {
                                 .and_then(Value::as_array)
                                 .cloned()
                                 .unwrap_or_default();
+                            let (tool, input) = acp_tool_card(&params["toolCall"]);
+                            // The machine guard first, in every mode (Bypass too), as for Claude's PreToolUse and Codex's
+                            // command approvals: a command this machine never runs is rejected before a card or an auto-allow.
+                            {
+                                let (guard_tool, guard_input) = crate::machine_guard::acp_call(&tool, &input);
+                                if let Some(refusal) = crate::machine_guard::refusal_for(&self.server, &guard_tool, &guard_input, &self.cwd).await {
+                                    log_warn!("machine-guard", "session={} refused an antigravity {} call ({})", self.id, guard_tool, refusal.rule());
+                                    self.note_paper_refusal(&guard_tool, &guard_input, refusal.message());
+                                    if live.client.rpc.respond(req_id, permission_outcome(&options, false)).await.is_err() {
+                                        keep_alive = false;
+                                    }
+                                    continue;
+                                }
+                            }
                             // The stricter of the turn's mode and the chat's: a lowering made while `agy` runs holds for its next
                             // call at once, a raise only from the next turn (ppm/297).
                             let chat_mode = self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
@@ -11852,7 +11884,6 @@ impl Turn {
                                 }
                                 continue;
                             }
-                            let (tool, input) = acp_tool_card(&params["toolCall"]);
                             if unattended_turn {
                                 self.refuse_unattended_card(&tool, &input);
                                 if live.client.rpc.respond(req_id, permission_outcome(&options, false)).await.is_err() {
@@ -12388,13 +12419,11 @@ impl Turn {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env("PPM_AI_CHAT", "1")
-            .env_remove("PPM_SPEC_URL")
-            .env_remove("PPM_SPEC_TOKEN");
-        for (k, v) in self.server.chat_child_env(&self.project) {
-            cmd.env(k, v);
-        }
+            .kill_on_drop(true);
+        // The chat's token for the `ppm` its shells run, held until this turn's cursor-agent has exited (the end of
+        // this function, which waits for it).
+        let chat_token = self.server.chat_cli_tokens.open(&self.id, &self.project);
+        crate::cursor::chat_env::configure(&mut cmd, &self.server.chat_child_env(&self.project), Some(&chat_token));
         if let Some(ref sa) = spec_access {
             sa.configure_cursor_child(&mut cmd);
         }

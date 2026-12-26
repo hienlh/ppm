@@ -74,9 +74,9 @@ pub(super) fn granted_since(
 
 /// Why this request is not the user pressing the switch on PPM's own page, or `None`. Headers are not proof: a shell
 /// holding the PPM token can forge them, which is why the path is also a hard limit for every chat's shell.
-fn refused_caller(headers: &HeaderMap) -> Option<&'static str> {
+fn refused_caller(headers: &HeaderMap, ext: &axum::http::Extensions) -> Option<&'static str> {
     let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    if value("x-ppm-ai-chat") == Some("1") {
+    if crate::chat_cli_token::from_ai_chat(headers, ext) {
         return Some(NOT_FROM_AI);
     }
     let has_origin = value(header::ORIGIN.as_str()).is_some_and(|o| !o.is_empty());
@@ -87,8 +87,13 @@ fn refused_caller(headers: &HeaderMap) -> Option<&'static str> {
     None
 }
 
-pub(crate) async fn turn_on(State(s): State<Server>, Path(project): Path<String>, headers: HeaderMap) -> Reply {
-    if let Some(why) = refused_caller(&headers) {
+pub(crate) async fn turn_on(
+    State(s): State<Server>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Reply {
+    if let Some(why) = refused_caller(&headers, &ext) {
         return Err(Failure(StatusCode::FORBIDDEN, why.to_owned()));
     }
     let s_db = s.clone();

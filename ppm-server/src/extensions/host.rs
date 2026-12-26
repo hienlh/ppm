@@ -28,6 +28,9 @@ impl Host {
             .current_dir(root)
             .env(crate::storage::child_home_env().0, server.home.as_path())
             .env_remove(crate::storage::child_home_env().1)
+            // The host and everything it starts belong to the user, not to the chat whose shell may have started the server.
+            .env_remove(crate::chat_cli_token::SHELL_MARKS[0])
+            .env_remove(crate::chat_cli_token::SHELL_MARKS[1])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

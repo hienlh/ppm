@@ -200,6 +200,9 @@ pub(crate) struct RunOptions {
     pub read_hint: ReadHint,
     /// Pre-validated canonical working directory, passed directly to `create_marked` without JSON round-tripping.
     pub cwd_override: Option<PathBuf>,
+    /// The project of the chat whose tool opens the terminal: the new shell carries that chat's token
+    /// (`PPM_CHAT_TOKEN`) for its life. `None` gives it no token.
+    pub chat_token_project: Option<String>,
 }
 
 impl Default for RunOptions {
@@ -209,6 +212,7 @@ impl Default for RunOptions {
             dock_current: false,
             read_hint: ReadHint::Default,
             cwd_override: None,
+            chat_token_project: None,
         }
     }
 }
@@ -540,11 +544,13 @@ pub(crate) async fn run_with_options(
             Err(e) => return text_result(&e, true),
         }
     };
+    // A new terminal this chat's tool opens is the chat's, not the user's: its `ppm` speaks with the chat's token.
+    let chat_token = opts.chat_token_project.as_deref().map(|p| s.chat_cli_tokens.open(session, p));
     let created = {
         let (terminals, home, dir, instance_env) =
             (s.terminals.clone(), s.home.clone(), dir.clone(), s.instance_env());
         tokio::task::spawn_blocking(move || {
-            terminals.create_marked_with_env(&home, dir, &instance_env)
+            terminals.create_marked_with_env(&home, dir, &instance_env, chat_token)
         })
         .await
         .map_err(|e| e.to_string())
@@ -628,7 +634,8 @@ pub(crate) async fn run_with_options(
 }
 
 async fn run(s: &Server, session: &str, ai: &Value, project: Option<&Listed>, args: &Value) -> Value {
-    run_with_options(s, session, ai, project, args, RunOptions::default()).await
+    let opts = RunOptions { chat_token_project: project.map(|p| p.name.clone()), ..RunOptions::default() };
+    run_with_options(s, session, ai, project, args, opts).await
 }
 
 /// Types `command` into the terminal, with no Enter. When it cannot be (the terminal closed or its shell exited after it

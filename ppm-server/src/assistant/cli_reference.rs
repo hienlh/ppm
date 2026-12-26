@@ -98,6 +98,30 @@ const TOOLS_INSTEAD_OF_CLI: &[(&str, &[&str])] = &[
         &["chat_stop", "chat_organize", "chat_delete", "chat_changes", "chat_changes_answer"],
     ),
     (
+        "Extensions (instead of `ppm ext` list, run, install)",
+        &["ext_list", "ext_run", "ext_install"],
+    ),
+    (
+        "Worktrees, a stopped rebase or merge, local tags (instead of `ppm git worktree`, `continue`, `abort`, `tag`)",
+        &["git_worktree"],
+    ),
+    (
+        "Designs (instead of `ppm design create`)",
+        &["design_create"],
+    ),
+    (
+        "The Remote Desktop service's emergency stop (instead of `ppm console-host off`)",
+        &["console_host_off"],
+    ),
+    (
+        "Claude accounts (instead of `ppm accounts enable`, `disable`, `pick`)",
+        &["account_set_enabled", "account_pick", "chat_account_status"],
+    ),
+    (
+        "Jira (instead of `ppm jira config show`, `test`)",
+        &["jira_config_get", "jira_config_test"],
+    ),
+    (
         "Database connections (instead of `ppm db` add, edit, remove, test)",
         &["db_connection_save", "db_connection_delete", "db_connection_test"],
     ),
@@ -106,6 +130,10 @@ const TOOLS_INSTEAD_OF_CLI: &[(&str, &[&str])] = &[
         &["terminal_type"],
     ),
 ];
+
+/// The Assistant's shell carries a chat token, which reaches the server's `logs issues` route and nothing else of the
+/// Assistant's (`chat_cli_token_routes`): every other command below that goes through the server answers 403.
+const SHELL_TOKEN_NOTE: &str = "Your shell's `ppm` carries a narrow chat token, not the user's: of the commands that go through the running server, only `ppm logs issues` works from it; every other one is refused (403). Do not retry a refused command. The commands that need no server work as listed.";
 
 const USER_ONLY_STEPS: &[(&str, &str)] = &[
     ("Remote desktop consent (screen sharing and input permissions on the host)", "the Remote Desktop window, and Settings → Remote Desktop"),
@@ -205,12 +233,15 @@ pub(crate) fn header(instance: &PpmInstance, provider: Option<&str>) -> String {
         lines.push(format!("- {area}: {}", tools.join(", ")));
     }
     lines.extend([
-        "Run `ppm git` only for what the git tools leave out (worktrees, for instance).".into(),
+        "".into(),
+        "## Your shell reaches almost nothing through the server".into(),
+        SHELL_TOKEN_NOTE.into(),
+        "What no tool covers: tell the user which PPM screen does it, or the command to type at their own terminal.".into(),
         "`ppm git` stages, unstages and discards whole files; staging single blocks of a file is done in PPM's Source Control.".into(),
         "".into(),
-        "## Commands that go through the running server (prefer these)".into(),
-        "They change the running PPM itself, with the checks PPM's screens make. With no PPM running they write".into(),
-        "the database directly and say so.".into(),
+        "## Commands that go through the running server".into(),
+        "They change the running PPM itself, with the checks PPM's screens make. From your shell they are refused (see".into(),
+        "above): this list says what the user can run at their own terminal.".into(),
         format!("- {}", cmd_list(SERVER_COMMANDS)),
         "- schedule run-now: prefer the schedule_run_now tool".into(),
         "- schedule add/edit/enable: refused from an AI chat; use schedule_save, or schedule_propose_script for a script (the user sees a card). rm and disable: prefer schedule_delete and schedule_save".into(),
@@ -369,6 +400,35 @@ mod tests {
         assert!(db.contains("ppm db history <name>\n  Show the statements PPM recorded for a saved connection, newest first, secrets masked\n"), "{db}");
         let core = render(&sample_instance(), Some("claude"), Some("core"));
         assert!(core.contains("  --runs — Show the server's recent runs"), "{core}");
+    }
+
+    /// The Assistant's shell `ppm` no longer reaches the extension, worktree and design routes: the reference sends it to
+    /// the session tools that do the same through the server.
+    #[test]
+    fn the_extension_worktree_and_design_commands_point_at_their_tools() {
+        let idx = render(&sample_instance(), Some("claude"), None);
+        for tool in ["ext_list", "ext_run", "ext_install", "git_worktree", "design_create"] {
+            assert!(idx.contains(tool), "{tool}");
+        }
+        assert!(!idx.contains("(worktrees, for instance)"), "{idx}");
+        assert!(idx.contains(SHELL_TOKEN_NOTE), "the reference says the shell reaches only `logs issues`: {idx}");
+        let every: Vec<&str> = TOOLS_INSTEAD_OF_CLI.iter().flat_map(|(_, t)| t.iter().copied()).collect();
+        let sessions = crate::specs::mcp::session_tool_names();
+        for tool in ["ext_list", "ext_run", "ext_install", "git_worktree", "design_create"] {
+            assert!(every.contains(&tool) && sessions.iter().any(|s| s == tool), "{tool}");
+        }
+    }
+
+    /// `ppm console-host off`, `ppm accounts enable/disable/pick` and `ppm jira config test` are refused from the
+    /// Assistant's shell: the reference names the Assistant tools that do the same.
+    #[test]
+    fn the_console_account_and_jira_commands_point_at_their_tools() {
+        let idx = render(&sample_instance(), Some("claude"), None);
+        let defs: Vec<Value> = serde_json::from_str(include_str!("console-account-jira-tools.json")).unwrap();
+        for def in &defs {
+            let tool = def["name"].as_str().unwrap();
+            assert!(idx.contains(tool), "{tool}");
+        }
     }
 
     #[test]

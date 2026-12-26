@@ -7,14 +7,18 @@ use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The environment a chat's CLI gets beside the server's own (`chat_child_env` + the entrypoint label).
-pub(crate) fn child_env(server: &Server, project: &str) -> Vec<(&'static str, String)> {
+/// The environment a chat's CLI gets beside the server's own (`chat_child_env` + the entrypoint label), with the chat's
+/// own token for the `ppm` its shells run (`chat_cli_token`). The token stays the same while a process of the session
+/// holds it, so a kept CLI's fingerprint still matches the next turn's.
+pub(crate) fn child_env(server: &Server, project: &str, chat_token: &crate::chat_cli_token::ChatCliToken) -> Vec<(&'static str, String)> {
     let mut env = server.chat_child_env(project);
     env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));
+    env.push(chat_token.env());
     env
 }
 
-/// Whether the chat's turns carry PPM's session tools server (collaboration, schedules, vault, tasks, org; `memory_wait` alone does not attach it, as in TS).
+/// Whether the chat's turns carry PPM's session tools server (collaboration, schedules, vault, tasks, org, and the tools
+/// that replace the `ppm` commands a chat's shell cannot run, which attach it for every chat: see `collab::any_enabled`).
 pub(crate) fn sessions_on(db: &rusqlite::Connection, ai: &Value, project: &str, id: &str, design: bool, ext_bound: bool) -> bool {
     crate::assistant::report_tools::is_reporting_manager(db, id).unwrap_or(false)
         || crate::org::enabled(db).unwrap_or(false)
@@ -58,6 +62,9 @@ pub(crate) struct Facts<'a> {
 /// change of the switches tears the CLI down as `assistant_permissions` and is still part of the fingerprint.
 pub(crate) fn print(args: &[&str], paths: &[String], facts: Facts<'_>) -> super::claude_warm::SpawnPrint {
     let Facts { cwd, env, restricted, assistant_cfg, binding, design, specs, config_dir, init } = facts;
+    // The chat's token is per session, as `--session-id` is: masked, so a spare started under another id still matches.
+    let env: Vec<(&str, &str)> =
+        env.iter().map(|(k, v)| (*k, if *k == crate::chat_cli_token::ENV { "<chat-token>" } else { v.as_str() })).collect();
     let assistant = if restricted {
         use crate::assistant::save_listeners::{act_on_own, full_mode};
         json!({"actOnOwn": act_on_own(assistant_cfg), "full": full_mode(assistant_cfg)})
@@ -277,6 +284,8 @@ pub(crate) struct Plan {
     pub(crate) worktree: Option<String>,
     /// The context window the CLI's environment names for the model (`context_env`): spawned with it and fingerprinted.
     pub(crate) context_env: Vec<(&'static str, String)>,
+    /// The chat's token for the `ppm` its shells run, held as long as the process it is put in.
+    pub(crate) chat_token: crate::chat_cli_token::ChatCliToken,
 }
 
 impl Plan {
@@ -293,6 +302,22 @@ impl Plan {
         .into_iter()
         .flatten()
         .collect()
+    }
+
+    /// The per-process MCP config files, written only while a CLI started from `args` starts (`mcp_handoff`).
+    pub(crate) fn config_files(&self) -> crate::mcp_handoff::ConfigFiles {
+        crate::mcp_handoff::ConfigFiles::of(
+            [
+                self.extension_access.as_ref().map(|a| a.config_file()),
+                self.spec_access.as_ref().map(|a| a.config_file()),
+                self.db_access.as_ref().map(|a| a.config_file()),
+                self.design_access.as_ref().map(|a| a.config_file()),
+                self.tab_access.as_ref().and_then(|a| a.config_file()),
+                self.assistant_access.as_ref().map(|a| a.config_file()),
+            ]
+            .into_iter()
+            .flatten(),
+        )
     }
 }
 
@@ -418,8 +443,9 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let extension_instructions = binding["instructions"].as_str().map(str::to_owned);
     let args = args.into_iter().map(str::to_owned).collect();
     let context_env = context_env(&model, window_on(one_m, provider));
+    let chat_token = server.chat_cli_tokens.open(id, project);
     Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool,
-        allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree, context_env })
+        allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree, context_env, chat_token })
 }
 
 /// TS `resolveThinkingConfig` over the provider's `thinking_budget_tokens`: 0 turns thinking off, a budget enables it,
@@ -508,32 +534,31 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
         json!({"type": "preset", "preset": "claude_code", "append": parts.join("\n\n")})
     };
     // `mcpServers` in the call site's order: the user's, design, tab tools, database, sessions/specs, extension;
-    // the Assistant its own servers; an extension-bound chat its extension's only. Each access's file holds them.
+    // the Assistant its own servers; an extension-bound chat its extension's only. Each access's config holds them; the
+    // host writes its own file of them and removes it once the CLI is initialized, so no file is written here.
     let mut servers = serde_json::Map::new();
     if !i.restricted && !i.extension_policy {
         for (name, server) in i.user_servers.as_object().into_iter().flatten() {
             servers.insert(name.clone(), server.clone());
         }
     }
-    let mut merge = |path: Option<&str>| -> io::Result<()> {
-        let Some(path) = path else { return Ok(()) };
-        let file: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        for (name, server) in file["mcpServers"].as_object().into_iter().flatten() {
+    let mut merge = |file: Option<&crate::mcp_handoff::McpConfigFile>| {
+        let Some(file) = file else { return };
+        for (name, server) in file.config()["mcpServers"].as_object().into_iter().flatten() {
             servers.insert(name.clone(), server.clone());
         }
-        Ok(())
     };
     if i.restricted {
-        merge(plan.assistant_access.as_ref().map(|a| a.path()))?;
-        merge(plan.spec_access.as_ref().map(|a| a.path()))?;
+        merge(plan.assistant_access.as_ref().map(|a| a.config_file()));
+        merge(plan.spec_access.as_ref().map(|a| a.config_file()));
     } else if i.extension_policy {
-        merge(plan.extension_access.as_ref().map(|a| a.path()))?;
+        merge(plan.extension_access.as_ref().map(|a| a.config_file()));
     } else {
-        merge(plan.design_access.as_ref().map(|a| a.path()))?;
-        merge(plan.tab_access.as_ref().map(|a| a.path()))?;
-        merge(plan.db_access.as_ref().map(|a| a.path()))?;
-        merge(plan.spec_access.as_ref().map(|a| a.path()))?;
-        merge(plan.extension_access.as_ref().map(|a| a.path()))?;
+        merge(plan.design_access.as_ref().map(|a| a.config_file()));
+        merge(plan.tab_access.as_ref().and_then(|a| a.config_file()));
+        merge(plan.db_access.as_ref().map(|a| a.config_file()));
+        merge(plan.spec_access.as_ref().map(|a| a.config_file()));
+        merge(plan.extension_access.as_ref().map(|a| a.config_file()));
     }
     // `buildModelQueryOptions`: the [1m] suffix (`cli_model`, the argv's rule), effort, thinking.
     let model = i.model.filter(|m| !m.is_empty()).map(|m| cli_model(m, i.one_m, p));
@@ -632,6 +657,7 @@ pub(crate) fn turn_host_options<'a>(plan: &'a Plan, t: TurnHost<'a>) -> Boxed<'a
             ai: t.ai,
             config_dir: None,
             session_id: Some(t.id),
+            chat_token: Some(&plan.chat_token),
         });
         let user_servers = if t.restricted || t.extension_policy {
             Value::Null
@@ -683,6 +709,8 @@ pub(crate) fn open_turn_host(
                 ai,
                 config_dir: None,
                 session_id: Some(id),
+                // The CLI opened again keeps the token the first open carried (`respawn_options`).
+                chat_token: None,
             });
             respawn_options(options, env, &ai["providers"]["claude"], resume)
         }
@@ -704,6 +732,10 @@ pub(crate) fn respawn_options(options: &Value, mut env: std::collections::HashMa
         if let Some(v) = options["env"][key].as_str() {
             env.insert(key.to_owned(), v.to_owned());
         }
+    }
+    // So does the chat's token: the turn that opened the CLI still holds it.
+    if let Some(v) = options["env"][crate::chat_cli_token::ENV].as_str() {
+        env.insert(crate::chat_cli_token::ENV.to_owned(), v.to_owned());
     }
     o["env"] = json!(env);
     if let Some(map) = o.as_object_mut() {
@@ -946,6 +978,16 @@ mod cli_model_tests {
     }
 
     #[test]
+    fn a_cli_opened_again_on_the_sdk_host_keeps_its_chat_token() {
+        use super::respawn_options;
+        let opened = json!({"model": "claude-opus-5-6", "env": {"PPM_CHAT_TOKEN": "chat-token"}});
+        let again = respawn_options(&opened, [("PATH".to_owned(), "/bin".to_owned())].into_iter().collect(), &json!({}), false);
+        assert_eq!(again["env"]["PPM_CHAT_TOKEN"], "chat-token");
+        let none = respawn_options(&json!({"model": "claude-opus-5-6"}), Default::default(), &json!({}), false);
+        assert!(none["env"].get("PPM_CHAT_TOKEN").is_none());
+    }
+
+    #[test]
     fn a_cli_opened_again_on_the_sdk_host_keeps_its_window() {
         use super::respawn_options;
         let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
@@ -993,18 +1035,19 @@ mod sessions_on_tests {
     use super::*;
     use serde_json::json;
 
-    /// TS `chat.service.ts` attaches the sessions server for a manager, the Assistant, a session/vault/task tool or the org chart,
-    /// never for `memory_wait` alone: a default chat's CLI starts without `ppm-sessions`.
+    /// Every chat's CLI starts with `ppm-sessions`, even with every switch off: it serves the tools that replace the `ppm`
+    /// commands a chat's shell can no longer run (`ext_run`, `git_worktree`, `session_stop`...). TS attached it only for a
+    /// manager, the Assistant, a session/vault/task tool or the org chart.
     #[test]
-    fn a_default_chat_gets_no_sessions_server_and_a_session_tool_switch_adds_it() {
+    fn a_default_chat_gets_the_sessions_server_for_the_cli_tools() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::storage::open(dir.path()).unwrap();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/tmp/demo',0)", []).unwrap();
         let id = "c1";
         db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Chat','2026-12-02T00:00:00.000Z')", [id]).unwrap();
-        assert!(crate::memory_guard::config::memory_wait_tool_on(&json!({})), "memory_wait is on by default");
-        assert!(!sessions_on(&db, &json!({}), "demo", id, false, false), "memory_wait alone must not attach ppm-sessions");
-        assert!(sessions_on(&db, &json!({"ppm_tools": {"session_status": true}}), "demo", id, false, false));
+        assert!(sessions_on(&db, &json!({}), "demo", id, false, false), "the CLI tools attach ppm-sessions");
+        let off = json!({"ppm_tools": {"session_status": false, "send_to_session": false, "create_session": false}});
+        assert!(sessions_on(&db, &off, "demo", id, false, false));
     }
 
     /// ppm/140: with the vault tools on and no other session tool, an Antigravity chat still gets `ppm-sessions`.
@@ -1015,7 +1058,8 @@ mod sessions_on_tests {
         assert!(antigravity_sessions_on(&only("vault_list"), true, false, false, "demo", false));
         assert!(antigravity_sessions_on(&only("session_status"), true, false, false, "demo", false));
         assert!(!antigravity_sessions_on(&only("vault_read"), false, false, false, "demo", false), "no ppm tools, no server");
-        assert!(!antigravity_sessions_on(&json!({"ppm_tools": {"vault_list": false, "vault_read": false, "vault_propose": false, "session_status": false, "send_to_session": false, "create_session": false}}), true, false, false, "demo", false));
+        // Every switch off still attaches it, for the tools that replace the `ppm` commands.
+        assert!(antigravity_sessions_on(&json!({"ppm_tools": {"vault_list": false, "vault_read": false, "vault_propose": false, "session_status": false, "send_to_session": false, "create_session": false}}), true, false, false, "demo", false));
     }
 }
 

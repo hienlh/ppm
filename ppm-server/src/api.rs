@@ -88,7 +88,7 @@ impl LiveToken {
         tokens_equal(offered, expected.as_str())
     }
 }
-pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Response {
+pub async fn protect(State(s): State<Server>, mut req: Request, next: Next) -> Response {
     let path=req.uri().path();
     let query=axum::extract::Query::<std::collections::HashMap<String,String>>::try_from_uri(req.uri()).ok();
     let get=req.method()==axum::http::Method::GET;
@@ -98,14 +98,20 @@ pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Respo
     let ticket=get && ticket_route && query.as_ref().and_then(|q|q.get("dl_token")).is_some_and(|v|s.downloads.valid(v));
     let export_ticket=path.strip_prefix("/api/db/grid-export/").is_some_and(crate::database::valid_export_ticket);
     let wb_ticket=get && path.strip_prefix("/api/web-browser/download/").is_some_and(|t|crate::web_browser::is_download_ticket(&s, t));
-    if !stream_token && !ticket && !export_ticket && !wb_ticket && !s.token.is(req
-        .headers()
-        .get("Authorization")
-        .and_then(|x| x.to_str().ok())
-        .and_then(|x| x.strip_prefix("Bearer ")))
-        && auth_enabled(&s).await
-    {
-        return Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
+    let bearer=req.headers().get("Authorization").and_then(|x|x.to_str().ok()).and_then(|x|x.strip_prefix("Bearer "));
+    if !stream_token && !ticket && !export_ticket && !wb_ticket && !s.token.is(bearer) {
+        // An AI chat's own token (`chat_cli_token`) reaches its few routes and nothing else, whether or not
+        // authentication is switched on: a chat presenting it is never taken for the user.
+        if let Some(caller)=bearer.and_then(|t|s.chat_cli_tokens.resolve(t)) {
+            if let Err(refused)=crate::chat_cli_token_routes::admit(req.method(),path,&caller) {
+                return refused.into_response();
+            }
+            req.extensions_mut().insert(caller);
+            return next.run(req).await;
+        }
+        if auth_enabled(&s).await {
+            return Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
+        }
     }
     next.run(req).await
 }

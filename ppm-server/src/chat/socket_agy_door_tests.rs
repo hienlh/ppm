@@ -5,7 +5,8 @@
 use super::*;
 use std::time::Duration;
 
-/// Antigravity (ACP): a prompt holding `ASK` asks `session/request_permission` for `make build` and ends its turn once
+/// Antigravity (ACP): a prompt holding `ASK` asks `session/request_permission` for `make build` (or for the rest of the
+/// line after `CMD:`) and ends its turn once
 /// answered (or on `session/cancel`); every message PPM sends is written to `requests.jsonl`.
 const FAKE_AGY_PERMISSION: &str = r#"#!/usr/bin/python3
 import json, os, sys, uuid
@@ -37,8 +38,9 @@ for line in sys.stdin:
         text = "\n".join(b.get("text", "") for b in (p.get("prompt") or []) if b.get("type") == "text")
         if "ASK" in text:
             held = rid
+            cmd = text.split("CMD:", 1)[1].split("\n", 1)[0].strip() if "CMD:" in text else "make build"
             send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {"sessionId": p.get("sessionId"),
-                "toolCall": {"toolCallId": "t-1", "title": "make build", "kind": "execute", "rawInput": {"command": "make build"}},
+                "toolCall": {"toolCallId": "t-1", "title": cmd, "kind": "execute", "rawInput": {"command": cmd}},
                 "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}})
         else:
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
@@ -143,4 +145,30 @@ async fn an_antigravity_turn_the_user_opened_still_shows_its_permission_card() {
     assert_eq!(f.answer(), None, "answered before the user");
     f.chat.submit(json!({"type":"cancel"})).unwrap();
     f.idle().await;
+}
+
+/// The machine guard judges an Antigravity command as it does Claude's and Codex's, Bypass included: one that opens
+/// PPM's live database is rejected without a card; an ordinary one still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machine_guard_refuses_an_antigravity_command_even_in_bypass() {
+    let mut f = fixture().await;
+    let live_db = f._server.home.join("ppm-rs.db");
+    f.chat
+        .submit(json!({"type":"message","content":format!("ASK CMD:sqlite3 {} .tables", live_db.display()),"permissionMode":"bypassPermissions","clientMessageId":"c-1","_fromUserSocket":true}))
+        .unwrap();
+    assert_eq!(f.until_answer().await, json!({"outcome":{"outcome":"selected","optionId":"no"}}));
+    f.idle().await;
+    let mut seen = Vec::new();
+    while let Ok(ev) = f.events.try_recv() {
+        seen.push(ev);
+    }
+    assert!(seen.iter().all(|e| e["type"] != "approval_request"), "{seen:?}");
+
+    let ordinary = fixture().await;
+    ordinary
+        .chat
+        .submit(json!({"type":"message","content":"ASK CMD:make build","permissionMode":"bypassPermissions","clientMessageId":"c-1","_fromUserSocket":true}))
+        .unwrap();
+    assert_eq!(ordinary.until_answer().await, json!({"outcome":{"outcome":"selected","optionId":"yes"}}));
+    ordinary.idle().await;
 }

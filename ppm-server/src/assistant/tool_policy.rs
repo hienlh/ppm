@@ -103,6 +103,12 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-assistant__system_resources",
         "mcp__ppm-assistant__machines_status",
         "mcp__ppm-assistant__jira_config_get",
+        // What `ppm console-host off`, `ppm accounts enable/disable/pick` and `ppm jira config test` did: the service's
+        // stop always asks on its own card, the account changes ask on theirs, the test only reads.
+        "mcp__ppm-assistant__console_host_off",
+        "mcp__ppm-assistant__account_set_enabled",
+        "mcp__ppm-assistant__account_pick",
+        "mcp__ppm-assistant__jira_config_test",
         "mcp__ppm-assistant__codex_quota_status",
         "mcp__ppm-assistant__codex_usage_curve",
         "mcp__ppm-assistant__background_work",
@@ -176,6 +182,13 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         // CHAT_MODE_TOOLS: TS pre-approves it with every SESSION_SERVER_TOOLS name, and a raise asks on its own card
         "mcp__ppm-sessions__session_set_mode",
         "mcp__ppm-sessions__session_set_model",
+        // CLI replacements: running or installing an extension and the worktree actions that change something ask on a
+        // card inside the tool unless Full mode lets the same `ppm` command through. `session_stop`/`session_delete` are not the Assistant's: it has chat_stop/chat_delete.
+        "mcp__ppm-sessions__ext_list",
+        "mcp__ppm-sessions__ext_run",
+        "mcp__ppm-sessions__ext_install",
+        "mcp__ppm-sessions__git_worktree",
+        "mcp__ppm-sessions__design_create",
     ])
 });
 

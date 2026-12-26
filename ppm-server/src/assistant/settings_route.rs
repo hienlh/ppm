@@ -216,6 +216,12 @@ async fn answer(res: axum::response::Response) -> RouteResult {
 
 /// Runs one already-checked call against the real routers of this server, in-process.
 pub(crate) async fn dispatch(s: &Server, method: &'static str, path: &str, json: Option<String>) -> RouteResult {
+    dispatch_on(app(s), method, path, json).await
+}
+
+/// Runs one call against `router`, in-process, and reads its JSON answer the way [`dispatch`] does. For a caller whose
+/// own checks already decided the call, on a router outside the families' allowlist (the extension routes).
+pub(crate) async fn dispatch_on(router: Router, method: &'static str, path: &str, json: Option<String>) -> RouteResult {
     let mut request = Request::builder().method(method).uri(path);
     let body = match json {
         Some(text) => {
@@ -227,7 +233,7 @@ pub(crate) async fn dispatch(s: &Server, method: &'static str, path: &str, json:
     let Ok(request) = request.body(body) else {
         return RouteResult::refused("The path is malformed");
     };
-    match app(s).oneshot(request).await {
+    match router.oneshot(request).await {
         Ok(res) => answer(res).await,
         Err(never) => match never {},
     }

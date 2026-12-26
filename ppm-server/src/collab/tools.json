@@ -392,6 +392,215 @@
     }
   },
   {
+    "name": "ext_list",
+    "title": "List PPM extensions",
+    "description": "List the PPM extensions installed on this machine: id, version, whether each is enabled and running, and the commands each declares (what ext_run runs). Use it instead of `ppm ext list`, which a chat's shell cannot run.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ext_run",
+    "title": "Run an extension command",
+    "description": "Run a command an installed PPM extension declares (see ext_list) and get its result. Use it instead of `ppm ext run` or an extension's own `ppm` command, which a chat's shell cannot run. Unless this chat runs in Bypass (as `ppm ext run` would have run unasked), PPM shows the user a card first, since the command runs the extension's code; nothing runs without a yes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "The command's id, as ext_list lists it (for example \"git-graph.open\")."
+        },
+        "args": {
+          "type": "array",
+          "description": "Arguments passed to the command, at most 32 (the strings `ppm ext run` would pass).",
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "How long the command may run, 1000 to 600000 ms. Default 60000."
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "ext_install",
+    "title": "Install a PPM extension",
+    "description": "Install a PPM extension from npm by its package name. Use it instead of `ppm ext install`. Unless this chat runs in Bypass, PPM shows the user a card first: an extension runs its own code on this machine. Nothing is installed without a yes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The npm package name, such as \"ppm-ext-hello\" or \"@scope/ppm-ext-hello\"."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "git_worktree",
+    "title": "Worktrees, stopped rebases and tags",
+    "description": "Git work on this project's repository that a chat's shell cannot do through `ppm`: list, add, remove or prune linked worktrees (`ppm git worktree`), finish or abandon a rebase, merge, cherry-pick or revert that stopped on a conflict (`ppm git continue` / `abort`), and tag a commit locally (`ppm git tag`). list runs at once; add, remove, prune, continue, abort and tag also do in a chat running in Bypass, and otherwise show the user a card first and do nothing without a yes. Plain `git` in your shell still works for everything else.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list", "add", "remove", "prune", "continue", "abort", "tag"]
+        },
+        "path": {
+          "type": "string",
+          "description": "add and remove: the worktree's folder, absolute or relative to the repository (\"../myrepo-feature\" puts it beside it)."
+        },
+        "branch": {
+          "type": "string",
+          "description": "add: an existing branch to check out in the new worktree."
+        },
+        "new_branch": {
+          "type": "string",
+          "description": "add: create this branch for the new worktree."
+        },
+        "force": {
+          "type": "boolean",
+          "description": "remove: remove it even with uncommitted changes (they are lost)."
+        },
+        "name": {
+          "type": "string",
+          "description": "tag: the tag's name."
+        },
+        "at": {
+          "type": "string",
+          "description": "tag: the commit to tag; the current commit when left out."
+        },
+        "repo": {
+          "type": "string",
+          "description": "A repository inside the project, absolute or relative to the project folder; the project folder itself when left out."
+        },
+        "project": {
+          "type": "string",
+          "description": "PPM Assistant only: the registered project. A project chat works in its own."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "design_create",
+    "title": "Create a design",
+    "description": "Create a new design (a UI mockup or a slide deck) in the project's designs/ folder and get its slug. Use it instead of `ppm design create`. It runs at once in a chat running in Bypass, and otherwise shows the user a card first and creates nothing without a yes. Then open its Design chat with create_session {design: <slug>, task} when you have that tool.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "What the design is, in a few words; its folder name is made from it."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["page", "slides"],
+          "description": "page (the default) or slides."
+        },
+        "system": {
+          "type": "string",
+          "description": "The id of one of the project's design apps to build on; the default app when left out."
+        },
+        "project": {
+          "type": "string",
+          "description": "PPM Assistant only: the registered project. A project chat works in its own."
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "session_stop",
+    "title": "Stop a chat you opened",
+    "description": "Stop the running turn of a chat you opened with create_session, or of one opened below it. What the chat already wrote stays. Use it instead of `ppm chat stop` (and never kill a chat's process): a chat's shell cannot reach PPM's chat socket. Any other chat is refused; only the user stops those.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "The chat's session id, as create_session or session_status gave it."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "session_delete",
+    "title": "Delete a chat you opened",
+    "description": "Delete a chat you opened with create_session, or one opened below it, once its work is done: its running turn is stopped first, and it is not deleted if the turn does not stop. Use it instead of `ppm chat delete`. Any other chat is refused, and so is a project's manager chat.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "The chat's session id, as create_session or session_status gave it."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "session_schedule_create",
     "title": "Schedule a prompt in this chat",
     "description": "Schedule a prompt to be sent into this chat later, on a cron: a reminder, a daily check, a follow-up at a set time. When it fires, the prompt arrives in this chat as a message and you work on it then. PPM stores it, so it survives PPM and this chat's process restarting; prefer it to any built-in scheduler (CronCreate, durable or not) for anything that must still happen after a restart. It is delivered only while the chat is idle: a running turn finishes first, and fires missed while waiting (or while PPM was off) arrive once, not as a queue. When the user presses Stop in this chat, a fire waiting for it is held until the chat's next turn ends or the schedule's next fire, so it does not start the moment the user stopped. A prompt that starts with a slash command (\"/review-pr 42\") runs that command or skill in a Claude chat; PPM's note saying this is a scheduled run then follows it and reaches the command as part of its arguments, so write the arguments so that trailing text does not change what they mean. A chat holds at most 20 schedules; the user sees and can delete them in PPM. The result gives the schedule's id and its next fire time.",

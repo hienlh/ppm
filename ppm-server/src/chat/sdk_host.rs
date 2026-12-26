@@ -320,6 +320,7 @@ pub(crate) fn mcp_control_options(server: &crate::Server, ai: &Value, cli: &std:
         ai,
         config_dir: None,
         session_id: None,
+        chat_token: None,
     });
     let mut o = cli_options(cli);
     o.insert("cwd".into(), Value::from(cwd));
@@ -406,6 +407,7 @@ pub(crate) fn one_shot_options(server: &crate::Server, ai: &Value, cli: &std::ff
         ai,
         config_dir: login.config_dir.as_deref(),
         session_id: None,
+        chat_token: None,
     });
     o.insert("env".into(), json!(env));
     Value::Object(o)

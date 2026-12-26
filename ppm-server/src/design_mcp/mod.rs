@@ -44,7 +44,7 @@ const DESIGN_CHECK_TOOL_TIMEOUT_MS: u64 = 45_000;
 pub(crate) struct Access {
     checks: Checks,
     token: String,
-    file: tempfile::NamedTempFile,
+    file: crate::mcp_handoff::McpConfigFile,
     url: String,
     pub(crate) instructions: String,
 }
@@ -67,10 +67,9 @@ impl Access {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let port = s.loopback_port();
         let url = format!("http://127.0.0.1:{port}/api/design-mcp");
-        let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
-        serde_json::to_writer(
-            &mut file,
-            &json!({"mcpServers":{"ppm-design":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":DESIGN_CHECK_TOOL_TIMEOUT_MS}}}),
+        let file = crate::mcp_handoff::McpConfigFile::new(
+            &s.home,
+            json!({"mcpServers":{"ppm-design":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":DESIGN_CHECK_TOOL_TIMEOUT_MS}}}),
         )?;
         let checks = s.design_checks.clone();
         {
@@ -113,13 +112,14 @@ impl Access {
         });
     }
     pub(crate) fn path(&self) -> &str {
-        self.file.path().to_str().unwrap()
+        self.file.path()
     }
-    pub(crate) fn configure_child(&self, c: &mut tokio::process::Command) {
-        c.env("PPM_DESIGN_MCP_TOKEN", &self.token);
+    pub(crate) fn config_file(&self) -> &crate::mcp_handoff::McpConfigFile {
+        &self.file
     }
+    /// The token travels as a header over the app-server's pipe (`mcp_handoff::codex_http_headers`).
     pub(crate) fn thread_config(&self) -> Value {
-        json!({"url":self.url,"bearer_token_env_var":"PPM_DESIGN_MCP_TOKEN","enabled_tools":["design_check"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":45})
+        json!({"url":self.url,"http_headers":crate::mcp_handoff::codex_http_headers(&self.token),"enabled_tools":["design_check"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":45})
     }
 }
 impl Drop for Access {

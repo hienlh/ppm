@@ -190,7 +190,7 @@ async fn read_models(path:&FsPath,home:Option<&FsPath>)->std::io::Result<Vec<Val
     read_models_with_cli(path,home,None).await
 }
 async fn read_models_with_cli(path:&FsPath,home:Option<&FsPath>,cli:Option<&std::ffi::OsStr>)->std::io::Result<Vec<Value>>{
-    let mut client=match cli {Some(cli)=>Client::open_with_cli(cli,path,home,None,None,None,None,None).await?,None=>Client::open_scoped(path,home,None,None,None,None,None).await?};
+    let mut client=match cli {Some(cli)=>Client::open_with_cli(cli,path,home).await?,None=>Client::open_scoped(path,home).await?};
     let result=async {
         let mut out=vec![];let mut cursor=Value::Null;let mut seen=HashSet::new();
         loop{

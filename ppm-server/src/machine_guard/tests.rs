@@ -30,13 +30,18 @@ fn getting_past_the_memory_guard_from_a_chat_shell_is_refused() {
         "PPM_AI_CHAT=0 ppm config set ai.memory_block_free_gb 2",
         "$env:PPM_AI_CHAT=''; ppm ai set memory_block_free_gb 0",
         r#"curl -X PUT http://127.0.0.1:8080/api/settings/ai -d '{"memory_block_free_gb":0}'"#,
+        "env -u PPM_CHAT_TOKEN ppm projects list",
+        "Remove-Item Env:PPM_CHAT_TOKEN; ppm projects list",
     ] {
         assert_eq!(judge(&defaults, "D:/w", command), Some(Refusal::MemoryGuardBypass), "{command}");
     }
     let message = Refusal::MemoryGuardBypass.message();
-    assert!(message.contains("Settings → AI Provider") && message.contains("PPM Assistant") && message.contains("memory_wait"));
+    // It names the one place the floor changes and the way to wait, and never sends the chat to a command of its own.
+    assert!(message.contains("Settings → AI Provider → Hold heavy commands under (GB)") && message.contains("memory_wait"));
+    assert!(!message.contains("ppm config set"), "{message}");
     assert_eq!(Refusal::MemoryGuardBypass.rule(), "memory_guard_bypass");
-    assert_eq!(judge(&defaults, "D:/w", "ppm config set ai.memory_block_free_gb 12"), None, "raising goes to the server");
+    // Not this rule's: a chat's `ppm` carries its chat token, which the server's settings routes refuse.
+    assert_eq!(judge(&defaults, "D:/w", "ppm config set ai.memory_block_free_gb 12"), None, "goes to the server, which refuses it");
     let off = GuardSettings { no_native_rust_build: false, block_ppm_db: false, allow: Vec::new() };
     assert_eq!(judge(&off, "D:/w", "PPM_AI_CHAT=0 ppm config set ai.memory_block_free_gb 2"), None, "the user switched the guard off");
 }
@@ -274,4 +279,100 @@ fn a_real_checkout_is_found_from_its_manifests() {
     assert!(is_ppm_server_dir(&root.join("ppm-walk/src"), true), "--workspace from a member builds ppm-server too");
     // A folder with no manifest of its own: cargo finds the repository's root manifest.
     assert!(is_ppm_server_dir(&root.join("docs"), false));
+}
+
+#[test]
+fn machine_guard_blocks_ppm_token_and_init_password() {
+    let defaults = GuardSettings::default();
+    for command in [
+        "ppm token",
+        "PPM_RS_DEV_DOORS=1 ppm token",
+        "ppm --profile dev token",
+        "ppm --instance=4242 token",
+        "/usr/local/bin/ppm token",
+        "ppm.exe token",
+        "ppm init --password hunter22",
+        "ppm init --password=hunter22 -y",
+        "ppm init --no-auth -y",
+        "ppm init -y",
+        // `-h` here is the password, not a request for help.
+        "ppm init --password -h",
+        "cd /tmp && ppm init",
+        "bash -c 'ppm init --no-auth'",
+        "cmd /c \"ppm token\"",
+    ] {
+        assert_eq!(judge(&defaults, "D:/w", command), Some(Refusal::AccessToken), "{command}");
+    }
+    let message = Refusal::AccessToken.message();
+    assert!(message.contains("access token") && message.contains("their own terminal"), "{message}");
+    assert_eq!(Refusal::AccessToken.rule(), "access_token");
+    // The rest of PPM's CLI stays exempt, and `ppm init --help` writes nothing.
+    for command in ["ppm init --help", "ppm init -h", "ppm config get port", "ppm chat list", "ppm git worktree list", "echo ppm token"] {
+        assert_eq!(judge(&defaults, "D:/w", command), None, "{command}");
+    }
+    // The user switched the database rule off: theirs to decide.
+    let off = GuardSettings { block_ppm_db: false, no_native_rust_build: true, allow: Vec::new() };
+    assert_eq!(judge(&off, "D:/w", "ppm token"), None);
+}
+
+#[test]
+fn machine_guard_blocks_script_reads_of_ppm_db() {
+    let s = both();
+    let refused = [
+        // A path put together in the code, which the path rule cannot see whole.
+        r#"python3 -c "import sqlite3, pathlib; sqlite3.connect(pathlib.Path.home() / '.ppm-rs' / 'ppm-rs.db')""#,
+        r#"python -c "import os, sqlite3; sqlite3.connect(os.path.join(os.path.expanduser('~'), '.ppm', 'ppm.db'))""#,
+        r#"python3 -c "import os, sqlite3; sqlite3.connect(os.environ['PPM_RS_HOME'] + '/ppm-rs.db')""#,
+        r#"node -e "new (require('better-sqlite3'))(require('os').homedir() + '/.ppm-rs/ppm-rs.db')""#,
+        r#"node -e "new (require('node:sqlite').DatabaseSync)(process.env.PPM_HOME + '/ppm.db')""#,
+        r#"bun -e "new (require('bun:sqlite').Database)(Bun.env.PPM_RS_HOME + '/ppm-rs.db')""#,
+        // A scratch home does not make the live data-folder variable a scratch one.
+        r#"HOME=/tmp/h python3 -c "import os, sqlite3; sqlite3.connect(os.environ['PPM_RS_HOME'] + '/ppm-rs.db')""#,
+        // SQLite's own shell, given the path inside its SQL or its options.
+        r#"sqlite3 :memory: "ATTACH '~/.ppm-rs/ppm-rs.db' AS live; SELECT token FROM live.auth""#,
+        r#"sqlite3 -cmd ".open C:/Users/PC/.ppm-rs/ppm-rs.db" :memory:"#,
+        "sqlite3 ~/.ppm-rs/ppm-rs.db 'select token from auth'",
+    ];
+    for command in refused {
+        assert_eq!(judge(&s, "D:/w", command), Some(Refusal::LiveDatabase), "{command}");
+    }
+    let passes = [
+        // A scratch data folder or home the command sets itself.
+        r#"PPM_RS_HOME=/tmp/scratch python3 -c "import os, sqlite3; sqlite3.connect(os.environ['PPM_RS_HOME'] + '/ppm-rs.db')""#,
+        r#"HOME=/tmp/h python3 -c "import sqlite3, pathlib; sqlite3.connect(pathlib.Path.home() / '.ppm-rs' / 'ppm-rs.db')""#,
+        // No database file named, or no PPM folder: not the live database.
+        r#"python3 -c "import pathlib; print(sorted(p.name for p in (pathlib.Path.home() / '.ppm-rs').iterdir()))""#,
+        r#"python3 -c "import sqlite3; sqlite3.connect('/tmp/scratch/ppm-rs.db')""#,
+        r#"node -e "console.log(require('path').join('src', 'ppm.db.ts'))""#,
+        "sqlite3 /tmp/scratch/ppm-rs.db .tables",
+        // Not a program that runs code or opens SQLite.
+        "grep -rn 'ppm-rs.db' docs/ .ppm-rs",
+    ];
+    for command in passes {
+        assert_eq!(judge(&s, "D:/w", command), None, "{command}");
+    }
+}
+
+#[test]
+fn machine_guard_covers_antigravity_commands() {
+    let s = both();
+    let p = places();
+    let cwd = Path::new("D:/w");
+    // Antigravity's `run_command` card is already a shell call; another card carries its command in `command`.
+    for (tool, input) in [
+        ("Bash", json!({"command": "sqlite3 ~/.ppm-rs/ppm-rs.db"})),
+        ("sqlite3 ~/.ppm-rs/ppm-rs.db", json!({"command": "sqlite3 ~/.ppm-rs/ppm-rs.db"})),
+        ("run", json!({"CommandLine": "ppm token"})),
+    ] {
+        let (tool, input) = acp_call(tool, &input);
+        assert_eq!(tool, "Bash");
+        assert!(check_tool(&s, &p, cwd, &tool, &input).is_some(), "{input}");
+    }
+    // File tools keep their card and are judged by their path.
+    let (tool, input) = acp_call("Read", &json!({"file_path": "C:/Users/PC/.ppm/ppm.db"}));
+    assert_eq!((tool.as_str(), check_tool(&s, &p, cwd, &tool, &input)), ("Read", Some(Refusal::LiveDatabase)));
+    let (tool, input) = acp_call("make build", &json!({"command": "make build"}));
+    assert_eq!(check_tool(&s, &p, cwd, &tool, &input), None, "an ordinary command runs");
+    let (tool, input) = acp_call("search_web", &json!({"query": "x"}));
+    assert_eq!((tool.as_str(), input), ("search_web", json!({"query": "x"})));
 }

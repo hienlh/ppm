@@ -24,7 +24,7 @@ pub(crate) struct Access {
     tokens: Tokens,
     token: String,
     url: String,
-    file: tempfile::NamedTempFile,
+    file: crate::mcp_handoff::McpConfigFile,
 }
 impl Access {
     pub(crate) async fn offered(
@@ -45,10 +45,9 @@ impl Access {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let port = s.loopback_port();
         let url = format!("http://127.0.0.1:{port}/api/db-tools-mcp");
-        let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
-        serde_json::to_writer(
-            &mut file,
-            &json!({"mcpServers":{"ppm-db":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":DB_TOOLS_TIMEOUT_MS}}}),
+        let file = crate::mcp_handoff::McpConfigFile::new(
+            &s.home,
+            json!({"mcpServers":{"ppm-db":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":DB_TOOLS_TIMEOUT_MS}}}),
         )?;
         let mut store = s.db_tokens.0.lock().unwrap();
         if store.len() >= 256 {
@@ -69,17 +68,18 @@ impl Access {
             file,
         })
     }
-    pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
-        cmd.env("PPM_DB_TOOLS_MCP_TOKEN", &self.token);
-    }
+    /// The token travels as a header over the app-server's pipe (`mcp_handoff::codex_http_headers`).
     pub(crate) fn thread_config(&self) -> Value {
         let tools: Vec<Value> = serde_json::from_str(include_str!("tools.json")).unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-        json!({"url":self.url,"bearer_token_env_var":"PPM_DB_TOOLS_MCP_TOKEN","enabled_tools":names,
+        json!({"url":self.url,"http_headers":crate::mcp_handoff::codex_http_headers(&self.token),"enabled_tools":names,
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":3900})
     }
     pub(crate) fn path(&self) -> &str {
-        self.file.path().to_str().unwrap()
+        self.file.path()
+    }
+    pub(crate) fn config_file(&self) -> &crate::mcp_handoff::McpConfigFile {
+        &self.file
     }
     pub(crate) fn acp_descriptor(&self) -> Value {
         json!({

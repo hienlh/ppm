@@ -97,6 +97,10 @@ const OWN_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &[
     "ppm_status",
     "system_resources",
     "jira_config_get",
+    // PPM's own words and the user's account ids and labels. Not `jira_config_test`: its error is Jira's text.
+    "console_host_off",
+    "account_set_enabled",
+    "account_pick",
     "codex_quota_status",
     "codex_usage_curve",
     "settings_install",

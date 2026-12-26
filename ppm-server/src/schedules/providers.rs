@@ -189,13 +189,12 @@ pub(super) async fn drive_cursor(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("PPM_AI_CHAT", "1")
-        .env_remove("PPM_SPEC_URL")
-        .env_remove("PPM_SPEC_TOKEN");
-    for (k, v) in s.instance_env() {
-        cmd.env(k, v);
-    }
+        .kill_on_drop(true);
+    // The chat's token for the `ppm` the run's shells use, held until this function returns (it waits for the
+    // process). A schedule that targets a folder has no project to scope a token to and gets none: its shell's `ppm`
+    // then refuses to run (the AI-chat mark without a token), which is the intended fail-closed outcome.
+    let chat_token = target.project_name.as_deref().map(|project| s.chat_cli_tokens.open(&target.session_id, project));
+    crate::cursor::chat_env::configure(&mut cmd, &s.instance_env(), chat_token.as_ref());
     if let Some(ref sa) = spec_access {
         sa.configure_cursor_child(&mut cmd);
     }
@@ -433,7 +432,10 @@ pub(super) async fn drive_antigravity(
         existing.as_ref().map(|e| e.brain_dir.as_path()),
     );
 
-    let agy_env = s.chat_child_env("");
+    // A schedule's chat in a project gets its token for the `ppm` its shells run, as an opened chat does.
+    let chat_token = target.project_name.as_deref().map(|project| s.chat_cli_tokens.open(&target.session_id, project));
+    let mut agy_env = s.chat_child_env("");
+    agy_env.extend(chat_token.as_ref().map(|t| t.env()));
     let mut client = match AcpClient::spawn_with_env(
         agy_override,
         cwd,
@@ -577,6 +579,9 @@ pub(super) async fn drive_antigravity(
                 if let Some(ref ta) = tab_access {
                     ta.rekey_session(&acp_sid, &target.session_id);
                 }
+                if let Some(ref token) = chat_token {
+                    token.rekey_session(&acp_sid, &target.session_id);
+                }
             }
         }
 
@@ -647,7 +652,14 @@ pub(super) async fn drive_antigravity(
                                     .and_then(Value::as_array)
                                     .cloned()
                                     .unwrap_or_default();
-                                if bypass {
+                                // The machine guard, as in a chat's turn: a command this machine never runs is rejected
+                                // even when the schedule runs in Bypass.
+                                let (tool, input) = crate::antigravity::acp::acp_tool_card(&params["toolCall"]);
+                                let (guard_tool, guard_input) = crate::machine_guard::acp_call(&tool, &input);
+                                if let Some(refusal) = crate::machine_guard::refusal_for(s, &guard_tool, &guard_input, cwd).await {
+                                    log_warn!("machine-guard", "schedule run={run_id} refused an antigravity {guard_tool} call ({})", refusal.rule());
+                                    let _ = client.rpc.respond(id, permission_outcome(&options, false)).await;
+                                } else if bypass {
                                     let _ = client.rpc.respond(id, permission_outcome(&options, true)).await;
                                 } else {
                                     pending_perms.push(id);
@@ -764,6 +776,7 @@ pub(super) async fn drive_antigravity(
     drop(spec_access);
     drop(db_access);
     drop(tab_access);
+    drop(chat_token);
 
     let failed = timed_out
         || !errors.is_empty()

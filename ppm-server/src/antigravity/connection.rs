@@ -808,6 +808,7 @@ mod tests {
             ("TEMP", "C:\\Users\\alice\\AppData\\Local\\Temp"),
             ("TMP", "C:\\Users\\alice\\AppData\\Local\\Temp"),
             ("PPM_AUTH_TOKEN", "secret-token"),
+            ("PPM_CHAT_TOKEN", "inherited-chat-token"),
         ]);
         let lookup = |k: &str| fake_env.get(k).map(|v| std::ffi::OsString::from(*v));
 
@@ -830,6 +831,8 @@ mod tests {
         }
         assert_eq!(win_default.get("PPM_AI_CHAT").map(String::as_str), Some("1"));
         assert!(!win_default.contains_key("PPM_AUTH_TOKEN"));
+        // The chat's own token is added by the chat (`extra_env`), never taken from the server's environment.
+        assert!(!win_default.contains_key("PPM_CHAT_TOKEN"));
 
         // Isolated account home overrides both HOME and USERPROFILE on Windows.
         let iso = Path::new("C:\\Users\\alice\\.ppm\\antigravity-accounts\\acct1");

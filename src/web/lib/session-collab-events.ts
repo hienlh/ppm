@@ -10,7 +10,7 @@ import { useSessionListStore } from "@/stores/session-list-store";
 import { projectRefForName } from "@/stores/session-list-sync-triggers";
 import { projectCacheId } from "@/lib/browser-cache/cache-keys";
 import {
-  SESSION_COLLAB_APPROVAL_EVENT, SESSION_CREATED_EVENT, SESSION_LINK_CHANGED_EVENT, type SessionCollabGlobalEvent,
+  SESSION_COLLAB_APPROVAL_EVENT, SESSION_CREATED_EVENT, SESSION_DELETED_EVENT, SESSION_LINK_CHANGED_EVENT, type SessionCollabGlobalEvent,
 } from "../../shared/session-collab";
 
 const str = (v: unknown): v is string => typeof v === "string" && v.length > 0;
@@ -35,6 +35,12 @@ export function handleSessionCollabEvent(event: SessionCollabGlobalEvent): void 
       id: event.sessionId, providerId: event.providerId, title, projectName: event.projectName,
       createdAt, updatedAt: createdAt, spawnedBy, parentTitle,
     });
+    return;
+  }
+  if (event.type === SESSION_DELETED_EVENT) {
+    if (!str(event.sessionId) || !str(event.projectName)) return;
+    // Also drops it from the rows announced as created, which a sync would otherwise keep showing.
+    useSessionListStore.getState().removeSession(projectRefForName(event.projectName), event.sessionId);
     return;
   }
   if (event.type === SESSION_LINK_CHANGED_EVENT) {

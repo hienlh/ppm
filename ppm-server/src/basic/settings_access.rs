@@ -117,10 +117,10 @@ async fn set_proxy(State(s): State<Server>, headers: HeaderMap, RawQuery(query):
 /// `PUT /api/settings/proxy/oauth-tool-passthrough` `{"enabled": bool}`: the one switch for passing subscription tool
 /// requests straight to Anthropic. A route of its own so the Assistant's settings tools can reach it and nothing else
 /// of the proxy (its on/off and its key stay the user's); it answers only the switch, never the key.
-async fn set_tool_passthrough(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Reply {
+async fn set_tool_passthrough(State(s): State<Server>, headers: HeaderMap, ext: axum::http::Extensions, body: Bytes) -> Reply {
     // A chat holding the user's token does not flip it: the Assistant's settings tools (in-process, without this
     // header) ask with a card first, as config-key refuses its guarded keys to chats.
-    if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
+    if crate::chat_cli_token::from_ai_chat(&headers, &ext) {
         return Err(Failure(StatusCode::FORBIDDEN, "Passing subscription tool requests through is not switched from an AI chat; ask the PPM Assistant, which shows a card first".into()));
     }
     let body = json_body(&body)?;

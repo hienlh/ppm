@@ -23,7 +23,12 @@ pub enum Discovery {
 pub struct DiscoveryInput<'a> {
     pub db_file: &'a str,
     pub profile: Option<&'a str>,
+    /// The token the CLI will send, and so the key the server's hello proof must be signed with.
     pub token: &'a str,
+    /// `token` is an AI chat's own (`chat_cli_token`): the hello names it so the server signs with that token.
+    pub chat: bool,
+    /// The database's configured port, probed when no endpoint file names a server; 0 when it was not read (a chat's
+    /// CLI never opens the database), and then nothing is probed.
     pub config_port: u16,
     /// `--instance`: must match or refuse.
     pub strict_instance: Option<&'a str>,
@@ -78,7 +83,11 @@ async fn prove_identity(
 ) -> IdentityCheck {
     let nonce = new_hello_nonce();
     let target = hello_target(e, main);
-    let path = format!("/api/cli/hello?nonce={nonce}");
+    let path = if input.chat {
+        format!("/api/cli/hello?nonce={nonce}&chat={}", crate::chat_cli_token::hello_id(input.token))
+    } else {
+        format!("/api/cli/hello?nonce={nonce}")
+    };
     match http_loopback::request(&target, "GET", &path, &[], None, Duration::from_secs(5)).await {
         Ok(reply) => {
             if !(200..300).contains(&reply.status) {
@@ -132,7 +141,7 @@ async fn provably_free(input: &DiscoveryInput<'_>, db: &str) -> Discovery {
             }
         }
     }
-    if http_loopback::port_answers("127.0.0.1", input.config_port).await {
+    if input.config_port > 0 && http_loopback::port_answers("127.0.0.1", input.config_port).await {
         return Discovery::Refused(format!(
             "Something is listening on port {} ({db}'s configured port) but no PPM there said it holds {db}. Stop it, or restart PPM, then try again.",
             input.config_port
@@ -206,6 +215,11 @@ async fn discover_once(input: &DiscoveryInput<'_>, stale: &mut HashSet<PathBuf>)
             ep.base_url = main.base_url;
             Step::Done(Discovery::Server(ep))
         }
+        IdentityCheck::Unproven if input.chat => Step::Done(Discovery::Refused(format!(
+            "The server at {} (pid {}) did not prove it holds this chat's PPM token, so nothing was sent to it. The chat \
+             may have been deleted, or PPM restarted after it started.",
+            main.base_url, pick.pid
+        ))),
         IdentityCheck::Unproven => Step::Done(Discovery::Refused(format!(
             "The server at {} (pid {}) did not prove it holds {db}'s token, so nothing was sent to it",
             main.base_url, pick.pid
@@ -242,6 +256,7 @@ mod tests {
             db_file: "ppm-rs.db",
             profile: None,
             token: "tok",
+            chat: false,
             config_port: occupied,
             strict_instance: None,
             preferred_instance: None,
@@ -267,6 +282,7 @@ mod tests {
                         db_file: "ppm-rs.db",
                         profile: None,
                         token: "tok",
+                        chat: false,
                         config_port: port,
                         strict_instance: None,
                         preferred_instance: None,
@@ -313,6 +329,7 @@ mod tests {
             db_file: "ppm-rs.db",
             profile: None,
             token: "tok",
+            chat: false,
             config_port: 8303,
             strict_instance: None,
             preferred_instance: None,
@@ -351,6 +368,7 @@ mod tests {
             db_file: "ppm-rs.db",
             profile: None,
             token: "tok",
+            chat: false,
             config_port: closed_port,
             strict_instance: None,
             preferred_instance: None,

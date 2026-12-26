@@ -9,7 +9,7 @@ import { syncAllKnownProjects, syncKnownProject } from "@/stores/session-list-sy
 import { notifyGlobalReady, sendIfOpen, setGlobalWsClient } from "@/lib/global-ws-channel";
 import { SESSION_FILE_CHANGES_PUSH } from "../../shared/session-file-changes";
 import {
-  SESSION_COLLAB_APPROVAL_EVENT, SESSION_CREATED_EVENT, SESSION_LINK_CHANGED_EVENT, type SessionCollabGlobalEvent,
+  SESSION_COLLAB_APPROVAL_EVENT, SESSION_CREATED_EVENT, SESSION_DELETED_EVENT, SESSION_LINK_CHANGED_EVENT, type SessionCollabGlobalEvent,
 } from "../../shared/session-collab";
 import { handleSessionCollabEvent } from "@/lib/session-collab-events";
 import { DEFERRED_APPROVALS_CHANGED_EVENT } from "../../shared/deferred-approvals";
@@ -81,6 +81,7 @@ const IDLE_TIMEOUT_MS = 45_000;
  * - `session:created` / `session:link_changed` / `session:collab_approval` → sessions reaching
  *   each other: a created session joins the session list at once, and links and cards land in
  *   `session-collab-store` for the linked-sessions bar (also re-dispatched as window events).
+ *   `session:deleted` takes a chat deleted on the server out of the session list.
  * - `jira:*` → re-dispatched as window events.
  * - `schedules:*` → re-dispatched as window events (`schedules:changed` after any write to
  *   `/api/schedules`, from this device, another one or the Assistant's tools).
@@ -262,7 +263,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         return;
       }
 
-      if (type === SESSION_CREATED_EVENT || type === SESSION_LINK_CHANGED_EVENT || type === SESSION_COLLAB_APPROVAL_EVENT) {
+      if (type === SESSION_CREATED_EVENT || type === SESSION_DELETED_EVENT || type === SESSION_LINK_CHANGED_EVENT || type === SESSION_COLLAB_APPROVAL_EVENT) {
         // A card appeared or cleared, or a chat was started: the chart shows both.
         refreshOrgLive();
         handleSessionCollabEvent(data as unknown as SessionCollabGlobalEvent);

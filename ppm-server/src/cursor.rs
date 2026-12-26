@@ -13,6 +13,9 @@ use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[path = "cursor_chat_env.rs"]
+pub(crate) mod chat_env;
+
 pub const MAX_STORE_DB_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_META_VALUE_BYTES: usize = 64 * 1024;
 

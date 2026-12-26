@@ -89,7 +89,7 @@ async fn a_mockup_request_reaches_the_cli_with_the_design_line_and_the_servers_i
     let entry: String = prompt[start..].split("\n\n").next().unwrap().to_owned();
     eprintln!("features entry the CLI received ({} chars):\n{entry}", entry.chars().count());
     assert!(entry.chars().count() <= MAX_CHARS, "{entry}");
-    assert!(entry.contains("làm mẫu giao diện") && entry.contains("ppm design create"), "{entry}");
+    assert!(entry.contains("làm mẫu giao diện") && entry.contains("design_create {title}"), "{entry}");
     assert!(entry.contains("create_session") && entry.contains("design_screenshot"), "{entry}");
     assert!(entry.contains("AskUserQuestion") && !entry.contains("report_to_assistant"), "{entry}");
     assert!(prompt.find(ask).is_some_and(|at| at > start), "the user's words come after the context: {prompt}");

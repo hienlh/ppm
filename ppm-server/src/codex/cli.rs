@@ -259,7 +259,7 @@ mod tests {
         let unread = resolve(None, Some(OsStr::new("bin")), None).unwrap_err();
         assert!(unread.contains("working directory cannot be read"), "{unread}");
         // What a caller holds after a refusal (`unwrap_or_default`), spawned in the project's directory: refused.
-        let empty = crate::codex::Client::open_with_cli(OsStr::new(""), &project, None, None, None, None, None, None).await;
+        let empty = crate::codex::Client::open_with_cli(OsStr::new(""), &project, None).await;
         assert_eq!(empty.err().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
         assert!(!project.join("bin/ran-project").exists(), "the project's codex ran");
     }

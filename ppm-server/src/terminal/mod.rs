@@ -188,6 +188,9 @@ struct Session {
     shell: ShellHandle,
     state: Mutex<Output>,
     events: broadcast::Sender<String>,
+    /// A terminal a chat's own tool opened holds that chat's token for as long as the shell lives, so the `ppm` typed
+    /// there speaks for the chat (never for the user); dropped with the terminal, which gives the hold back.
+    _chat_token: Option<crate::chat_cli_token::ChatCliToken>,
 }
 impl Session {
     #[cfg(unix)]
@@ -225,29 +228,12 @@ fn size(cols: u16, rows: u16) -> PtySize {
         pixel_height: 0,
     }
 }
-/// `ai_mark`: an AI typed the line waiting in this shell, so it keeps the AI-chat mark for its whole life (`terminalEnv`).
-fn create(
-    home: &std::path::Path,
-    cwd: PathBuf,
-    ai_mark: bool,
-    extra_env: &[(&str, String)],
-) -> Result<Arc<Session>, String> {
-    if !cwd.is_dir() {
-        return Err(format!("Directory not found: {}", cwd.display()));
-    }
-    let pair = portable_pty::native_pty_system()
-        .openpty(size(80, 24))
-        .map_err(|e| e.to_string())?;
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut cmd = CommandBuilder::new(std::env::var_os("SHELL").unwrap_or("/bin/zsh".into()));
-        cmd.arg("-l");
-        cmd
-    };
-    #[cfg(windows)]
-    let mut cmd =
-        CommandBuilder::new(std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()));
-    cmd.cwd(&cwd);
+/// A terminal shell's environment beside what it inherits from the server. A server started from a chat's shell carries
+/// that chat's `PPM_CHAT_TOKEN` (and its AI-chat mark) in its own environment: a terminal is the user's, so neither is
+/// handed on, or the `ppm` typed there would present a chat's narrow (and by then likely revoked) token instead of the
+/// user's own.
+fn shell_env(cmd: &mut CommandBuilder, home: &std::path::Path, ai_mark: bool, extra_env: &[(&str, String)]) {
+    cmd.env_remove(crate::chat_cli_token::ENV);
     cmd.env_remove("PPM_AI_CHAT");
     if ai_mark {
         cmd.env("PPM_AI_CHAT", "1");
@@ -267,6 +253,38 @@ fn create(
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
+    }
+}
+
+/// `ai_mark`: an AI typed the line waiting in this shell, so it keeps the AI-chat mark for its whole life (`terminalEnv`).
+/// `chat_token`: the token of the chat whose tool opens this terminal; its shell carries it, and the terminal holds it.
+fn create(
+    home: &std::path::Path,
+    cwd: PathBuf,
+    ai_mark: bool,
+    extra_env: &[(&str, String)],
+    chat_token: Option<crate::chat_cli_token::ChatCliToken>,
+) -> Result<Arc<Session>, String> {
+    if !cwd.is_dir() {
+        return Err(format!("Directory not found: {}", cwd.display()));
+    }
+    let pair = portable_pty::native_pty_system()
+        .openpty(size(80, 24))
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = CommandBuilder::new(std::env::var_os("SHELL").unwrap_or("/bin/zsh".into()));
+        cmd.arg("-l");
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd =
+        CommandBuilder::new(std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()));
+    cmd.cwd(&cwd);
+    shell_env(&mut cmd, home, ai_mark, extra_env);
+    if let Some(held) = &chat_token {
+        let (key, token) = held.env();
+        cmd.env(key, token);
     }
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
@@ -292,6 +310,7 @@ fn create(
             rows: 24,
         }),
         events: broadcast::channel(256).0,
+        _chat_token: chat_token,
     });
     let output = session.clone();
     std::thread::spawn(move || {
@@ -377,7 +396,7 @@ async fn attach(
         let app = s.clone();
         let instance_env = app.instance_env();
         let created =
-            tokio::task::spawn_blocking(move || dir.and_then(|cwd| create(&app.home, cwd, false, &instance_env))).await;
+            tokio::task::spawn_blocking(move || dir.and_then(|cwd| create(&app.home, cwd, false, &instance_env, None))).await;
         match created {
             Ok(Ok(session)) => {
                 id = uuid::Uuid::new_v4().to_string();
@@ -512,16 +531,18 @@ impl Sessions {
     /// A shell the server starts for an AI to type into: it waits, like a detached one, for a tab to attach to it.
     #[cfg(test)]
     pub(crate) fn create_marked(&self, home: &std::path::Path, cwd: PathBuf) -> Result<String, String> {
-        self.create_marked_with_env(home, cwd, &[])
+        self.create_marked_with_env(home, cwd, &[], None)
     }
 
+    /// `chat_token`: the token of the chat whose tool opens it, carried by the shell and held until the terminal closes.
     pub(crate) fn create_marked_with_env(
         &self,
         home: &std::path::Path,
         cwd: PathBuf,
         extra_env: &[(&str, String)],
+        chat_token: Option<crate::chat_cli_token::ChatCliToken>,
     ) -> Result<String, String> {
-        let session = create(home, cwd, true, extra_env)?;
+        let session = create(home, cwd, true, extra_env, chat_token)?;
         let id = uuid::Uuid::new_v4().to_string();
         self.0.lock().unwrap().insert(id.clone(), session.clone());
         detach(self, id.clone(), &session, 0, Duration::from_secs(1800));
@@ -638,6 +659,83 @@ impl Sessions {
 mod tests {
     use super::*;
 
+    /// The server's own environment is stood in for by values put on the builder first, as `CommandBuilder::new` copies
+    /// the server's environment into it: a stale chat token and AI mark there never reach the user's terminal.
+    #[test]
+    fn terminals_do_not_inherit_a_chat_token() {
+        let home = tempfile::tempdir().unwrap();
+        for ai_mark in [false, true] {
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.env(crate::chat_cli_token::ENV, "stale-chat-token");
+            cmd.env("PPM_AI_CHAT", "1");
+            shell_env(&mut cmd, home.path(), ai_mark, &[("PPM_INSTANCE_NAME", "x".to_owned())]);
+            assert_eq!(cmd.get_env(crate::chat_cli_token::ENV), None, "ai_mark={ai_mark}");
+            assert_eq!(cmd.get_env("PPM_AI_CHAT").is_some(), ai_mark, "only a line an AI typed keeps the mark");
+            assert_eq!(cmd.get_env("PPM_INSTANCE_NAME"), Some(std::ffi::OsStr::new("x")));
+        }
+    }
+
+    /// A terminal a chat's own tool opens (`run_in_terminal`) carries that chat's token: its shell sees it, the terminal
+    /// keeps the token alive after the chat's process let go, and closing the terminal gives the hold back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_a_chat_tool_opens_carries_that_chats_token() {
+        let sessions = Sessions::default();
+        let home = tempfile::tempdir().unwrap();
+        let tokens = crate::chat_cli_token::ChatCliTokens::default();
+        let process = tokens.open("chat-1", "demo");
+        let token = process.env().1;
+        let id = sessions
+            .create_marked_with_env(home.path(), home.path().to_path_buf(), &[], Some(tokens.open("chat-1", "demo")))
+            .unwrap();
+        drop(process);
+        assert!(tokens.resolve(&token).is_some(), "the terminal still holds the chat's token");
+        assert_eq!(sessions.write(&id, "echo \"[$PPM_CHAT_TOKEN]\"\r"), Ok(()));
+        let shown = format!("[{token}]");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !sessions.screen_source(&id).is_some_and(|(raw, _, _)| raw.contains(&shown)) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the shell printed the chat's token");
+        sessions.kill(&id);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while tokens.len() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("closing the terminal gives the token back");
+        assert_eq!(tokens.resolve(&token), None);
+    }
+
+    /// The user's own terminal never gets a chat token, even when the server's own environment carries one (a server
+    /// started from a chat's shell, or this suite run inside one): its shell prints an empty variable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_user_terminal_carries_no_chat_token() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.env(crate::chat_cli_token::ENV, "inherited-chat-token");
+        shell_env(&mut cmd, home.path(), false, &[]);
+        assert_eq!(cmd.get_env(crate::chat_cli_token::ENV), None);
+
+        // The same opening the user's terminal route makes: no token passed.
+        let sessions = Sessions::default();
+        let session = create(home.path(), home.path().to_path_buf(), false, &[], None).unwrap();
+        sessions.0.lock().unwrap().insert("user".into(), session);
+        assert_eq!(sessions.write("user", "echo \"<$PPM_CHAT_TOKEN>\"\r"), Ok(()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !sessions.screen_source("user").is_some_and(|(raw, _, _)| raw.contains("<>")) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the user's shell has no chat token");
+        sessions.kill("user");
+    }
+
     #[tokio::test]
     async fn typing_is_refused_once_the_shell_exited_or_the_terminal_is_gone() {
         let sessions = Sessions::default();
@@ -690,7 +788,7 @@ mod tests {
     async fn detached_shell_expires_and_is_reaped() {
         let sessions = Sessions::default();
         let cwd = std::env::temp_dir();
-        let session = create(&cwd, cwd.clone(), false, &[]).unwrap();
+        let session = create(&cwd, cwd.clone(), false, &[], None).unwrap();
         let id = "fixture".to_owned();
         sessions
             .0

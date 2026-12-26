@@ -1,0 +1,32 @@
+(node:28149) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+[2026-12-26T22:24:26.253Z] [WARN] [ExtService] startup failed to spawn host: No such file or directory (os error 2)
+[2026-12-26T22:24:26.253Z] [INFO] [codex] Codex CLI not found: no `codex` on this server's PATH that it may run
+[2026-12-26T22:24:26.269Z] [WARN] [usage] codex/ambient: Codex CLI not found: no `codex` on this server's PATH that it may run
+[2026-12-26T22:24:28.346Z] [INFO] [accounts] session=defec5e9-dde0-4379-a69a-f282e98cc15c account selection completed in 0ms success=true
+[2026-12-26T22:24:34.014Z] [INFO] [chat] session=defec5e9-dde0-4379-a69a-f282e98cc15c turn started turn=098e3dba-11cf-4aac-95b8-d605f61a6c9d delivery=e2e-1798323868300
+[2026-12-26T22:24:34.210Z] [INFO] [accounts] session=50cb008c-d30b-4e61-808b-b7bf4e025814 account selection completed in 0ms success=true
+[2026-12-26T22:24:34.338Z] [INFO] [chat] session=50cb008c-d30b-4e61-808b-b7bf4e025814 turn started turn=b8d0a890-ab66-4e53-9346-48fca3487568 delivery=session-7827f78d-cf89-4574-8bcb-09f8b2b58890
+PASS direct tools read their answers
+[2026-12-26T22:24:34.481Z] [INFO] [accounts] session=defec5e9-dde0-4379-a69a-f282e98cc15c account selection completed in 0ms success=true
+[2026-12-26T22:24:34.482Z] [INFO] [chat] session=defec5e9-dde0-4379-a69a-f282e98cc15c turn started turn=69256644-e06b-4b3c-8d7f-f063a7a96799 delivery=e2e-1798323874455
+[2026-12-26T22:24:34.509Z] [INFO] [assistant-cards] card 5b0e43f1-51e7-461e-9011-48a07dfff842 approval project=alpha
+[2026-12-26T22:24:34.673Z] [INFO] [assistant-cards] card 4d955c4c-20f2-4a31-a973-83da2dafef37 approval project=alpha
+PASS adding a worktree and creating a design ask once each
+[2026-12-26T22:24:35.024Z] [INFO] [accounts] session=defec5e9-dde0-4379-a69a-f282e98cc15c account selection completed in 0ms success=true
+[2026-12-26T22:24:35.025Z] [INFO] [chat] session=defec5e9-dde0-4379-a69a-f282e98cc15c turn started turn=a85ab405-98ba-4b7b-927c-160afd093bcb delivery=e2e-1798323875002
+[2026-12-26T22:24:35.089Z] [INFO] [sdk] session=50cb008c-d30b-4e61-808b-b7bf4e025814 warm CLI closed reason=chat_closed ageMs=877
+PASS stop and delete reach the chat this chat opened
+[2026-12-26T22:24:35.401Z] [INFO] [accounts] session=defec5e9-dde0-4379-a69a-f282e98cc15c account selection completed in 0ms success=true
+[2026-12-26T22:24:35.404Z] [INFO] [chat] session=defec5e9-dde0-4379-a69a-f282e98cc15c turn started turn=0f3cd6e3-2edd-41c6-971c-6a809a915c5e delivery=e2e-1798323875380
+[2026-12-26T22:24:35.423Z] [INFO] [assistant-cards] card 77f17ca6-4b43-4d38-b0ba-0845cef7155c approval project=alpha
+PASS a card-gated remove runs after Allow
+[2026-12-26T22:24:36.162Z] [INFO] [accounts] session=defec5e9-dde0-4379-a69a-f282e98cc15c account selection completed in 0ms success=true
+[2026-12-26T22:24:36.163Z] [INFO] [chat] session=defec5e9-dde0-4379-a69a-f282e98cc15c turn started turn=0dc925ce-eef9-48b1-920c-dff3d74f66c9 delivery=e2e-1798323876132
+[2026-12-26T22:24:36.183Z] [INFO] [assistant-cards] card 4b1e56a8-12b7-4620-a08e-ae9b788998b9 approval project=alpha
+PASS a stopped turn leaves the card's action undone
+[2026-12-26T22:24:37.363Z] [INFO] [accounts] session=defec5e9-dde0-4379-a69a-f282e98cc15c account selection completed in 0ms success=true
+[2026-12-26T22:24:37.535Z] [INFO] [chat] session=defec5e9-dde0-4379-a69a-f282e98cc15c turn started turn=58fe59b4-9dc1-4063-bcca-e23824994c19 delivery=e2e-1798323877328
+[2026-12-26T22:24:37.602Z] [INFO] [assistant-cards] card b21fbee5-2183-4fa3-8a61-c89c88487980 approval project=alpha
+PASS phone: lines fit, Deny installs nothing
+ALL PASS

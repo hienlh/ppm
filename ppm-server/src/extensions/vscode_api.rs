@@ -525,6 +525,10 @@ async fn spawn(server: &Server, cmd: &Value, args: &Value, cwd: &Value, options:
         .stderr(std::process::Stdio::piped())
         // A host rebuilt mid-call drops this job: nobody would read the output.
         .kill_on_drop(true);
+    // An extension's process is the user's: a chat's marks the server inherited are not handed on (`SHELL_MARKS`).
+    for mark in crate::chat_cli_token::SHELL_MARKS {
+        command.env_remove(mark);
+    }
     for (key, value) in options["env"].as_object().into_iter().flatten() {
         if BLOCKED_ENV_KEYS.contains(&key.as_str()) {
             continue;

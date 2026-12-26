@@ -1906,6 +1906,7 @@ mod tests {
             axum::extract::State(s.clone()),
             axum::extract::Path("demo".to_owned()),
             headers,
+            axum::http::Extensions::new(),
         )
         .await
         .map_err(|e| e.1)

@@ -1331,15 +1331,7 @@ async fn start_codex_rpc(
     model: Option<&str>,
     image_paths: &[String],
 ) -> Result<crate::codex::Client, String> {
-    let mut rpc = crate::codex::Client::open_scoped(
-        cwd,
-        codex_home,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    let mut rpc = crate::codex::Client::open_scoped(cwd, codex_home)
     .await
     .map_err(|e| e.to_string())?;
     let mut start_params = json!({ "cwd": cwd.to_string_lossy(), "approvalPolicy": "never", "sandbox": "read-only" });

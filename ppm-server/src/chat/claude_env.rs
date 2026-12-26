@@ -21,12 +21,15 @@ pub(crate) struct EnvInputs<'a> {
     pub(crate) config_dir: Option<&'a Path>,
     /// The session the CLI runs, for its systemd slice (`chatSessionCliEnv`).
     pub(crate) session_id: Option<&'a str>,
+    /// The chat's token for the `ppm` its shells run; none for a CLI that is no chat's (a one-shot, an MCP probe).
+    pub(crate) chat_token: Option<&'a crate::chat_cli_token::ChatCliToken>,
 }
 
 /// `buildQueryEnv(projectPath, account, { assistantSession })`, then `chatSessionCliEnv` as the TS spawn wrapper does.
 pub(crate) fn query_env(i: EnvInputs<'_>) -> HashMap<String, String> {
     let shell: HashMap<String, String> = std::env::vars().collect();
-    let extra = i.server.chat_child_env(i.project);
+    let mut extra = i.server.chat_child_env(i.project);
+    extra.extend(i.chat_token.map(|t| t.env()));
     let artifact_off = !i.server.minimal_mode && crate::tab_tools::tool_on(i.ai, "open_preview");
     let mut env = build(&shell, &extra, i.assistant, i.token, &i.ai["providers"]["claude"], artifact_off);
     if let Some(dir) = i.config_dir {
@@ -54,6 +57,9 @@ fn build(
     // A chat resumed on another account goes on (`claude::ACCOUNT_SWITCH_ENV`), as on the argv path.
     let (switch_key, switch_on) = crate::claude::ACCOUNT_SWITCH_ENV;
     env.insert(switch_key.into(), switch_on.into());
+    // A server started from a chat's shell has that chat's token in its own environment: never handed on, only the
+    // token of the chat this CLI runs (in `extra`).
+    env.remove(crate::chat_cli_token::ENV);
     for (k, v) in extra {
         env.insert((*k).into(), v.clone());
     }
@@ -164,6 +170,16 @@ mod tests {
         assert_eq!(auth(&env), ["", "sk-ant-oat01-a", "https://gw.test", "t"]);
         let env = build(&shell(&[("ANTHROPIC_BASE_URL", "https://other.test")]), &[], false, None, &json!({}), false);
         assert_eq!(env["ANTHROPIC_BASE_URL"], "https://other.test");
+    }
+
+    #[test]
+    fn the_servers_own_chat_token_is_never_handed_on_and_the_chats_is() {
+        let sh = shell(&[("PPM_CHAT_TOKEN", "stale"), ("KEEP", "1")]);
+        let env = build(&sh, &[], false, None, &json!({}), false);
+        assert!(!env.contains_key("PPM_CHAT_TOKEN"));
+        assert_eq!(env["KEEP"], "1");
+        let env = build(&sh, &[("PPM_CHAT_TOKEN", "fresh".to_owned())], false, None, &json!({}), false);
+        assert_eq!(env["PPM_CHAT_TOKEN"], "fresh");
     }
 
     #[test]

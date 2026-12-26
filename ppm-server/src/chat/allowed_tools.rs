@@ -83,8 +83,9 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
 ];
 
 /// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`), plus ppm-rs's own `overnight_propose` (ppm/162)
-/// and the signed-paper tools `paper_use` and `blind_check_submit` (ppm/482).
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 47] = [
+/// and the signed-paper tools `paper_use` and `blind_check_submit` (ppm/482), and the seven tools that replace the `ppm`
+/// commands a chat's shell can no longer run (`collab::cli_tools`).
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 54] = [
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",
@@ -147,6 +148,17 @@ pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 47] = [
     // Signed papers (2, ppm-rs only): presenting a paper and recording a blind check change nothing by themselves.
     "mcp__ppm-sessions__paper_use",
     "mcp__ppm-sessions__blind_check_submit",
+    // CLI replacements (7): pre-approved because each gates itself, the same way for Claude and Codex. Running or
+    // installing an extension, creating a design and every worktree action but `list` ask the user on the tool's own
+    // card unless the chat runs in Bypass; asking here too would put a second card in front of the same call. Stop and
+    // delete reach only the chats the caller opened.
+    "mcp__ppm-sessions__ext_list",
+    "mcp__ppm-sessions__ext_run",
+    "mcp__ppm-sessions__ext_install",
+    "mcp__ppm-sessions__git_worktree",
+    "mcp__ppm-sessions__design_create",
+    "mcp__ppm-sessions__session_stop",
+    "mcp__ppm-sessions__session_delete",
 ];
 
 /// Exact 10 `SPEC_TOOLS` on `ppm-specs` (pin `b22b8718`).
@@ -420,6 +432,13 @@ mod tests {
         ] {
             assert!(is_preapproved_ppm_mcp_tool(tool, all), "expected allow for {tool}");
             assert!(!is_preapproved_ppm_mcp_tool(tool, none), "expected deny when unattached for {tool}");
+        }
+
+        // The tools that replace `ppm` commands are pre-approved: the ones that change something ask on their own card,
+        // so Claude's permission would only add a second card for the same call.
+        for tool in crate::collab::cli_tools::TOOLS {
+            let tool = format!("mcp__ppm-sessions__{tool}");
+            assert!(is_preapproved_ppm_mcp_tool(&tool, all), "{tool}");
         }
 
         // Browser tools on ppm-tabs, external MCP tools, and spoofed prefixes are NEVER pre-approved.

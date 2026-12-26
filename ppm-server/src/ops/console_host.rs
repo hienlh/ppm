@@ -240,7 +240,7 @@ async fn off(headers: HeaderMap) -> Response {
 /// refused); the Assistant has its own tool, which asks for a card. A program that forges those headers, or writes the
 /// control pipe itself, gets the same result: only the ceiling holds against it. `expect`: an Undo's way to say "only
 /// if the setting still is what the card left" (409 otherwise).
-async fn admin_unlock(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> Response {
+async fn admin_unlock(State(s): State<Server>, headers: HeaderMap, ext: axum::http::Extensions, raw: Bytes) -> Response {
     use super::console_host_admin_unlock::{set, Refusal};
     if let Some(refused) = cross_origin(&headers) {
         return refused;
@@ -252,7 +252,7 @@ async fn admin_unlock(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -
     if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_none_or(str::is_empty) {
         return err_json(StatusCode::FORBIDDEN, "Changing how admin screens open is only offered from PPM's own page");
     }
-    if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
+    if crate::chat_cli_token::from_ai_chat(&headers, &ext) {
         return err_json(StatusCode::FORBIDDEN, "Changing how admin screens open is not offered to an AI chat; ask the PPM Assistant, which shows a card first");
     }
     let body = serde_json::from_slice::<Value>(&raw).ok();
@@ -315,8 +315,8 @@ async fn copied_files() -> Response {
     ok(super::console_host_files::read_copied_files().await).into_response()
 }
 
-fn restart_refusal(headers: &HeaderMap, body: Option<&Value>) -> Option<(StatusCode, &'static str)> {
-    if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
+fn restart_refusal(headers: &HeaderMap, ext: &axum::http::Extensions, body: Option<&Value>) -> Option<(StatusCode, &'static str)> {
+    if crate::chat_cli_token::from_ai_chat(headers, ext) {
         return Some((
             StatusCode::FORBIDDEN,
             "Restarting the machine is not available from an AI chat; ask the user to press Restart in PPM",
@@ -339,12 +339,12 @@ fn restart_refusal(headers: &HeaderMap, body: Option<&Value>) -> Option<(StatusC
     None
 }
 
-async fn restart_machine(headers: HeaderMap, raw: Bytes) -> Response {
+async fn restart_machine(headers: HeaderMap, ext: axum::http::Extensions, raw: Bytes) -> Response {
     if let Some(refused) = cross_origin(&headers) {
         return refused;
     }
     let body = serde_json::from_slice::<Value>(&raw).ok();
-    if let Some((status, error)) = restart_refusal(&headers, body.as_ref()) {
+    if let Some((status, error)) = restart_refusal(&headers, &ext, body.as_ref()) {
         return err_json(status, error);
     }
     match super::console_host_files::restart_machine().await {
@@ -358,6 +358,18 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+
+    /// A request that came in on a chat token carries `Caller::Chat` and no header: still an AI chat's.
+    #[test]
+    fn ai_chat_checks_honour_caller_without_header() {
+        let mut chat = axum::http::Extensions::new();
+        chat.insert(crate::chat_cli_token::Caller::Chat { session: "s".into(), project: "p".into() });
+        let (status, why) = restart_refusal(&HeaderMap::new(), &chat, None).expect("refused");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(why.contains("AI chat"), "{why}");
+        let plain = restart_refusal(&HeaderMap::new(), &axum::http::Extensions::new(), None);
+        assert_ne!(plain.map(|(_, w)| w), Some(why), "without a chat mark another check answers");
+    }
 
     async fn read_json(resp: Response) -> (StatusCode, Value) {
         let status = resp.status();

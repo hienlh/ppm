@@ -55,12 +55,13 @@ pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Who is asking: an AI chat's shell says so (`x-ppm-ai-chat: 1`); anything else with the token may be a person.
-/// That is a hint, not proof (a chat's own `curl` can leave the header out), so a change that lets the nights do more
+/// Who is asking: a request on an AI chat's own token, or one whose shell says so (`x-ppm-ai-chat: 1`), is an AI;
+/// anything else with the user's token may be a person. The header is a hint, not proof (a chat's own `curl` can leave
+/// it out), so a change that lets the nights do more
 /// (`settings::loosenings`) is never made by a request at all: it raises a card a person must press (`raise`), and
 /// `/api/overnight/` is a hard limit for every chat's shell.
-fn actor(headers: &HeaderMap) -> Actor {
-    if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
+fn actor(headers: &HeaderMap, ext: &axum::http::Extensions) -> Actor {
+    if crate::chat_cli_token::from_ai_chat(headers, ext) {
         Actor::Ai
     } else {
         Actor::Person
@@ -108,13 +109,19 @@ async fn read_settings(State(s): State<Server>, Path(name): Path<String>) -> api
     .await
 }
 
-async fn write_settings(State(s): State<Server>, Path(name): Path<String>, headers: HeaderMap, raw: Bytes) -> api::Reply {
+async fn write_settings(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    raw: Bytes,
+) -> api::Reply {
     let mut body: Value = serde_json::from_slice(&raw).map_err(|e| api::bad(format!("Invalid settings: {e}")))?;
     // The project's name typed in Settings' confirm dialog; No limits and switching a category off need it before
     // their card is even raised.
     let confirm = body.as_object_mut().and_then(|o| o.remove("confirm")).and_then(|v| v.as_str().map(str::to_owned));
     let new: Settings = serde_json::from_value(body).map_err(|e| api::bad(format!("Invalid settings: {e}")))?;
-    let who = actor(&headers);
+    let who = actor(&headers, &ext);
     let confirmed = confirm.as_deref() == Some(name.as_str());
     let project = name.clone();
     let forbidden = |e: String| api::Failure(axum::http::StatusCode::FORBIDDEN, e);
@@ -224,8 +231,8 @@ async fn stop_night(State(s): State<Server>, Path(id): Path<String>) -> api::Rep
     Ok(api::ok(json!({"stopped": true})))
 }
 
-async fn dismiss(State(s): State<Server>, Path(id): Path<i64>, headers: HeaderMap) -> api::Reply {
-    if actor(&headers) == Actor::Ai {
+async fn dismiss(State(s): State<Server>, Path(id): Path<i64>, headers: HeaderMap, ext: axum::http::Extensions) -> api::Reply {
+    if actor(&headers, &ext) == Actor::Ai {
         return Err(api::Failure(axum::http::StatusCode::FORBIDDEN, "Only a person decides what waited for the morning.".into()));
     }
     let project = api::db(s.clone(), move |db| {
@@ -248,6 +255,19 @@ mod route_tests {
     use super::*;
     use axum::{body::Body, http::Request, http::StatusCode};
     use tower::ServiceExt;
+
+    /// A request that came in on a chat token carries `Caller::Chat` and no header: still an AI.
+    #[test]
+    fn ai_chat_checks_honour_caller_without_header() {
+        let none = axum::http::Extensions::new();
+        let mut chat = axum::http::Extensions::new();
+        chat.insert(crate::chat_cli_token::Caller::Chat { session: "s".into(), project: "demo".into() });
+        assert_eq!(actor(&HeaderMap::new(), &chat), Actor::Ai);
+        assert_eq!(actor(&HeaderMap::new(), &none), Actor::Person);
+        let mut header = HeaderMap::new();
+        header.insert("x-ppm-ai-chat", "1".parse().unwrap());
+        assert_eq!(actor(&header, &none), Actor::Ai, "an older CLI's header still counts");
+    }
 
     async fn put(app: &Router, body: Value, ai_header: bool) -> (StatusCode, Value) {
         let mut req = Request::put("/api/overnight/projects/demo/settings").header("content-type", "application/json");

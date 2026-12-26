@@ -237,7 +237,7 @@ fn collab_parts(input: &Value) -> (String, Vec<(String, String)>, String, Option
     let kind = crate::collab::approval_card_kind(input["kind"].as_str().unwrap_or(""));
     let p = |a: &Value| -> String { js(a) };
     match kind {
-        "schedule" | "org" | "mode" => {
+        "schedule" | "org" | "mode" | "tool_action" => {
             let s = &input["summary"];
             (p(&s["headline"]), summary_facts(s), s["body"]["text"].as_str().unwrap_or("").to_owned(), None)
         }
@@ -358,7 +358,7 @@ fn collab_input<'a>(tool: &str, input: &'a Value) -> Option<&'a Value> {
         return None;
     }
     match crate::collab::approval_card_kind(input["kind"].as_str()?) {
-        "schedule" | "org" | "mode" => (input["summary"].is_object() && input["summary"]["headline"].is_string()).then_some(input),
+        "schedule" | "org" | "mode" | "tool_action" => (input["summary"].is_object() && input["summary"]["headline"].is_string()).then_some(input),
         "spec_manager" => input["projectName"].is_string().then_some(input),
         "design_share" => (input["design"].is_string() && input["opensAt"].is_string()).then_some(input),
         "create" | "pair_limit" | "escalation" | "message" | "browser" => Some(input),
@@ -387,8 +387,9 @@ pub fn deciding_input(card: &Value) -> Deciding {
     // A session tool's card: built by the server from input it checked, never capped on the way.
     if let Some(collab) = collab_input(tool, input) {
         let kind = collab["kind"].as_str().unwrap_or("");
-        // A schedule or org-chart card carries the same kind of summary the Assistant's would.
-        if kind == "schedule" || kind == "org" {
+        // A schedule, org-chart or tool-action card (`ext_run`, `git_worktree`...) carries the same kind of summary the
+        // Assistant's would.
+        if kind == "schedule" || kind == "org" || kind == "tool_action" {
             return summary_deciding(&collab["summary"]);
         }
         let (title, facts, text, label) = collab_parts(collab);
@@ -516,6 +517,17 @@ mod tests {
 
     fn fact_of<'a>(d: &'a Deciding, label: &str) -> Option<&'a str> {
         d.facts.iter().find(|(l, _)| l == label).map(|(_, v)| v.as_str())
+    }
+
+    /// `ext_run`, `ext_install` and the `git_worktree` actions that ask: their card is the server's summary, read away
+    /// from PPM (Telegram, the Assistant's mirror) the way a schedule card is.
+    #[test]
+    fn a_tool_action_card_reads_as_its_summary() {
+        let d = read(json!({"kind":"tool_action","tool":"git_worktree","projectName":"demo","summary":{
+            "headline":"Remove the worktree /w/demo-wt","facts":[{"label":"Project","value":"demo"},{"label":"Worktree","value":"/w/demo-wt"}]}}));
+        assert_eq!(d.title, "Remove the worktree /w/demo-wt");
+        assert_eq!(fact_of(&d, "Worktree"), Some("/w/demo-wt"));
+        assert!(d.complete);
     }
 
     #[test]

@@ -21,6 +21,26 @@ async fn send(r: &Rig, method: &str, path: &str, headers: &[(&str, &str)], body:
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+/// A request through the real router that came in on a chat token (`api::protect` adds the `Caller`), without the
+/// `x-ppm-ai-chat` header a chat's shell can leave out, from what otherwise looks like PPM's own page.
+#[tokio::test(flavor = "multi_thread")]
+async fn ai_chat_checks_honour_caller_without_header() {
+    let r = rig("pending");
+    let app = super::super::routes().with_state(r.server.clone());
+    let mut req = Request::builder().method("POST").uri("/api/assistant/managers/bots-company/spec-approvals");
+    for (name, value) in PAGE {
+        req = req.header(name, value);
+    }
+    let req = req.extension(crate::chat_cli_token::Caller::Chat { session: "s".into(), project: "bots-company".into() });
+    let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let status = res.status();
+    let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap_or(Value::Null);
+    assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some(NOT_FROM_AI)));
+    assert!(!approves(&r) && rows(&r).is_empty());
+    // The same page without the chat's mark is let through.
+    assert_eq!(switch_on(&r, "bots-company", &PAGE).await.0, StatusCode::OK);
+}
+
 async fn switch_on(r: &Rig, project: &str, headers: &[(&str, &str)]) -> (StatusCode, Value) {
     send(r, "POST", &format!("/api/assistant/managers/{project}/spec-approvals"), headers, "").await
 }

@@ -294,7 +294,7 @@ fn resolve_design(
     }
     let missing = || {
         api::bad(format!(
-            "Project \"{target_project}\" has no design \"{slug}\". Create it first (`ppm design create`), then open its Design chat."
+            "Project \"{target_project}\" has no design \"{slug}\". Create it first with design_create, then open its Design chat."
         ))
     };
     let Some(root) = crate::design_crud::store::designs_root(s, target_path, false)
@@ -928,7 +928,7 @@ mod tests {
         let missing = resolve_design(&server, "demo", proj_str, "claude", Some(&json!("landing"))).unwrap_err();
         assert_eq!(
             missing.1,
-            "Project \"demo\" has no design \"landing\". Create it first (`ppm design create`), then open its Design chat."
+            "Project \"demo\" has no design \"landing\". Create it first with design_create, then open its Design chat."
         );
 
         // Empty design folder without design.json or index.html -> missing

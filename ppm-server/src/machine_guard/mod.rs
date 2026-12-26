@@ -11,11 +11,17 @@
 //!   once blanked the auth token and deleted every project (`docs/lessons-learned.md`).
 //!
 //! `allow` lists text that exempts a simple command containing it (a legitimate use the rules would catch). PPM's own
-//! CLI (`ppm …`) is always exempt from the database rule: it goes through the running server. Listing programs (`ls`,
-//! `dir`, `Get-ChildItem`, `stat`) only name files and are exempt too.
+//! CLI (`ppm …`) is exempt from the database rule (it goes through the running server), except `ppm token` and
+//! `ppm init`, which show or write the access token, and inline code that builds the database's path itself is judged
+//! by its words (`token_and_script_rules`). Listing programs (`ls`, `dir`, `Get-ChildItem`, `stat`) only name files and
+//! are exempt too.
+//!
+//! Every rule reads the command's text before it runs: a script file, a value built at run time or a renamed program
+//! goes unseen. The guard stops mistakes; it is not a sandbox.
 mod command;
 mod memory_bypass;
 mod paths;
+mod token_and_script_rules;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -198,8 +204,11 @@ fn glob_could_name_database(pattern: &str) -> bool {
 pub(crate) enum Refusal {
     NativeRustBuild,
     LiveDatabase,
-    /// Dropping the shell's AI-chat mark, or writing the memory guard's settings straight to the API (`memory_bypass`).
+    /// Dropping the shell's AI-chat mark or chat token, or writing the memory guard's settings straight to the API
+    /// (`memory_bypass`).
     MemoryGuardBypass,
+    /// `ppm token` or `ppm init`: showing or changing PPM's access token (`token_and_script_rules`).
+    AccessToken,
 }
 
 impl Refusal {
@@ -207,7 +216,8 @@ impl Refusal {
         match self {
             Self::NativeRustBuild => "PPM refused this command: this machine is set to never build ppm-server natively (cargo build/check/test/clippy on ppm-server takes ~14 GB, which this machine's live chats need). Build and test ppm-server on the build Mac instead: ssh to it, in your own worktree and target dir. If it truly has to run here, ask your manager chat; the user can allow it in Settings (ai.machine_guard).",
             Self::LiveDatabase => "PPM refused this: it opens PPM's live database (ppm.db, ppm-rs.db) or its backups, which no chat may open. One stray write there once wiped every project. Use PPM's own tools or the `ppm` CLI, or a scratch copy under a temporary PPM_RS_HOME and HOME. If you need something from the live database, ask your manager chat.",
-            Self::MemoryGuardBypass => "PPM refused this: it would get past PPM's memory guard (it drops or changes the PPM_AI_CHAT mark this shell carries, or writes the memory floor or the heavy-job limit straight to PPM's settings API). A chat may raise ai.memory_block_free_gb with `ppm config set`, never lower it; lowering it, or letting more heavy jobs run at once, is the user's, in Settings → AI Provider or through the PPM Assistant's card. When a heavy job is held, call memory_wait with the free_gb the refusal names and end your turn.",
+            Self::AccessToken => "PPM refused this: it changes or shows PPM's access token (`ppm token`, `ppm init`), which only the user may do from their own terminal.",
+            Self::MemoryGuardBypass => "PPM refused this: it would get past PPM's limits on this chat (it drops or changes the PPM_AI_CHAT or PPM_CHAT_TOKEN this shell carries, runs `ppm` in a cleared environment, or writes the memory floor or the heavy-job limit straight to PPM's settings API). Only the user changes the memory floor, in Settings → AI Provider → Hold heavy commands under (GB): ask them to lower it there, or wait for memory (call memory_wait with the free_gb the refusal names and end your turn).",
         }
     }
 
@@ -216,6 +226,7 @@ impl Refusal {
             Self::NativeRustBuild => "no_native_rust_build",
             Self::LiveDatabase => "block_ppm_db",
             Self::MemoryGuardBypass => "memory_guard_bypass",
+            Self::AccessToken => "access_token",
         }
     }
 }
@@ -382,6 +393,14 @@ pub(crate) fn check_command_in(
         if settings.no_native_rust_build && builds_ppm_server(&simple, home, is_ppm_server_dir) {
             return Some(Refusal::NativeRustBuild);
         }
+        if settings.block_ppm_db {
+            if token_and_script_rules::touches_access_token(&simple) {
+                return Some(Refusal::AccessToken);
+            }
+            if token_and_script_rules::script_names_database(&simple, ppm_data.is_none()) {
+                return Some(Refusal::LiveDatabase);
+            }
+        }
         let program = command::program_name(&simple.words[0]);
         if settings.block_ppm_db && program != "ppm" && !only_lists(&program) {
             let program_globs = expands_patterns(&program);
@@ -404,6 +423,19 @@ pub(crate) fn codex_command_line(raw: &Value) -> String {
     match raw.as_array() {
         Some(argv) => command::join_words(&argv.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()),
         None => raw.as_str().unwrap_or("").to_owned(),
+    }
+}
+
+/// The call an Antigravity permission request (`session/request_permission`) asks about, as the guard judges it: its
+/// tool card (`acp_tool_card`), with a command it carries under another tool name (`run_command`, a bare title) judged
+/// as a shell command.
+pub(crate) fn acp_call(tool: &str, input: &Value) -> (String, Value) {
+    if crate::memory_guard::heavy_gate::is_shell_tool(tool) {
+        return (tool.to_owned(), input.clone());
+    }
+    match ["command", "CommandLine"].iter().find_map(|k| input[*k].as_str()).filter(|c| !c.trim().is_empty()) {
+        Some(command) => ("Bash".to_owned(), serde_json::json!({ "command": command })),
+        None => (tool.to_owned(), input.clone()),
     }
 }
 

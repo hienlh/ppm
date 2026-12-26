@@ -206,6 +206,7 @@ pub(crate) async fn remove(s: Server, id: String, raw: Option<String>) -> Reply 
         announce(&events, None);
     }
     for sid in &deleted_ids {
+        events.chat_cli_tokens.revoke(sid);
         events.chats.delete_session(PROJECT, sid).await;
         events.assistant_tokens.revoke(sid);
         events

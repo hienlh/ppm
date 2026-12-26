@@ -41,6 +41,8 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.extend(passkeys);
     let system: Vec<Value> = serde_json::from_str(include_str!("system-tools.json")).expect("system tool definitions");
     tools.extend(system);
+    let cli_gaps: Vec<Value> = serde_json::from_str(include_str!("console-account-jira-tools.json")).expect("console, account and jira tool definitions");
+    tools.extend(cli_gaps);
     let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
     tools.extend(projects);
     let chats: Vec<Value> = serde_json::from_str(include_str!("chat-tools.json")).expect("chat tool definitions");
@@ -76,7 +78,7 @@ pub(crate) struct Access {
     store:Tokens,
     token:String,
     url:String,
-    file:tempfile::NamedTempFile,
+    file:crate::mcp_handoff::McpConfigFile,
 }
 impl Access{
     pub(crate) fn new(server:&Server,session:&str)->io::Result<Self>{
@@ -86,13 +88,18 @@ impl Access{
         let token=server.assistant_tokens.mint_held(session);
         let port=server.loopback_port();
         let url=format!("http://127.0.0.1:{port}/api/assistant-mcp");
-        let file=tempfile::NamedTempFile::new_in(&*server.home)?;
-        serde_json::to_writer(file.as_file(),&mcp_config_for(&url, &token, cfg))?;
+        let file=match crate::mcp_handoff::McpConfigFile::new(&server.home,mcp_config_for(&url, &token, cfg)){
+            Ok(file)=>file,
+            // No `Access` holds the token yet, so its `Drop` would never let it go.
+            Err(e)=>{server.assistant_tokens.release_hold(&token);return Err(e);}
+        };
         Ok(Self{store:server.assistant_tokens.clone(),token,url,file})
     }
-    pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
-    pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
-    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":enabled_tool_names(),"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":ASSISTANT_MCP_TIMEOUT_MS.div_ceil(1000)})}
+    pub(crate) fn path(&self)->&str{self.file.path()}
+    pub(crate) fn config_file(&self)->&crate::mcp_handoff::McpConfigFile{&self.file}
+    /// The Assistant's token is stronger than any chat's (settings, terminals): it travels as a header over the
+    /// app-server's pipe (`mcp_handoff::codex_http_headers`) and never sits in the environment the Assistant's shells inherit.
+    pub(crate) fn config(&self)->Value{json!({"url":self.url,"http_headers":crate::mcp_handoff::codex_http_headers(&self.token),"enabled_tools":enabled_tool_names(),"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":ASSISTANT_MCP_TIMEOUT_MS.div_ceil(1000)})}
 }
 
 /// Built-in `ppm-assistant` HTTP timeout (`ASSISTANT_MCP_TIMEOUT_MS` in
@@ -361,6 +368,13 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
         }
         Some("tools/call") if p["name"].as_str().is_some_and(|n| super::manager_tools::TOOLS.contains(&n)) => {
             match super::manager_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::console_account_jira_tools::TOOLS.contains(&n)) => {
+            match super::console_account_jira_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
                 Ok(value) => text_result(&bounded_json(value, None), false),
                 Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
                 Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
@@ -637,6 +651,9 @@ mod tests {
             // The Assistant presents papers with its own server's `paper_use`.
             "paper_use",
             "blind_check_submit",
+            // The Assistant stops and deletes chats with its own chat_stop and chat_delete, which ask.
+            "session_stop",
+            "session_delete",
         ];
         let sessions: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json"))
             .expect("collab/tools.json definitions");

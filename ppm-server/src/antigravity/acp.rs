@@ -679,4 +679,6 @@ pub struct LiveAcp {
     pub _spec_access: Option<crate::specs::mcp::Access>,
     pub _db_access: Option<crate::database::mcp::Access>,
     pub _tab_access: Option<crate::tab_tools::Access>,
+    /// The chat's token for the `ppm` its shells run, held as long as the ACP process.
+    pub _chat_token: crate::chat_cli_token::ChatCliToken,
 }
