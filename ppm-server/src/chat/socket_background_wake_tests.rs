@@ -433,3 +433,30 @@ async fn a_followup_on_an_account_at_its_cap_stops_when_the_chat_cannot_be_told(
     };
     assert!(stop.contains("error_accounts_capped"), "{stop}");
 }
+
+/// The only other account is drained (its 5-hour window is used up): a turn moved there would fail, so this one is stopped
+/// with its card as when every account is at its cap, and no note is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followup_on_an_account_at_its_cap_stops_when_the_other_account_is_drained() {
+    let mut rig = start_rig(LATE_END, false, true).await;
+    let seen = frames_until(&mut rig.events, |seen| seen.iter().any(|f| f["type"] == "done")).await;
+    assert!(seen.iter().any(|f| f["type"] == "done"), "the first turn ended: {seen:?}");
+    crate::accounts::seed_claude_usage(&rig.server, "spare", 1.0, 0.50);
+    cap_lent(&rig);
+    let mut stops = 0;
+    for _ in 0..200 {
+        stops = count(&rig, "SELECT count(*) FROM chat_turn_stops WHERE id=?1");
+        if stops > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(stops, 1, "the turn was stopped with a stop the chat keeps");
+    let mut rest = Vec::new();
+    while let Ok(frame) = rig.events.try_recv() {
+        rest.push(frame);
+    }
+    assert!(rest.iter().any(|f| f["resultSubtype"] == "error_accounts_capped"), "{rest:?}");
+    let said = rest.iter().find(|f| f["type"] == "error").and_then(|f| f["message"].as_str()).expect("the stop is said");
+    assert!(said.ends_with("Send a message, or press Continue, to go on. It uses another account if one has room."), "{said}");
+}

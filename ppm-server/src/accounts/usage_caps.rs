@@ -457,10 +457,10 @@ const PARTIAL_HEAD: &str = "the others are paused or signed out.";
 /// The stop of a turn the Claude CLI opened by itself (to answer a finished background task) on an account at its cap.
 /// That turn cannot move: the CLI holds the account's token and the notification it is answering. So it is stopped
 /// before it spends, with the background work still running in that CLI, and the next message starts on another
-/// account. The first line is the stop bar's headline.
+/// account if one has room. The first line is the stop bar's headline.
 pub(crate) fn followup_stopped_message(label: &str, b: &CapBlock, now_ms: i64) -> String {
     format!(
-        "{label} reached its usage cap, so this chat stopped.\nA background task finished and Claude would have answered it on {}. Background work still running on that account was stopped too. Send a message, or press Continue, to go on with another account.",
+        "{label} reached its usage cap, so this chat stopped.\nA background task finished and Claude would have answered it on {}. Background work still running on that account was stopped too. Send a message, or press Continue, to go on. It uses another account if one has room.",
         describe(label, b, now_ms)
     )
 }

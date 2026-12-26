@@ -119,7 +119,9 @@ fn candidates(db: &rusqlite::Connection, home: &std::path::Path, rows: Vec<Value
             let short=u["session"]["utilization"].as_f64().unwrap_or(if strategy=="lowest-usage" && oauth {1.} else {0.});
             let long=u["weekly"]["utilization"].as_f64().unwrap_or(if strategy=="lowest-usage" && oauth {1.} else {0.});
             let hours=u["weekly"]["resetsAt"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(168.,|t|(t.timestamp()-now) as f64/3600.);
-            ranked.push((a, short<0.95 && long<1., 0.35*(1.-short)+0.325*((1.-long)/(hours/168.).max(0.05)).min(2.)));
+            // A window that has reset since the reading is empty until it is read again, as the cap check takes it.
+            let reset=|w:&str|u[w]["resetsAt"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t|t.timestamp()<=now);
+            ranked.push((a, (short<0.95 || reset("session")) && (long<1. || reset("weekly")), 0.35*(1.-short)+0.325*((1.-long)/(hours/168.).max(0.05)).min(2.)));
         }
     Ok((ranked,unknown))
 }
@@ -129,6 +131,9 @@ fn candidates(db: &rusqlite::Connection, home: &std::path::Path, rows: Vec<Value
 /// so a caller may ask it before deciding, as a pick that consumes the rotation may not. An unreadable store counts as
 /// room: a failed look must not refuse work.
 pub(crate) async fn has_room(s: Server, fable: bool) -> bool {
+    look_for_room(s, fable).await.unwrap_or(true)
+}
+async fn look_for_room(s: Server, fable: bool) -> Result<bool, api::Failure> {
     let home = s.home.clone();
     api::db(s, move |db| {
         let now=chrono::Utc::now().timestamp();
@@ -139,7 +144,6 @@ pub(crate) async fn has_room(s: Server, fable: bool) -> bool {
         Ok(ranked.iter().any(|(_,room,_)|*room) || !unknown.is_empty())
     })
     .await
-    .unwrap_or(true)
 }
 
 /// `fable`: the turn runs on a Fable model, so each account's Fable cap counts too.
@@ -184,10 +188,12 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
 pub(super) async fn pick_for(s: Server, fable: bool) -> Result<Value, api::Failure> {
     Ok(choose(s, true, Vec::new(), fable).await?.0["data"].clone())
 }
-/// Whether `pick_for` would hand out an account now, asked without consuming the rotation. An account at its own cap is
-/// never handed out, so asked while a chat's account is capped this says whether another can take its turn (ppm/481).
+/// Whether an account with room could take a turn now, asked without consuming the rotation. An account at its own cap
+/// has none, so asked while a chat's account is capped this says whether another can take its turn (ppm/481). `pick_for`
+/// may still hand out a drained account when none has room; a turn is not moved for that (ppm/89). Unlike `has_room`, an
+/// unreadable store is a no: the turn stops, and the user's next message goes on.
 pub(super) async fn can_pick(s: Server, fable: bool) -> bool {
-    choose(s, false, Vec::new(), fable).await.is_ok_and(|r| !r.0["data"].is_null())
+    look_for_room(s, fable).await.unwrap_or(false)
 }
 /// The strategy's pick among the accounts not in `exclude`, consumed like `pick`: null when none is left. `fable`: the
 /// turn runs on a Fable model, so each account's Fable cap counts too.
@@ -632,6 +638,81 @@ mod tests {
         assert_eq!(picks(&s, 2).await, vec!["personal"; 2], "fill-first keeps the order the accounts were added in");
         // Still never null while an account is under its caps.
         assert!(!super::pick_for(s.clone(), false).await.unwrap().is_null());
+    }
+
+    /// `can_pick` promises a turn that can run: an account with room, or one not read yet, under every strategy. It is not
+    /// the fallback a pick hands out when nothing has room.
+    #[tokio::test]
+    async fn can_pick_needs_an_account_with_room() {
+        for strategy in ["lowest-usage", "fill-first", "round-robin"] {
+            let home = tempfile::tempdir().unwrap();
+            let s = crate::test_server(home.path().to_path_buf());
+            seed(&s, strategy, &[("five-hour-out", 0, 0.96, 0.3), ("week-out", 10, 0.1, 1.0)]);
+            assert!(!super::pick_for(s.clone(), false).await.unwrap().is_null(), "{strategy}: a pick still falls back to one");
+            assert!(!super::can_pick(s.clone(), false).await, "{strategy}: every account is drained");
+            assert!(!super::has_room(s.clone(), false).await, "{strategy}");
+
+            seed(&s, strategy, &[("roomy", 0, 0.94, 0.99)]);
+            assert!(super::can_pick(s.clone(), false).await, "{strategy}: one has room");
+
+            let home = tempfile::tempdir().unwrap();
+            let s = crate::test_server(home.path().to_path_buf());
+            seed(&s, strategy, &[("week-out", 0, 0.1, 1.0)]);
+            seed_unread(&s, "unread", 0);
+            assert!(super::can_pick(s.clone(), false).await, "{strategy}: an unread account counts as room, as for any new turn");
+        }
+    }
+
+    /// A window read as full that has reset since is empty until it is read again, as the cap check takes it; a full one
+    /// still running, or with no reset time, is full.
+    #[tokio::test]
+    async fn a_full_window_that_has_reset_has_room_again() {
+        let at = |ms: i64| json!(chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis() + ms).unwrap().to_rfc3339());
+        for (window, other) in [("session", "weekly"), ("weekly", "session")] {
+            for (resets, room) in [(at(-60_000), true), (at(3_600_000), false), (serde_json::Value::Null, false)] {
+                let home = tempfile::tempdir().unwrap();
+                let s = crate::test_server(home.path().to_path_buf());
+                seed(&s, "round-robin", &[("busy", 0, 0.96, 0.2)]);
+                seed_unread(&s, "reset", 0);
+                {
+                    let db = s._db_anchor.lock().unwrap();
+                    let usage = json!({window: {"utilization": 1.0, "resetsAt": resets}, other: {"utilization": 0.1}});
+                    db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('reset',?)", [usage.to_string()]).unwrap();
+                }
+                assert_eq!(super::can_pick(s.clone(), false).await, room, "{window} resets at {resets}");
+                if room {
+                    assert_eq!(picks(&s, 2).await, vec!["reset"; 2], "the pick agrees: {window}");
+                }
+            }
+        }
+    }
+
+    /// An account at a cap its owner set is no room, however empty it is; a Fable cap holds back only a Fable turn. A store
+    /// that cannot be read is no promise either, while `has_room` keeps answering yes so a failed look refuses no work.
+    #[tokio::test]
+    async fn can_pick_leaves_out_capped_accounts_and_an_unreadable_store() {
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path().to_path_buf());
+        seed(&s, "round-robin", &[("only", 0, 0.1, 0.5)]);
+        let caps = |caps: serde_json::Value| {
+            let db = s._db_anchor.lock().unwrap();
+            let mut a = super::store::account(&db, "claude", "only").unwrap().unwrap();
+            a["usageCaps"] = caps;
+            super::store::update(&db, "claude", &a).unwrap();
+        };
+        caps(json!({"weekly": 40}));
+        assert!(!super::can_pick(s.clone(), false).await, "at its weekly cap");
+        caps(json!({"fable": 40}));
+        {
+            let db = s._db_anchor.lock().unwrap();
+            let usage = json!({"session":{"utilization":0.1},"weekly":{"utilization":0.5},"weeklyScoped":[{"label":"Fable","utilization":0.6}]});
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('only',?)", [usage.to_string()]).unwrap();
+        }
+        assert!(super::can_pick(s.clone(), false).await, "the Fable cap is not this turn's");
+        assert!(!super::can_pick(s.clone(), true).await, "at its Fable cap");
+        s._db_anchor.lock().unwrap().execute_batch("DROP TABLE managed_usage").unwrap();
+        assert!(!super::can_pick(s.clone(), false).await, "no turn is moved on a guess");
+        assert!(super::has_room(s.clone(), false).await, "a failed look refuses no work");
     }
 
     /// Under lowest-usage an account PPM has not read usage for is a last resort, but inside the highest priority it
