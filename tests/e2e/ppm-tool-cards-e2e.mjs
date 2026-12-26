@@ -65,6 +65,8 @@ const resultOf = async (tool, since) => {
 
 const env = {
   HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), SHELL: "/bin/bash", LANG: "C.UTF-8",
+  // A debug ppm-server overflows the default 2 MiB worker stack on a chat turn.
+  RUST_MIN_STACK: process.env.RUST_MIN_STACK ?? "16777216",
   PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(":"),
   PPM_RS_CLAUDE_CLI: need("CLAUDE_CLI"),
   ANTHROPIC_BASE_URL: apiUrl, ANTHROPIC_API_KEY: "fixture-only-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
