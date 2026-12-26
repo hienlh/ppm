@@ -491,6 +491,11 @@ pub(crate) const PATCH_FIELDS: [&str; 3] = ["status", "usageCaps", "dailyGuardEn
 
 async fn update(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -> api::Reply {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    // A body naming none of the fields is refused up front, from the same list the Assistant's catalog is checked
+    // against, with the reference's own wording (the match below would answer the same).
+    if PATCH_FIELDS.iter().all(|k| body.get(k).is_none()) {
+        return Err(api::bad("status must be active or disabled"));
+    }
     let status = match body["status"].as_str() {
         Some("active") => Some("active"),
         Some("disabled") => Some("disabled"),

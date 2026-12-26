@@ -13,8 +13,10 @@ import { AccountsPaneMessage } from "./accounts-pane-header";
 import { AccountsSummaryStrip } from "./accounts-summary-strip";
 import { AccountsToolbar } from "./accounts-toolbar";
 import { AccountsTable } from "./accounts-table";
-import { ClaudeFableUsageLine } from "./claude-fable-usage-line";
 import { ClaudeLimitResetsButton } from "./claude-limit-resets-button";
+import { ClaudeAccountExtras } from "./account-provider-extras";
+import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
+import { claudeCapWindows } from "../../../../shared/account-usage-caps";
 import { DailyGuardRow } from "./daily-guard-row";
 import { useAccountsData } from "./use-accounts-data";
 import { useRunningChats } from "./use-running-chats";
@@ -42,6 +44,7 @@ export function ClaudeAccountsSection({ focusAccountId, onCount }: {
   const summary = useMemo(() => summarizeAccounts(rows), [rows]);
   useEffect(() => { if (!initialLoading) onCount?.({ n: summary.usable.n, of: summary.usable.of }); }, [initialLoading, summary.usable.n, summary.usable.of, onCount]);
   const entryOf = (row: AccountRow) => usages.find((u) => u.accountId === row.id);
+  const infoOf = (row: AccountRow) => accounts.find((a) => a.id === row.id);
 
   const actions: AccountRowActions = {
     ...ui.handlers,
@@ -53,12 +56,14 @@ export function ClaudeAccountsSection({ focusAccountId, onCount }: {
     },
     renderDailyGuard: (row) => {
       const guard = entryOf(row)?.usage.dailyGuard;
-      return guard ? <DailyGuardRow guard={guard} onToggle={() => ui.handlers.toggleDailyGuard(row)} /> : null;
+      return guard ? <DailyGuardRow guard={guard} onToggle={() => ui.handlers.toggleDailyGuard(row)} toggling={ui.guardTogglingId === row.id} /> : null;
     },
-    renderExtra: (row) => {
-      const e = entryOf(row);
-      return e ? <ClaudeFableUsageLine usage={e.usage} /> : null;
+    renderCaps: (row) => {
+      const info = infoOf(row);
+      return <AccountUsageCapsRow caps={info?.usageCaps} state={info?.capState} windows={claudeCapWindows(entryOf(row)?.usage ?? {}, info?.usageCaps)} onEdit={() => ui.handlers.editCaps(row)} />;
     },
+    renderRowChips: (row) => <CapReachedChip state={infoOf(row)?.capState} />,
+    renderExtra: (row) => <ClaudeAccountExtras entry={entryOf(row)} info={infoOf(row)} />,
   };
 
   const readAll = () => void reload({ refresh: true });

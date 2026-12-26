@@ -31,14 +31,15 @@ fn running_now(s: &Server) -> Vec<Running> {
         .collect()
 }
 
-/// The accounts a session is bound to, per provider. A Codex chat may be listed under its thread id;
-/// the binding is keyed by PPM's own session id, resolved the way every other binding read does.
+/// The accounts a session is bound to, per provider. The live chat list names a chat by the id its
+/// provider gave it once it has one (a Codex thread id, an Antigravity ACP session id, a Cursor CLI id),
+/// while the binding is keyed by PPM's own session id: every alias of the id is looked up.
 pub(crate) fn bindings(db: &Connection, session: &str) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = db.prepare_cached(
-        "SELECT provider, account FROM managed_session_accounts
-          WHERE session = COALESCE((SELECT id FROM codex_sessions WHERE thread_id = ?1), ?1) AND account <> ''
-          ORDER BY provider",
-    )?;
+    let sql = format!(
+        "SELECT provider, account FROM managed_session_accounts WHERE session IN {} AND account <> '' ORDER BY provider",
+        crate::basic::sessions::ALIASES_OF_P1
+    );
+    let mut stmt = db.prepare_cached(&sql)?;
     let rows = stmt.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     rows.collect()
 }
@@ -79,13 +80,18 @@ fn bound_to(db: &Connection, provider: &str, account: &str) -> rusqlite::Result<
 
 /// One line for the Assistant: the chats running on this account now, or that none is. The catalog reads only the
 /// database, so "running" is a turn in flight in this PPM's own process (`session_trace`), the same turns the live
-/// chat list shows; `running` is passed in so tests need no live turn.
+/// chat list shows; `running` is passed in so tests need no live turn. As in `items`, a chat whose recorded provider
+/// is another one (it moved) does not count here.
 pub(crate) fn running_on_text(db: &Connection, provider: &str, account: &str, running: impl Fn(&str) -> bool) -> String {
-    let ids: Vec<String> = bound_to(db, provider, account).unwrap_or_default().into_iter().filter(|s| running(s)).collect();
+    let bound: Vec<String> = bound_to(db, provider, account).unwrap_or_default().into_iter().filter(|s| running(s)).collect();
+    let meta = crate::basic::chat_status::load_metadata(db, &bound).unwrap_or_default();
+    let ids: Vec<String> = bound
+        .into_iter()
+        .filter(|id| meta.get(id).and_then(|m| m.provider_id.as_deref()).is_none_or(|p| p == provider))
+        .collect();
     if ids.is_empty() {
         return "No chat is running on this account now.".into();
     }
-    let meta = crate::basic::chat_status::load_metadata(db, &ids).unwrap_or_default();
     let names: Vec<String> = ids
         .iter()
         .map(|id| {
@@ -126,9 +132,12 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE managed_session_accounts(session TEXT NOT NULL,provider TEXT NOT NULL,account TEXT NOT NULL,PRIMARY KEY(session,provider));
              CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT);
+             CREATE TABLE antigravity_sessions(id TEXT PRIMARY KEY, acp_id TEXT);
+             CREATE TABLE cursor_sessions(id TEXT PRIMARY KEY, cli_id TEXT);
              INSERT INTO managed_session_accounts VALUES ('s1','claude','work'),('s2','claude','work'),('s3','codex','biz'),
-               ('moved','claude','old'),('moved','codex','biz'),('own','codex','');
-             INSERT INTO codex_sessions VALUES ('s3','thread-3');",
+               ('moved','claude','old'),('moved','codex','biz'),('own','codex',''),('g1','antigravity','google');
+             INSERT INTO codex_sessions VALUES ('s3','thread-3');
+             INSERT INTO antigravity_sessions VALUES ('g1','acp-9');",
         )
         .unwrap();
         db
@@ -147,6 +156,14 @@ mod tests {
         assert_eq!(out[0]["provider"], "claude");
         assert_eq!(out[0]["project"], "ppm");
         assert_eq!(out[0]["title"], "t");
+    }
+
+    #[test]
+    fn an_antigravity_chat_listed_by_its_acp_id_finds_its_binding() {
+        let db = db();
+        let out = items(&run(&["acp-9"]), |s| bindings(&db, s).unwrap(), |_| (None, Some("antigravity".into())));
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0]["provider"].as_str(), out[0]["accountId"].as_str(), out[0]["sessionId"].as_str()), (Some("antigravity"), Some("google"), Some("acp-9")));
     }
 
     #[test]

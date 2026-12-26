@@ -230,6 +230,11 @@ pub(super) async fn patch(
     raw: Bytes,
 ) -> api::Reply {
     let b = body(&raw);
+    // A body naming none of the fields is refused up front, from the same list the Assistant's catalog is checked
+    // against, with the reference's own wording (the branches below would answer the same).
+    if PATCH_FIELDS.iter().all(|k| b.get(k).is_none()) {
+        return Err(bad("status, dailyGuardEnabled or usageCaps is required"));
+    }
     if b.get("clearCreditHold").is_some() {
         if b["clearCreditHold"] != true { return Err(bad("clearCreditHold must be true")); }
         let lookup=id.clone();

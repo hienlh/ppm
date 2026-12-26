@@ -30,4 +30,8 @@ export interface AccountRowActions {
   renderExtra?: (row: AccountRow) => ReactNode;
   /** The provider's own Daily guard block for this account, when it has one to show. */
   renderDailyGuard?: (row: AccountRow) => ReactNode;
+  /** The provider's caps block (held-back line, unchecked caps, today's share, Edit). Without it a one-line summary shows. */
+  renderCaps?: (row: AccountRow) => ReactNode;
+  /** Extra chips beside the name (e.g. "Cap reached · 95%", "Fable cap reached"). */
+  renderRowChips?: (row: AccountRow) => ReactNode;
 }

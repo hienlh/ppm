@@ -50,6 +50,10 @@ export function priorityForMove(
   // Past the neighbour; when the next group sits right behind it there is no whole number in
   // between, so it shares the neighbour's rank instead (still one rank nearer the front).
   else if (nearest !== undefined) target = others.includes(nearest + sign) ? nearest : nearest + sign;
-  if (target === null || target > range.max || target < range.min) return null;
+  if (target === null) return null;
+  if (target > range.max || target < range.min) {
+    // No room past the neighbour inside the server's range: share its rank instead (still one nearer).
+    return nearest !== undefined && nearest <= range.max && nearest >= range.min ? nearest : null;
+  }
   return target;
 }

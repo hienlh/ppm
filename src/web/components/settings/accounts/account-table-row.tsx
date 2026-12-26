@@ -4,7 +4,7 @@
  * that cannot be read (signed out, usage unreadable) says so across the window columns, with the
  * button that fixes it.
  */
-import { ChevronUp, CircleHelp, LogIn, MoreHorizontal, RefreshCw } from "@/lib/icons";
+import { ChevronUp, CircleHelp, LogIn, MoreHorizontal, RefreshCw, TriangleAlert } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { TEXT_BUTTON, ICON_CONTROL_SIZE } from "@/lib/control-size";
@@ -28,7 +28,7 @@ function ProblemCell({ row, actions, span }: { row: AccountRow; actions: Account
       <Icon className={`size-3.5 shrink-0 ${relogin ? "text-error" : "text-warning"}`} />
       <span className="flex min-w-0 flex-col"><span className="truncate">{title}</span><span className="truncate text-[11px] text-text-subtle">{detail}</span></span>
       <span className="flex-1" />
-      {relogin && actions.signIn && (
+      {relogin && actions.signIn && row.capabilities.signIn && (
         <Button size="sm" variant="destructive" className={TEXT_BUTTON} onClick={(e) => { stop(e); actions.signIn?.(row); }}><LogIn className="size-3.5" />Sign in again</Button>
       )}
       {!relogin && actions.refreshUsage && row.capabilities.refreshOne && (
@@ -71,6 +71,10 @@ export function AccountTableRow({ row, layout, open, onToggleOpen, actions, chat
         <div className={`flex min-w-0 items-center gap-1.5 text-[13px] font-medium ${dim ? "text-text-subtle" : ""}`}>
           <span className="truncate" data-testid="account-name">{row.name}</span>
           <AccountStatePill row={row} />
+          {actions.renderRowChips?.(row)}
+          {row.usageError && !problem && (
+            <span title={row.usageError} aria-label={row.usageError} data-testid="account-read-failed"><TriangleAlert className="size-3.5 shrink-0 text-warning" /></span>
+          )}
           {layout.chatsAsChip && <AccountChatsChip row={row} chats={chats} asPill />}
           {layout.resetsAsChip && <FreeResetsChip row={row} />}
         </div>
@@ -81,10 +85,10 @@ export function AccountTableRow({ row, layout, open, onToggleOpen, actions, chat
         : windowCols.map((k) => <AccountWindowCell key={k} window={win(k)} row={row} testId={`account-window-${k}`} />)}
       {layout.columns.includes("resets") && <FreeResetsCell row={row} />}
       {layout.columns.includes("chats") && <span onClick={stop}><AccountChatsChip row={row} chats={chats} /></span>}
-      <span onClick={stop} className="flex items-center">
+      <span onClick={stop} className="flex items-center" title={row.switchLocked}>
         <Switch
           checked={row.on}
-          disabled={actions.togglingId === row.id}
+          disabled={actions.togglingId === row.id || !!row.switchLocked}
           onCheckedChange={() => actions.toggle(row)}
           aria-label={row.on ? `Switch ${row.name} off` : `Switch ${row.name} on`}
           className="cursor-pointer"

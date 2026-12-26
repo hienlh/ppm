@@ -6,10 +6,10 @@
  * brought up to now first, as the Antigravity app shows them. No rename, no priority.
  */
 import type { LimitBucket, ScopedLimitBucket, UsageInfo } from "../../../types/chat";
-import { capOf, type AgyCapState, type AgyGroup, type AgyUsageCaps } from "../../../shared/account-usage-caps";
+import { AGY_GROUPS, capOf, type AgyCapState, type AgyGroup, type AgyUsageCaps } from "../../../shared/account-usage-caps";
 import { currentAntigravityUsage, isAntigravityUsageStale } from "../antigravity-usage-view";
 import { ALL_CAPABILITIES, toPct, type AccountRow, type UsageWindow } from "./account-row-model";
-import { accountState, fullWindowResetsAt } from "./account-state";
+import { accountState, fullWindowResetsAt, isWindowFull } from "./account-state";
 
 /** The list route's record. `authFailed` is sent by servers that report a refused Google sign-in. */
 export interface AntigravityAccountRecord {
@@ -61,10 +61,14 @@ export function antigravityRows(
   return accounts.map((a) => {
     const read = usages[a.id];
     const windows = antigravityWindows(a, read, now);
-    const blocks = Object.values(a.capState?.groups ?? {}).map((s) => s?.blocked).filter(Boolean);
-    // Every group held means no turn can run; one group held still serves the other's models.
-    const allHeld = blocks.length > 0 && blocks.length >= Object.keys(a.capState?.groups ?? {}).length;
-    const holdUntil = allHeld ? blocks.map((b) => b?.resetsAt ?? "").sort().pop() || undefined : fullWindowResetsAt(windows.slice(0, 2));
+    // Each model group runs on its own quota: one group full (or held by its cap) still serves the
+    // other group's models, so the account is held only when both known groups are.
+    const groupOfWindow = (w: UsageWindow): AgyGroup => (w.key === "5h" || w.key === "week" ? "gemini" : capGroup(w.label));
+    const groupHeld = (g: AgyGroup) => !!a.capState?.groups?.[g]?.blocked || windows.some((w) => groupOfWindow(w) === g && isWindowFull(w, now));
+    const allHeld = AGY_GROUPS.every(groupHeld);
+    const capTimes = AGY_GROUPS.map((g) => a.capState?.groups?.[g]?.blocked?.resetsAt).filter((t): t is string => !!t);
+    const holdUntil = allHeld ? [...capTimes, fullWindowResetsAt(windows, now) ?? ""].filter(Boolean).sort().pop() : undefined;
+    const capBlock = AGY_GROUPS.map((g) => a.capState?.groups?.[g]?.blocked).find(Boolean);
     const on = a.status !== "disabled";
     const stale = isAntigravityUsageStale(read?.lastFetchedAt, now);
     return {
@@ -72,18 +76,22 @@ export function antigravityRows(
       id: a.id,
       name: a.label || a.email || a.id,
       email: a.email ?? undefined,
-      plan: a.planType ?? undefined,
+      plan: [a.id === "default" ? "~/.gemini" : "Google", a.planType].filter(Boolean).join(" · "),
       on,
-      state: accountState({ on, relogin: !!a.authFailed, holdUntil, capBlocked: allHeld, usageUnknown: !read?.lastFetchedAt || stale, windows: windows.slice(0, 2) }, now),
+      state: accountState({ on, relogin: !!a.authFailed, holdUntil, capBlocked: allHeld, usageUnknown: !read?.lastFetchedAt || stale, blocking: [], watched: windows }, now),
       isNext: a.id === nextAccountId,
       windows,
       holdUntil,
-      holdReason: allHeld ? blocks[0]?.message : undefined,
+      holdReason: allHeld ? capBlock?.message ?? "every model group is at its limit" : undefined,
       freeResets: [],
       dailyGuardEnabled: !!a.dailyGuardEnabled,
       usageReadAt: read?.lastFetchedAt,
       usageError: stale ? "Usage has not been read for a while; the bars show the last reading." : undefined,
-      capabilities: { ...ALL_CAPABILITIES, rename: false, priority: false, tokenTest: false, profile: false, export: false, refreshOne: false },
+      capabilities: {
+        ...ALL_CAPABILITIES, rename: false, priority: false, tokenTest: false, profile: false, export: false, refreshOne: false,
+        // The local ~/.gemini sign-in belongs to Antigravity itself: switch it off here, never remove or re-sign it.
+        remove: a.id !== "default", signIn: a.id !== "default",
+      },
     };
   });
 }

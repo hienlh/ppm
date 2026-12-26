@@ -72,6 +72,10 @@ pub(crate) fn plan(args: &Value) -> Result<Planned, String> {
         },
         "query_log_clear" => p("DELETE", "/api/settings/query-audit/logs".into(), None, "Storage → Clear all query logs".into(), Some("It deletes the query log for good")),
         // One account, or with no `accountId` every Claude account: Settings → Accounts' "Read all usage now".
+        // Only a missing (or null) `accountId` means every account; one given but empty or not a string is refused.
+        "claude_usage_refresh" if !args["accountId"].is_null() && text(args, "accountId").is_none() => {
+            return Err("`accountId` is missing or not valid.".into());
+        }
         "claude_usage_refresh" => match text(args, "accountId") {
             None => p("GET", ALL_USAGE_REFRESH.into(), None, "Accounts > Claude > Read every account's usage now (scope-limited tokens use a one-token Haiku probe)".into(), None),
             Some(account) if id(account) => {
@@ -263,6 +267,10 @@ mod tests {
         assert_eq!((all.method, all.path.as_str(), all.body.clone(), all.always_ask), ("GET", "/api/accounts/usage?refresh=1", None, None));
         assert!(route_allowed(all.method, &all.path));
         assert!(plan(&json!({"action":"claude_usage_refresh","accountId":"../x"})).is_err(), "a bad id is refused, not read as every account");
+        for bad in [json!(""), json!("  "), json!(7)] {
+            assert!(plan(&json!({"action":"claude_usage_refresh","accountId":bad})).is_err(), "{bad} is refused, not read as every account");
+        }
+        assert_eq!(planned(json!({"action":"claude_usage_refresh","accountId":null})).path, "/api/accounts/usage?refresh=1");
         assert!(!route_allowed("GET", "/api/accounts/usage?refresh=1&x=1"));
         assert!(!route_allowed("POST","/api/accounts/../usage/refresh"));
         assert_eq!(planned(json!({"action":"claude_limit_reset","accountId":"a-1","grantId":"g-1"})),

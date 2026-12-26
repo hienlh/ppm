@@ -10,7 +10,7 @@ import type { LimitBucket } from "../../../types/chat";
 import { capOf } from "../../../shared/account-usage-caps";
 import { codexPlanLabel } from "../../../shared/codex-plan-label";
 import { ALL_CAPABILITIES, secondsToIso, toPct, type AccountRow, type FreeReset, type UsageWindow } from "./account-row-model";
-import { accountState, fullWindowResetsAt } from "./account-state";
+import { accountState, fullWindowResetsAt, settleWindow } from "./account-state";
 
 /** The usage map's entries also carry the read time, which the hook's type leaves out. */
 export type CodexUsage = Usage & { lastFetchedAt?: string };
@@ -43,21 +43,23 @@ export function codexRows(
 ): AccountRow[] {
   return accounts.map((a) => {
     const u = usages[a.id];
-    const windows = codexWindows(a, u);
+    const windows = codexWindows(a, u).map((w) => settleWindow(w, now));
     const blocked = a.capState?.blocked ?? null;
     // A credit hold counts while not cleared and not past its end (no end = until cleared), as the chat's switcher reads it.
     const hold = a.creditHold && !a.creditHold.clearedAt && (a.creditHold.until == null || a.creditHold.until * 1000 > now) ? a.creditHold : undefined;
-    const holdUntil = blocked?.resetsAt ?? secondsToIso(hold?.until) ?? fullWindowResetsAt(windows);
+    const holdUntil = blocked?.resetsAt ?? secondsToIso(hold?.until) ?? fullWindowResetsAt(windows, now);
     const on = a.status !== "disabled";
     const relogin = !!a.signedOut;
+    // An API key has no rate-limit windows to read, so an empty reading is normal for it, not something to fix.
     const isApiKey = a.type !== "chatgpt";
+    const usageUnknown = !isApiKey && windows.every((w) => w.usedPct == null);
     return {
       provider: "codex",
       id: a.id,
       name: a.label || a.id,
       plan: isApiKey ? "API key" : codexPlanLabel(a.planType) ?? undefined,
       on,
-      state: accountState({ on, relogin, holdUntil, capBlocked: !!blocked || !!hold, usageUnknown: windows.every((w) => w.usedPct == null), windows }, now),
+      state: accountState({ on, relogin, holdUntil, capBlocked: !!blocked || !!hold, usageUnknown, blocking: windows, watched: windows }, now),
       isNext: a.id === nextAccountId,
       windows,
       holdUntil,
@@ -65,7 +67,7 @@ export function codexRows(
       freeResets: codexFreeResets(u),
       dailyGuardEnabled: !!a.dailyGuardEnabled,
       usageReadAt: u?.lastFetchedAt,
-      capabilities: { ...ALL_CAPABILITIES, rename: false, priority: false, tokenTest: false, profile: false, export: false, refreshOne: false },
+      capabilities: { ...ALL_CAPABILITIES, rename: false, priority: false, tokenTest: false, profile: false, export: false, refreshOne: false, signIn: !isApiKey },
     };
   });
 }

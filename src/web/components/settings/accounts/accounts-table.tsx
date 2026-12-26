@@ -47,10 +47,17 @@ export function AccountsTable({ provider, rows, openId, onOpenChange, actions, c
   const width = widthOverride ?? (measured || 1000);
   const layout = tableLayout(width, provider, rows);
 
-  // Esc closes the open row.
+  // Esc closes the open row and gives focus back to its button, unless the Esc was for a dialog or
+  // menu on top (that one closes alone).
   useEffect(() => {
     if (!openId) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onOpenChange(null); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"]')) return;
+      const button = ref.current?.querySelector<HTMLElement>(`[data-account-id="${CSS.escape(openId)}"] [data-testid="account-open"]`);
+      onOpenChange(null);
+      button?.focus();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [openId, onOpenChange]);

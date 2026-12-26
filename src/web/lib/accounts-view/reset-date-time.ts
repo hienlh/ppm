@@ -14,7 +14,7 @@ function parts(iso: string, opts: Intl.DateTimeFormatOptions, zone: ZoneOption):
   const at = new Date(iso);
   if (!Number.isFinite(at.getTime())) return null;
   const out: Record<string, string> = {};
-  for (const p of new Intl.DateTimeFormat("en-GB", { ...opts, timeZone: zone.timeZone }).formatToParts(at)) out[p.type] = p.value;
+  for (const p of new Intl.DateTimeFormat("en-US", { ...opts, timeZone: zone.timeZone }).formatToParts(at)) out[p.type] = p.value;
   return out;
 }
 
@@ -52,6 +52,6 @@ export function daysLeft(iso: string | null | undefined, now = Date.now()): numb
 
 /** The viewer's zone as the table footer names it: "GMT+7". */
 export function zoneLabel(zone: ZoneOption = {}, now = Date.now()): string {
-  const p = new Intl.DateTimeFormat("en-GB", { timeZoneName: "shortOffset", timeZone: zone.timeZone }).formatToParts(new Date(now));
+  const p = new Intl.DateTimeFormat("en-US", { timeZoneName: "shortOffset", timeZone: zone.timeZone }).formatToParts(new Date(now));
   return p.find((x) => x.type === "timeZoneName")?.value ?? "local time";
 }

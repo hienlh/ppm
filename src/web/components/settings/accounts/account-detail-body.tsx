@@ -7,11 +7,11 @@
  * on a phone) and lays itself out by its own width, three columns when wide, two with the account
  * band underneath when narrower, one on a phone.
  */
-import { ArrowDown, ArrowUp, Clock, Download, Eye, FlaskConical, Gauge, Pencil, Trash2 } from "@/lib/icons";
+import { ArrowDown, ArrowUp, Clock, Download, Eye, FlaskConical, Gauge, Pencil, RefreshCw, Trash2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import type { AccountRow } from "@/lib/accounts-view/account-row-model";
-import { daysLeft, formatResetDateTime, formatTimeLeft } from "@/lib/accounts-view/reset-date-time";
+import { daysLeft, formatDay, formatResetDateTime, formatTimeLeft } from "@/lib/accounts-view/reset-date-time";
 import { formatLastUpdated } from "./account-usage-format";
 import { UsageMeter, UsagePct } from "./account-window-cell";
 import type { AccountRowActions } from "./account-row-actions";
@@ -28,11 +28,14 @@ function Limits({ row }: { row: AccountRow }) {
           <UsageMeter pct={w.usedPct} cap={w.capPct} dim={!row.on} />
           <UsagePct pct={w.usedPct} dim={!row.on} />
           <span className="col-start-2 col-end-4 text-[11px] text-text-subtle">
-            {w.resetsAt ? <>Resets <b className="font-medium text-text-secondary">{formatResetDateTime(w.resetsAt)}</b> · {formatTimeLeft(w.resetsAt)}</> : w.usedPct == null ? "No reading" : "Starts on first turn"}
+            {w.resetsAt && Date.parse(w.resetsAt) <= Date.now()
+              ? "Refilled; waiting to re-read"
+              : w.resetsAt ? <>Resets <b className="font-medium text-text-secondary">{formatResetDateTime(w.resetsAt)}</b> · {formatTimeLeft(w.resetsAt)}</> : w.usedPct == null ? "No reading" : "Starts on first turn"}
             {w.capPct != null && ` · cap ${w.capPct}%`}
           </span>
         </div>
       ))}
+      {row.usageError && <p className="text-[11px] leading-snug text-warning" data-testid="usage-read-error">{row.usageError}</p>}
       {row.state === "held" && row.holdUntil && (
         <div className="flex items-start gap-2 rounded-md border border-error/30 bg-error/5 p-2 text-xs" data-testid="account-hold">
           <Clock className="mt-0.5 size-3.5 shrink-0 text-error" />
@@ -53,7 +56,8 @@ function ResetsAndCaps({ row, actions }: { row: AccountRow; actions: AccountRowA
     <section className="flex min-w-0 flex-col gap-2" data-testid="account-detail-resets">
       <h5 className={LABEL}>Free resets &amp; caps</h5>
       {actions.renderResets?.(row)}
-      {row.capabilities.caps && actions.editCaps && (
+      {row.capabilities.caps && actions.renderCaps?.(row)}
+      {row.capabilities.caps && !actions.renderCaps && actions.editCaps && (
         <div className="flex items-center gap-2 text-xs">
           <Gauge className="size-3.5 shrink-0 text-text-subtle" />
           <span className="min-w-0 flex-1 truncate">Caps: {capsText(row)}</span>
@@ -76,10 +80,11 @@ function ResetsAndCaps({ row, actions }: { row: AccountRow; actions: AccountRowA
 
 function Facts({ row }: { row: AccountRow }) {
   const days = daysLeft(row.signInEndsAt);
+  const ends = formatDay(row.signInEndsAt);
   const facts: [string, string][] = [
     ["Email", row.email ?? "—"],
-    ["Plan", row.plan ?? "—"],
-    ["Sign-in", days == null ? "—" : days < 0 ? "ended" : `${days} day${days === 1 ? "" : "s"} left`],
+    [row.org ? "Org · plan" : "Plan", [row.org, row.plan].filter(Boolean).join(" · ") || "—"],
+    ["Sign-in", days == null ? "—" : days < 0 ? `ended ${ends}` : `${days} day${days === 1 ? "" : "s"} left · ends ${ends}`],
     ["Usage read", row.usageReadAt ? formatLastUpdated(Date.parse(row.usageReadAt)) ?? "—" : "never"],
   ];
   return (
@@ -103,8 +108,14 @@ function AccountActionsRow({ row, actions }: { row: AccountRow; actions: Account
       {c.export && actions.export && <Button size="sm" variant="outline" className={TEXT_BUTTON} onClick={() => actions.export?.(row)}><Download className="size-3.5" />Export</Button>}
       {c.tokenTest && actions.testToken && <Button size="sm" variant="outline" className={TEXT_BUTTON} onClick={() => actions.testToken?.(row)}><FlaskConical className="size-3.5" />Test token</Button>}
       {c.profile && actions.profile && <Button size="sm" variant="outline" className={TEXT_BUTTON} onClick={() => actions.profile?.(row)}><Eye className="size-3.5" />Profile</Button>}
+      {c.refreshOne && actions.refreshUsage && (
+        <Button size="sm" variant="outline" className={TEXT_BUTTON} disabled={actions.refreshingId === row.id} onClick={() => actions.refreshUsage?.(row)}
+          title="Read this account now. Scope-limited tokens use a one-token Haiku request." data-testid="account-refresh-usage">
+          <RefreshCw className={`size-3.5 ${actions.refreshingId === row.id ? "animate-spin" : ""}`} />{actions.refreshingId === row.id ? "Reading usage..." : "Refresh usage"}
+        </Button>
+      )}
       <span className="flex-1" />
-      <Button size="sm" variant="ghost" className={`${TEXT_BUTTON} text-error hover:text-error`} onClick={() => actions.remove(row)} data-testid="account-remove"><Trash2 className="size-3.5" />Remove</Button>
+      {c.remove && <Button size="sm" variant="ghost" className={`${TEXT_BUTTON} text-error hover:text-error`} onClick={() => actions.remove(row)} data-testid="account-remove"><Trash2 className="size-3.5" />Remove</Button>}
     </div>
   );
 }

@@ -29,8 +29,10 @@ describe("codex rows", () => {
 
   test("signed out, switched off, API key, and no rename or priority", () => {
     const rows = codexRows([codex("a", { signedOut: true }), codex("b", { status: "disabled" }), codex("c", { type: "apikey" })], {}, "c", NOW);
-    expect(rows.map((r) => r.state)).toEqual(["relogin", "off", "unknown"]);
+    // An API key has no windows to read: that is normal for it, not something the user must fix.
+    expect(rows.map((r) => r.state)).toEqual(["relogin", "off", "ready"]);
     expect(rows[2].plan).toBe("API key");
+    expect(rows[2].capabilities.signIn).toBe(false);
     expect(rows[2].isNext).toBe(true);
     expect(rows[0].capabilities.rename || rows[0].capabilities.priority).toBe(false);
     expect(rows[0].rank).toBeUndefined();

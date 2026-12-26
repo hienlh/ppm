@@ -6,6 +6,7 @@
 import { barColor, pctColor } from "./account-usage-format";
 import type { AccountRow, UsageWindow } from "@/lib/accounts-view/account-row-model";
 import { formatResetDateTime, formatTimeLeft } from "@/lib/accounts-view/reset-date-time";
+import { isWindowFull } from "@/lib/accounts-view/account-state";
 
 export function UsageMeter({ pct, cap, dim }: { pct: number | null; cap?: number; dim?: boolean }) {
   if (pct == null) return <div className="h-1 flex-1 rounded-full border border-dashed border-border" aria-label="No reading" />;
@@ -26,8 +27,12 @@ export function UsagePct({ pct, dim }: { pct: number | null; dim?: boolean }) {
 export function windowNote(w: UsageWindow, row: AccountRow, now = Date.now()): { text: string; tone: "plain" | "error" } {
   if (!row.on) return { text: "Not in rotation", tone: "plain" };
   if (w.usedPct == null) return { text: "No reading", tone: "plain" };
-  if (row.state === "held" && w.usedPct >= 100 && row.holdUntil) return { text: `Held until ${formatResetDateTime(row.holdUntil) ?? "—"}`, tone: "error" };
   const at = formatResetDateTime(w.resetsAt);
+  if (isWindowFull(w, now)) {
+    // A full 5-hour or weekly window holds the whole account; a full per-model window only stops that model.
+    const whole = row.state === "held" && row.holdUntil && (w.key === "5h" || w.key === "week");
+    return whole ? { text: `Held until ${formatResetDateTime(row.holdUntil) ?? "—"}`, tone: "error" } : { text: `Full until ${at ?? "—"}`, tone: "error" };
+  }
   if (w.usedPct === 0 && !at) return { text: "Starts on first turn", tone: "plain" };
   if (w.resetsAt && Date.parse(w.resetsAt) <= now) return { text: "Refilled; waiting to re-read", tone: "plain" };
   return { text: at ?? "—", tone: "plain" };

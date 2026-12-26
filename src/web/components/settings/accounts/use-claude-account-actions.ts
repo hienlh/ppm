@@ -16,6 +16,7 @@ export function useClaudeAccountActions(accounts: AccountInfo[], usages: Account
   const [message, setMessage] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [guardTogglingId, setGuardTogglingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; display: string } | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ id: string; current: string } | null>(null);
   const [priorityTarget, setPriorityTarget] = useState<{ id: string; name: string; current: number } | null>(null);
@@ -91,7 +92,10 @@ export function useClaudeAccountActions(accounts: AccountInfo[], usages: Account
       id: row.id, name: row.name, caps: info(row.id)?.usageCaps,
       windows: claudeCapWindows(entry(row.id)?.usage ?? {}, info(row.id)?.usageCaps),
     }),
-    toggleDailyGuard: (row: AccountRow) => void patchAndSay(row.id, { dailyGuardEnabled: !row.dailyGuardEnabled }),
+    toggleDailyGuard: (row: AccountRow) => {
+      setGuardTogglingId(row.id);
+      void patchAndSay(row.id, { dailyGuardEnabled: !row.dailyGuardEnabled }).finally(() => setGuardTogglingId(null));
+    },
     export: (row: AccountRow) => { setExportPreselect(row.id); setDialog("export"); },
     testToken: () => setDialog("token-test"),
     profile: (row: AccountRow) => {
@@ -104,7 +108,7 @@ export function useClaudeAccountActions(accounts: AccountInfo[], usages: Account
   };
 
   return {
-    handlers, message, setMessage, dialog, setDialog, signInAgainFor, setSignInAgainFor, exportPreselect, setExportPreselect,
+    handlers, guardTogglingId, message, setMessage, dialog, setDialog, signInAgainFor, setSignInAgainFor, exportPreselect, setExportPreselect,
     deleteTarget, setDeleteTarget, confirmDelete, renameTarget, setRenameTarget, saveRename,
     priorityTarget, setPriorityTarget, capsTarget, setCapsTarget, profileView, setProfileView, patchAndSay,
   };

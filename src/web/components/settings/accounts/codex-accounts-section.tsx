@@ -21,6 +21,8 @@ import { CodexSignInAgainDialog } from "./codex-sign-in-again-dialog";
 import { CodexResetCreditButton } from "./codex-reset-credit-button";
 import { DailyGuardRow } from "./daily-guard-row";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
+import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
+import { CodexAccountExtras } from "./account-provider-extras";
 import { useRunningChats } from "./use-running-chats";
 import type { AccountRowActions } from "./account-row-actions";
 import { DAILY_WINDOWS, type CapWindow } from "../../../../shared/account-usage-caps";
@@ -62,6 +64,14 @@ export function CodexAccountsSection({ focusAccountId, onCount }: {
       const guard = c.usages[row.id]?.dailyGuard;
       return guard ? <DailyGuardRow guard={guard} onToggle={() => void c.toggleDailyGuard(row.id, guard.enabled)} toggling={c.toggling.has(row.id)} /> : null;
     },
+    renderCaps: (row) => {
+      const a = account(row);
+      if (!a) return null;
+      const windows = codexCapWindows(c.usages[a.id] ?? {});
+      return <AccountUsageCapsRow caps={a.usageCaps} state={a.capState} windows={windows} onEdit={() => setCapsFor({ account: a, windows })} />;
+    },
+    renderRowChips: (row) => <CapReachedChip state={account(row)?.capState} />,
+    renderExtra: (row) => <CodexAccountExtras usage={c.usages[row.id]} creditHold={account(row)?.creditHold} />,
   };
   const more = [
     { key: "export", label: "Export backup…", icon: Download, onSelect: () => setDialog("export") },

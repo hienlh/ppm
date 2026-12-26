@@ -7,7 +7,7 @@ import type { ClaudeLimitResetGrant, LimitBucket } from "../../../types/chat";
 import { capOf } from "../../../shared/account-usage-caps";
 import { priorityOf } from "../../../shared/account-priority";
 import { ALL_CAPABILITIES, secondsToIso, toPct, type AccountRow, type FreeReset, type UsageWindow } from "./account-row-model";
-import { accountState, fullWindowResetsAt } from "./account-state";
+import { accountState, fullWindowResetsAt, settleWindow, usageIsUnknown } from "./account-state";
 import { priorityRanks } from "./account-rank";
 
 /** A sign-in ending within this long warns, as the card always has. */
@@ -78,11 +78,17 @@ export function claudeRows(
   const ranks = priorityRanks(accounts.map((a) => ({ id: a.id, priority: priorityOf(a) })));
   return accounts.map((info) => {
     const entry = byId.get(info.id);
-    const windows = claudeWindows(info, entry);
+    const windows = claudeWindows(info, entry).map((w) => settleWindow(w, now));
+    // Only these stop every turn; Fable, Opus, Sonnet and scoped weeklies stop their own model only.
+    const blocking = windows.filter((w) => w.key === "5h" || w.key === "week");
     const relogin = claudeNeedsSignIn(info, now);
     const blocked = info.capState?.blocked ?? null;
-    const holdUntil = secondsToIso(info.limitUntil) ?? blocked?.resetsAt ?? fullWindowResetsAt(windows);
-    const neverRead = !entry?.usage.lastFetchedAt && windows.length === 0;
+    // Parked after hitting a limit (cooldown parking): chats skip it until then.
+    const parkedUntil = info.status === "cooldown" && (info.cooldownUntil ?? 0) * 1000 > now ? secondsToIso(info.cooldownUntil) : undefined;
+    const holdUntil = secondsToIso(info.limitUntil) ?? blocked?.resetsAt ?? parkedUntil ?? fullWindowResetsAt(blocking, now);
+    // An API key has no usage to read (the server keeps its card neutral on purpose), so it never needs the user for that.
+    const apiKey = !info.expiresAt || entry?.isOAuth === false;
+    const usageUnknown = !apiKey && usageIsUnknown(entry?.usage.lastFetchedAt, !!entry?.usageError, now);
     const signInEnds = secondsToIso(info.grantExpiresAt);
     const on = info.status !== "disabled";
     return {
@@ -90,11 +96,12 @@ export function claudeRows(
       id: info.id,
       name: info.label || info.email || info.profileData?.account?.email || info.id,
       email: info.email ?? info.profileData?.account?.email ?? undefined,
+      org: info.profileData?.organization?.name ?? undefined,
       plan: claudePlan(info),
       rank: ranks.get(info.id),
       priority: priorityOf(info),
       on,
-      state: accountState({ on, relogin, holdUntil, capBlocked: !!blocked, usageUnknown: !!entry?.usageError || neverRead, windows }, now),
+      state: accountState({ on, relogin, holdUntil, capBlocked: !!blocked, usageUnknown, blocking, watched: blocking }, now),
       isNext: info.id === nextAccountId,
       windows,
       holdUntil,
@@ -104,10 +111,12 @@ export function claudeRows(
       signInEndsAt: signInEnds,
       signInWarn: !!signInEnds && Date.parse(signInEnds) - now < SIGN_IN_WARN_MS,
       usageReadAt: entry?.usage.lastFetchedAt,
-      usageError: entry?.usageError?.message,
+      usageError: entry?.usageError ? `Last usage read failed: ${entry.usageError.message}` : undefined,
       sameAs: info.sameAccountAs?.map((s) => s.label || s.id),
-      // A dead token can neither be exported nor tested usefully; the old card refused the same.
-      capabilities: { ...ALL_CAPABILITIES, export: !relogin, tokenTest: !relogin },
+      // A dead token can neither be exported nor tested usefully, and an API key has no sign-in to
+      // export or usage to refresh; the old card refused the same.
+      capabilities: { ...ALL_CAPABILITIES, export: !relogin && !apiKey && info.hasRefreshToken, tokenTest: !relogin, refreshOne: !apiKey, profile: !!info.profileData },
+      switchLocked: info.status === "cooldown" ? "Parked after reaching a limit; it comes back by itself" : undefined,
     };
   });
 }

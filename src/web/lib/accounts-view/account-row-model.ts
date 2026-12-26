@@ -46,6 +46,10 @@ export interface FreeReset {
 
 export interface AccountCapabilities {
   rename: boolean;
+  /** Removing it here (the local ~/.gemini sign-in belongs to Antigravity itself). */
+  remove: boolean;
+  /** Signing in again from here (an API key or the local ~/.gemini sign-in cannot). */
+  signIn: boolean;
   priority: boolean;
   export: boolean;
   tokenTest: boolean;
@@ -60,6 +64,8 @@ export interface AccountRow {
   id: string;
   name: string;
   email?: string;
+  /** The organization the login belongs to, when the provider says. */
+  org?: string;
   /** Plan or tier as the provider names it ("Max 20x", "Business", "API key"). */
   plan?: string;
   /** Claude only: the order chats try accounts in, 1 first; equal priority shares a number. */
@@ -86,6 +92,8 @@ export interface AccountRow {
   /** Other accounts that are the same provider login. */
   sameAs?: string[];
   capabilities: AccountCapabilities;
+  /** Why the on/off switch cannot be used now (a Claude account parked after a limit comes back by itself). */
+  switchLocked?: string;
   /**
    * Projects this account may serve. Left undefined until per-project allowed accounts exist;
    * undefined means every project, as today.
@@ -95,7 +103,7 @@ export interface AccountRow {
 
 /** What every provider can do; adapters switch off what theirs cannot. */
 export const ALL_CAPABILITIES: AccountCapabilities = {
-  rename: true, priority: true, export: true, tokenTest: true, profile: true, caps: true, dailyGuard: true, refreshOne: true,
+  rename: true, remove: true, signIn: true, priority: true, export: true, tokenTest: true, profile: true, caps: true, dailyGuard: true, refreshOne: true,
 };
 
 /** A 0–1 utilization as whole percent, or null when absent or not a number. */
