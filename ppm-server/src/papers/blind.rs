@@ -54,7 +54,8 @@ pub(crate) fn parse(args: &Value) -> Result<Verdict, String> {
 pub(crate) fn record(db: &Connection, v: &Verdict, checker: &str, now: i64) -> rusqlite::Result<i64> {
     db.execute(
         "INSERT INTO approval_blind_checks(repo,pr,commit_sha,verdict,checker_chat,cases_json,sources_json,note,at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![v.repo, v.pr, v.commit, v.verdict, checker, v.cases.to_string(), v.sources.to_string(), v.note, now],
+        // A PR number is at most 99,999,999 (`parse`): SQLite stores it as an i64.
+        params![v.repo, v.pr as i64, v.commit, v.verdict, checker, v.cases.to_string(), v.sources.to_string(), v.note, now],
     )?;
     Ok(db.last_insert_rowid())
 }
@@ -63,7 +64,7 @@ pub(crate) fn record(db: &Connection, v: &Verdict, checker: &str, now: i64) -> r
 /// checker, or why not (no eligible check, or one that found differences or was unsure).
 pub(crate) fn passes(db: &Connection, repo: &str, pr: u64, commit: &str, excluded: &[String]) -> rusqlite::Result<Result<String, String>> {
     let mut st = db.prepare("SELECT verdict, checker_chat FROM approval_blind_checks WHERE repo=?1 AND pr=?2 AND commit_sha=?3 ORDER BY at DESC, id DESC")?;
-    let rows: Vec<(String, String)> = st.query_map(params![repo, pr, commit.to_ascii_lowercase()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<(String, String)> = st.query_map(params![repo, i64::try_from(pr).unwrap_or(-1), commit.to_ascii_lowercase()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     // Every id the excluded chats go by: a Codex chat's PPM row id and its thread id are the same chat.
     let mut excluded_ids: Vec<String> = vec![];
     for e in excluded {

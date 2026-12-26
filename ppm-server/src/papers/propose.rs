@@ -6,6 +6,7 @@ use crate::{api, Server};
 use serde_json::{json, Value};
 
 /// The terms of a proposal: the target, the chat that may present it, the window and the uses.
+#[derive(Debug)]
 pub(crate) struct Terms {
     pub target: target::Target,
     pub chat: String,
