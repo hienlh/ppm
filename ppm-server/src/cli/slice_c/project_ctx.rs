@@ -558,7 +558,8 @@ pub(crate) async fn api_download(
     // In an AI chat's shell the chat's own token, and the database is not opened for the user's (`ai_chat_shell`).
     let chat_token = ai_chat_shell::chat_token_from_env();
     let (bearer, config_port) =
-        ai_chat_shell::credential_for(ctx, chat_token.as_deref()).map_err(ClientError::ServerRefused)?;
+        ai_chat_shell::credential_for(ctx, chat_token.as_deref(), ai_chat_shell::ai_chat_mark_from_env())
+            .map_err(ClientError::ServerRefused)?;
     let preferred = env::var(INSTANCE_ENV).ok().filter(|s| !s.is_empty());
     let supervisor_status = ctx.read_supervisor_status();
     let discovery = discover_server(&DiscoveryInput {

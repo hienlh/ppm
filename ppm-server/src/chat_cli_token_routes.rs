@@ -50,8 +50,14 @@ fn fills(pattern: &str, path: &str, project: &str) -> Option<bool> {
     Some(own_project)
 }
 
+/// The 403 a chat token gets for a route it does not reach. It names the tools that took over what a chat's `ppm` used
+/// to do, since a chat that ran the command does not otherwise know they exist.
+pub(crate) const ROUTE_REFUSAL: &str = "This needs the user, or a PPM tool: send_to_session / create_session for chats, \
+     ext_list / ext_run / ext_install, git_worktree, design_create, session_stop / session_delete. A chat's PPM token \
+     cannot do it from the shell.";
+
 /// Lets a chat-token request through to one of `ROUTES` for the chat's own project; refuses everything else with a 403
-/// that tells the chat to use a PPM tool or ask the user.
+/// that tells the chat which PPM tool to use or to ask the user.
 pub(crate) fn admit(method: &Method, path: &str, caller: &Caller) -> Result<(), Failure> {
     let Caller::Chat { session, project } = caller;
     let mut other_project = false;
@@ -70,7 +76,7 @@ pub(crate) fn admit(method: &Method, path: &str, caller: &Caller) -> Result<(), 
     let error = if other_project {
         "A chat's PPM token reaches only its own project. Ask the user to do this in the other project."
     } else {
-        "This needs the user: a chat's PPM token cannot do it. Use the PPM tool for it instead, or ask the user."
+        ROUTE_REFUSAL
     };
     Err(Failure(StatusCode::FORBIDDEN, error.into()))
 }
@@ -119,7 +125,11 @@ mod tests {
         ] {
             let refused = admit(&method, path, &own).unwrap_err();
             assert_eq!(refused.0, StatusCode::FORBIDDEN, "{method} {path}");
-            assert!(refused.1.contains("Use the PPM tool"), "{method} {path}: {}", refused.1);
+            assert_eq!(refused.1, ROUTE_REFUSAL, "{method} {path}");
+        }
+        // The refusal names every tool that took over a command, and the chat tools.
+        for tool in crate::collab::cli_tools::TOOLS.iter().copied().chain(["send_to_session", "create_session"]) {
+            assert!(ROUTE_REFUSAL.contains(tool), "{tool} is not named: {ROUTE_REFUSAL}");
         }
         let left: Vec<&str> = ROUTES.iter().map(|(_, p)| *p).collect();
         assert_eq!(

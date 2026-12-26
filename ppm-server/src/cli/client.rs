@@ -296,20 +296,30 @@ pub struct CliClient {
     target_printed: AtomicBool,
     /// The AI chat's own token (`PPM_CHAT_TOKEN`): presented instead of the user's, which is then never read.
     chat_token: Option<String>,
+    /// The shell carries the AI-chat mark: holding no chat token, it then gets no credential at all.
+    ai_chat: bool,
 }
 
 impl CliClient {
     pub fn new(ctx: CliContext) -> Self {
-        Self::with_chat_token(ctx, ai_chat_shell::chat_token_from_env())
+        Self::with_marks(ctx, ai_chat_shell::chat_token_from_env(), ai_chat_shell::ai_chat_mark_from_env())
     }
 
     /// A client presenting `chat_token` when given one (an AI chat's shell), else the user's token from the database.
+    #[cfg(test)]
     pub(crate) fn with_chat_token(ctx: CliContext, chat_token: Option<String>) -> Self {
+        Self::with_marks(ctx, chat_token, false)
+    }
+
+    /// `with_chat_token` for a shell that may carry the AI-chat mark: marked and holding no chat token, the client is
+    /// refused instead of reading the user's token.
+    pub(crate) fn with_marks(ctx: CliContext, chat_token: Option<String>, ai_chat: bool) -> Self {
         Self {
             ctx,
             resolved: None,
             target_printed: AtomicBool::new(false),
             chat_token: chat_token.filter(|t| !t.is_empty()),
+            ai_chat,
         }
     }
 
@@ -325,7 +335,7 @@ impl CliClient {
 
     async fn resolve(&mut self) -> Result<&ResolvedTarget, ClientError> {
         if self.resolved.is_none() {
-            let (bearer, config_port) = ai_chat_shell::credential_for(&self.ctx, self.chat_token.as_deref())
+            let (bearer, config_port) = ai_chat_shell::credential_for(&self.ctx, self.chat_token.as_deref(), self.ai_chat)
                 .map_err(ClientError::ServerRefused)?;
             let preferred = env::var(INSTANCE_ENV).ok().filter(|s| !s.is_empty());
             let supervisor_status = self.ctx.read_supervisor_status();

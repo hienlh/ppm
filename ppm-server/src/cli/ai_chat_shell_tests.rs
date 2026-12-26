@@ -28,7 +28,7 @@ use std::{
 };
 
 const WAIT: Duration = Duration::from_secs(5);
-const ROUTE_REFUSAL: &str = "This needs the user: a chat's PPM token cannot do it. Use the PPM tool for it instead, or ask the user.";
+const ROUTE_REFUSAL: &str = crate::chat_cli_token_routes::ROUTE_REFUSAL;
 
 /// `(path, Authorization, X-PPM-AI-Chat)` of every request the stand-in API received.
 type Calls = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
@@ -191,14 +191,43 @@ fn a_chat_cli_never_opens_the_database() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("ppm-rs.db"), b"not a sqlite database").unwrap();
     let c = ctx(dir.path(), None);
-    assert_eq!(credential_for(&c, Some("chat-token")).unwrap(), (CliBearer::Chat("chat-token".into()), 0));
-    let err = credential_for(&c, None).unwrap_err();
+    assert_eq!(credential_for(&c, Some("chat-token"), false).unwrap(), (CliBearer::Chat("chat-token".into()), 0));
+    assert_eq!(credential_for(&c, Some("chat-token"), true).unwrap(), (CliBearer::Chat("chat-token".into()), 0));
+    let err = credential_for(&c, None, false).unwrap_err();
     assert!(err.contains("Failed to read"), "the user's path does open it: {err}");
 
     let chat = CliBearer::Chat("t".into());
     assert_eq!((chat.header_token(), chat.hello_token(), chat.is_chat()), (Some("t"), "t", true));
     let off = CliBearer::User { token: "u".into(), auth_enabled: false };
     assert_eq!((off.header_token(), off.hello_token(), off.is_chat()), (None, "u", false));
+}
+
+/// A shell still marked as an AI chat's whose chat token was dropped (`env -u`), or that was never given one, is refused
+/// before anything is read or sent: it never falls back to the user's token, even with a server and a readable `auth`.
+#[tokio::test]
+async fn cli_marked_ai_chat_without_token_never_reads_auth() {
+    let fake = fake_ppm().await;
+    AUTH_TABLE_READS.with(|n| n.set(0));
+    let c = || ctx(&fake.server.home, Some(fake.server.instance_id.as_str()));
+
+    assert_eq!(credential_for(&c(), None, true).unwrap_err(), NO_CHAT_TOKEN_REFUSAL);
+    for blank in [None, Some(String::new())] {
+        let mut marked = CliClient::with_marks(c(), blank, true);
+        let err = marked.request("GET", "/extensions", None, WAIT).await.unwrap_err();
+        assert!(matches!(err, ClientError::ServerRefused(ref m) if m == NO_CHAT_TOKEN_REFUSAL), "{err}");
+        // No server means a refusal too, never the database run in-process.
+        let mut down = CliClient::with_marks(ctx(&fake.server.home, None), None, true);
+        let err = direct::request_with_fallback(&mut down, "GET", "/projects", None, WAIT).await.unwrap_err();
+        assert!(matches!(err, ClientError::ServerRefused(ref m) if m == NO_CHAT_TOKEN_REFUSAL), "{err}");
+    }
+    assert_eq!(auth_reads(), 0, "a marked chat's CLI read the user's token");
+    assert!(fake.calls.lock().unwrap().is_empty(), "nothing is sent");
+    assert!(NO_CHAT_TOKEN_REFUSAL.contains("PPM tools") && NO_CHAT_TOKEN_REFUSAL.contains("ask the user"));
+
+    // The user's terminal (no mark) still reads its token and is served.
+    let mut user = CliClient::with_marks(c(), None, false);
+    assert_eq!(user.request("GET", "/extensions", None, WAIT).await.unwrap(), json!({"seen": true}));
+    assert_eq!(auth_reads(), 1);
 }
 
 #[tokio::test]

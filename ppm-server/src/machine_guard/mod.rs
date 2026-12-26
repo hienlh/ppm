@@ -204,7 +204,8 @@ fn glob_could_name_database(pattern: &str) -> bool {
 pub(crate) enum Refusal {
     NativeRustBuild,
     LiveDatabase,
-    /// Dropping the shell's AI-chat mark, or writing the memory guard's settings straight to the API (`memory_bypass`).
+    /// Dropping the shell's AI-chat mark or chat token, or writing the memory guard's settings straight to the API
+    /// (`memory_bypass`).
     MemoryGuardBypass,
     /// `ppm token` or `ppm init`: showing or changing PPM's access token (`token_and_script_rules`).
     AccessToken,
@@ -216,7 +217,7 @@ impl Refusal {
             Self::NativeRustBuild => "PPM refused this command: this machine is set to never build ppm-server natively (cargo build/check/test/clippy on ppm-server takes ~14 GB, which this machine's live chats need). Build and test ppm-server on the build Mac instead: ssh to it, in your own worktree and target dir. If it truly has to run here, ask your manager chat; the user can allow it in Settings (ai.machine_guard).",
             Self::LiveDatabase => "PPM refused this: it opens PPM's live database (ppm.db, ppm-rs.db) or its backups, which no chat may open. One stray write there once wiped every project. Use PPM's own tools or the `ppm` CLI, or a scratch copy under a temporary PPM_RS_HOME and HOME. If you need something from the live database, ask your manager chat.",
             Self::AccessToken => "PPM refused this: it changes or shows PPM's access token (`ppm token`, `ppm init`), which only the user may do from their own terminal.",
-            Self::MemoryGuardBypass => "PPM refused this: it would get past PPM's memory guard (it drops or changes the PPM_AI_CHAT mark this shell carries, or writes the memory floor or the heavy-job limit straight to PPM's settings API). A chat may raise ai.memory_block_free_gb with `ppm config set`, never lower it; lowering it, or letting more heavy jobs run at once, is the user's, in Settings → AI Provider or through the PPM Assistant's card. When a heavy job is held, call memory_wait with the free_gb the refusal names and end your turn.",
+            Self::MemoryGuardBypass => "PPM refused this: it would get past PPM's limits on this chat (it drops or changes the PPM_AI_CHAT or PPM_CHAT_TOKEN this shell carries, runs `ppm` in a cleared environment, or writes the memory floor or the heavy-job limit straight to PPM's settings API). Only the user changes the memory floor, in Settings → AI Provider → Hold heavy commands under (GB): ask them to lower it there, or wait for memory (call memory_wait with the free_gb the refusal names and end your turn).",
         }
     }
 

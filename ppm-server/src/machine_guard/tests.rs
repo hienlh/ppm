@@ -30,13 +30,18 @@ fn getting_past_the_memory_guard_from_a_chat_shell_is_refused() {
         "PPM_AI_CHAT=0 ppm config set ai.memory_block_free_gb 2",
         "$env:PPM_AI_CHAT=''; ppm ai set memory_block_free_gb 0",
         r#"curl -X PUT http://127.0.0.1:8080/api/settings/ai -d '{"memory_block_free_gb":0}'"#,
+        "env -u PPM_CHAT_TOKEN ppm projects list",
+        "Remove-Item Env:PPM_CHAT_TOKEN; ppm projects list",
     ] {
         assert_eq!(judge(&defaults, "D:/w", command), Some(Refusal::MemoryGuardBypass), "{command}");
     }
     let message = Refusal::MemoryGuardBypass.message();
-    assert!(message.contains("Settings → AI Provider") && message.contains("PPM Assistant") && message.contains("memory_wait"));
+    // It names the one place the floor changes and the way to wait, and never sends the chat to a command of its own.
+    assert!(message.contains("Settings → AI Provider → Hold heavy commands under (GB)") && message.contains("memory_wait"));
+    assert!(!message.contains("ppm config set"), "{message}");
     assert_eq!(Refusal::MemoryGuardBypass.rule(), "memory_guard_bypass");
-    assert_eq!(judge(&defaults, "D:/w", "ppm config set ai.memory_block_free_gb 12"), None, "raising goes to the server");
+    // Not this rule's: a chat's `ppm` carries its chat token, which the server's settings routes refuse.
+    assert_eq!(judge(&defaults, "D:/w", "ppm config set ai.memory_block_free_gb 12"), None, "goes to the server, which refuses it");
     let off = GuardSettings { no_native_rust_build: false, block_ppm_db: false, allow: Vec::new() };
     assert_eq!(judge(&off, "D:/w", "PPM_AI_CHAT=0 ppm config set ai.memory_block_free_gb 2"), None, "the user switched the guard off");
 }

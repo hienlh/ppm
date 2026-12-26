@@ -85,7 +85,7 @@
     "memory_wait": "The delegated-chat entry and the memory guard's refusal say when to use it.",
     "paper_use": "Only with a paper number the work came with; its description says what it does.",
     "blind_check_submit": "Only when asked to check a pull request blind; its description says how.",
-    "ext_list": "Stands in for `ppm ext list`; its description says so, and a chat that reaches for the command is refused with the tool's name.",
+    "ext_list": "Stands in for `ppm ext list`; its description says so, and a chat that reaches for the command is refused with a message naming it and the other tools that replaced `ppm` commands.",
     "ext_run": "Stands in for `ppm ext run`; its description says so.",
     "ext_install": "Stands in for `ppm ext install`; its description says so.",
     "git_worktree": "Stands in for `ppm git worktree`, `continue`, `abort` and `tag`; its description says so.",

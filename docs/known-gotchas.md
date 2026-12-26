@@ -53,12 +53,14 @@ has one line per gotcha; the details follow under "Gotchas".
     (`task_notification`). Every other lease of a chat goes when its turn ends (Claude's `result`, Codex's
     `turn/completed`, interrupted turns included, with or without a result for the call), else with the chat loop
     (`SessionLeases`) or after 2 hours.
-  - An AI chat cannot lower `ai.memory_block_free_gb` through `ppm ai set` or `ppm config set` (raising is fine), and
-    no command line sets `ai.heavy_max_parallel`: the Settings pane or the Assistant's card do
-    (`memory_guard::config::lowered_floor_refusal`). That refusal rests on the `PPM_AI_CHAT=1` mark PPM puts in every
-    chat's environment (`Server::chat_child_env`), which the CLI turns into `X-PPM-AI-Chat: 1`. A chat could drop the
-    mark, so the machine guard (`machine_guard/memory_bypass.rs`) refuses commands that change or unset
-    `PPM_AI_CHAT`, run `ppm config|ai` under `env -i`/`sudo`, or write the guard's keys straight to `/api/settings`.
+  - An AI chat cannot change `ai.memory_block_free_gb` or `ai.heavy_max_parallel` at all, raising included: its `ppm`
+    carries the chat's own token (`PPM_CHAT_TOKEN`), which the settings routes refuse with a 403, and a shell marked
+    `PPM_AI_CHAT=1` without that token gets no credential (`cli/ai_chat_shell.rs`). Only the user changes them, in
+    Settings → AI Provider → "Hold heavy commands under (GB)", or through the Assistant's card. A request with the
+    user's token and `X-PPM-AI-Chat: 1` is still refused a lowered floor (`memory_guard::config::lowered_floor_refusal`).
+    Both marks come from `Server::chat_child_env`; a chat could drop them, so the machine guard
+    (`machine_guard/memory_bypass.rs`) refuses commands that change or unset `PPM_AI_CHAT` or `PPM_CHAT_TOKEN`, run
+    `ppm` under `env -i` (`ppm config|ai` under `sudo` too), or write the guard's keys straight to `/api/settings`.
     Text-based: a script that hides all of this is not seen.
   - Each release writes `heavy-gate released … estimate=… lowest …` to ppm.log: tune the estimates from those lines.
   - A lease claims every heavy process of its family (JS tools, Python, cargo, JVM/.NET, docker) first seen since it

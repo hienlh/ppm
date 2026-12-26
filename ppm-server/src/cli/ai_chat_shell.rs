@@ -2,7 +2,8 @@
 //!
 //! A chat's provider process carries the chat's own narrow token in `PPM_CHAT_TOKEN` (`chat_cli_token`). With it the
 //! CLI presents that token and never opens the database to read the user's token: a refusal from the server is the
-//! answer, with no second try on the user's token. Without it (the user's own terminal) nothing changes.
+//! answer, with no second try on the user's token. A shell marked `PPM_AI_CHAT=1` without a token gets no credential at
+//! all. Without either mark (the user's own terminal) nothing changes.
 //!
 //! The refusals here (`ppm token`, `ppm init`, the chat socket commands) are advisory: they key on `PPM_AI_CHAT` and
 //! `PPM_CHAT_TOKEN`, which a shell can drop, and the database file stays readable by the same OS user. What holds
@@ -65,6 +66,20 @@ pub(crate) fn dev_door_refusal(door: &str, marks: AiShellMarks) -> Option<&'stat
     (door == "token" && marks.in_ai_chat()).then_some(ACCESS_TOKEN_REFUSAL)
 }
 
+/// Why a shell marked as an AI chat's (`PPM_AI_CHAT=1`) but holding no chat token gets no credential at all.
+pub(crate) const NO_CHAT_TOKEN_REFUSAL: &str = "This chat has no PPM chat token, so the `ppm` CLI does not work from it \
+     (it never falls back to the user's token). Use the PPM tools, or ask the user.";
+
+/// Whether this process's environment marks it as an AI chat's shell (`PPM_AI_CHAT=1`). A test build never reads it,
+/// for the same reason as `chat_token_from_env`: the suite runs in AI chats' shells, and every client test would then
+/// be refused. Tests mark a client explicitly (`CliClient::with_marks`).
+pub(crate) fn ai_chat_mark_from_env() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    AiShellMarks::from_env().ai_chat
+}
+
 /// The credential the CLI sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CliBearer {
@@ -97,9 +112,21 @@ impl CliBearer {
 
 /// The credential to send and the database's configured port. With a chat token the database is not opened at all, so
 /// the user's token is never read; the port is then unknown (0) and discovery relies on the endpoint files alone.
-pub(crate) fn credential_for(ctx: &CliContext, chat_token: Option<&str>) -> Result<(CliBearer, u16), String> {
+///
+/// A shell still marked `PPM_AI_CHAT=1` but without a chat token (the token dropped with `env -u`, or a provider that
+/// was never given one) is refused rather than handed the user's token: otherwise dropping one variable would undo the
+/// whole narrowing. Like everything in this module this is advisory (a shell can drop both marks, and the machine
+/// guard only watches the command text); the server's limits on the chat token are what holds.
+pub(crate) fn credential_for(
+    ctx: &CliContext,
+    chat_token: Option<&str>,
+    ai_chat: bool,
+) -> Result<(CliBearer, u16), String> {
     if let Some(token) = chat_token {
         return Ok((CliBearer::Chat(token.to_owned()), 0));
+    }
+    if ai_chat {
+        return Err(NO_CHAT_TOKEN_REFUSAL.to_owned());
     }
     let (token, auth_enabled, port) = ctx.read_db_auth_and_port()?;
     Ok((CliBearer::User { token, auth_enabled }, port))
