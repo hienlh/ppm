@@ -256,11 +256,12 @@ pub(crate) async fn request_with_paper(s: &Server, project: &str, session: &str,
     if let Some(spent) = crate::papers::gate::spend_for(s, session, ask.tool, &ask.input).await {
         return (Verdict::Approved { auto: true }, Some(spent));
     }
-    let (tool, input) = (ask.tool, ask.input.clone());
+    // A paper the chat held and did not use here says in its book what stopped the call (found before asking: the
+    // turn may end while the card waits).
+    let held = crate::papers::gate::held_for_refusal(s, session, ask.tool).map(|held| (held, ask.tool, ask.input.clone()));
     let verdict = ask_user(s, project, session, ask).await.0;
-    // A paper the chat held and did not use here says in its book what stopped the call.
-    if let Verdict::Denied(why) | Verdict::Timeout(why) | Verdict::Withdrawn(why) | Verdict::Unavailable(why) = &verdict {
-        crate::papers::gate::note_refusal(s, session, tool, &input, &format!("{}: {why}", verdict.outcome())).await;
+    if let (Some((held, tool, input)), Verdict::Denied(why) | Verdict::Timeout(why) | Verdict::Withdrawn(why) | Verdict::Unavailable(why)) = (held, &verdict) {
+        crate::papers::gate::record_refusal(s, held, tool, &input, &format!("{}: {why}", verdict.outcome())).await;
     }
     (verdict, None)
 }

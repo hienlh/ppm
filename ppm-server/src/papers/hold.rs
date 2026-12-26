@@ -15,40 +15,58 @@ struct Held {
     at: i64,
 }
 
+#[derive(Default)]
+struct Book {
+    held: HashMap<String, Held>,
+    /// When each chat's last turn ended, so a paper taken during that turn is not put back after it (a call still being
+    /// checked when the turn ended would otherwise bring the paper back for up to [`HOLD_MS`]).
+    ended: HashMap<String, i64>,
+}
+
 /// One held paper per chat: presenting another replaces it.
 #[derive(Clone, Default)]
-pub(crate) struct Holds(Arc<Mutex<HashMap<String, Held>>>);
+pub(crate) struct Holds(Arc<Mutex<Book>>);
 
 impl Holds {
     /// Whether no chat holds a paper: then every place that asks goes on at once, as it did before papers.
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.lock().unwrap().is_empty()
+        self.0.lock().unwrap().held.is_empty()
     }
     pub(crate) fn hold(&self, chat: &str, paper: &str, now: i64) {
-        self.0.lock().unwrap().insert(chat.to_owned(), Held { paper: paper.to_owned(), at: now });
+        self.0.lock().unwrap().held.insert(chat.to_owned(), Held { paper: paper.to_owned(), at: now });
     }
     /// Takes the paper held for any of the ids a chat goes by: the id it was held under, the paper and when it was
     /// presented. Taken, not read: of two calls made at once on one presentation, only one gets it.
     pub(crate) fn take(&self, chats: &[String], now: i64) -> Option<(String, String, i64)> {
-        let mut map = self.0.lock().unwrap();
-        map.retain(|_, h| now - h.at < HOLD_MS && h.at - now < 60_000);
-        let chat = chats.iter().find(|c| map.contains_key(*c))?.clone();
-        map.remove(&chat).map(|h| (chat, h.paper, h.at))
+        let mut book = self.0.lock().unwrap();
+        book.held.retain(|_, h| now - h.at < HOLD_MS && h.at - now < 60_000);
+        let chat = chats.iter().find(|c| book.held.contains_key(*c))?.clone();
+        book.held.remove(&chat).map(|h| (chat, h.paper, h.at))
     }
     /// The paper held for any of the ids a chat goes by, without taking it: the id it was held under and the paper.
     /// For writing in the book why a call was refused while the chat held one.
     pub(crate) fn peek(&self, chats: &[String], now: i64) -> Option<(String, String)> {
-        let map = self.0.lock().unwrap();
-        chats.iter().find_map(|c| map.get(c).filter(|h| now - h.at < HOLD_MS && h.at - now < 60_000).map(|h| (c.clone(), h.paper.clone())))
+        let book = self.0.lock().unwrap();
+        chats.iter().find_map(|c| book.held.get(c).filter(|h| now - h.at < HOLD_MS && h.at - now < 60_000).map(|h| (c.clone(), h.paper.clone())))
     }
     /// Puts back a paper taken for a call it did not stand for (keeping when it was presented), unless the chat
-    /// presented another one meanwhile.
+    /// presented another one meanwhile or the turn it was presented in has ended since.
     pub(crate) fn put_back(&self, chat: &str, paper: &str, at: i64) {
-        self.0.lock().unwrap().entry(chat.to_owned()).or_insert(Held { paper: paper.to_owned(), at });
+        let mut book = self.0.lock().unwrap();
+        if book.ended.get(chat).is_some_and(|ended| *ended >= at) {
+            return;
+        }
+        book.held.entry(chat.to_owned()).or_insert(Held { paper: paper.to_owned(), at });
     }
     /// The chat's turn ended: whatever it held is let go, so a paper never carries into a later turn.
     pub(crate) fn turn_ended(&self, chat: &str) {
-        self.0.lock().unwrap().remove(chat);
+        self.turn_ended_at(chat, crate::notifications::now_ms());
+    }
+    pub(crate) fn turn_ended_at(&self, chat: &str, now: i64) {
+        let mut book = self.0.lock().unwrap();
+        book.held.remove(chat);
+        book.ended.retain(|_, at| now - *at < HOLD_MS);
+        book.ended.insert(chat.to_owned(), now);
     }
 }
 
@@ -86,5 +104,19 @@ mod tests {
         assert_eq!(h.take(&ids(&["c"]), 3).map(|x| x.1), Some("P-2".into()), "the newer presentation stays");
         h.hold("c", "P-3", 20);
         assert_eq!(h.take(&ids(&["c"]), 20 + HOLD_MS), None, "lapses after HOLD_MS");
+    }
+
+    #[test]
+    fn a_paper_taken_before_the_turn_ended_is_not_put_back_after_it() {
+        let h = Holds::default();
+        h.hold("c", "P-1", 10);
+        let (chat, paper, at) = h.take(&ids(&["c"]), 11).unwrap();
+        h.turn_ended_at("c", 12);
+        h.put_back(&chat, &paper, at);
+        assert!(h.is_empty(), "the call was still being checked when the turn ended: the paper is let go");
+        h.hold("c", "P-1", 13);
+        let (chat, paper, at) = h.take(&ids(&["c"]), 14).unwrap();
+        h.put_back(&chat, &paper, at);
+        assert!(h.take(&ids(&["c"]), 15).is_some(), "presented again in the next turn: put back as usual");
     }
 }

@@ -39,7 +39,7 @@ async fn rig(origin: TurnOrigin) -> Rig {
         db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES(?1,?2)", [WORKER, THREAD])?;
         db.execute(
             "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?1,?1,?2,'claude','user',1)",
-            [&path, MANAGER],
+            rusqlite::params![path, MANAGER],
         )?;
         db.execute("INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Miu','2026-12-26T00:00:00Z')", [ASSISTANT])?;
         Ok(())
@@ -183,11 +183,29 @@ async fn in_a_turn_the_user_opened_the_paper_stands_in_for_the_card() {
     let mut r = rig(TurnOrigin::Ws).await;
     let id = sign(&r.s, WORKER, TEXT, 1);
     present(&r.s, &id).await;
-    let out = send(&r.s, WORKER, TEXT).await;
+    // A card would wait up to an hour for an answer nobody gives here: the paper must answer at once.
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), send(&r.s, WORKER, TEXT)).await.expect("no card waited");
     assert_ne!(out["isError"], true, "{out}");
     assert!(r.commands.try_recv().is_ok());
-    assert_eq!(r.s.collab_approvals.pending_cards(ASSISTANT).len(), 0, "no card was shown");
     assert_eq!(uses_left(&r.s, &id), 0);
+    let events: Vec<String> = book(&r.s, &id).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(events, ["presented", "spent", "done"], "the card's road writes how the message ended too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_that_could_name_two_chats_matches_neither() {
+    let r = rig(TurnOrigin::Watch).await;
+    // A Codex chat whose thread id is another chat's own id: that id names two chats.
+    crate::api::db(r.s.clone(), move |db| {
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('twin-chat','proj','Twin','2026-12-26T00:00:00Z')", [])?;
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('twin-chat',?1)", [OTHER])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let db = r.s._db_anchor.lock().unwrap();
+    assert!(crate::papers::gate::chat_aliases(&db, OTHER).unwrap().is_empty(), "two chats go by it");
+    assert_eq!(crate::papers::gate::chat_aliases(&db, THREAD).unwrap(), [WORKER, THREAD]);
 }
 
 /// What `paper_propose` refuses before any card: a paper the named chat could never use.

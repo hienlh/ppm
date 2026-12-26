@@ -5966,11 +5966,10 @@ impl Turn {
     }
     /// A paper this chat holds and did not use for a call PPM refused says why in its book (`papers::gate::note_refusal`).
     fn note_paper_refusal(&self, tool: &str, input: &Value, why: &str) {
-        if self.server.paper_holds.is_empty() {
-            return;
-        }
-        let (s, chat, tool, input, why) = (self.server.clone(), self.id.clone(), tool.to_owned(), input.clone(), why.to_owned());
-        tokio::spawn(async move { crate::papers::gate::note_refusal(&s, &chat, &tool, &input, &why).await });
+        // Found now, written after: the turn may end (and let the paper go) before the line is written.
+        let Some(held) = crate::papers::gate::held_for_refusal(&self.server, &self.id, tool) else { return };
+        let (s, tool, input, why) = (self.server.clone(), tool.to_owned(), input.clone(), why.to_owned());
+        tokio::spawn(async move { crate::papers::gate::record_refusal(&s, held, &tool, &input, &why).await });
     }
     /// A card, whose request is already in the trace when `trace` is false (Smart traced it first).
     fn approval_with(&self, mut event:Value, extension:bool, trace:bool) {

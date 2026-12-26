@@ -117,22 +117,36 @@ pub(crate) async fn spend_for_call(s: &Server, chat: &str, tool: &str, input: &V
     }
 }
 
+/// The chat row `id` names (the id PPM gave it, its Codex thread id or its Antigravity ACP id), or None when no chat or
+/// more than one chat goes by it: an id that could name two chats names neither.
+fn chat_row(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    let mut st = db.prepare_cached(
+        "SELECT DISTINCT s.id FROM chat_sessions s
+           LEFT JOIN codex_sessions c ON c.id=s.id
+           LEFT JOIN antigravity_sessions a ON a.id=s.id
+          WHERE s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1 LIMIT 2",
+    )?;
+    let rows: Vec<String> = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(if rows.len() == 1 { rows.into_iter().next() } else { None })
+}
+
 /// The ids one chat goes by: the id PPM gave it, its Codex thread id and its Antigravity ACP id (when it has them).
-/// Empty for an id no chat of a project goes by.
+/// Empty for an id that names no chat of a project, or more than one.
 pub(crate) fn chat_aliases(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Vec<String>> {
     use rusqlite::OptionalExtension;
-    let row = db
+    let Some(row) = chat_row(db, id)? else { return Ok(Vec::new()) };
+    let found = db
         .query_row(
             "SELECT s.id, c.thread_id, a.acp_id FROM chat_sessions s
                LEFT JOIN codex_sessions c ON c.id=s.id
                LEFT JOIN antigravity_sessions a ON a.id=s.id
-              WHERE s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1 LIMIT 1",
-            [id],
+              WHERE s.id=?1",
+            [&row],
             |r| Ok([r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?]),
         )
         .optional()?;
     let mut out: Vec<String> = Vec::new();
-    for alias in row.into_iter().flatten().flatten() {
+    for alias in found.into_iter().flatten().flatten() {
         if !alias.is_empty() && !out.contains(&alias) {
             out.push(alias);
         }
@@ -141,11 +155,15 @@ pub(crate) fn chat_aliases(db: &rusqlite::Connection, id: &str) -> rusqlite::Res
 }
 
 /// The call as the paper names it. A message goes to a chat that may go by more than one id (a Codex chat's thread id
-/// and the id PPM gave it), and the user may have signed either: when the call's chat is the paper's chat under
-/// another id, the call is compared under the paper's id. Anything else is compared as it came.
+/// and the id PPM gave it), and the user may have signed either: when both ids name the very same chat (and each names
+/// only that one), the call is compared under the paper's id. Anything else is compared as it came.
 fn as_the_paper_names(db: &rusqlite::Connection, p: &store::Paper, call: &target::Target) -> rusqlite::Result<target::Target> {
     let (Some(signed), Some(asked)) = (p.target["target"].as_str(), call.locked["target"].as_str()) else { return Ok(call.clone()) };
-    if call.kind != "session_message" || signed == asked || !chat_aliases(db, asked)?.iter().any(|a| a == signed) {
+    if call.kind != "session_message" || signed == asked {
+        return Ok(call.clone());
+    }
+    let (signed_row, asked_row) = (chat_row(db, signed)?, chat_row(db, asked)?);
+    if signed_row.is_none() || signed_row != asked_row {
         return Ok(call.clone());
     }
     let mut same = call.clone();
@@ -185,11 +203,25 @@ fn paper_tool(tool: &str) -> bool {
 /// paper could name calls it, so a held paper that was not used says what stopped it. Nothing when the chat holds no
 /// paper. The line names only what a paper would lock (a message's chat and the sha256 of its text, never the text).
 pub(crate) async fn note_refusal(s: &Server, chat: &str, tool: &str, input: &Value, why: &str) {
-    if s.paper_holds.is_empty() || !paper_tool(tool) {
-        return;
+    if let Some(held) = held_for_refusal(s, chat, tool) {
+        record_refusal(s, held, tool, input, why).await;
     }
+}
+
+/// The paper `chat` holds now, when a refusal of `tool` would go in its book: (the id it is held under, the paper).
+/// Looked up at once, so a refusal written a moment later (from a spawned task) still finds the paper after the turn
+/// ended and let it go.
+pub(crate) fn held_for_refusal(s: &Server, chat: &str, tool: &str) -> Option<(String, String)> {
+    if s.paper_holds.is_empty() || !paper_tool(tool) {
+        return None;
+    }
+    s.paper_holds.peek(&chat_ids(s, chat), crate::notifications::now_ms())
+}
+
+/// Writes the `refused` line [`note_refusal`] describes for a paper found by [`held_for_refusal`].
+pub(crate) async fn record_refusal(s: &Server, held: (String, String), tool: &str, input: &Value, why: &str) {
+    let (held_under, paper) = held;
     let now = crate::notifications::now_ms();
-    let Some((held_under, paper)) = s.paper_holds.peek(&chat_ids(s, chat), now) else { return };
     let call = target::of_call(tool, input).map(|t| t.locked).unwrap_or_else(|| json!({"tool": target::bare_tool(tool)}));
     let why: String = why.chars().take(300).collect();
     log_info!("papers", "paper={paper} held by chat={held_under}: a call was refused: {why}");

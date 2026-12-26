@@ -166,17 +166,31 @@ pub(crate) async fn request(
     input: Value,
     allow_session: bool,
 ) -> Outcome {
+    request_with_paper(s, project, session, input, allow_session).await.0
+}
+
+/// [`request`], with the signed paper that answered it when one did: the caller writes in its book how the message
+/// it allowed ended (`papers::gate::finish`).
+pub(crate) async fn request_with_paper(
+    s: &Server,
+    project: &str,
+    session: &str,
+    input: Value,
+    allow_session: bool,
+) -> (Outcome, Option<crate::papers::gate::Spent>) {
     // A signed paper this chat presented for exactly this message (`paper_use`): sent without a card, and without the
     // refusal a turn PPM opened on its own gets. Only a message or escalation card with its text can match one.
-    if crate::papers::gate::spend_and_announce(s, project, session, &input).await.is_some() {
-        return Outcome::Allowed("allow_once".into());
+    if let Some(spent) = crate::papers::gate::spend_and_announce(s, project, session, &input).await {
+        return (Outcome::Allowed("allow_once".into()), Some(spent));
     }
+    // A paper the chat held and did not use here says in its book what stopped the call (found before asking: the
+    // turn may end while the card waits).
+    let held = crate::papers::gate::held_for_refusal(s, session, crate::papers::gate::SESSION_TOOL);
     let outcome = ask_without_paper(s, project, session, &input, allow_session).await;
-    // A paper the chat held and did not use here says in its book what stopped the call.
-    if let Outcome::Refused { message, .. } = &outcome {
-        crate::papers::gate::note_refusal(s, session, crate::papers::gate::SESSION_TOOL, &input, message).await;
+    if let (Some(held), Outcome::Refused { message, .. }) = (held, &outcome) {
+        crate::papers::gate::record_refusal(s, held, crate::papers::gate::SESSION_TOOL, &input, message).await;
     }
-    outcome
+    (outcome, None)
 }
 
 async fn ask_without_paper(
@@ -357,9 +371,20 @@ pub(crate) async fn ask(
     input: Value,
     allow_session: bool,
 ) -> Result<String, String> {
-    match request(s, project, session, input, allow_session).await {
-        Outcome::Allowed(answer) => Ok(answer),
-        Outcome::Refused { message, .. } => Err(message),
+    ask_with_paper(s, project, session, input, allow_session).await.0
+}
+
+/// [`ask`], with the signed paper that answered it when one did (see [`request_with_paper`]).
+pub(crate) async fn ask_with_paper(
+    s: &Server,
+    project: &str,
+    session: &str,
+    input: Value,
+    allow_session: bool,
+) -> (Result<String, String>, Option<crate::papers::gate::Spent>) {
+    match request_with_paper(s, project, session, input, allow_session).await {
+        (Outcome::Allowed(answer), spent) => (Ok(answer), spent),
+        (Outcome::Refused { message, .. }, spent) => (Err(message), spent),
     }
 }
 pub(super) async fn answer(State(s): State<Server>, Path(id): Path<String>, body: Bytes) -> axum::response::Response {
