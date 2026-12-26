@@ -1,7 +1,7 @@
 //! Shell commands a paper may stand for, each locked to the very command the user read on the card:
 //! - a message sent out (`kind: "message"`): one fixed sender reading one draft file, nothing else: `gh pr comment`,
-//!   `gh issue comment` or `gh pr review --comment` with `--body-file`, or `curl -q` posting `@<file>` to a messaging
-//!   service's message address. No interpreter and no script: what runs is all on the card. The paper locks the command
+//!   `gh issue comment` or `gh pr review --comment` with `--body-file`. No interpreter, no script, and no `curl` (its
+//!   webhook address or bot token is a secret, which a card and the paper book never hold). The paper locks the command
 //!   (who gets it, and where, are in it) and the sha256 of that file; the file is hashed again when the paper is used.
 //! - a pull request merged once CI is green (`kind: "merge"`): `gh pr merge <N> --repo <owner/name>` with a few safe
 //!   flags and no free text, locked to that repo and PR and to the base and head branches GitHub named when the user
@@ -154,11 +154,10 @@ pub(crate) fn parse_merge(command: &str, powershell: bool) -> Option<Merge> {
     Some(Merge { repo, pr: pr?, commit: commit.map(|c| c.to_ascii_lowercase()) })
 }
 
-/// The draft file a message command sends, or why it is not a message a paper may lock. One of:
-/// - `gh pr comment <N>`, `gh issue comment <N>` or `gh pr review <N> --comment`, with `--repo <owner/name>` and
-///   `--body-file <file>`, nothing else (no approving review, no other text);
-/// - `curl` posting `@<file>` (`--data-binary`, `--data`, `-d`) to a messaging service's `https://` address (Slack,
-///   Telegram, Discord, Teams, mail APIs…), with only `-X POST`, `-H` headers and the quiet and fail flags.
+/// The draft file a message command sends, or why it is not a message a paper may lock: `gh pr comment <N>`,
+/// `gh issue comment <N>` or `gh pr review <N> --comment`, with `--repo <owner/name>` and `--body-file <file>`, nothing
+/// else (no approving review, no other text). Nothing else is a message a paper may lock: a webhook address or a bot
+/// token in a `curl` command is a secret, and a paper's card and book hold no secret.
 pub(crate) fn message_draft(command: &str, powershell: bool) -> Result<String, String> {
     let words = single_command(command, powershell).ok_or("a message paper allows one plain command: no ;, &, |, redirection, $, backquote, brace, glob or line break")?;
     match words[0].as_str() {
@@ -184,57 +183,8 @@ pub(crate) fn message_draft(command: &str, powershell: bool) -> Result<String, S
             }
             file.ok_or_else(|| "it must send the draft with --body-file".into())
         }
-        // In PowerShell `curl` may be Invoke-WebRequest and `@` starts a splat: only bash's curl. `-q` first, so curl
-        // reads no `~/.curlrc` a chat could have written extra outputs or addresses into.
-        "curl" if !powershell => {
-            if words.get(1).map(String::as_str) != Some("-q") {
-                return Err("curl must start with -q, so it reads no ~/.curlrc".into());
-            }
-            let (mut url, mut file) = (None, None);
-            const VALUED: [&str; 7] = ["-X", "--request", "-H", "--header", "--data-binary", "--data", "-d"];
-            const QUIET: [&str; 7] = ["-s", "--silent", "-S", "--show-error", "-sS", "-f", "--fail"];
-            for (flag, value) in options(&words[2..], &VALUED).ok_or("a flag has no value")? {
-                match (flag.as_str(), value) {
-                    ("-X" | "--request", Some(m)) if m == "POST" => {}
-                    // Only the body's type: a header carrying a key would put it on the card and in the paper book.
-                    ("-H" | "--header", Some(h)) if h.to_ascii_lowercase().starts_with("content-type:") => {}
-                    ("--data-binary" | "--data" | "-d", Some(v)) if file.is_none() && v.starts_with('@') => file = Some(v[1..].to_owned()),
-                    (q, None) if QUIET.contains(&q) => {}
-                    (u, None) if u.starts_with("https://") && url.is_none() => url = Some(u.to_owned()),
-                    (other, _) => return Err(format!("`{}` is not something a message paper allows in curl", other.chars().take(40).collect::<String>())),
-                }
-            }
-            let url = url.ok_or("curl must post to one https:// address")?;
-            if !message_url(&url) {
-                return Err("the address is not a messaging service's message address PPM knows (a Slack, Discord or Teams webhook, or Telegram sendMessage)".into());
-            }
-            file.ok_or_else(|| "curl must send the draft as @<file>".into())
-        }
-        _ => Err("a message paper allows only gh comments or reviews and curl to a messaging service: no interpreter or script, whose text the paper could not lock".into()),
-    }
-}
-
-/// Whether `url` posts one message to a messaging service: its host matched exactly and the path that host posts a
-/// message at (a Slack, Discord or Teams incoming webhook, Telegram's `sendMessage`). Any other method of those APIs
-/// (Telegram's `setWebhook`, say) is not a message.
-pub(crate) fn message_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let parts: Vec<&str> = path.split('/').collect();
-    // `.` and `..` would let curl reach another path of the same host.
-    if parts.iter().any(|p| matches!(*p, "." | "..")) {
-        return false;
-    }
-    let word = |p: &str, extra: &[u8]| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || extra.contains(&b));
-    const TEAMS: &str = ".webhook.office.com";
-    match host {
-        "hooks.slack.com" => parts.len() == 4 && parts[0] == "services" && parts[1..].iter().copied().all(|p| word(p, b"")),
-        "discord.com" | "discordapp.com" => parts.len() == 4 && parts[0] == "api" && parts[1] == "webhooks" && !parts[2].is_empty() && parts[2].bytes().all(|b| b.is_ascii_digit()) && word(parts[3], b""),
-        "api.telegram.org" => parts.len() == 2 && parts[0].len() > 3 && parts[0].starts_with("bot") && word(&parts[0][3..], b":") && parts[1] == "sendMessage",
-        h if h.len() > TEAMS.len() && h.ends_with(TEAMS) && word(&h[..h.len() - TEAMS.len()], b"") => {
-            parts.len() >= 2 && parts[0] == "webhookb2" && parts[1..].iter().copied().all(|p| word(p, b"@."))
-        }
-        _ => false,
+        "curl" => Err("a curl command names a webhook address or a bot token, which is a secret, and a paper's card and book hold none: only gh comments and comment reviews can be signed".into()),
+        _ => Err("a message paper allows only gh comments or comment reviews: no interpreter or script, whose text the paper could not lock".into()),
     }
 }
 

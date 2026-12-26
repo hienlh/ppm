@@ -108,10 +108,6 @@ fn a_message_is_one_fixed_sender_reading_one_draft_file() {
         format!("gh pr comment 412 --repo a/b --body-file {DRAFT}"),
         format!("gh pr review 412 --repo a/b --comment --body-file {DRAFT}"),
         format!("gh issue comment 9 -R a/b -F '{DRAFT}'"),
-        format!("curl -q -sS -X POST -H 'Content-Type: application/json' https://hooks.slack.com/services/T0/B0/XX --data-binary @{DRAFT}"),
-        format!("curl -q -X POST https://api.telegram.org/bot123:ABC-def/sendMessage -H 'Content-Type: application/json' --data-binary @{DRAFT}"),
-        format!("curl -q -X POST https://discord.com/api/webhooks/123456/tok_EN-x --data-binary @{DRAFT}"),
-        format!("curl -q -X POST https://acme.webhook.office.com/webhookb2/abc-1@def-2/IncomingWebhook/x9/y8 --data-binary @{DRAFT}"),
     ] {
         assert_eq!(message_draft(&sends, false).as_deref(), Ok(DRAFT), "{sends}");
     }
@@ -141,6 +137,21 @@ fn a_message_is_one_fixed_sender_reading_one_draft_file() {
         assert!(message_draft(&not, false).is_err(), "{not}");
     }
     assert!(message_draft(&format!("curl -q -X POST https://hooks.slack.com/services/T0/B0/XX --data-binary @{DRAFT}"), true).is_err(), "PowerShell's curl is not curl");
+}
+
+#[test]
+fn a_curl_to_a_webhook_cannot_be_signed_since_its_address_is_a_secret() {
+    for command in [
+        format!("curl -q -sS -X POST -H 'Content-Type: application/json' https://hooks.slack.com/services/T0/B0/XX --data-binary @{DRAFT}"),
+        format!("curl -q -X POST https://api.telegram.org/bot123:ABC-def/sendMessage --data-binary @{DRAFT}"),
+        format!("curl -q -X POST https://discord.com/api/webhooks/123456/tok_EN-x --data-binary @{DRAFT}"),
+        format!("curl -q -X POST https://acme.webhook.office.com/webhookb2/abc-1@def-2/IncomingWebhook/x9/y8 --data-binary @{DRAFT}"),
+    ] {
+        assert!(message_draft(&command, false).unwrap_err().contains("secret"), "{command}");
+        let refused = paper_for("shell", &message_args(&command)).unwrap_err();
+        assert!(refused.contains("secret"), "{command}: {refused}");
+        assert!(call_of("Bash", &json!({"command": command})).is_none(), "no paper stands for it either: {command}");
+    }
 }
 
 #[test]

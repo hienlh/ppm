@@ -29,11 +29,9 @@ merge once CI is green, a message to a chat.
   ending in `\`. PPM and the shell then read the same words: no separator, redirection, substitution, glob, tab, line
   break, Unicode blank, dash or quote, PowerShell `,`, `--%` or splat, so nothing rides after the signed words or the pin.
 - A message command is one fixed sender reading one draft file, nothing else: `gh pr comment`, `gh issue comment` or
-  `gh pr review --comment` with `--repo` and `--body-file`; or bash's `curl -q` (no `~/.curlrc`) posting `@<file>` to a
-  messaging service's message address, matched exactly (a Slack, Discord or Teams incoming webhook, Telegram
-  `sendMessage`), with only `-X POST`, a `Content-Type` header and the quiet and fail flags. No interpreter or script (its
-  text would not be locked), no approving review, no other header (a key would land on the card and in the book). Jira,
-  mail APIs and Slack skill scripts cannot be signed yet.
+  `gh pr review --comment` with `--repo` and `--body-file`. No interpreter or script (its text would not be locked), no
+  approving review. **No `curl`**: a Slack, Discord or Teams webhook address or a Telegram bot token is a secret, and no
+  card and no paper book holds a secret. Slack, Telegram, Jira, mail and skill scripts cannot be signed in wave 2.
 - A merge takes no free text (`--subject`, `--body`): a value PPM reads as text is where a shell splitting words
   differently could slip in `--admin`.
 - A merge into `main`, `master`, `prod`, `production`, `release` or `live` is signed on the spot, like a push there.
@@ -110,12 +108,10 @@ Smart hard limits' production, delete, secret and permission kinds). Tested to n
   cannot name its copy of the draft, so the paper is not used (no use is spent).
 - Whether Codex's command string quotes exactly the arguments it runs on Windows is not proven; the plain set keeps the
   words PPM reads and the words a shell passes the same for the commands papers allow.
-- A webhook address or a Telegram bot token in a signed `curl` command is itself a secret, and it shows on the card, in
-  the paper book and on Telegram. Prefer `gh` comments; hiding the secret part is still to come.
-- `curl -q` reads no config file, but nothing stops `gh` reading its own (`~/.config/gh`, `GH_HOST`, `GH_TOKEN`) or a
-  shell alias: a chat that can write those can still change what a signed `gh` command does.
-- Papers signed before these rules (a `curl` without `-q`, a merge with `--subject` or `--body`) no longer match: they
-  fail safe, and the card is shown as before.
+- Nothing stops `gh` reading its own config (`~/.config/gh`, `GH_HOST`, `GH_TOKEN`) or a shell alias: a chat that can
+  write those can still change what a signed `gh` command does.
+- Papers signed before these rules (a merge with `--subject` or `--body`) no longer match: they fail safe, and the card is
+  shown as before.
 - A paper names a chat by the id given at signing; a Codex chat renamed later is still matched through its ids.
 - The paper tools on `ppm-sessions` are not in Settings → Tools' switch list (`chat/tool-names.json`): they stay on.
 - The Assistant cannot use a paper in an unattended turn for `send_to_session` to a non-manager chat: `collab/send.rs`
@@ -123,6 +119,9 @@ Smart hard limits' production, delete, secret and permission kinds). Tested to n
 
 ## Later waves
 
+- Messages to Slack, Telegram, Discord, Teams or mail: once PPM sends them itself through a channel of its own or the
+  vault, so no webhook address or bot token is on the command, the card or the paper book. Until then a `curl` cannot be
+  signed (`target_shell::message_draft`).
 - Tell a person's press in PPM from a call made with the PPM token, so the "Waiting on you" bar can sign too.
 - DEV/staging deploys and spending within a limit, the second confirmation on signing, a Settings page and Telegram list,
   PPM opening the blind-check chat itself, a refund when the call a paper stood for fails, script-schedule papers
