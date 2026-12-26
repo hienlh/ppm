@@ -7,6 +7,7 @@
 //! session's token stays the same, so a kept CLI and the turn that reuses it present one token. Deleting the chat
 //! revokes it at once, whoever still holds it. The server never accepts it on a socket.
 
+use axum::http::{Extensions, HeaderMap};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +15,9 @@ use std::sync::{Arc, Mutex};
 pub(crate) const ENV: &str = "PPM_CHAT_TOKEN";
 /// Longer than any token minted here; a longer value is not looked up at all.
 const MAX_TOKEN_CHARS: usize = 200;
+/// The header the `ppm` CLI sends from a shell marked `PPM_AI_CHAT=1`. Still honoured, for a CLI older than the chat
+/// token, but a shell can leave it out; the `Caller` extension it cannot.
+pub(crate) const AI_CHAT_HEADER: &str = "x-ppm-ai-chat";
 
 /// Who made a request that `api::protect` let through on a chat token, as a request extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,8 +25,26 @@ pub(crate) enum Caller {
     Chat { session: String, project: String },
 }
 
+/// Whether a request comes from an AI chat: it came in on a chat token (`Caller::Chat`), or it carries the
+/// `x-ppm-ai-chat: 1` header the CLI adds in a chat's shell. Either one is enough; checks that refuse a chat use this
+/// rather than reading the header alone.
+pub(crate) fn from_ai_chat(headers: &HeaderMap, extensions: &Extensions) -> bool {
+    extensions.get::<Caller>().is_some() || headers.get(AI_CHAT_HEADER).and_then(|v| v.to_str().ok()) == Some("1")
+}
+
+/// The name a chat's CLI gives its token when it asks `/api/cli/hello` to prove the server holds it: a hash of the
+/// token under its own label, so what travels is neither the token nor the digest the store looks tokens up by.
+pub(crate) fn hello_id(token: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"ppm-chat-cli-hello\0");
+    hash.update(token.as_bytes());
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 struct Entry {
     digest: [u8; 32],
+    /// `hello_id` of the token, kept so the hello finds it without hashing every token per request.
+    hello_id: String,
     token: String,
     session: String,
     project: String,
@@ -56,7 +78,14 @@ impl ChatCliTokens {
             entries[at].token.clone()
         } else {
             let token = fresh_token();
-            entries.push(Entry { digest: digest(&token), token: token.clone(), session: session.to_owned(), project: project.to_owned(), holds: 1 });
+            entries.push(Entry {
+                digest: digest(&token),
+                hello_id: hello_id(&token),
+                token: token.clone(),
+                session: session.to_owned(),
+                project: project.to_owned(),
+                holds: 1,
+            });
             token
         };
         drop(entries);
@@ -73,6 +102,15 @@ impl ChatCliTokens {
             .iter()
             .find(|e| e.digest == wanted)
             .map(|e| Caller::Chat { session: e.session.clone(), project: e.project.clone() })
+    }
+
+    /// The live token a chat's CLI names by `hello_id`, which `/api/cli/hello` signs its proof with; `None` once the
+    /// chat is deleted, its process ended, or the server restarted.
+    pub(crate) fn hello_key(&self, id: &str) -> Option<String> {
+        if id.len() != 64 {
+            return None;
+        }
+        self.lock().iter().find(|e| e.hello_id == id).map(|e| e.token.clone())
     }
 
     /// The chat was deleted: its tokens stop working now, even in a process still running.

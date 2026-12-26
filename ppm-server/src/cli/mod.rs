@@ -1,6 +1,7 @@
 //! User-facing `ppm` CLI skeleton, pre-subcommand profile/instance dispatch, and Slice (a)
 //! foundation commands (`--version`, `--help`, `status`, `config get|set`).
 
+pub(crate) mod ai_chat_shell;
 pub(crate) mod client;
 pub(crate) mod direct;
 pub(crate) mod discovery;

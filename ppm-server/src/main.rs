@@ -423,6 +423,14 @@ async fn run() -> storage::Result<()> {
         return Ok(());
     }
     let token_door = args.get(1).map(String::as_str) == Some("token") && cli::unknown_command::dev_doors_on();
+    // The door prints the user's token: not in an AI chat's shell (advisory, keyed on the shell's marks).
+    if let Some(why) = token_door
+        .then(|| cli::ai_chat_shell::dev_door_refusal("token", cli::ai_chat_shell::AiShellMarks::from_env()))
+        .flatten()
+    {
+        eprintln!("{why}");
+        std::process::exit(1);
+    }
     // A server started by hand must not join a live PPM's database (an inherited PPM_RS_HOME beats a script's PPM_HOME).
     // The `token` dev door only prints the token, and contract suites ask a running scratch server for it.
     if !token_door {

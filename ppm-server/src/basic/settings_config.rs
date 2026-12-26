@@ -581,14 +581,14 @@ pub(crate) fn write_key_direct(
     Ok((value, note_for_key(key)))
 }
 
-async fn config_key(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Reply {
+async fn config_key(State(s): State<Server>, headers: HeaderMap, ext: axum::http::Extensions, body: Bytes) -> Reply {
     const EXPECTED: &str = "Expected { key, value }";
     let parsed: Option<Value> = serde_json::from_slice(&body).ok();
     let (key, raw) = match parsed.as_ref().and_then(Value::as_object).map(|m| (m.get("key"), m.get("value"))) {
         Some((Some(Value::String(k)), Some(v))) if !k.is_empty() => (k.clone(), v.clone()),
         _ => return Err(bad(EXPECTED)),
     };
-    let ai_chat = headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1");
+    let ai_chat = crate::chat_cli_token::from_ai_chat(&headers, &ext);
     if let Some(why) = refusal(&key, ai_chat) {
         return Err(Failure(StatusCode::FORBIDDEN, why));
     }

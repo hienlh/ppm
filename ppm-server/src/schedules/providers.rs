@@ -655,7 +655,14 @@ pub(super) async fn drive_antigravity(
                                     .and_then(Value::as_array)
                                     .cloned()
                                     .unwrap_or_default();
-                                if bypass {
+                                // The machine guard, as in a chat's turn: a command this machine never runs is rejected
+                                // even when the schedule runs in Bypass.
+                                let (tool, input) = crate::antigravity::acp::acp_tool_card(&params["toolCall"]);
+                                let (guard_tool, guard_input) = crate::machine_guard::acp_call(&tool, &input);
+                                if let Some(refusal) = crate::machine_guard::refusal_for(s, &guard_tool, &guard_input, cwd).await {
+                                    log_warn!("machine-guard", "schedule run={run_id} refused an antigravity {guard_tool} call ({})", refusal.rule());
+                                    let _ = client.rpc.respond(id, permission_outcome(&options, false)).await;
+                                } else if bypass {
                                     let _ = client.rpc.respond(id, permission_outcome(&options, true)).await;
                                 } else {
                                     pending_perms.push(id);

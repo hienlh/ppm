@@ -5,6 +5,7 @@
 //! `chat-cmd-request.ts`, and `cli-table.ts`.
 
 use super::super::{
+    ai_chat_shell,
     client::{in_ai_chat, CliClient, CliContext, ClientError},
     direct,
     discovery::{discover_server, Discovery, DiscoveryInput},
@@ -554,15 +555,17 @@ pub(crate) async fn api_download(
     path: &str,
     timeout: Duration,
 ) -> Result<RawDownload, ClientError> {
-    let (token, auth_enabled, config_port) = ctx
-        .read_db_auth_and_port()
-        .map_err(ClientError::ServerRefused)?;
+    // In an AI chat's shell the chat's own token, and the database is not opened for the user's (`ai_chat_shell`).
+    let chat_token = ai_chat_shell::chat_token_from_env();
+    let (bearer, config_port) =
+        ai_chat_shell::credential_for(ctx, chat_token.as_deref()).map_err(ClientError::ServerRefused)?;
     let preferred = env::var(INSTANCE_ENV).ok().filter(|s| !s.is_empty());
     let supervisor_status = ctx.read_supervisor_status();
     let discovery = discover_server(&DiscoveryInput {
         db_file: &ctx.db_file,
         profile: ctx.profile.as_deref(),
-        token: &token,
+        token: bearer.hello_token(),
+        chat: bearer.is_chat(),
         config_port,
         strict_instance: ctx.strict_instance.as_deref(),
         preferred_instance: preferred.as_deref(),
@@ -584,12 +587,12 @@ pub(crate) async fn api_download(
                 )));
             };
             let ua = format!("ppm-cli/{VERSION}");
-            let auth_hdr = format!("Bearer {token}");
+            let auth_hdr = bearer.header_token().map(|t| format!("Bearer {t}"));
             let mut headers: Vec<(&str, &str)> = vec![("X-PPM-Request", "1"), ("User-Agent", &ua)];
-            if auth_enabled {
-                headers.push(("Authorization", &auth_hdr));
+            if let Some(auth) = &auth_hdr {
+                headers.push(("Authorization", auth.as_str()));
             }
-            if in_ai_chat() {
+            if in_ai_chat() || bearer.is_chat() {
                 headers.push(("X-PPM-AI-Chat", "1"));
             }
             let full_path = format!("/api{path}");
@@ -617,6 +620,9 @@ pub(crate) async fn api_download(
                 .and_then(|v| v["error"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| format!("HTTP {}", reply.status));
             return Err(ClientError::ServerHttp(msg));
+        }
+        Discovery::None if bearer.is_chat() => {
+            return Err(ClientError::ServerRefused(ai_chat_shell::no_server_for_chat(&ctx.db_file)));
         }
         Discovery::None => {}
     }

@@ -1,7 +1,7 @@
 ---
 phase: 2
 title: "Phase 2: cli-doors-and-guards"
-status: todo
+status: implemented (chưa build/test, chờ Mac)
 priority: P1
 effort: "0.5d"
 dependencies: [1]
@@ -37,3 +37,12 @@ Có `PPM_CHAT_TOKEN` thì CLI không đọc bảng `auth`. Đóng cửa `ppm tok
 
 ## Assistant
 Không có tool hay setting mới.
+
+## Trạng thái
+- Đã viết code và test, chưa build (máy này không chạy cargo). Báo cáo: `plans/reports/261226-fullstack-p2-cli-doors.md`.
+- Khác kế hoạch:
+  - `ppm init` bị từ chối trong chat AI ở **mọi** lần chạy trừ `--help`, không chỉ `--password`/`--no-auth`: lần chạy nào cũng ghi `auth` (mật khẩu nhập vào hoặc tự sinh). `ppm start` trên DB chưa cấu hình gọi `init` nên cũng bị chặn.
+  - Hello cho chat token: CLI gửi `chat=<hash của token>`, server ký proof bằng chính chat token (không bỏ qua bước chứng minh).
+  - Có chat token mà không thấy server: CLI từ chối, không chạy route offline trên DB (`request_with_fallback`, `api_download`).
+  - Machine guard áp cho cả lịch chạy Antigravity (`schedules/providers.rs`), không chỉ chat.
+  - Bước "Caller thay header" của phase 1 làm luôn ở đây (`chat_cli_token::from_ai_chat`).

@@ -560,8 +560,8 @@ async fn start_daemon(
             db_path: home.join(db_file),
             strict_instance: None,
         };
-        match tmp_ctx.read_db_auth_and_port() {
-            Ok((_, _, p)) => p,
+        match tmp_ctx.read_db_port() {
+            Ok(p) => p,
             Err(e) => fail(&e),
         }
     };
@@ -1262,7 +1262,7 @@ async fn restart_without_supervisor(ctx: &CliContext, status: &Value) -> ! {
     let port = status["port"]
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())
-        .or_else(|| ctx.read_db_auth_and_port().ok().map(|(_, _, p)| p))
+        .or_else(|| ctx.read_db_port().ok())
         .unwrap_or(8080);
     let host = status["host"]
         .as_str()
@@ -2130,6 +2130,9 @@ pub(crate) fn scan_for_git_repos(root: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) async fn cmd_init(ctx: &CliContext, args: &[String]) {
+    if let Some(why) = init_refusal(args, super::ai_chat_shell::AiShellMarks::from_env()) {
+        fail(why);
+    }
     let mut tty_echo_guard: Option<EchoGuardFactory> = io::stdin().is_terminal().then(|| {
         Box::new(|| {
             tty_echo::EchoGuard::disable_stdin_echo()
@@ -2142,6 +2145,20 @@ pub(crate) async fn cmd_init(ctx: &CliContext, args: &[String]) {
         run_init_with_io(ctx, args, &mut reader, &mut writer, &mut tty_echo_guard).await
     {
         fail(&e);
+    }
+}
+
+/// `ppm init` refuses in an AI chat's shell: every run that gets past its help writes `auth` (`--password`, the
+/// password it prompts for or generates, `--no-auth`), and `ppm start` on an unconfigured database runs it too. Advisory:
+/// it keys on the shell's marks (`ai_chat_shell`). A malformed command line is left to the parser's own error.
+fn init_refusal(args: &[String], marks: super::ai_chat_shell::AiShellMarks) -> Option<&'static str> {
+    if !marks.in_ai_chat() {
+        return None;
+    }
+    match parse_init_args(args) {
+        Ok(parsed) if parsed.help => None,
+        Ok(_) => Some(super::ai_chat_shell::ACCESS_TOKEN_REFUSAL),
+        Err(_) => None,
     }
 }
 
@@ -2456,7 +2473,7 @@ pub(crate) fn cmd_open(ctx: &CliContext, args: &[String]) {
             other => fail(&format!("unknown option '{other}'")),
         }
     }
-    let (_, _, port) = match ctx.read_db_auth_and_port() {
+    let port = match ctx.read_db_port() {
         Ok(v) => v,
         Err(e) => fail(&e),
     };
@@ -2797,6 +2814,51 @@ pub(crate) fn cmd_report(ctx: &CliContext, args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn init_password_refused_in_ai_chat() {
+        use super::super::ai_chat_shell::{AiShellMarks, ACCESS_TOKEN_REFUSAL};
+        let marked = [
+            AiShellMarks { ai_chat: true, chat_token: false },
+            AiShellMarks { ai_chat: false, chat_token: true },
+            AiShellMarks { ai_chat: true, chat_token: true },
+        ];
+        for marks in marked {
+            for args in [
+                words(&["--password", "pw-1234"]),
+                words(&["--password=pw-1234", "-y"]),
+                words(&["--no-auth", "-y"]),
+                words(&["-y"]),
+                words(&[]),
+                // `-h` here is the password, not a request for help.
+                words(&["--password", "-h"]),
+            ] {
+                assert_eq!(init_refusal(&args, marks), Some(ACCESS_TOKEN_REFUSAL), "{marks:?} {args:?}");
+            }
+            assert_eq!(init_refusal(&words(&["--help"]), marks), None, "help writes nothing");
+            assert_eq!(init_refusal(&words(&["--port"]), marks), None, "the parser's own error answers");
+        }
+        assert!(ACCESS_TOKEN_REFUSAL.contains("access token") && !ACCESS_TOKEN_REFUSAL.contains('\n'));
+    }
+
+    #[test]
+    fn init_password_still_allowed_without_the_ai_marks() {
+        let plain = super::super::ai_chat_shell::AiShellMarks::default();
+        for args in [words(&["--password", "pw-1234"]), words(&["--no-auth", "-y"]), words(&[])] {
+            assert_eq!(init_refusal(&args, plain), None, "{args:?}");
+        }
+        let from_env = super::super::ai_chat_shell::AiShellMarks::from_lookup(|k| match k {
+            "PPM_AI_CHAT" => Some("0".into()),
+            "PPM_CHAT_TOKEN" => Some("   ".into()),
+            _ => None,
+        });
+        assert!(!from_env.in_ai_chat(), "PPM_AI_CHAT=0 and a blank token are no marks");
+        assert_eq!(init_refusal(&words(&["--password", "pw"]), from_env), None);
+    }
 
     #[test]
     fn supervised_profile_refusal_blocks_unmanaged_profiles() {

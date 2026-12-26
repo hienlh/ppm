@@ -3,11 +3,13 @@
 //!
 //! Resolves the target server via [`super::discovery::discover_server`] once, prints the stderr
 //! target line, sends the Bearer token only after the HMAC hello proof succeeds, and refuses
-//! cross-DB writes from AI chats (`PPM_ASSISTANT_DB`).
+//! cross-DB writes from AI chats (`PPM_ASSISTANT_DB`). In an AI chat's shell the token is the
+//! chat's own (`PPM_CHAT_TOKEN`, `ai_chat_shell`) and the user's is never read.
 
 use super::{
+    ai_chat_shell::{self, CliBearer},
     discovery::{discover_server, Discovery, DiscoveryInput},
-    http_loopback::{self, parse_loopback_url, LoopbackError},
+    http_loopback::{self, parse_loopback_url, LoopbackError, LoopbackTarget},
     profile_argv::INSTANCE_ENV,
 };
 use crate::{
@@ -180,6 +182,17 @@ impl CliContext {
     /// Reads auth token, auth.enabled, and configured port from SQLite strictly read-only without
     /// initializing or migrating the database. Real read/corruption/safety failures are propagated.
     pub(crate) fn read_db_auth_and_port(&self) -> Result<(String, bool, u16), String> {
+        self.read_db_settings(true)
+    }
+
+    /// The configured port alone, read the same way, without touching the `auth` table or `settings('auth')`: for the
+    /// commands that need nothing else (`ppm start`, `ppm open`), so they never read the token in an AI chat's shell.
+    pub(crate) fn read_db_port(&self) -> Result<u16, String> {
+        self.read_db_settings(false).map(|(_, _, port)| port)
+    }
+
+    /// `(token, auth.enabled, port)`; with `with_auth` false the first two are not read (empty and true).
+    fn read_db_settings(&self, with_auth: bool) -> Result<(String, bool, u16), String> {
         match fs::symlink_metadata(&self.db_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok((String::new(), true, 8080));
@@ -200,7 +213,9 @@ impl CliContext {
             .map_err(|e| format!("Failed to read {}: {e}", self.db_path.display()))
         };
 
-        let token: String = if has_table("auth")? {
+        let token: String = if with_auth && has_table("auth")? {
+            #[cfg(test)]
+            AUTH_TABLE_READS.with(|n| n.set(n.get() + 1));
             db.query_row("SELECT token FROM auth", [], |r| r.get(0))
                 .optional()
                 .map_err(|e| format!("Failed to read {}: {e}", self.db_path.display()))?
@@ -210,15 +225,18 @@ impl CliContext {
         };
 
         let (auth_enabled, port) = if has_table("settings")? {
-            let auth_enabled = db
-                .query_row("SELECT value FROM settings WHERE key='auth'", [], |r| {
+            let auth_enabled = if with_auth {
+                db.query_row("SELECT value FROM settings WHERE key='auth'", [], |r| {
                     r.get::<_, String>(0)
                 })
                 .optional()
                 .map_err(|e| format!("Failed to read {}: {e}", self.db_path.display()))?
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .and_then(|v| v["enabled"].as_bool())
-                .unwrap_or(true);
+                .unwrap_or(true)
+            } else {
+                true
+            };
             let port = db
                 .query_row("SELECT value FROM settings WHERE key='port'", [], |r| {
                     r.get::<_, String>(0)
@@ -243,10 +261,25 @@ impl CliContext {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read the user's token from an `auth` table: a chat's CLI must never.
+    pub(crate) static AUTH_TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct ResolvedTarget {
     discovery: Discovery,
-    token: String,
-    auth_enabled: bool,
+    bearer: CliBearer,
+}
+
+/// The verified server a request goes to, with what to present.
+struct Verified {
+    ep: ServerEndpoint,
+    lb: LoopbackTarget,
+    /// The `Authorization: Bearer` token, if one is sent.
+    bearer: Option<String>,
+    /// The token is an AI chat's own.
+    chat: bool,
 }
 
 /// See [`CliClient::socket_endpoint`].
@@ -261,14 +294,22 @@ pub struct CliClient {
     ctx: CliContext,
     resolved: Option<ResolvedTarget>,
     target_printed: AtomicBool,
+    /// The AI chat's own token (`PPM_CHAT_TOKEN`): presented instead of the user's, which is then never read.
+    chat_token: Option<String>,
 }
 
 impl CliClient {
     pub fn new(ctx: CliContext) -> Self {
+        Self::with_chat_token(ctx, ai_chat_shell::chat_token_from_env())
+    }
+
+    /// A client presenting `chat_token` when given one (an AI chat's shell), else the user's token from the database.
+    pub(crate) fn with_chat_token(ctx: CliContext, chat_token: Option<String>) -> Self {
         Self {
             ctx,
             resolved: None,
             target_printed: AtomicBool::new(false),
+            chat_token: chat_token.filter(|t| !t.is_empty()),
         }
     }
 
@@ -276,18 +317,23 @@ impl CliClient {
         &self.ctx
     }
 
+    /// Why a command that needs the chat socket cannot run here: a chat token never opens a socket, so such a command
+    /// refuses before it does anything else.
+    pub(crate) fn socket_refusal(&self) -> Option<&'static str> {
+        self.chat_token.is_some().then_some(ai_chat_shell::SOCKET_REFUSAL)
+    }
+
     async fn resolve(&mut self) -> Result<&ResolvedTarget, ClientError> {
         if self.resolved.is_none() {
-            let (token, auth_enabled, config_port) = self
-                .ctx
-                .read_db_auth_and_port()
+            let (bearer, config_port) = ai_chat_shell::credential_for(&self.ctx, self.chat_token.as_deref())
                 .map_err(ClientError::ServerRefused)?;
             let preferred = env::var(INSTANCE_ENV).ok().filter(|s| !s.is_empty());
             let supervisor_status = self.ctx.read_supervisor_status();
             let discovery = discover_server(&DiscoveryInput {
                 db_file: &self.ctx.db_file,
                 profile: self.ctx.profile.as_deref(),
-                token: &token,
+                token: bearer.hello_token(),
+                chat: bearer.is_chat(),
                 config_port,
                 strict_instance: self.ctx.strict_instance.as_deref(),
                 preferred_instance: preferred.as_deref(),
@@ -295,13 +341,39 @@ impl CliClient {
                 supervisor_status,
             })
             .await;
-            self.resolved = Some(ResolvedTarget {
-                discovery,
-                token,
-                auth_enabled,
-            });
+            self.resolved = Some(ResolvedTarget { discovery, bearer });
         }
         Ok(self.resolved.as_ref().expect("just initialized"))
+    }
+
+    /// The verified server and what to present to it. No server is `ServerDown` with the user's token (a caller may then
+    /// work on the database itself), but a refusal with a chat's: a chat never falls back to the database.
+    async fn verified(&mut self) -> Result<Verified, ClientError> {
+        let db_file = self.ctx.db_file.clone();
+        let (ep, bearer, chat) = {
+            let target = self.resolve().await?;
+            let chat = target.bearer.is_chat();
+            match &target.discovery {
+                Discovery::None if chat => {
+                    return Err(ClientError::ServerRefused(ai_chat_shell::no_server_for_chat(&db_file)));
+                }
+                Discovery::None => {
+                    return Err(ClientError::ServerDown(format!(
+                        "No PPM is running on {db_file} — start it with 'ppm start'"
+                    )));
+                }
+                Discovery::Refused(reason) => return Err(ClientError::ServerRefused(reason.clone())),
+                Discovery::Server(ep) => (ep.clone(), target.bearer.header_token().map(str::to_owned), chat),
+            }
+        };
+        self.print_target(&ep);
+        let Some(lb) = parse_loopback_url(&ep.base_url) else {
+            return Err(ClientError::ServerRefused(format!(
+                "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
+                ep.pid, ep.base_url
+            )));
+        };
+        Ok(Verified { ep, lb, bearer, chat })
     }
 
     fn print_target(&self, ep: &ServerEndpoint) {
@@ -316,34 +388,18 @@ impl CliClient {
     /// when sign-in is on, the token its sockets are signed with. The same checks as a write: an AI
     /// chat bound to another database is refused, no server is `ServerDown`, an unproven one refused.
     pub async fn socket_endpoint(&mut self) -> Result<SocketEndpoint, ClientError> {
+        if let Some(why) = self.socket_refusal() {
+            return Err(ClientError::ServerRefused(why.to_owned()));
+        }
         if let Some(why) = ai_chat_write_refusal(&self.ctx.db_path) {
             return Err(ClientError::ServerRefused(why));
         }
-        let db_file = self.ctx.db_file.clone();
-        let (ep, token, auth_enabled) = {
-            let target = self.resolve().await?;
-            match &target.discovery {
-                Discovery::None => {
-                    return Err(ClientError::ServerDown(format!(
-                        "No PPM is running on {db_file} — start it with 'ppm start'"
-                    )));
-                }
-                Discovery::Refused(reason) => return Err(ClientError::ServerRefused(reason.clone())),
-                Discovery::Server(ep) => (ep.clone(), target.token.clone(), target.auth_enabled),
-            }
-        };
-        self.print_target(&ep);
-        let Some(lb) = parse_loopback_url(&ep.base_url) else {
-            return Err(ClientError::ServerRefused(format!(
-                "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
-                ep.pid, ep.base_url
-            )));
-        };
+        let v = self.verified().await?;
         Ok(SocketEndpoint {
-            connect_host: lb.connect_host,
-            url_host: lb.url_host,
-            port: lb.port,
-            token: auth_enabled.then_some(token),
+            connect_host: v.lb.connect_host,
+            url_host: v.lb.url_host,
+            port: v.lb.port,
+            token: v.bearer,
         })
     }
 
@@ -411,43 +467,15 @@ impl CliClient {
                 return Err((ClientError::ServerRefused(why), None));
             }
         }
-        let db_file = self.ctx.db_file.clone();
-        let (ep, token, auth_enabled) = {
-            let target = self.resolve().await.map_err(|e| (e, None))?;
-            match &target.discovery {
-                Discovery::None => {
-                    return Err((
-                        ClientError::ServerDown(format!(
-                            "No PPM is running on {db_file} — start it with 'ppm start'"
-                        )),
-                        None,
-                    ));
-                }
-                Discovery::Refused(reason) => {
-                    return Err((ClientError::ServerRefused(reason.clone()), None));
-                }
-                Discovery::Server(ep) => (ep.clone(), target.token.clone(), target.auth_enabled),
-            }
-        };
-
-        self.print_target(&ep);
-        let Some(lb) = parse_loopback_url(&ep.base_url) else {
-            return Err((
-                ClientError::ServerRefused(format!(
-                    "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
-                    ep.pid, ep.base_url
-                )),
-                None,
-            ));
-        };
+        let Verified { ep, lb, bearer, chat } = self.verified().await.map_err(|e| (e, None))?;
 
         let ua = format!("ppm-cli/{VERSION}");
-        let auth_hdr = format!("Bearer {token}");
+        let auth_hdr = bearer.map(|t| format!("Bearer {t}"));
         let mut headers: Vec<(&str, &str)> = vec![("X-PPM-Request", "1"), ("User-Agent", &ua)];
-        if auth_enabled {
-            headers.push(("Authorization", &auth_hdr));
+        if let Some(auth) = &auth_hdr {
+            headers.push(("Authorization", auth.as_str()));
         }
-        if in_ai_chat() {
+        if in_ai_chat() || chat {
             headers.push(("X-PPM-AI-Chat", "1"));
         }
         if let Some(ct) = content_type {
@@ -484,10 +512,18 @@ impl CliClient {
                 .as_ref()
                 .and_then(|v| v["code"].as_str())
                 .map(str::to_owned);
-            return Err((
-                ClientError::ServerHttp(msg),
-                Some(HttpErrorDetail { status: reply.status, code }),
-            ));
+            let detail = Some(HttpErrorDetail { status: reply.status, code });
+            // A chat's token turned away: said as such, and the user's token is not tried instead.
+            if chat && reply.status == 401 {
+                return Err((
+                    ClientError::ServerRefused(format!(
+                        "PPM did not accept this chat's token ({msg}). The chat may have been deleted, or PPM restarted \
+                         after it started; the user's own token is never tried from a chat."
+                    )),
+                    detail,
+                ));
+            }
+            return Err((ClientError::ServerHttp(msg), detail));
         }
         Ok(parsed
             .and_then(|mut v| v.get_mut("data").map(Value::take))
@@ -501,33 +537,14 @@ impl CliClient {
         path: &str,
         head_timeout: Duration,
     ) -> Result<(http_loopback::StreamHead, http_loopback::LoopbackStream), ClientError> {
-        let db_file = self.ctx.db_file.clone();
-        let (ep, token, auth_enabled) = {
-            let target = self.resolve().await?;
-            match &target.discovery {
-                Discovery::None => {
-                    return Err(ClientError::ServerDown(format!(
-                        "No PPM is running on {db_file} — start it with 'ppm start'"
-                    )));
-                }
-                Discovery::Refused(reason) => return Err(ClientError::ServerRefused(reason.clone())),
-                Discovery::Server(ep) => (ep.clone(), target.token.clone(), target.auth_enabled),
-            }
-        };
-        self.print_target(&ep);
-        let Some(lb) = parse_loopback_url(&ep.base_url) else {
-            return Err(ClientError::ServerRefused(format!(
-                "The PPM on {db_file} (pid {}) is not on a loopback address ({})",
-                ep.pid, ep.base_url
-            )));
-        };
+        let Verified { ep, lb, bearer, chat } = self.verified().await?;
         let ua = format!("ppm-cli/{VERSION}");
-        let auth_hdr = format!("Bearer {token}");
+        let auth_hdr = bearer.map(|t| format!("Bearer {t}"));
         let mut headers: Vec<(&str, &str)> = vec![("X-PPM-Request", "1"), ("User-Agent", &ua)];
-        if auth_enabled {
-            headers.push(("Authorization", &auth_hdr));
+        if let Some(auth) = &auth_hdr {
+            headers.push(("Authorization", auth.as_str()));
         }
-        if in_ai_chat() {
+        if in_ai_chat() || chat {
             headers.push(("X-PPM-AI-Chat", "1"));
         }
         http_loopback::open_stream(&lb, &format!("/api{path}"), &headers, head_timeout)

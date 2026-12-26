@@ -198,7 +198,21 @@ fn hello_reply(
             "This server cannot tell which port it answers on",
         );
     }
-    let token = s.token.get();
+    // A CLI in an AI chat's shell holds that chat's token, never the user's: it names the token (`chat=`), and the proof
+    // is signed with it, so the CLI hands its token only to the server that gave it out. An unknown name gets no proof
+    // at all rather than a proof with the user's token, which that CLI could not check.
+    let token = match q.get("chat") {
+        Some(id) => match s.chat_cli_tokens.hello_key(id) {
+            Some(token) => token,
+            None => {
+                return err_response(
+                    StatusCode::FORBIDDEN,
+                    "This PPM holds no such chat token: the chat was deleted, or PPM restarted after it started",
+                )
+            }
+        },
+        None => s.token.get(),
+    };
     let proof = hello_proof(&token, nonce, &s.instance_id, proof_port);
     with_null_origin(
         ok(json!({

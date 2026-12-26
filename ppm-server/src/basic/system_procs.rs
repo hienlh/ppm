@@ -600,7 +600,7 @@ fn execute_windows_terminate(
     Ok(out)
 }
 
-async fn kill(headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
+async fn kill(headers: HeaderMap, ext: axum::http::Extensions, body: Bytes) -> (StatusCode, Json<Value>) {
     if let Some(message) = refusal(&headers) {
         return answer(StatusCode::BAD_REQUEST, message);
     }
@@ -608,7 +608,7 @@ async fn kill(headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     let Some(req) = parse(&parsed, false) else {
         return answer(StatusCode::BAD_REQUEST, "Body must be {pid: positive integer, startedAt: epoch ms, tree?: boolean, expectName?: string}");
     };
-    let ai_chat = headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1");
+    let ai_chat = crate::chat_cli_token::from_ai_chat(&headers, &ext);
 
     #[cfg(windows)]
     {
@@ -666,7 +666,7 @@ async fn kill(headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     }
 }
 
-async fn signal(headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
+async fn signal(headers: HeaderMap, ext: axum::http::Extensions, body: Bytes) -> (StatusCode, Json<Value>) {
     if let Some(message) = refusal(&headers) {
         return answer(StatusCode::BAD_REQUEST, message);
     }
@@ -678,7 +678,7 @@ async fn signal(headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     if let Err(msg) = check_signal_supported(&name, current_platform()) {
         return answer(StatusCode::BAD_REQUEST, msg);
     }
-    let ai_chat = headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1");
+    let ai_chat = crate::chat_cli_token::from_ai_chat(&headers, &ext);
 
     #[cfg(windows)]
     {

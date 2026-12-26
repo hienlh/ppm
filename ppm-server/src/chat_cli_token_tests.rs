@@ -34,6 +34,33 @@ fn a_renamed_chat_keeps_its_token_and_a_revoked_one_loses_it() {
     assert_eq!(tokens.resolve(held.token()), None);
 }
 
+#[test]
+fn the_hello_finds_a_live_token_by_its_name_only() {
+    let tokens = ChatCliTokens::default();
+    let held = tokens.open("s1", PROJECT);
+    let id = hello_id(held.token());
+    assert_eq!(id.len(), 64);
+    assert_ne!(id, held.token(), "the name is not the token");
+    assert_eq!(tokens.hello_key(&id).as_deref(), Some(held.token()));
+    assert_eq!(tokens.hello_key(&hello_id("another")), None);
+    assert_eq!(tokens.hello_key("short"), None);
+    tokens.revoke("s1");
+    assert_eq!(tokens.hello_key(&id), None, "a deleted chat's token gets no proof");
+}
+
+#[test]
+fn ai_chat_checks_honour_caller_without_header() {
+    let mut headers = HeaderMap::new();
+    let mut chat = Extensions::new();
+    assert!(!from_ai_chat(&headers, &chat));
+    chat.insert(Caller::Chat { session: "s1".into(), project: PROJECT.into() });
+    assert!(from_ai_chat(&headers, &chat), "a chat-token request with no header");
+    headers.insert(AI_CHAT_HEADER, "1".parse().unwrap());
+    assert!(from_ai_chat(&headers, &Extensions::new()), "the header of an older CLI");
+    headers.insert(AI_CHAT_HEADER, "0".parse().unwrap());
+    assert!(!from_ai_chat(&headers, &Extensions::new()));
+}
+
 #[tokio::test]
 async fn provider_envs_carry_the_chat_token() {
     let dir = tempfile::tempdir().unwrap();

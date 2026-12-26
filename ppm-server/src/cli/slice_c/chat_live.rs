@@ -203,7 +203,15 @@ async fn is_running(client: &mut CliClient, t: &ChatTarget) -> Result<bool, Clie
 
 /// Stops a chat's running turn through the chat socket's own stop frame, then waits for the server
 /// to report the turn over. A chat with no turn running, or no PPM at all, has nothing to stop.
+/// A command that talks to a turn through the chat socket stops at once in an AI chat: its token opens no socket.
+fn refuse_without_socket(client: &CliClient) {
+    if let Some(why) = client.socket_refusal() {
+        fail(why);
+    }
+}
+
 pub(super) async fn stop(client: &mut CliClient, t: &ChatTarget) {
+    refuse_without_socket(client);
     let running = match is_running(client, t).await {
         Ok(r) => r,
         Err(ClientError::ServerDown(_)) => {
@@ -435,6 +443,7 @@ async fn send_over(socket: &mut ChatSocket, message: &str, printer: &mut Printer
 
 pub(super) async fn send(ctx: CliContext, m: &Matches) {
     let mut client = CliClient::new(ctx);
+    refuse_without_socket(&client);
     let t = find_target(&client, m);
     let mut socket = match ChatSocket::open(&mut client, &t).await {
         Ok(s) => s,
@@ -453,6 +462,7 @@ pub(super) async fn send(ctx: CliContext, m: &Matches) {
 
 pub(super) async fn resume(ctx: CliContext, m: &Matches) {
     let mut client = CliClient::new(ctx);
+    refuse_without_socket(&client);
     let t = find_target(&client, m);
     let mut socket = match ChatSocket::open(&mut client, &t).await {
         Ok(s) => s,

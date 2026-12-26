@@ -11848,6 +11848,20 @@ impl Turn {
                                 .and_then(Value::as_array)
                                 .cloned()
                                 .unwrap_or_default();
+                            let (tool, input) = acp_tool_card(&params["toolCall"]);
+                            // The machine guard first, in every mode (Bypass too), as for Claude's PreToolUse and Codex's
+                            // command approvals: a command this machine never runs is rejected before a card or an auto-allow.
+                            {
+                                let (guard_tool, guard_input) = crate::machine_guard::acp_call(&tool, &input);
+                                if let Some(refusal) = crate::machine_guard::refusal_for(&self.server, &guard_tool, &guard_input, &self.cwd).await {
+                                    log_warn!("machine-guard", "session={} refused an antigravity {} call ({})", self.id, guard_tool, refusal.rule());
+                                    self.note_paper_refusal(&guard_tool, &guard_input, refusal.message());
+                                    if live.client.rpc.respond(req_id, permission_outcome(&options, false)).await.is_err() {
+                                        keep_alive = false;
+                                    }
+                                    continue;
+                                }
+                            }
                             // The stricter of the turn's mode and the chat's: a lowering made while `agy` runs holds for its next
                             // call at once, a raise only from the next turn (ppm/297).
                             let chat_mode = self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
@@ -11861,7 +11875,6 @@ impl Turn {
                                 }
                                 continue;
                             }
-                            let (tool, input) = acp_tool_card(&params["toolCall"]);
                             if unattended_turn {
                                 self.refuse_unattended_card(&tool, &input);
                                 if live.client.rpc.respond(req_id, permission_outcome(&options, false)).await.is_err() {
