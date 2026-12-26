@@ -1,0 +1,52 @@
+---
+phase: 4
+title: "Phase 4: mcp-replacements-and-cards"
+status: todo
+priority: P1
+effort: "1.5d"
+dependencies: [1]
+---
+
+# Phase 4: Tool MCP thay CLI, thẻ, instructions
+
+## Goal
+Những việc chat còn được dặn làm bằng CLI có tool MCP thay thế, có thẻ, có tool cho Assistant. Instructions bỏ lời dặn dùng CLI cho các việc đó.
+
+## Tool mới (ppm-sessions, mọi chat)
+| Tool | Việc | Mức bảo vệ khi chat gọi | Assistant |
+|---|---|---|---|
+| `ext_list` | Liệt kê extension | direct | direct |
+| `ext_run` | Chạy lệnh của extension | card (như `ppm ext run` cần duyệt hôm nay) | card |
+| `ext_install` | Cài extension | card | card |
+| `git_worktree` | Tạo/xoá worktree, rebase, tag cục bộ trên repo của project | card khi xoá hoặc rebase; direct khi tạo | như chat |
+| `design_create` | Tạo design | direct | direct |
+| `chat_send` / thay `ppm chat send` | Đã có `send_to_session` | — | — |
+
+## Files
+- **Sửa:**
+  - `ppm-server/src/collab/tools.json` cùng tool list của sessions server;
+  - `ppm-server/src/assistant/cli_reference.rs` (`TOOLS_INSTEAD_OF_CLI` ~76-108);
+  - `ppm-server/src/assistant/instructions/approval.md` (~75), `ppm-server/src/assistant/instructions/ops.md` (~46-48), `ppm-server/src/collab/create.rs` (~297), `assets/skills/ppm/SKILL.md` (~42).
+- **Thẻ (quy định "Every PPM tool gets a card"):**
+  - sửa `src/web/lib/ppm-tool-summaries-sessions.ts`;
+  - nếu cần thì sửa `src/web/lib/ppm-tool-call.ts`;
+  - chạy test coverage thẻ của nhánh Rust (khác file với test bên TS main).
+- **Tạo:** `ppm-server/src/collab/ext_tools.rs`, `ppm-server/src/collab/git_worktree_tools.rs` (mỗi file < 200 dòng).
+
+## Steps
+1. Viết tool, dùng lại logic sẵn có của các route CLI (gọi hàm, không gọi HTTP).
+2. Thêm thẻ: dòng tóm tắt đọc từ input/output; các trạng thái running, done, failed, stopped; nút mở khi tool nêu tên một chat.
+3. Sửa instructions và skill export. Chạy test golden của instructions (`RECORD_INSTRUCTION_GOLDEN=1` trên Mac) khi `assistant/instructions/*.md` đổi.
+4. Sau khi tool có rồi mới thu hẹp danh sách route của chat token ở phase 1 (bỏ ext/git/design khỏi danh sách nếu tool đủ).
+
+## Tests
+- Test đơn vị cho từng tool: output thật, lỗi, output lạ.
+- Test coverage thẻ xanh.
+- e2e `tests/e2e/ppm-tool-cards-e2e.mjs` cho tool mới, trên desktop và trên điện thoại 390px (HIEN-PC, giữ bộ nhớ commit > 10 GB).
+
+## Có thể vỡ
+- Instructions golden phải ghi lại.
+- Skill `ppm` export cho người khác.
+
+## Assistant
+Bảng trên.
