@@ -21,6 +21,7 @@ mod chat_session_processes;
 mod claude;
 mod claude_host;
 mod accounts;
+mod ascii_prefix;
 mod antigravity;
 mod cursor;
 mod specs;

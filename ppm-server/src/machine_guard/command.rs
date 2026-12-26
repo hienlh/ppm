@@ -49,7 +49,7 @@ pub(crate) fn program_name(word: &str) -> String {
 
 /// `NAME=value` (shell) or `$env:NAME=value` (PowerShell) written in front of a command.
 fn is_assignment(word: &str) -> bool {
-    if word.len() > 5 && word[..5].eq_ignore_ascii_case("$env:") && word.contains('=') {
+    if crate::ascii_prefix::starts_with_ignore_ascii_case(word, "$env:") && word.len() > 5 && word.contains('=') {
         return true;
     }
     let Some((name, _)) = word.split_once('=') else { return false };
@@ -304,6 +304,22 @@ fn one(mut words: Vec<String>, quoted: &[String], dir: &mut PathBuf, home: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Accented letters, emoji and CJK straddling byte 5 of a word (`$env:` is 5 bytes) must not panic the guard.
+    #[test]
+    fn a_word_with_a_multibyte_character_across_byte_five_is_no_assignment() {
+        assert!(!is_assignment("abcdế"));
+        assert!(!is_assignment("tiếng"));
+        assert!(!is_assignment("ab😀cd"));
+        assert!(!is_assignment("abc中文"));
+        assert!(!is_assignment("lệnh=1"));
+        assert!(is_assignment("$ENV:X=1"));
+        assert!(is_assignment("$env:CARGO_TARGET_DIR=D:\\t"));
+        assert!(!is_assignment("$env:"));
+        assert_eq!(programs("echo abcdế tiếng Việt"), ["echo abcdế tiếng Việt"]);
+        assert_eq!(programs("cd /w && cargo check -- \"đường dẫn ế\" 😀"), ["cargo check -- đường dẫn ế 😀"]);
+        assert_eq!(programs("ế😀中文=1 cargo check"), ["ế😀中文=1 cargo check"]);
+    }
 
     fn programs(command: &str) -> Vec<String> {
         simple_commands(command, Path::new("/w"), Some(Path::new("/home/u"))).into_iter().map(|s| s.words.join(" ")).collect()
