@@ -50,7 +50,26 @@ const normalizeAccountRow = (row) => {
   if (!row || typeof row !== "object") return row;
   const copy = structuredClone(row);
   if (typeof copy.addedAt === "string") copy.addedAt = "ADDED_AT";
+  // Rust-only on purpose: Settings → Accounts shows "Sign in again" for a refused Google sign-in (ppm/502).
+  assert.equal(typeof copy.authFailed === "boolean" || copy.authFailed === undefined, true, "authFailed is a boolean when sent");
+  delete copy.authFailed;
   return copy;
+};
+
+/** A list answer with the Rust-only per-row field taken out, everything else compared as is. */
+const listView = {
+  normalize(res) {
+    const out = structuredClone(res);
+    const accounts = out.body?.data?.accounts;
+    if (Array.isArray(accounts)) {
+      out.body.data.accounts = accounts.map((row) => {
+        const copy = { ...row };
+        delete copy.authFailed;
+        return copy;
+      });
+    }
+    return out;
+  },
 };
 
 // ── Boot 2: after restart with ALL peers offline, durable snapshots still serve last good usage ──
@@ -119,7 +138,7 @@ await compare("register project for usage panel", "/api/projects", "POST", {
 }, { normalize: (r) => r.status });
 
 // 1. Baseline: empty account table + disconnected LS status
-await compare("empty account table", root, "GET");
+await compare("empty account table", root, "GET", undefined, listView);
 await compare("disconnected ambient LS account status", "/api/settings/ai/providers/antigravity/account", "GET");
 
 // 2. Seeded account with CLI fallback, strategy, status, pick, removal
@@ -129,7 +148,7 @@ for (const side of ["ts", "rs"]) {
     .run("fixture-account", "Fixture", "fixture@example.invalid", "", "2026-01-01");
   db.close();
 }
-await compare("list stored account", root, "GET");
+await compare("list stored account", root, "GET", undefined, listView);
 await compare("usage from the fixture CLI", root + "/usage", "GET", undefined, {
   expectStatus: 200,
   normalize(response) {
@@ -142,14 +161,14 @@ await compare("usage from the fixture CLI", root + "/usage", "GET", undefined, {
 await compare("pick the fixture account", root + "/pick", "POST", {});
 for (const strategy of ["invalid", "fill-first", "round-robin", "lowest-usage"]) {
   await compare("set " + strategy, root + "/strategy", "PUT", { strategy });
-  await compare("read persisted strategy", root, "GET");
+  await compare("read persisted strategy", root, "GET", undefined, listView);
 }
 for (const status of ["invalid", "disabled", "active"]) {
   await compare("account status " + status, root + "/fixture-account", "PATCH", { status });
 }
 await compare("missing account", root + "/missing", "PATCH", { status: "active" });
 await compare("remove account", root + "/fixture-account", "DELETE");
-await compare("list after removal", root, "GET");
+await compare("list after removal", root, "GET", undefined, listView);
 
 // 3. Ambient Language Server discovery, default account sync, and usage panel
 const ambientLs = spawn("/scratch/fixture-antigravity-ls", [

@@ -10,6 +10,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createCipheriv, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { closeSheet, openAccount } from "./accounts-table-helpers.mjs";
 
 mkdirSync(resolve(process.argv[2] ?? assert.fail("out dir")), { recursive: true });
 const out = realpathSync(resolve(process.argv[2]));
@@ -133,15 +134,20 @@ for (const [device, viewport] of [["desktop", { width: 1280, height: 800 }], ["p
   await page.goto(base + "/?openSettings=accounts");
   for (const provider of ["claude", "codex", "antigravity"]) {
     await page.getByTestId("accounts-tab-" + provider).dispatchEvent("click");
-    const cards = page.locator('[data-testid="account-card"]');
-    await cards.first().waitFor({ timeout: 20_000 }).catch(() => {});
+    // Accounts are table rows (a two-line list on a phone); the Daily guard block is in the opened row / bottom sheet.
+    const rows = page.locator('[data-testid="account-row"], [data-testid="account-phone-row"]');
+    await rows.first().waitFor({ timeout: 20_000 }).catch(() => {});
     await page.waitForTimeout(1500);
-    const n = await cards.count();
-    console.log("[" + tag + " " + device + " " + provider + "] cards: " + n + ", Daily guard blocks: " + (await page.getByText("Daily guard", { exact: true }).count()));
-    for (let i = 0; i < n; i++) {
-      await cards.nth(i).scrollIntoViewIfNeeded();
-      await cards.nth(i).screenshot({ path: join(out, tag + "-" + provider + "-" + device + "-" + (i + 1) + ".png") });
+    const ids = await rows.evaluateAll((els) => els.map((e) => e.getAttribute("data-account-id")));
+    let blocks = 0;
+    for (const [i, id] of ids.entries()) {
+      const detail = await openAccount(page, id);
+      blocks += await detail.getByText("Daily guard", { exact: true }).count();
+      await detail.scrollIntoViewIfNeeded();
+      await detail.screenshot({ path: join(out, tag + "-" + provider + "-" + device + "-" + (i + 1) + ".png") });
+      await closeSheet(page);
     }
+    console.log("[" + tag + " " + device + " " + provider + "] accounts: " + ids.length + ", Daily guard blocks: " + blocks);
   }
   await ctx.close();
 }

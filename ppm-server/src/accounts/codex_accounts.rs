@@ -220,12 +220,21 @@ pub(super) async fn add_key(
     }
     result
 }
+/// Every field `PATCH /api/codex-accounts/:id` below reads, one branch each: keep it in step with the
+/// handler. The Assistant's catalog must have a row for each (`every_accounts_patch_field_has_a_catalog_row`).
+pub(crate) const PATCH_FIELDS: [&str; 5] = ["clearCreditHold", "codexReserve", "usageCaps", "status", "dailyGuardEnabled"];
+
 pub(super) async fn patch(
     State(s): State<Server>,
     Path(id): Path<String>,
     raw: Bytes,
 ) -> api::Reply {
     let b = body(&raw);
+    // A body naming none of the fields is refused up front, from the same list the Assistant's catalog is checked
+    // against, with the reference's own wording (the branches below would answer the same).
+    if PATCH_FIELDS.iter().all(|k| b.get(k).is_none()) {
+        return Err(bad("status, dailyGuardEnabled or usageCaps is required"));
+    }
     if b.get("clearCreditHold").is_some() {
         if b["clearCreditHold"] != true { return Err(bad("clearCreditHold must be true")); }
         let lookup=id.clone();
@@ -1120,4 +1129,20 @@ pub(super) async fn reset(
     // not go on reading the spent figures.
     let usage = super::codex_usage_cache::refresh(&s, a["id"].as_str().unwrap_or_default()).await;
     Ok(api::ok(json!({"outcome":result["outcome"],"usage":usage})))
+}
+
+#[cfg(test)]
+mod patch_field_tests {
+    use super::*;
+
+    /// A body naming none of `PATCH_FIELDS` is refused before anything is read, in the reference's words.
+    #[tokio::test]
+    async fn a_patch_naming_none_of_its_fields_is_refused_with_the_reference_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        for body in ["{}", "{\"label\":\"x\"}", "not json"] {
+            let err = patch(State(s.clone()), Path("nope".to_owned()), Bytes::from(body)).await.unwrap_err();
+            assert_eq!(err.1, "status, dailyGuardEnabled or usageCaps is required", "{body}");
+        }
+    }
 }

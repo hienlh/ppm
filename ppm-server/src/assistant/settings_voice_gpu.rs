@@ -18,7 +18,7 @@ const GPU_ROUTE: &str = "/api/speech/gpu";
 
 /// The PPM folder a settings connection belongs to: the database file sits at its top (`ppm-rs.db`, `ppm-rs.dev.db`).
 /// `None` for an in-memory database, which reads the defaults.
-fn home_of(db: &Connection) -> Option<PathBuf> {
+pub(crate) fn home_of(db: &Connection) -> Option<PathBuf> {
     db.path().filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
 }
 

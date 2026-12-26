@@ -5,7 +5,8 @@
 //! Protection: switching an account on or off, changing a rotation and changing an account's priority decide which
 //! subscription a chat spends, so they always ask with a card. Switching a daily guard off lets an account be spent past its daily share, so that
 //! direction asks too. A name, the retry count and cooldown parking are direct. Signing in, adding, removing,
-//! exporting and importing accounts stay refused (`accounts.sign_in`).
+//! exporting and importing accounts stay refused (`accounts.sign_in`). Which chats run on an account now is a read-only
+//! row per account (`…running_chats`), the twin of the chats chip in Settings → Accounts.
 //!
 //! Usage caps (5-hour, weekly, Claude's Fable weekly, and the two per-day caps) protect an account someone lent:
 //! lowering one is direct, raising one asks, since it lets PPM spend more of that account. Antigravity's caps are
@@ -119,6 +120,21 @@ fn usage_status_entry(provider: &'static str, id: &str, name: &str, read: fn(&Co
     Base::direct(format!("accounts.{provider}.{id}.usage_status"), CATEGORY, format!("Accounts → {} → {name} → Usage reading", if provider == "codex" { "Codex" } else { "Claude" }), Spec::Text { max_length: 2000, multiline: true }) // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         .with(move |db| json!(read(db, &read_id)), move |_, _| patch(route.clone(), json!({})))
         .never(|_| Some("Read only: PPM reads an account's usage from the provider itself."))
+}
+/// A read-only row: the chats running on this account now, as the "3 chats" chip in Settings → Accounts counts them.
+fn running_chats_entry(provider: &'static str, id: &str, name: &str) -> Entry {
+    let read_id = id.to_owned();
+    let pane = match provider { "codex" => "Codex", "antigravity" => "Antigravity", _ => "Claude" }; // provider-lint: allow(the three account panes of Settings → Accounts)
+    Base::direct(format!("accounts.{provider}.{id}.running_chats"), CATEGORY, format!("Accounts → {pane} → {name} → Chats running on it now"), Spec::Text { max_length: 4000, multiline: true })
+        // Never called: `never` refuses every value first.
+        .with(
+            move |db| {
+                let home = super::settings_voice_gpu::home_of(db);
+                json!(crate::accounts::running_chats::running_on_text(db, provider, &read_id, |s| home.as_deref().is_some_and(|h| crate::session_trace::is_turn_running(h, s))))
+            },
+            |_, _| patch(String::new(), Value::Null),
+        )
+        .never(|_| Some("Read only: a chat runs on the account PPM picked for it; switch a chat's account from the chat itself."))
 }
 /// The cap lines of `capState.unchecked`, one per window PPM cannot check.
 fn unchecked_lines(state: &Value) -> Vec<String> {
@@ -241,6 +257,7 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
             out.push(cap_entry("claude", &id, &name, "fable", "Fable weekly", format!("/api/accounts/{id}")));
         }
         out.push(usage_status_entry("claude", &id, &name, claude_usage_status));
+        out.push(running_chats_entry("claude", &id, &name));
     }
     for a in crate::accounts::store::all(db, "codex").unwrap_or_default() {
         let Some(id) = a["id"].as_str().map(str::to_owned) else { continue };
@@ -278,6 +295,7 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
         out.push(cap_entry("codex", &id, &name, "dailyWeek", "Weekly per day", format!("/api/codex-accounts/{id}")));
         out.push(cap_entry("codex", &id, &name, "daily5h", "5-hour per day", format!("/api/codex-accounts/{id}")));
         out.push(usage_status_entry("codex", &id, &name, codex_usage_status));
+        out.push(running_chats_entry("codex", &id, &name));
     }
     for (id, name) in antigravity_accounts(db) {
         let (r, w) = (id.clone(), id.clone());
@@ -304,6 +322,7 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
                 out.push(agy_cap_entry(&id, &name, group, window, title));
             }
         }
+        out.push(running_chats_entry("antigravity", &id, &name));
     }
     out
 }
@@ -326,7 +345,7 @@ fn antigravity_accounts(db: &Connection) -> Vec<(String, String)> {
 /// An account's switch, name or daily guard (`PATCH /api/{accounts,codex-accounts,antigravity-accounts}/:id`): never
 /// adding, removing, exporting or signing in, which are other routes (some of them one-segment paths PATCH also answers).
 pub(crate) fn route_allowed(method: &str, path: &str) -> bool {
-    const RESERVED: [&str; 11] = ["active", "settings", "pick", "test-raw-token", "export", "import", "test-export", "usage", "strategy", "api-key", "login"];
+    const RESERVED: [&str; 12] = ["active", "settings", "pick", "test-raw-token", "export", "import", "test-export", "usage", "strategy", "api-key", "login", "running-chats"];
     method == "PATCH"
         && ["/api/accounts/", "/api/codex-accounts/", "/api/antigravity-accounts/"]
             .iter()
@@ -379,6 +398,53 @@ mod tests {
         assert_eq!((entry(&db, "accounts.codex.strategy").read)(&db), json!("round-robin"));
         assert_eq!((entry(&db, "accounts.max_retry").write)(&db, &json!(3)).body, json!({"maxRetry":3}));
         assert!(matches!(lookup(&db, "accounts.claude.c-2.enabled"), Lookup::Unknown));
+    }
+
+    /// The chip in Settings → Accounts has its twin for the Assistant: read freely on every provider, never written.
+    #[test]
+    fn each_account_says_which_chats_run_on_it_and_it_cannot_be_set() {
+        let db = scratch();
+        for key in ["accounts.claude.c-1.running_chats", "accounts.codex.x-1.running_chats", "accounts.antigravity.g-1.running_chats"] {
+            let e = entry(&db, key);
+            assert_eq!((e.read)(&db), json!("No chat is running on this account now."), "{key}");
+            assert!((e.never.unwrap())(&json!("anything")).is_some(), "{key} is read only");
+        }
+        assert_eq!(entry(&db, "accounts.antigravity.g-1.running_chats").label, "Accounts → Antigravity → Lan → Chats running on it now");
+        assert!(!route_allowed("PATCH", "/api/accounts/running-chats"), "the route is not an account id");
+    }
+
+    /// A new field on an account's PATCH route is a new setting: the Assistant must be able to read and set it too.
+    /// Adding one to a `PATCH_FIELDS` list without a row here fails, naming the field and where to add the row.
+    #[test]
+    fn every_accounts_patch_field_has_a_catalog_row() {
+        fn key(provider: &str, id: &str, field: &str) -> Option<String> {
+            let suffix = match (provider, field) {
+                (_, "status") => "enabled",
+                (_, "dailyGuardEnabled") => "daily_guard",
+                ("claude", "label") => "label",
+                ("claude", "priority") => "priority",
+                ("claude" | "codex", "usageCaps") => "cap_weekly",
+                ("antigravity", "usageCaps") => "gemini.cap_weekly",
+                ("codex", "codexReserve") => "reserve_percent",
+                ("codex", "clearCreditHold") => "credit_hold",
+                _ => return None,
+            };
+            Some(format!("accounts.{provider}.{id}.{suffix}"))
+        }
+        let db = scratch();
+        let lists: [(&str, &str, &[&str]); 3] = [
+            ("claude", "c-1", crate::accounts::CLAUDE_PATCH_FIELDS.as_slice()),
+            ("codex", "x-1", crate::accounts::codex_accounts::PATCH_FIELDS.as_slice()),
+            ("antigravity", "g-1", crate::antigravity::PATCH_FIELDS.as_slice()),
+        ];
+        for (provider, id, fields) in lists {
+            for field in fields {
+                let k = key(provider, id, field).unwrap_or_else(|| {
+                    panic!("{provider} accounts' PATCH field `{field}` has no Assistant row: add one in assistant/settings_accounts.rs (account_rows) and map it in this test")
+                });
+                assert!(!matches!(lookup(&db, &k), Lookup::Unknown), "{k} (for {provider} PATCH field `{field}`) is not in the catalog");
+            }
+        }
     }
 
     /// Which account is tried first decides which subscription pays for every new chat, so changing it asks with a

@@ -1,12 +1,12 @@
 /**
  * "Show me this account in Settings": the chat's Switch account view asks for one account, and
- * the Accounts pane opens that provider's sub-tab and scrolls the account's card into view.
+ * the Accounts pane opens that provider's sub-tab, opens the account's row and scrolls it into view.
  *
  * The request is kept until a pane takes it, because the pane is usually not mounted yet when it
  * is made (Settings opens right after); an already mounted pane hears the event instead.
  */
 
-export type AccountFocusProvider = "claude" | "codex";
+export type AccountFocusProvider = "claude" | "codex" | "antigravity";
 export interface AccountFocus { provider: AccountFocusProvider; accountId: string }
 
 export const ACCOUNT_FOCUS_EVENT = "ppm:accounts-focus";

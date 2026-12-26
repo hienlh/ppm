@@ -15,6 +15,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createCipheriv, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { accountRow, openAccount } from "./accounts-table-helpers.mjs";
 
 mkdirSync(resolve(process.argv[2] ?? assert.fail("out dir")), { recursive: true });
 const out = realpathSync(resolve(process.argv[2]));
@@ -113,36 +114,40 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("[page error]", e.message));
   await page.goto(`${base}/?openSettings=accounts`);
-  const tamCard = page.locator('[data-testid="account-card"][data-account-id="tam"]');
-  const kimCard = page.locator('[data-testid="account-card"][data-account-id="kim"]');
+  // Accounts are table rows (a two-line list on a phone): the chips are on the row, the rest in the opened row / sheet.
+  let tamCard, kimCard;
   try {
+    if (device === "desktop") {
+      assert.equal(await accountRow(page, "tam").locator('[data-testid="cap-unchecked-chip"]').innerText({ timeout: 20_000 }), "Cap not checked");
+      assert.equal(await accountRow(page, "tam").locator('[data-testid="cap-reached-chip"]').count(), 0);
+      kimCard = await openAccount(page, "kim");
+      assert.match(await kimCard.locator('[data-testid="usage-read-error"]').innerText(), /^Last usage read failed: /);
+      assert.match(await kimCard.locator('[data-testid="cap-unchecked"]').innerText(), /^Weekly cap 95% not checked: no usage has been read yet\./);
+      assert.equal(await kimCard.getByText("No usage data yet").count(), 0, "the reason replaces the empty-state line");
+      await kimCard.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(200);
+      await kimCard.screenshot({ path: join(out, `setup-token-card-unread-${device}.png`) });
+    }
+    tamCard = await openAccount(page, "tam");
     await tamCard.locator('[data-testid="usage-from-headers"]').waitFor({ timeout: 20_000 });
   } catch (e) {
     await page.screenshot({ path: join(out, `fail-${device}.png`) }).catch(() => {});
     throw e;
   }
   assert.match(await tamCard.locator('[data-testid="usage-from-headers"]').innerText(), /^1-year token: only 5-hour and weekly usage can be read/);
-  assert.equal(await tamCard.locator('[data-testid="cap-unchecked-chip"]').innerText(), "Cap not checked");
-  assert.equal(await tamCard.locator('[data-testid="cap-reached-chip"]').count(), 0);
   assert.match(await tamCard.locator('[data-testid="cap-unchecked"]').innerText(), /^Fable weekly cap 90% not checked: its last usage reading has no Fable weekly figure\. PPM may spend past it\.$/);
   assert.match(await tamCard.locator('[data-testid="usage-read-error"]').innerText(), /^Last usage read failed: /);
-  assert.match(await kimCard.locator('[data-testid="usage-read-error"]').innerText(), /^Usage could not be read: /);
-  assert.match(await kimCard.locator('[data-testid="cap-unchecked"]').innerText(), /^Weekly cap 95% not checked: no usage has been read yet\./);
-  assert.equal(await kimCard.getByText("No usage data yet").count(), 0, "the reason replaces the empty-state line");
   // Free resets cannot be read from headers, so none is claimed; the Fable cap set earlier stays listed and editable.
-  assert.equal(await tamCard.getByText(/free resets/i).count(), 0, "no resets section on a header reading");
+  assert.equal(await tamCard.locator('[data-testid="resets-section"]').count(), 0, "no resets section on a header reading");
   assert.match(await tamCard.locator('[data-testid="account-usage-caps"]').innerText(), /Usage caps Weekly 95% · Fable weekly 90%/);
 
   // Button heights follow design-guidelines §3: 28px on a desktop, 26px on a phone.
-  const h = (await tamCard.getByRole("button", { name: "Edit" }).boundingBox())?.height;
+  const h = (await tamCard.locator('[data-testid="account-usage-caps"]').getByRole("button", { name: "Edit" }).boundingBox())?.height;
   assert.equal(Math.round(h ?? 0), device === "desktop" ? 28 : 26, `${device} Edit button height`);
 
   await tamCard.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
   await tamCard.screenshot({ path: join(out, `setup-token-card-${device}.png`) });
-  await kimCard.scrollIntoViewIfNeeded();
-  await page.waitForTimeout(200);
-  await kimCard.screenshot({ path: join(out, `setup-token-card-unread-${device}.png`) });
   await page.screenshot({ path: join(out, `setup-token-accounts-pane-${device}.png`) });
   await ctx.close();
   console.log(`[ok] ${device}`);

@@ -9,7 +9,7 @@ use axum::{
 use serde_json::{json, Value};
 mod backup;
 mod claude_accounts;
-pub(crate) use claude_accounts::{priority_of, MAX_PRIORITY, MIN_PRIORITY};
+pub(crate) use claude_accounts::{priority_of, MAX_PRIORITY, MIN_PRIORITY, PATCH_FIELDS as CLAUDE_PATCH_FIELDS};
 pub(crate) mod claude_usage;
 mod usage_reset_retry;
 pub(crate) mod claude_fable;
@@ -28,6 +28,7 @@ pub(crate) mod oauth;
 pub(crate) mod store;
 pub(crate) mod retry;
 pub(crate) mod session_status;
+pub(crate) mod running_chats;
 mod hold_reports;
 
 fn valid_strategy(value: &Value) -> bool {
@@ -185,6 +186,7 @@ pub fn routes() -> Router<Server> {
         .route("/import", post(backup::import))
         .route("/test-export", post(backup::test_export))
         .route("/usage", get(claude_usage::all))
+        .route("/running-chats", get(running_chats::list))
         .route("/{id}/usage", get(claude_usage::usage))
         .route("/{id}/usage/refresh", post(claude_usage::refresh_usage))
         .route("/{id}/usage-history", get(claude_usage::history))
@@ -193,7 +195,7 @@ pub fn routes() -> Router<Server> {
     // `PATCH /:id` also answers the one-segment paths that have a route of their own: the reference's
     // router takes `/active` as an id, so `PATCH /api/accounts/active` reaches the same handler.
     let claude = [
-        "active", "settings", "pick", "test-raw-token", "export", "import", "test-export", "usage",
+        "active", "settings", "pick", "test-raw-token", "export", "import", "test-export", "usage", "running-chats",
     ]
     .into_iter()
     .fold(claude, |router, name| {

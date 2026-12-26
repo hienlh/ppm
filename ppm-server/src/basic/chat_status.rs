@@ -247,7 +247,7 @@ fn non_empty(s: Option<String>) -> Option<String> {
 /// Load `SessionMetaRow` for each requested id from Rust's `ppm.db` tables (`chat_sessions`,
 /// `codex_sessions`, `antigravity_sessions`, `cursor_sessions`, `other_chat_providers`,
 /// `session_titles`, `session_unread`).
-fn load_metadata(c: &Connection, ids: &[String]) -> rusqlite::Result<HashMap<String, SessionMetaRow>> {
+pub(crate) fn load_metadata(c: &Connection, ids: &[String]) -> rusqlite::Result<HashMap<String, SessionMetaRow>> {
     let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut out = HashMap::new();
     for id in ids {

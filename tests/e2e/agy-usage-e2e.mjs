@@ -20,6 +20,7 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { openAccount } from "./accounts-table-helpers.mjs";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
@@ -141,16 +142,24 @@ const answerFirstRun = async () => {
 await page.goto(base + "/?openSettings=accounts");
 await answerFirstRun();
 await page.getByTestId("accounts-tab-antigravity").click();
-const card = page.locator("[data-testid=account-card]").first();
-await card.getByText("Gemini · Weekly").waitFor({ timeout: 15_000 });
-const rows = async (scope) => (await scope.locator("[data-testid=account-usage-bar]").allTextContents()).map((t) => t.replace(/\s+/g, ""));
+// Accounts are table rows (a two-line list on a phone); every window is listed in the opened row / bottom sheet, with
+// its exact refill moment and the time left.
+const firstAccount = async () => {
+  const first = page.locator('[data-testid="account-row"], [data-testid="account-phone-row"]').first();
+  await first.waitFor({ timeout: 15_000 });
+  return openAccount(page, await first.getAttribute("data-account-id"));
+};
+let card = await firstAccount();
+const rows = async (scope) => Object.fromEntries(await scope.locator("[data-testid=account-limit]").evaluateAll((els) =>
+  els.map((e) => [e.querySelector("span")?.textContent?.replace(/\s+/g, "") ?? "", e.textContent.replace(/\s+/g, "")])));
 const settingsRows = await rows(card);
 console.log("settings rows:", settingsRows);
-assert.equal(settingsRows.length, 4);
-assert.match(settingsRows[0], /^Gemini·Weekly↻6d11h(\d+m)?1%$/);
-assert.match(settingsRows[1], /^Gemini·5-Hour↻(39|4\d)m3%$/);
-assert.equal(settingsRows[2], "ClaudeandGPTmodels·Weekly0%");
-assert.equal(settingsRows[3], "ClaudeandGPTmodels·5-Hour0%");
+const MOMENT = "(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\\d{1,2}[A-Z][a-z]{2}\\d{2}:\\d{2}";
+assert.equal(Object.keys(settingsRows).length, 4);
+assert.match(settingsRows["Gemini·Weekly"], new RegExp(`^Gemini·Weekly1%Resets${MOMENT}·in6d11h$`));
+assert.match(settingsRows["Gemini·5-hour"], new RegExp(`^Gemini·5-hour3%Resets${MOMENT}·in(39|4\\d)m$`));
+assert.equal(settingsRows["ClaudeandGPTmodels·Weekly"], "ClaudeandGPTmodels·Weekly0%Startsonfirstturn");
+assert.equal(settingsRows["ClaudeandGPTmodels·5-hour"], "ClaudeandGPTmodels·5-hour0%Startsonfirstturn");
 await card.screenshot({ path: join(out, "settings-antigravity.png") });
 await page.screenshot({ path: join(out, "settings-antigravity-page.png") });
 
@@ -184,7 +193,7 @@ await page.setViewportSize({ width: 390, height: 844 });
 await page.goto(base + "/?openSettings=accounts");
 await answerFirstRun();
 await page.getByTestId("accounts-tab-antigravity").click();
-await card.getByText("Gemini · Weekly").waitFor({ timeout: 15_000 });
+card = await firstAccount();
 assert.deepEqual(await rows(card), settingsRows);
 await page.waitForTimeout(500);
 await page.screenshot({ path: join(out, "phone-settings-antigravity.png") });
