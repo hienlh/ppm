@@ -214,8 +214,8 @@ pub(crate) struct Access {
     tokens: Tokens,
     token: String,
     url: String,
-    /// The `--mcp-config` file a Claude process reads; Codex and Antigravity are handed the server another way.
-    file: Option<tempfile::NamedTempFile>,
+    /// The `--mcp-config` file a Claude process reads (`mcp_handoff`); Codex and Antigravity are handed the server another way.
+    file: Option<crate::mcp_handoff::McpConfigFile>,
 }
 
 impl Access {
@@ -227,12 +227,8 @@ impl Access {
     /// For a Claude process: its `--mcp-config` file.
     pub(crate) fn new(s: &Server, session: &str) -> io::Result<Self> {
         let mut access = Self::open(s, session);
-        let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
-        serde_json::to_writer(
-            &mut file,
-            &json!({"mcpServers":{"ppm-tabs":{"type":"http","url":access.url,"headers":{"Authorization":format!("Bearer {}", access.token)},"timeout":TOOLS_TIMEOUT_MS}}}),
-        )?;
-        access.file = Some(file);
+        let config = json!({"mcpServers":{"ppm-tabs":{"type":"http","url":access.url,"headers":{"Authorization":format!("Bearer {}", access.token)},"timeout":TOOLS_TIMEOUT_MS}}});
+        access.file = Some(crate::mcp_handoff::McpConfigFile::new(&s.home, config)?);
         Ok(access)
     }
     /// For a Codex thread or an Antigravity ACP session: no file, the server is described on the wire.
@@ -240,13 +236,15 @@ impl Access {
         Self::open(s, session)
     }
     pub(crate) fn path(&self) -> &str {
-        self.file.as_ref().expect("a config file was written").path().to_str().unwrap()
+        self.config_file().expect("made for a Claude process").path()
     }
-    pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
-        cmd.env(CODEX_TOKEN_ENV, &self.token);
+    /// A Claude process's `--mcp-config` file; none for a Codex thread or an Antigravity session.
+    pub(crate) fn config_file(&self) -> Option<&crate::mcp_handoff::McpConfigFile> {
+        self.file.as_ref()
     }
+    /// The token travels as a header over the app-server's pipe (`mcp_handoff::codex_http_headers`).
     pub(crate) fn thread_config(&self) -> Value {
-        json!({"url":self.url,"bearer_token_env_var":CODEX_TOKEN_ENV,"enabled_tools":TAB_TOOLS,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":CODEX_TOOLS_TIMEOUT_SEC})
+        json!({"url":self.url,"http_headers":crate::mcp_handoff::codex_http_headers(&self.token),"enabled_tools":TAB_TOOLS,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":CODEX_TOOLS_TIMEOUT_SEC})
     }
     /// `session/new` and `session/load`'s entry for the server (`agyMcpServers`).
     pub(crate) fn acp_descriptor(&self) -> Value {

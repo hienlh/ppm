@@ -3,6 +3,7 @@
 //! `docs/p8-schedules.md`).
 pub(crate) mod cron;
 mod backfill;
+mod codex_guard;
 pub(crate) mod definition;
 mod dispatch;
 pub(crate) mod edit;

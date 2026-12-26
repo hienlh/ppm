@@ -302,6 +302,22 @@ impl Plan {
         .flatten()
         .collect()
     }
+
+    /// The per-process MCP config files, written only while a CLI started from `args` starts (`mcp_handoff`).
+    pub(crate) fn config_files(&self) -> crate::mcp_handoff::ConfigFiles {
+        crate::mcp_handoff::ConfigFiles::of(
+            [
+                self.extension_access.as_ref().map(|a| a.config_file()),
+                self.spec_access.as_ref().map(|a| a.config_file()),
+                self.db_access.as_ref().map(|a| a.config_file()),
+                self.design_access.as_ref().map(|a| a.config_file()),
+                self.tab_access.as_ref().and_then(|a| a.config_file()),
+                self.assistant_access.as_ref().map(|a| a.config_file()),
+            ]
+            .into_iter()
+            .flatten(),
+        )
+    }
 }
 
 /// Which settings files and MCP servers of the user's the CLI loads (TS `buildQueryOptions`). The Assistant is isolated:
@@ -517,32 +533,31 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
         json!({"type": "preset", "preset": "claude_code", "append": parts.join("\n\n")})
     };
     // `mcpServers` in the call site's order: the user's, design, tab tools, database, sessions/specs, extension;
-    // the Assistant its own servers; an extension-bound chat its extension's only. Each access's file holds them.
+    // the Assistant its own servers; an extension-bound chat its extension's only. Each access's config holds them; the
+    // host writes its own file of them and removes it once the CLI is initialized, so no file is written here.
     let mut servers = serde_json::Map::new();
     if !i.restricted && !i.extension_policy {
         for (name, server) in i.user_servers.as_object().into_iter().flatten() {
             servers.insert(name.clone(), server.clone());
         }
     }
-    let mut merge = |path: Option<&str>| -> io::Result<()> {
-        let Some(path) = path else { return Ok(()) };
-        let file: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        for (name, server) in file["mcpServers"].as_object().into_iter().flatten() {
+    let mut merge = |file: Option<&crate::mcp_handoff::McpConfigFile>| {
+        let Some(file) = file else { return };
+        for (name, server) in file.config()["mcpServers"].as_object().into_iter().flatten() {
             servers.insert(name.clone(), server.clone());
         }
-        Ok(())
     };
     if i.restricted {
-        merge(plan.assistant_access.as_ref().map(|a| a.path()))?;
-        merge(plan.spec_access.as_ref().map(|a| a.path()))?;
+        merge(plan.assistant_access.as_ref().map(|a| a.config_file()));
+        merge(plan.spec_access.as_ref().map(|a| a.config_file()));
     } else if i.extension_policy {
-        merge(plan.extension_access.as_ref().map(|a| a.path()))?;
+        merge(plan.extension_access.as_ref().map(|a| a.config_file()));
     } else {
-        merge(plan.design_access.as_ref().map(|a| a.path()))?;
-        merge(plan.tab_access.as_ref().map(|a| a.path()))?;
-        merge(plan.db_access.as_ref().map(|a| a.path()))?;
-        merge(plan.spec_access.as_ref().map(|a| a.path()))?;
-        merge(plan.extension_access.as_ref().map(|a| a.path()))?;
+        merge(plan.design_access.as_ref().map(|a| a.config_file()));
+        merge(plan.tab_access.as_ref().and_then(|a| a.config_file()));
+        merge(plan.db_access.as_ref().map(|a| a.config_file()));
+        merge(plan.spec_access.as_ref().map(|a| a.config_file()));
+        merge(plan.extension_access.as_ref().map(|a| a.config_file()));
     }
     // `buildModelQueryOptions`: the [1m] suffix (`cli_model`, the argv's rule), effort, thinking.
     let model = i.model.filter(|m| !m.is_empty()).map(|m| cli_model(m, i.one_m, p));

@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex};
 
 /// The variable a chat's provider process (and so every shell it starts) finds its token in.
 pub(crate) const ENV: &str = "PPM_CHAT_TOKEN";
+/// What marks a chat's shell: its token and the AI-chat flag. A process the server starts for the user (a terminal, a
+/// Run, a schedule's script, an extension) drops both whatever the server inherited: a server started from a chat's
+/// shell carries them, and a `ppm` that found them would speak with a chat's token (likely revoked) instead of the user's.
+pub(crate) const SHELL_MARKS: [&str; 2] = [ENV, "PPM_AI_CHAT"];
 /// Longer than any token minted here; a longer value is not looked up at all.
 const MAX_TOKEN_CHARS: usize = 200;
 /// The header the `ppm` CLI sends from a shell marked `PPM_AI_CHAT=1`. Still honoured, for a CLI older than the chat

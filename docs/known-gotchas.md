@@ -9,6 +9,7 @@ has one line per gotcha; the details follow under "Gotchas".
 2. A Mac lane retry under the same label reads an old "both lanes busy" and answers exit 75 while its job is queued
 3. The heavy-job queue (memory guard) sees a job only through a shell call it gates or a process line it knows
 4. A 0.28 supervisor that refuses before taking over from 0.27 does not leave 0.27 running: its files are already replaced
+5. A chat's `--mcp-config` file exists only while its Claude CLI starts; a Codex thread's PPM tokens are headers, not env
 
 ## Gotchas
 
@@ -76,3 +77,13 @@ has one line per gotcha; the details follow under "Gotchas".
   - Any check that should refuse an upgrade from 0.27 cannot keep 0.27 alive by refusing early. It can only take over
     (so 0.27 exits cleanly) and then refuse with what to do, as the both-databases refusal in `import/adopt.rs` does.
   - Under systemd or launchd 0.27 exits for the restart anyway, so the order does not matter there.
+- **A chat's `--mcp-config` file exists only while its Claude CLI starts; a Codex thread's PPM tokens are headers, not
+  env**: PPM's MCP tokens (tab tools, sessions/specs, database, design, extension, Assistant) are written to
+  `<PPM dir>/claude-cli-mcp/cli-*/mcp.json` just before a CLI is spawned and removed once it answers `initialize`
+  (`mcp_handoff.rs`); a retry writes the same path again. Anything that wants a chat's servers after the start must read
+  the access's `config()` (as `claude_spawn::host_options` does), never the file. Codex gets each server's token as
+  `http_headers` in the thread config; no `PPM_*_MCP_TOKEN` is set on the app-server, whose env every thread shell
+  inherits. Why not `${VAR}` in the file: the pinned CLI (0.3.357) does expand it (spike 27/12/2026), but the variable
+  would then sit in the CLI's env, which its Bash and PowerShell children inherit, and a shell could call PPM's MCP
+  servers directly. A CLI pin that read its `--mcp-config` files after answering `initialize` would break every chat
+  start: re-check with the fake in `mcp_handoff_tests.rs` and a real chat after a CLI bump.

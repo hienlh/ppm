@@ -19,6 +19,7 @@ mod provider_input;
 mod chat;
 mod chat_cli_token;
 mod chat_cli_token_routes;
+mod mcp_handoff;
 mod chat_session_processes;
 mod claude;
 mod claude_host;
@@ -2256,7 +2257,7 @@ mod router_fallback_tests {
         let asst = assistant::mcp::Access::new(&server, "s-port-3210").expect("assistant mcp");
         assert_eq!(asst.config()["url"], "http://127.0.0.1:3210/api/assistant-mcp");
         let asst_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(asst.path()).unwrap()).unwrap();
+            asst.config_file().config().clone();
         assert_eq!(
             asst_cfg["mcpServers"]["ppm-assistant"]["url"],
             "http://127.0.0.1:3210/api/assistant-mcp"
@@ -2264,7 +2265,7 @@ mod router_fallback_tests {
 
         let specs = specs::mcp::Access::new(&server, "demo", "s-port-3210", true).expect("specs mcp");
         let specs_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(specs.path()).unwrap()).unwrap();
+            specs.config_file().config().clone();
         assert_eq!(
             specs_cfg["mcpServers"]["ppm-specs"]["url"],
             "http://127.0.0.1:3210/api/specs-mcp"
@@ -2280,7 +2281,7 @@ mod router_fallback_tests {
 
         let tabs = tab_tools::Access::new(&server, "s-port-3210").expect("tab tools mcp");
         let tabs_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(tabs.path()).unwrap()).unwrap();
+            tabs.config_file().unwrap().config().clone();
         assert_eq!(
             tabs_cfg["mcpServers"]["ppm-tabs"]["url"],
             "http://127.0.0.1:3210/api/tab-tools-mcp"
@@ -2294,7 +2295,7 @@ mod router_fallback_tests {
         let ext = extensions::mcp::Access::new(&server, "s-port-3210", "demo", "chat")
             .expect("ext mcp");
         let ext_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(ext.path()).unwrap()).unwrap();
+            ext.config_file().config().clone();
         assert_eq!(
             ext_cfg["mcpServers"]["ppm-ext"]["url"],
             "http://127.0.0.1:3210/api/ext-mcp"
@@ -2316,7 +2317,7 @@ mod router_fallback_tests {
             .expect("db mcp offered")
             .expect("db mcp enabled");
         let dbm_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dbm.path()).unwrap()).unwrap();
+            dbm.config_file().config().clone();
         assert_eq!(
             dbm_cfg["mcpServers"]["ppm-db"]["url"],
             "http://127.0.0.1:3210/api/db-tools-mcp"
@@ -2336,7 +2337,7 @@ mod router_fallback_tests {
             .await
             .expect("design mcp");
         let des_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(des.path()).unwrap()).unwrap();
+            des.config_file().config().clone();
         assert_eq!(
             des_cfg["mcpServers"]["ppm-design"]["url"],
             "http://127.0.0.1:3210/api/design-mcp"

@@ -7231,6 +7231,8 @@ impl Turn {
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
             restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref(),one_m}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
+        // Written only while a CLI of this turn starts, at those paths, and removed once it has answered `initialize`.
+        let mcp_files=spawn_plan.config_files();
         self.preview.lock().unwrap().ppm_servers=Some(super::feature_hints::Attached{
             tabs:spawn_plan.tab_access.is_some(),
             sessions:spawn_plan.spec_access.as_ref().is_some_and(|a|a.has_sessions()),
@@ -7419,6 +7421,8 @@ impl Turn {
         let mut warm_window=adopted.as_ref().map_or_else(super::claude_warm::WarmWindow::new,|p|super::claude_warm::WarmWindow::of(p.started(),Some(p.cache_ttl_ms)));
         // What this CLI's top-level calls said about the prompt cache: the turn's usage row and the composer's clock.
         let mut call_facts=adopted.as_ref().map(|p|p.call_facts).unwrap_or_default();
+        // A CLI this turn spawns reads its MCP config files while it starts; the SDK host writes its own.
+        let mcp_reading=if !reused && host_options.is_none() {Some(mcp_files.for_start()?)} else {None};
         let (mut conn,mut warm_keep)=match adopted {
             Some(parked)=>(parked.conn,Some(parked.keep)),
             None=>(match &host_options{
@@ -7450,6 +7454,8 @@ impl Turn {
         self.preview.lock().unwrap().cli_models = init["models"].clone();
         super::claude_models::remember(&self.server.home, &init["models"]);
         }
+        // The CLI read its MCP config files before it answered: they hold tokens, and go now.
+        drop(mcp_reading);
         // The CLI is in this turn's mode from here until `set_permission_mode` moves it: its hooks and approval answers read
         // that per call, and so does the shell capture (through the flag).
         let live_bypass=self.preview.lock().unwrap().cli_bypass.clone();
@@ -7799,6 +7805,8 @@ impl Turn {
                     gate_gen = gate_gen.wrapping_add(1);
                     // The old CLI's calls never run nor answer: the heavy-job leases they took go with them.
                     self.server.memory_heavy_gate.release_session(&self.id, "CLI restarted");
+                    // The first CLI's MCP config files were removed once it started: written again, at the same paths, for this one.
+                    let mcp_reading=if host_options.is_none() {Some(mcp_files.for_start()?)} else {None};
                     conn=match &host_options{
                         Some(options)=>super::claude_spawn::open_turn_host(&self.server,&self.project,&self.id,&ai,restricted,login.token.as_deref(),
                             options,&hooks_init,Some(args.contains(&"--resume"))).await?,
@@ -7809,6 +7817,7 @@ impl Turn {
                     warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     let init = conn.initialize_with(hooks_init.clone()).await?;
+                    drop(mcp_reading);
                     self.preview.lock().unwrap().cli_models = init["models"].clone();
                     super::claude_models::remember(&self.server.home, &init["models"]);
                     conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), live_bypass.clone()));
@@ -10229,7 +10238,7 @@ impl Turn {
         #[cfg(not(test))]
         let fake_cli:Option<std::ffi::OsString>=None;
         let selected_cli = match fake_cli { Some(cli) => cli, None => crate::codex::managed::resolve(&self.server).await? };
-        let mut rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
+        let mut rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,home.as_deref().map(std::path::Path::new),&codex_env).await?;
         if msg["mediaPaths"].as_array().is_some_and(|p| !p.is_empty()) {
             let cfg = crate::codex::managed::settings(&self.server).await?;
             if cfg["codex_media_enabled"] == false { return Err(io::Error::other("Audio/video attachments are disabled in Settings")); }
@@ -10408,7 +10417,7 @@ impl Turn {
                             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
                             rpc.close().await;
                             // The same Codex the turn opened with (the managed one, or a test's stand-in).
-                            rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
+                            rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,Some(std::path::Path::new(&dir)),&codex_env).await?;
                             // The new app-server loads the new account's config: its MCP servers are read again.
                             if !is_assistant {
                                 if let Err(refused)=super::codex_mcp_approval::plan_prompts(&mut rpc,&self.cwd,&mut params).await {

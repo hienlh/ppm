@@ -1,7 +1,7 @@
 ---
 phase: 3
 title: "Phase 3: narrow-token-leaks"
-status: todo
+status: implemented (chưa build/test, chờ Mac)
 priority: P1
 effort: "0.5d"
 dependencies: [1]
@@ -34,3 +34,12 @@ Chat không đọc được token hẹp của chat khác, kể cả token của 
 
 ## Assistant
 Không có.
+
+## Trạng thái
+- Đã viết code và test, chưa build (máy này không chạy cargo). Báo cáo: `plans/reports/261226-fullstack-p3-narrow-token-leaks.md`.
+- Spike (27/12, Claude CLI 0.3.357 ghim, HOME và CLAUDE_CONFIG_DIR tạm, server giả ở máy): CLI **có** mở rộng `${VAR}` trong header của `--mcp-config` (server nhận `Bearer spike-value-123`).
+- Khác kế hoạch (QL đã đồng ý):
+  - Vẫn chọn cách "file tạm rồi xoá" cho **mọi** server, không dùng `${VAR}`: biến env của CLI lọt vào mọi shell Bash/PowerShell nó mở, shell gọi thẳng được MCP của PPM. File nằm ở `<PPM dir>/claude-cli-mcp/cli-*/mcp.json`, chỉ được ghi ngay trước khi spawn, xoá khi CLI trả lời `initialize` (hoặc spawn/handshake lỗi); lần thử lại ghi lại đúng đường dẫn đó (`mcp_handoff.rs`).
+  - Codex: không dùng `shell_environment_policy` (Codex 0.163 báo lỗi khi trộn `filters` với `exclude` cũ, và override `exclude` thay mất danh sách của anh). Thay vào đó mọi server MCP của PPM (tabs, db, design, sessions, specs, Assistant) nhận token qua `http_headers` trong config của thread, đi qua pipe; app-server không còn biến `PPM_*_MCP_TOKEN` nào.
+  - Thêm (không có trong plan): lịch chạy Codex áp machine guard (Bypass giờ mang lệnh về PPM khi guard bật); terminal, Run, script lịch chạy và extension không thừa hưởng `PPM_CHAT_TOKEN`/`PPM_AI_CHAT` của server.
+- Cần kiểm trên Mac: chat thật dùng `ppm-tabs` và `ppm-assistant` (Claude và Codex), rollout của Codex không chứa token, `printenv` trong shell Codex không có `PPM_*_MCP_TOKEN`.

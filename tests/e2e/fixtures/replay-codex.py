@@ -8,6 +8,9 @@ turn = None
 scenario = None
 limits = {"primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":1700000000},
           "secondary":{"usedPercent":50,"windowDurationMins":10080,"resetsAt":1700000000000},"planType":"plus"}
+def server_token(server):
+    """PPM hands a server's token in the thread config's `http_headers`, never in the app-server's environment."""
+    return server["http_headers"]["Authorization"].split(" ", 1)[1]
 def emit(frame):
     print(json.dumps(frame),flush=True)
 def notice(method,params):
@@ -119,7 +122,7 @@ for line in sys.stdin:
                 for forbidden in ("mcp_servers.ppm_specs","mcp_servers.ppm_db","mcp_servers.ppm_design","mcp_servers.ppm_tabs"):
                     assert forbidden not in config, forbidden
                 sessions=config["mcp_servers.ppm_sessions"]
-                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+server_token(sessions)}
                 def call_tool(name,arguments):
                     wire=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).encode()
                     req=urllib.request.Request(sessions["url"],data=wire,headers=session_headers)
@@ -197,7 +200,7 @@ for line in sys.stdin:
             import urllib.request
             try:
                 sessions=config["mcp_servers.ppm_sessions"]
-                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+server_token(sessions)}
                 def call_tool(name,arguments):
                     wire=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).encode()
                     req=urllib.request.Request(sessions["url"],data=wire,headers=session_headers)
@@ -258,7 +261,7 @@ for line in sys.stdin:
             import urllib.request
             try:
                 sessions=config["mcp_servers.ppm_sessions"]
-                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+server_token(sessions)}
                 def call_tool(name,arguments):
                     wire=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).encode()
                     req=urllib.request.Request(sessions["url"],data=wire,headers=session_headers)
@@ -287,7 +290,7 @@ for line in sys.stdin:
             metadata=scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()
             parent=json.loads(metadata[-1])["sessionId"]
             sessions=config["mcp_servers.ppm_sessions"]
-            req=urllib.request.Request(sessions["url"],data=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_to_session","arguments":{"session_id":parent,"message":"paired child reply"}}}).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]})
+            req=urllib.request.Request(sessions["url"],data=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_to_session","arguments":{"session_id":parent,"message":"paired child reply"}}}).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+server_token(sessions)})
             (Path.cwd()/"spawned-thread").write_text(thread)
             with urllib.request.urlopen(req,timeout=5) as response:
                 sent=json.loads(json.load(response)["result"]["content"][0]["text"])
@@ -303,7 +306,7 @@ for line in sys.stdin:
             parent=json.loads(scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()[-1])["sessionId"]
             sessions=config["mcp_servers.ppm_sessions"]
             message={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_to_session","arguments":{"session_id":parent,"message":"third party update"}}}
-            req=urllib.request.Request(sessions["url"],data=json.dumps(message).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]})
+            req=urllib.request.Request(sessions["url"],data=json.dumps(message).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+server_token(sessions)})
             with urllib.request.urlopen(req,timeout=5) as response:
                 result=json.load(response)["result"]
                 assert not result.get("isError"),result
@@ -358,7 +361,7 @@ for line in sys.stdin:
                     continue
                 server = config[key]
                 url = server["url"]
-                token = os.environ[server["bearer_token_env_var"]]
+                token = server_token(server)
                 auth = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
                 init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
                 ping_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
@@ -390,9 +393,9 @@ for line in sys.stdin:
         elif scenario.endswith("specs fixture"):
             import urllib.request
             server=config["mcp_servers.ppm_specs"]
-            assert server["bearer_token_env_var"] == "PPM_SPECS_MCP_TOKEN"
+            assert "bearer_token_env_var" not in server and "PPM_SPECS_MCP_TOKEN" not in os.environ
             assert {"spec_create","spec_status"} <= set(server["enabled_tools"])
-            headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["PPM_SPECS_MCP_TOKEN"]}
+            headers={"Content-Type":"application/json","Authorization":"Bearer "+server_token(server)}
             def advertised(server,headers):
                 req=urllib.request.Request(server["url"],data=json.dumps({"jsonrpc":"2.0","id":10,"method":"tools/list"}).encode(),headers=headers)
                 with urllib.request.urlopen(req,timeout=5) as response:
@@ -425,7 +428,7 @@ for line in sys.stdin:
             try:
                 sessions=config["mcp_servers.ppm_sessions"]
                 assert "session_status" in sessions["enabled_tools"]
-                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+server_token(sessions)}
                 session_defs=advertised(sessions,session_headers)
                 for name in ["send_to_session","session_status","create_session"]:
                     session_defs[name]
@@ -579,7 +582,7 @@ for line in sys.stdin:
             import urllib.request
             server=config["mcp_servers.ppm_tabs"]
             port=server["url"].rsplit(":",1)[1].split("/")[0]
-            token=os.environ[server["bearer_token_env_var"]]
+            token=server_token(server)
             Path("/scratch/tab-token-"+port).write_text(token)
             headers={"Content-Type":"application/json","Authorization":"Bearer "+token}
             def rpc(body):

@@ -65,8 +65,22 @@ const WINDOWS_IPC_SHIM: &str = r#"(() => {
 })();
 "#;
 
-/// Variables a child must not inherit. `NOTIFY_SOCKET` once let a child tell systemd PPM was stopping.
-const WITHHELD_ENV: [&str; 4] = ["NOTIFY_SOCKET", "LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES"];
+/// Variables a child must not inherit. `NOTIFY_SOCKET` once let a child tell systemd PPM was stopping. The chat marks
+/// (`chat_cli_token::SHELL_MARKS`) are there for a server started from a chat's shell: a script's `ppm chat send` speaks
+/// for the user, and with a chat's token its CLI would refuse.
+const WITHHELD_ENV: [&str; 6] = [
+    "NOTIFY_SOCKET",
+    "LISTEN_FDS",
+    "LISTEN_PID",
+    "LISTEN_FDNAMES",
+    crate::chat_cli_token::SHELL_MARKS[0],
+    crate::chat_cli_token::SHELL_MARKS[1],
+];
+
+/// Whether a script child gets the server's variable `key`.
+fn inherits(key: &std::ffi::OsStr) -> bool {
+    !key.to_str().is_some_and(|k| WITHHELD_ENV.contains(&k))
+}
 
 /// The whole `init` message, serialised by the caller so every object keeps the key order the
 /// script will read (`ctx.state`, `ctx.inputs`).
@@ -229,7 +243,7 @@ impl ScriptProcess {
         cmd.current_dir(&opts.cwd);
         cmd.env_clear();
         for (k, v) in std::env::vars_os() {
-            if !k.to_str().is_some_and(|k| WITHHELD_ENV.contains(&k)) {
+            if inherits(&k) {
                 cmd.env(k, v);
             }
         }
@@ -411,5 +425,23 @@ impl ScriptProcess {
         }
         self.stop_reason.lock().unwrap().get_or_insert_with(|| reason.to_owned());
         let _ = self.commands.send(Cmd::Kill);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inherits;
+    use std::ffi::OsStr;
+
+    /// A script runs `ppm` with the user's own credential: a chat token (or AI mark) the server inherited from a chat's
+    /// shell is never handed to it, while the rest of the server's environment is.
+    #[test]
+    fn script_children_do_not_inherit_a_chat_token() {
+        assert!(!inherits(OsStr::new(crate::chat_cli_token::ENV)));
+        assert!(!inherits(OsStr::new("PPM_AI_CHAT")));
+        assert!(!inherits(OsStr::new("NOTIFY_SOCKET")));
+        for kept in ["PATH", "HOME", "PPM_HOME", "PPM_RS_HOME"] {
+            assert!(inherits(OsStr::new(kept)), "{kept}");
+        }
     }
 }

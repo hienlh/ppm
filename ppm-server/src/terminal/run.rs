@@ -437,6 +437,30 @@ fn windows_cmd_invocation(command: &str) -> ([&'static str; 3], String) {
     (["/d", "/s", "/c"], windows_cmd_raw_arg(command))
 }
 
+/// A Run's environment beside what it inherits from the server. The Run is the user's: a chat's token and AI mark that a
+/// server started from a chat's shell inherited are not handed on (`chat_cli_token::SHELL_MARKS`).
+fn run_env(s: &Server, cmd: &mut tokio::process::Command) {
+    // See `terminal::spawn`: beside a ppm-rs-only home, `PPM_HOME` keeps a TS `ppm` out of the real `~/.ppm`; in TS's
+    // folder `PPM_HOME` alone names it.
+    let ppm_home = match crate::storage::home_kind() {
+        crate::storage::HomeKind::RsHome => {
+            cmd.env("PPM_RS_HOME", s.home.as_path());
+            s.home.join("cli")
+        }
+        crate::storage::HomeKind::TsHome => {
+            cmd.env_remove("PPM_RS_HOME");
+            s.home.to_path_buf()
+        }
+    };
+    for mark in crate::chat_cli_token::SHELL_MARKS {
+        cmd.env_remove(mark);
+    }
+    cmd.env("TERM", "dumb").env("NO_COLOR", "1").env("PPM_HOME", ppm_home);
+    for (k, v) in s.instance_env() {
+        cmd.env(k, v);
+    }
+}
+
 /// `cap`: how much output to keep at each end (`OutputCap::ChatRun` for a chat's Run).
 pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration,cap:OutputCap)->Result<Value,api::Failure>{
     let start = Instant::now();
@@ -457,29 +481,11 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
     {
         cmd.args([option, command]);
     }
-    // See `terminal::spawn`: beside a ppm-rs-only home, `PPM_HOME` keeps a TS `ppm` out of the real `~/.ppm`; in TS's
-    // folder `PPM_HOME` alone names it.
-    let ppm_home = match crate::storage::home_kind() {
-        crate::storage::HomeKind::RsHome => {
-            cmd.env("PPM_RS_HOME", s.home.as_path());
-            s.home.join("cli")
-        }
-        crate::storage::HomeKind::TsHome => {
-            cmd.env_remove("PPM_RS_HOME");
-            s.home.to_path_buf()
-        }
-    };
+    run_env(s, &mut cmd);
     cmd.current_dir(cwd)
-        .env_remove("PPM_AI_CHAT")
-        .env("TERM", "dumb")
-        .env("NO_COLOR", "1")
-        .env("PPM_HOME", ppm_home)
         .stdin(Stdio::null())
         .stdout(write.try_clone().map_err(|e| bad(e.to_string()))?)
         .stderr(write);
-    for (k, v) in s.instance_env() {
-        cmd.env(k, v);
-    }
     // Isolate the shell from other terminal sessions without signalling a process group.
     #[cfg(unix)]
     unsafe {
@@ -540,6 +546,19 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Run removes the chat marks outright, so whatever the server's own environment holds, its child has neither.
+    #[test]
+    fn a_run_does_not_inherit_a_chat_token() {
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path());
+        let mut cmd = tokio::process::Command::new("sh");
+        run_env(&s, &mut cmd);
+        let removed: Vec<_> = cmd.as_std().get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_owned()).collect();
+        for mark in crate::chat_cli_token::SHELL_MARKS {
+            assert!(removed.iter().any(|k| k == mark), "{mark} is removed from a Run: {removed:?}");
+        }
+    }
 
     fn bytes(cap: usize) -> ByteCapture {
         ByteCapture { first: Vec::new(), last: Default::default(), dropped: 0, cap }

@@ -419,6 +419,8 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
     let key = cwd.to_string_lossy().into_owned();
     let (print, session) = (digest.clone(), id.clone());
     spares().offer(&key, &digest, id, async move {
+        // The spare reads its MCP config files while it starts; they are removed once it answered `initialize`, or failed to.
+        let mcp_reading = if host_options.is_none() { Some(plan.config_files().for_start()?) } else { None };
         let mut conn = match host_options {
             Some(options) => {
                 let host = super::sdk_host::host().map_err(std::io::Error::other)?;
@@ -431,6 +433,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         };
         let guard = server.spawn_tracker.track(conn.pid(), "claude", Some(session));
         let init = conn.initialize_with(hooks_init).await?;
+        drop(mcp_reading);
         super::claude_models::remember(&server.home, &init["models"]);
         let spawn::Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, chat_token, .. } = plan;
         let mut keep = super::claude_warm::Keep::new();

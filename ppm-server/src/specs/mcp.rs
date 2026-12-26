@@ -57,7 +57,7 @@ pub(crate) struct Access {
     approvals:crate::collab::approvals::Approvals,
     waits:crate::collab::waits::Waits,
     vault_broker:Arc<crate::vault::broker::VaultUnlockBroker>,
-    file: tempfile::NamedTempFile,
+    file: crate::mcp_handoff::McpConfigFile,
 }
 impl Access {
     pub(crate) fn new(s: &Server, project: &str, session: &str, sessions_on:bool) -> io::Result<Self> {
@@ -69,7 +69,6 @@ impl Access {
         let url = format!("http://127.0.0.1:{port}/api/specs-mcp");
         let sessions_token = uuid::Uuid::new_v4().simple().to_string();
         let sessions_url = format!("http://127.0.0.1:{port}/api/sessions-mcp");
-        let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         let mut servers = serde_json::Map::new();
         if specs_on {
             servers.insert("ppm-specs".into(), json!({"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":SPEC_TOOLS_TIMEOUT_MS}));
@@ -77,8 +76,7 @@ impl Access {
         if sessions_on {
             servers.insert("ppm-sessions".into(), json!({"type":"http","url":sessions_url,"headers":{"Authorization":format!("Bearer {sessions_token}")},"timeout":SESSION_COLLAB_TOOLS_TIMEOUT_MS}));
         }
-        let config = json!({"mcpServers": servers});
-        serde_json::to_writer(&mut file,&config)?;
+        let file = crate::mcp_handoff::McpConfigFile::new(&s.home, json!({"mcpServers": servers}))?;
         if specs_on {
             let mut store = s.spec_tokens.0.lock().unwrap();
             if store.len() >= 256 {
@@ -146,33 +144,29 @@ impl Access {
     pub(crate) fn has_sessions(&self) -> bool {
         self.sessions_on
     }
-    pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
-        if self.sessions_on {
-            cmd.env("PPM_SESSIONS_MCP_TOKEN", &self.sessions_token);
-        }
-        if self.specs_on {
-            cmd.env("PPM_SPECS_MCP_TOKEN", &self.token);
-        }
-    }
     pub(crate) fn configure_cursor_child(&self, cmd: &mut tokio::process::Command) {
         if self.specs_on {
             cmd.env("PPM_SPEC_URL", &self.url);
             cmd.env("PPM_SPEC_TOKEN", &self.token);
         }
     }
+    /// The token travels as a header over the app-server's pipe (`mcp_handoff::codex_http_headers`), as in `sessions_config`.
     pub(crate) fn thread_config(&self) -> Value {
         let tools: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-        json!({"url":self.url,"bearer_token_env_var":"PPM_SPECS_MCP_TOKEN","enabled_tools":names,
+        json!({"url":self.url,"http_headers":crate::mcp_handoff::codex_http_headers(&self.token),"enabled_tools":names,
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn sessions_config(&self) -> Value {
         let tools: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json")).unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":names,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":SESSION_COLLAB_TOOLS_TIMEOUT_MS.div_ceil(1000)})
+        json!({"url":self.sessions_url,"http_headers":crate::mcp_handoff::codex_http_headers(&self.sessions_token),"enabled_tools":names,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":SESSION_COLLAB_TOOLS_TIMEOUT_MS.div_ceil(1000)})
     }
     pub(crate) fn path(&self) -> &str {
-        self.file.path().to_str().unwrap()
+        self.file.path()
+    }
+    pub(crate) fn config_file(&self) -> &crate::mcp_handoff::McpConfigFile {
+        &self.file
     }
 }
 impl Drop for Access {

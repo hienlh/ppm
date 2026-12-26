@@ -52,58 +52,25 @@ pub(crate) struct Client {
 }
 impl Client {
     pub async fn open(cwd: &Path) -> io::Result<Self> {
-        Self::open_with_tools(cwd, None, None, None,None,None).await
+        Self::open_scoped(cwd, None).await
     }
 
-    pub async fn open_with_tools(cwd: &Path, access: Option<&crate::specs::mcp::Access>, db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
-        Self::open_scoped(cwd,None,access,db,design,assistant,tabs).await
-    }
-    pub(crate) async fn open_scoped(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
-        Self::open_scoped_with_env(cwd, home, access, db, design, assistant, tabs, &[]).await
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn open_scoped_with_env(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>,extra_env:&[(&str,String)]) -> io::Result<Self> {
+    pub(crate) async fn open_scoped(cwd:&Path,home:Option<&Path>) -> io::Result<Self> {
         let cli = cli::cli()?;
-        Self::open_with_cli_env(&cli, cwd, home, access, db, design, assistant, tabs, extra_env).await
+        Self::open_with_cli_env(&cli, cwd, home, &[]).await
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn open_with_cli(cli:&std::ffi::OsStr,cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
-        Self::open_with_cli_env(cli, cwd, home, access, db, design, assistant, tabs, &[]).await
+    pub(crate) async fn open_with_cli(cli:&std::ffi::OsStr,cwd:&Path,home:Option<&Path>) -> io::Result<Self> {
+        Self::open_with_cli_env(cli, cwd, home, &[]).await
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn open_with_cli_env(cli:&std::ffi::OsStr,cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>,extra_env:&[(&str,String)]) -> io::Result<Self> {
+    /// PPM's own MCP servers are given to a thread in its config (`thread_config`, the token as a header over this pipe),
+    /// never through the app-server's environment, which every shell of its threads inherits.
+    pub(crate) async fn open_with_cli_env(cli:&std::ffi::OsStr,cwd:&Path,home:Option<&Path>,extra_env:&[(&str,String)]) -> io::Result<Self> {
         // An empty name is what a caller holds when `cli::cli()` found no CLI it may run: refused, never looked up again
         // from the project's directory.
         if cli.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Codex CLI not found on this server (PATH or PPM_RS_CODEX_CLI)"));
         }
-        let mut cmd = Command::new(cli);
-        cmd.env_remove(crate::tab_tools::CODEX_TOKEN_ENV);
-        if let Some(tabs)=tabs{tabs.configure_child(&mut cmd);}
-        cmd.env_remove("PPM_DESIGN_MCP_TOKEN");
-        if let Some(design)=design{design.configure_child(&mut cmd);}
-        cmd.env_remove("PPM_DB_TOOLS_MCP_TOKEN");
-        if let Some(db)=db { db.configure_child(&mut cmd); }
-        cmd.env_remove("PPM_SESSIONS_MCP_TOKEN");
-        cmd.env_remove("PPM_SPECS_MCP_TOKEN");
-        cmd.env_remove("PPM_ASSISTANT_MCP_TOKEN");
-        if let Some(access)=assistant{access.configure(&mut cmd);}
-        if let Some(access) = access {
-            access.configure_child(&mut cmd);
-        }
-        // Managed account environments belong to the running TS host. The default login is the CLI's.
-        if std::env::var_os("CODEX_HOME")
-            .is_some_and(|p| Path::new(&p).components().any(|c| c.as_os_str() == ".ppm"))
-        {
-            cmd.env_remove("CODEX_HOME");
-        }
-        if let Some(home)=home {cmd.env("CODEX_HOME",home);}
-        // A chat token in the server's own environment (a server started from a chat's shell) is never handed on; a
-        // chat's app-server is given its own in `extra_env`.
-        cmd.env_remove(crate::chat_cli_token::ENV);
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
+        let mut cmd = app_server_command(cli, home, extra_env);
         let mut child = cmd
             .arg("app-server")
             .current_dir(cwd)
@@ -129,6 +96,42 @@ impl Client {
         rpc.send(&json!({"method":"initialized"})).await?;
         Ok(rpc)
     }
+}
+
+/// The variables an older PPM handed a Codex app-server its MCP tokens in. None is set any more; one the server itself
+/// inherited (a server started from a chat's shell) is removed, so no thread's shell finds it.
+pub(crate) const MCP_TOKEN_ENVS: [&str; 6] = [
+    crate::tab_tools::CODEX_TOKEN_ENV,
+    "PPM_DESIGN_MCP_TOKEN",
+    "PPM_DB_TOOLS_MCP_TOKEN",
+    "PPM_SESSIONS_MCP_TOKEN",
+    "PPM_SPECS_MCP_TOKEN",
+    "PPM_ASSISTANT_MCP_TOKEN",
+];
+
+/// The app-server's command and environment, before its arguments and pipes.
+pub(crate) fn app_server_command(cli: &std::ffi::OsStr, home: Option<&Path>, extra_env: &[(&str, String)]) -> Command {
+    let mut cmd = Command::new(cli);
+    for name in MCP_TOKEN_ENVS {
+        cmd.env_remove(name);
+    }
+    // Managed account environments belong to the running TS host. The default login is the CLI's.
+    if std::env::var_os("CODEX_HOME")
+        .is_some_and(|p| Path::new(&p).components().any(|c| c.as_os_str() == ".ppm"))
+    {
+        cmd.env_remove("CODEX_HOME");
+    }
+    if let Some(home)=home {cmd.env("CODEX_HOME",home);}
+    // A chat token in the server's own environment (a server started from a chat's shell) is never handed on; a
+    // chat's app-server is given its own in `extra_env`.
+    cmd.env_remove(crate::chat_cli_token::ENV);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+impl Client {
     /// The frame is written once it is flushed too: on Windows `write_all` returns as soon as the write is queued.
     pub async fn send(&mut self, frame: &Value) -> io::Result<()> {
         self.input.send(frame).await
@@ -212,7 +215,7 @@ pub(crate) async fn extension_completion_with_cli(
     let timeout = input["timeoutMs"].as_u64().ok_or_else(||io::Error::other("Missing timeout"))?;
     let model = input["model"].as_str().map(str::trim).filter(|m| !m.is_empty());
     tokio::time::timeout(std::time::Duration::from_millis(timeout), async {
-        let mut rpc = Client::open_with_cli(cli, cwd, home, None, None, None, None, None).await?;
+        let mut rpc = Client::open_with_cli(cli, cwd, home).await?;
         let config = rpc.request("config/read",json!({"cwd":cwd,"includeLayers":false})).await?;
         let config = config["config"].as_object().ok_or_else(||io::Error::other("Codex did not return its configuration"))?;
         let mut overrides = json!({"features.shell_tool":false,"features.multi_agent":false,

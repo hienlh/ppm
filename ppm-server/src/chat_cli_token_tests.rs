@@ -103,7 +103,7 @@ async fn provider_envs_carry_the_chat_token() {
                 }
             } else {
                 // The fake answers nothing, so the open fails once it has run.
-                let open = crate::codex::Client::open_with_cli_env(cli.as_os_str(), dir.path(), None, None, None, None, None, None, &env);
+                let open = crate::codex::Client::open_with_cli_env(cli.as_os_str(), dir.path(), None, &env);
                 let _ = tokio::time::timeout(Duration::from_secs(20), open).await;
             }
             assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), held.token(), "agy={agy}");

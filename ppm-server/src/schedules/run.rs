@@ -362,11 +362,13 @@ async fn drive_codex(
         .await
         .map_err(|e| e.1)?;
 
+        let mode = schedule["permission_mode"].as_str().unwrap_or("bypassPermissions");
+        let guard = super::codex_guard::policy_now(s, mode);
         let mut params = crate::codex::permission(
             schedule.get("permission_mode").filter(|v| !v.is_null()),
             None,
             false,
-            crate::chat::smart::limits_in_bypass(s, false),
+            guard.bring_calls,
         )
         .map_err(|e| e.1)?;
 
@@ -393,11 +395,6 @@ async fn drive_codex(
             cli,
             cwd,
             home.as_deref().map(Path::new),
-            None,
-            None,
-            None,
-            None,
-            None,
             &codex_env,
         )
         .await
@@ -483,13 +480,11 @@ async fn drive_codex(
             if f.get("id").is_some() {
                 let req_method = f["method"].as_str().unwrap_or("");
                 match req_method {
-                    "execCommandApproval" | "applyPatchApproval" => {
-                        rpc.send(&json!({"id": f["id"], "result": {"decision": "denied"}}))
-                            .await
-                            .map_err(|e| e.to_string())?;
-                    }
-                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                        rpc.send(&json!({"id": f["id"], "result": {"decision": "decline"}}))
+                    // Nobody answers a schedule's card: the machine guard judges each command, and only Bypass runs
+                    // what it lets through (`codex_guard`).
+                    m if super::codex_guard::is_call_approval(m) => {
+                        let result = super::codex_guard::answer(s, run_id, cwd, m, p, guard).await;
+                        rpc.send(&json!({"id": f["id"], "result": result}))
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -792,7 +787,8 @@ for line in sys.stdin:
             .collect();
         let ts1 = frames1.iter().find(|f| f["method"] == "thread/start").unwrap();
         assert_eq!(ts1["params"]["sandbox"], "danger-full-access");
-        assert_eq!(ts1["params"]["approvalPolicy"], "never");
+        // The machine guard (on by default) has Bypass bring each command to PPM (`codex_guard`).
+        assert_eq!(ts1["params"]["approvalPolicy"], "untrusted");
         assert_eq!(ts1["params"]["model"], "gpt-sched-test");
         let turn1 = frames1.iter().find(|f| f["method"] == "turn/start").unwrap();
         assert_eq!(turn1["params"]["effort"], "medium");
@@ -1058,7 +1054,7 @@ for line in sys.stdin:
         let f3 = frames();
         assert!(!f3.iter().any(|f| f["method"] == "config/read"), "{f3:?}");
         let start3 = f3.iter().find(|f| f["method"] == "thread/start").expect("thread/start");
-        assert_eq!(start3["params"]["approvalPolicy"], "never");
+        assert_eq!(start3["params"]["approvalPolicy"], "untrusted", "the default machine guard brings Bypass commands to PPM");
     }
 
     #[cfg(unix)]

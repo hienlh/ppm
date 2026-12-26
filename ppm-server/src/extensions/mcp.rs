@@ -9,7 +9,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{self, Write},
+    io,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -34,17 +34,15 @@ const EXTENSION_TOOLS_TIMEOUT_MS: u64 = 600_000 + 30_000;
 pub struct Access {
     tokens: Tokens,
     token: String,
-    file: tempfile::NamedTempFile,
+    file: crate::mcp_handoff::McpConfigFile,
 }
 impl Access {
     pub fn new(s: &Server, session: &str, owner: &str, origin:&str) -> io::Result<Self> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let port = s.loopback_port();
-        let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
-        write!(
-            file,
-            "{}",
-            json!({"mcpServers":{"ppm-ext":{"type":"http","url":format!("http://127.0.0.1:{port}/api/ext-mcp"),"headers":{"Authorization":format!("Bearer {token}")},"timeout":EXTENSION_TOOLS_TIMEOUT_MS}}})
+        let file = crate::mcp_handoff::McpConfigFile::new(
+            &s.home,
+            json!({"mcpServers":{"ppm-ext":{"type":"http","url":format!("http://127.0.0.1:{port}/api/ext-mcp"),"headers":{"Authorization":format!("Bearer {token}")},"timeout":EXTENSION_TOOLS_TIMEOUT_MS}}}),
         )?;
         let mut tokens = s.ext_tokens.0.lock().unwrap();
         if tokens.len() >= 256 {
@@ -58,7 +56,10 @@ impl Access {
         })
     }
     pub fn path(&self) -> &str {
-        self.file.path().to_str().unwrap()
+        self.file.path()
+    }
+    pub(crate) fn config_file(&self) -> &crate::mcp_handoff::McpConfigFile {
+        &self.file
     }
 }
 impl Drop for Access {

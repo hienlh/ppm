@@ -225,6 +225,34 @@ fn size(cols: u16, rows: u16) -> PtySize {
         pixel_height: 0,
     }
 }
+/// A terminal shell's environment beside what it inherits from the server. A server started from a chat's shell carries
+/// that chat's `PPM_CHAT_TOKEN` (and its AI-chat mark) in its own environment: a terminal is the user's, so neither is
+/// handed on, or the `ppm` typed there would present a chat's narrow (and by then likely revoked) token instead of the
+/// user's own.
+fn shell_env(cmd: &mut CommandBuilder, home: &std::path::Path, ai_mark: bool, extra_env: &[(&str, String)]) {
+    cmd.env_remove(crate::chat_cli_token::ENV);
+    cmd.env_remove("PPM_AI_CHAT");
+    if ai_mark {
+        cmd.env("PPM_AI_CHAT", "1");
+    }
+    cmd.env("TERM", "xterm-256color");
+    match crate::storage::home_kind() {
+        // This machine's side-by-side home: `PPM_HOME` keeps a TS `ppm` on the PATH out of the real `~/.ppm`.
+        crate::storage::HomeKind::RsHome => {
+            cmd.env("PPM_HOME", home.join("cli"));
+            cmd.env("PPM_RS_HOME", home);
+        }
+        // TS's folder: `ppm` is this build, and `PPM_HOME` names the folder as TS did.
+        crate::storage::HomeKind::TsHome => {
+            cmd.env("PPM_HOME", home);
+            cmd.env_remove("PPM_RS_HOME");
+        }
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+}
+
 /// `ai_mark`: an AI typed the line waiting in this shell, so it keeps the AI-chat mark for its whole life (`terminalEnv`).
 fn create(
     home: &std::path::Path,
@@ -248,26 +276,7 @@ fn create(
     let mut cmd =
         CommandBuilder::new(std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()));
     cmd.cwd(&cwd);
-    cmd.env_remove("PPM_AI_CHAT");
-    if ai_mark {
-        cmd.env("PPM_AI_CHAT", "1");
-    }
-    cmd.env("TERM", "xterm-256color");
-    match crate::storage::home_kind() {
-        // This machine's side-by-side home: `PPM_HOME` keeps a TS `ppm` on the PATH out of the real `~/.ppm`.
-        crate::storage::HomeKind::RsHome => {
-            cmd.env("PPM_HOME", home.join("cli"));
-            cmd.env("PPM_RS_HOME", home);
-        }
-        // TS's folder: `ppm` is this build, and `PPM_HOME` names the folder as TS did.
-        crate::storage::HomeKind::TsHome => {
-            cmd.env("PPM_HOME", home);
-            cmd.env_remove("PPM_RS_HOME");
-        }
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
+    shell_env(&mut cmd, home, ai_mark, extra_env);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
@@ -637,6 +646,22 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server's own environment is stood in for by values put on the builder first, as `CommandBuilder::new` copies
+    /// the server's environment into it: a stale chat token and AI mark there never reach the user's terminal.
+    #[test]
+    fn terminals_do_not_inherit_a_chat_token() {
+        let home = tempfile::tempdir().unwrap();
+        for ai_mark in [false, true] {
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.env(crate::chat_cli_token::ENV, "stale-chat-token");
+            cmd.env("PPM_AI_CHAT", "1");
+            shell_env(&mut cmd, home.path(), ai_mark, &[("PPM_INSTANCE_NAME", "x".to_owned())]);
+            assert_eq!(cmd.get_env(crate::chat_cli_token::ENV), None, "ai_mark={ai_mark}");
+            assert_eq!(cmd.get_env("PPM_AI_CHAT").is_some(), ai_mark, "only a line an AI typed keeps the mark");
+            assert_eq!(cmd.get_env("PPM_INSTANCE_NAME"), Some(std::ffi::OsStr::new("x")));
+        }
+    }
 
     #[tokio::test]
     async fn typing_is_refused_once_the_shell_exited_or_the_terminal_is_gone() {
