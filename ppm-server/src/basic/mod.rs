@@ -62,6 +62,7 @@ pub fn routes() -> axum::Router<crate::Server> {
         .merge(settings_ai::routes())
         .merge(settings_mcp::routes())
         .merge(settings_config::routes())
+        .merge(crate::storage_retention::routes())
         .merge(mcp_auth::routes())
         .merge(system_info::routes())
         .merge(system_procs::routes())

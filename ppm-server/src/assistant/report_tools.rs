@@ -1895,6 +1895,12 @@ async fn call_report_inner(
         .unwrap_or_default();
 
     let staged = if !file_paths.is_empty() {
+        // A card that brings files is a moment to apply the limits (they are also applied at start and every day). In the
+        // background: the files staged below are less than an hour old, which the prune never touches.
+        let pruning = s.clone();
+        tokio::spawn(async move {
+            crate::storage_retention::prune_card_files_now(&pruning).await;
+        });
         let home = s.home.clone();
         let project_path = std::path::PathBuf::from(&caller.project_path);
         let scrubber = s.vault.scrubber.clone();

@@ -180,7 +180,7 @@ fn session_trace_storage(home: &Path, retention_days: Value, max_size_mb: Value)
 
 async fn storage(State(s): State<Server>) -> Reply {
     let home = s.home.clone();
-    let limits = db(s, |c| merged(c, "session_trace", json!({"retention_days":30,"max_size_mb":500}))).await?;
+    let (limits, (card_limits, baseline_limits)) = db(s, |c| Ok((merged(c, "session_trace", json!({"retention_days":30,"max_size_mb":500}))?, crate::storage_retention::read_limits(c)?))).await?;
     let data = tokio::task::spawn_blocking(move || {
         let db_path = crate::storage::db_path(&home).unwrap_or_else(|_| home.join("ppm-rs.db"));
         json!({
@@ -190,6 +190,8 @@ async fn storage(State(s): State<Server>) -> Reply {
             },
             "backups": backups_storage(&home, &db_path),
             "sessionTrace": session_trace_storage(&home, limits["retention_days"].clone(), limits["max_size_mb"].clone()),
+            "cardFiles": crate::storage_retention::card_files_overview(&home, card_limits),
+            "sessionBaselines": crate::storage_retention::baselines_overview(&home, baseline_limits),
         })
     })
     .await

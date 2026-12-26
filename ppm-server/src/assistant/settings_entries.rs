@@ -61,6 +61,14 @@ pub(super) fn put(path: &str, body: Value) -> WriteCall {
 fn lowered(before: &Value, after: &Value) -> bool {
     matches!((before.as_f64(), after.as_f64()), (Some(b), Some(a)) if a < b)
 }
+/// A size limit that may be off (`null`): setting one, or lowering the one set, deletes what is over it.
+fn cap_tightened(before: &Value, after: &Value) -> bool {
+    match (before.as_f64(), after.as_f64()) {
+        (Some(b), Some(a)) => a < b,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
 /// Execution modes from the one that asks most to the one that asks least.
 fn mode_rank(v: &Value) -> usize {
     ["plan", "default", "acceptEdits", "bypassPermissions"].iter().position(|m| v == &json!(m)).unwrap_or(1)
@@ -292,6 +300,49 @@ fn core() -> Vec<Entry> {
                 .reason(PRUNES)
                 .when(lowered, "when the limit is lowered")
                 .warns(lower_warns),
+        );
+    }
+    {
+        use crate::storage_retention::{
+            BASELINES_KEY, BASELINE_DAYS_DEFAULT, BASELINE_DAYS_MIN, BASELINE_MB_MIN, CARD_DAYS_DEFAULT, CARD_DAYS_MIN, CARD_FILES_KEY, CARD_MB_DEFAULT,
+            CARD_MB_MIN, DAYS_MAX, MB_MAX,
+        };
+        for (field, label, spec, default) in [
+            ("retention_days", "Storage → Keep card files for", int(CARD_DAYS_MIN, DAYS_MAX, "days"), CARD_DAYS_DEFAULT),
+            ("max_size_mb", "Storage → Card files at most", int(CARD_MB_MIN, MB_MAX, "MB"), CARD_MB_DEFAULT),
+        ] {
+            out.push(
+                Base::direct(format!("card_files.{field}"), "storage", label, spec)
+                    .with(move |db| row(db, CARD_FILES_KEY).get(field).cloned().filter(|v| !v.is_null()).unwrap_or(json!(default)), move |_, v| put("/api/settings/card-files", json!({field:v})))
+                    .reason(PRUNES)
+                    .when(lowered, "when the limit is lowered")
+                    .warns(lower_warns),
+            );
+        }
+        out.push(
+            Base::direct("session_baselines.retention_days", "storage", "Storage → Keep file-review copies for", int(BASELINE_DAYS_MIN, DAYS_MAX, "days"))
+                .with(
+                    |db| row(db, BASELINES_KEY).get("retention_days").cloned().filter(|v| !v.is_null()).unwrap_or(json!(BASELINE_DAYS_DEFAULT)),
+                    |_, v| put("/api/settings/session-baselines", json!({"retention_days":v})),
+                )
+                .reason(PRUNES)
+                .when(lowered, "when the limit is lowered")
+                .warns(lower_warns),
+        );
+        out.push(
+            Base::direct(
+                "session_baselines.max_size_mb",
+                "storage",
+                "Storage → File-review copies at most",
+                Spec::OptionalInt { min: BASELINE_MB_MIN, max: MB_MAX, unit: Some("MB"), unset: "No size limit" },
+            )
+            .with(
+                |db| row(db, BASELINES_KEY).get("max_size_mb").cloned().unwrap_or(Value::Null),
+                |_, v| put("/api/settings/session-baselines", json!({"max_size_mb":v})),
+            )
+            .reason(PRUNES)
+            .when(cap_tightened, "when a size limit is set or lowered")
+            .warns(lower_warns),
         );
     }
     for (key, label, field, spec) in [
@@ -1151,6 +1202,45 @@ mod tests {
         assert_eq!(tier("assistant.telegram.enabled", json!(true), json!(false)), Tier::Card);
         assert!(check_value(&entry(&db, "session_trace.max_size_mb"), &json!(49)).is_err());
         assert!(check_value(&entry(&db, "assistant.quiet_hours.start"), &json!("25:00")).is_err());
+    }
+
+    #[test]
+    fn the_card_file_and_file_review_limits_read_their_defaults_and_ask_only_when_lowered() {
+        let db = scratch();
+        let read = |key: &str| (entry(&db, key).read)(&db);
+        assert_eq!(read("card_files.retention_days"), json!(30));
+        assert_eq!(read("card_files.max_size_mb"), json!(5120));
+        assert_eq!(read("session_baselines.retention_days"), json!(30));
+        assert_eq!(read("session_baselines.max_size_mb"), Value::Null);
+        store(&db, "card_files", json!({"retention_days": 14, "max_size_mb": 3072}));
+        store(&db, "session_baselines", json!({"retention_days": 45, "max_size_mb": 2048}));
+        assert_eq!((read("card_files.retention_days"), read("card_files.max_size_mb")), (json!(14), json!(3072)));
+        assert_eq!((read("session_baselines.retention_days"), read("session_baselines.max_size_mb")), (json!(45), json!(2048)));
+
+        let tier = |key: &str, before: Value, after: Value| change_tier(&entry(&db, key), &before, &after);
+        assert_eq!(tier("card_files.retention_days", json!(30), json!(14)), Tier::Card);
+        assert_eq!(tier("card_files.retention_days", json!(14), json!(30)), Tier::Direct);
+        assert_eq!(tier("card_files.max_size_mb", json!(5120), json!(3072)), Tier::Card);
+        assert_eq!(tier("session_baselines.retention_days", json!(30), json!(10)), Tier::Card);
+        assert_eq!(tier("session_baselines.max_size_mb", Value::Null, json!(2048)), Tier::Card, "setting a limit where there was none deletes");
+        assert_eq!(tier("session_baselines.max_size_mb", json!(2048), json!(1024)), Tier::Card);
+        assert_eq!(tier("session_baselines.max_size_mb", json!(2048), json!(4096)), Tier::Direct);
+        assert_eq!(tier("session_baselines.max_size_mb", json!(2048), Value::Null), Tier::Direct, "taking the limit off keeps everything");
+    }
+
+    #[test]
+    fn the_card_file_and_file_review_limits_have_floors_the_assistant_cannot_go_under() {
+        let db = scratch();
+        assert!(check_value(&entry(&db, "card_files.retention_days"), &json!(2)).is_err());
+        assert!(check_value(&entry(&db, "card_files.retention_days"), &json!(3)).is_ok());
+        assert!(check_value(&entry(&db, "card_files.max_size_mb"), &json!(500)).is_err());
+        assert!(check_value(&entry(&db, "session_baselines.retention_days"), &json!(6)).is_err());
+        assert!(check_value(&entry(&db, "session_baselines.max_size_mb"), &json!(100)).is_err());
+        assert!(check_value(&entry(&db, "session_baselines.max_size_mb"), &Value::Null).is_ok(), "null is the limit taken off");
+        let write = (entry(&db, "session_baselines.max_size_mb").write)(&db, &Value::Null);
+        assert_eq!((write.method, write.path.as_str(), write.body), ("PUT", "/api/settings/session-baselines", json!({"max_size_mb": null})));
+        let write = (entry(&db, "card_files.max_size_mb").write)(&db, &json!(2048));
+        assert_eq!((write.path.as_str(), write.body), ("/api/settings/card-files", json!({"max_size_mb": 2048})));
     }
 
     /// The user's decisions of 12/12/2026 (card 31960288): what loosens asks with a card, what tightens does not.

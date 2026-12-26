@@ -4,7 +4,14 @@ import { clearChatPreparationCache } from "./chat-preparation-cache";
 import { writeChatPreparationSettings } from "./chat-preference-local-cache";
 import type { PpmToolSwitches } from "../../shared/ppm-tools";
 import type { SessionCollabSettings } from "../../shared/session-collab-settings";
-import type { SessionTraceLimitsInput, StorageOverview, StorageSessionTrace } from "../../shared/storage-settings";
+import type {
+  RetentionLimitsInput,
+  SessionTraceLimitsInput,
+  StorageCardFiles,
+  StorageOverview,
+  StorageSessionBaselines,
+  StorageSessionTrace,
+} from "../../shared/storage-settings";
 
 export interface OAuthProfileData {
   account?: {
@@ -372,6 +379,14 @@ export function getStorageOverview(): Promise<StorageOverview> {
 
 export function updateSessionTraceLimits(params: SessionTraceLimitsInput): Promise<StorageSessionTrace> {
   return api.put<StorageSessionTrace>("/api/settings/session-trace", params);
+}
+
+export function updateCardFilesLimits(params: RetentionLimitsInput): Promise<StorageCardFiles> {
+  return api.put<StorageCardFiles>("/api/settings/card-files", params);
+}
+
+export function updateSessionBaselinesLimits(params: RetentionLimitsInput): Promise<StorageSessionBaselines> {
+  return api.put<StorageSessionBaselines>("/api/settings/session-baselines", params);
 }
 
 /** Refresh only this account; errors remain visible to the caller. */

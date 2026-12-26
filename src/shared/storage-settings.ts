@@ -36,12 +36,50 @@ export interface StorageSessionTrace {
   max_size_mb: number;
 }
 
+/**
+ * A folder PPM prunes by age and, optionally, by size: `card-files/` (the files cards carry) and
+ * `session-baselines/` (the review's "before" copies and the history of files a chat wrote).
+ * Server: `ppm-server/src/storage_retention.rs`; only the Rust server reports them.
+ */
+export interface StorageRetentionFolder {
+  path: string;
+  sizeBytes: number;
+  /** Timestamp (ms) of the oldest file (card files) or last write of the longest-idle session (baselines); null when empty. */
+  oldestTs: number | null;
+  retention_days: number;
+  /** The size limit in MB; null for a folder that has none set (only the baselines can be without). */
+  max_size_mb: number | null;
+}
+
+export interface StorageCardFiles extends StorageRetentionFolder {
+  fileCount: number;
+  max_size_mb: number;
+}
+
+export interface StorageSessionBaselines extends StorageRetentionFolder {
+  sessionCount: number;
+}
+
 /** GET /api/settings/storage */
 export interface StorageOverview {
   appDb: StorageAppDb;
   backups: StorageBackups;
   sessionTrace: StorageSessionTrace;
+  cardFiles?: StorageCardFiles;
+  sessionBaselines?: StorageSessionBaselines;
 }
+
+/** PUT /api/settings/card-files and /api/settings/session-baselines; a null size takes the baselines' limit off. */
+export interface RetentionLimitsInput {
+  retention_days?: number;
+  max_size_mb?: number | null;
+}
+
+/** The floors the routes enforce, so a form catches an obvious mistake before a round trip. */
+export const CARD_FILES_MIN_RETENTION_DAYS = 3;
+export const CARD_FILES_MIN_SIZE_MB = 1024;
+export const BASELINES_MIN_RETENTION_DAYS = 7;
+export const BASELINES_MIN_SIZE_MB = 256;
 
 /** PUT /api/settings/session-trace answers with the refreshed `StorageSessionTrace`. */
 export interface SessionTraceLimitsInput {

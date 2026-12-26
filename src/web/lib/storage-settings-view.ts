@@ -6,6 +6,7 @@
 import {
   SESSION_TRACE_MIN_RETENTION_DAYS,
   SESSION_TRACE_MIN_SIZE_MB,
+  type RetentionLimitsInput,
   type SessionTraceLimitsInput,
 } from "../../shared/storage-settings";
 import { formatBytes } from "./format-bytes";
@@ -55,4 +56,38 @@ export function traceUsage(sizeBytes: number, maxSizeMb: number): TraceUsage {
     fraction: Math.min(1, Math.max(0, raw)),
     over: raw > 1,
   };
+}
+
+export interface RetentionRules {
+  minDays: number;
+  minSizeMb: number;
+  /** The size limit may be left empty, which means none. */
+  sizeOptional: boolean;
+}
+
+export type RetentionLimitsCheck =
+  | { ok: true; value: Required<RetentionLimitsInput> }
+  | { ok: false; error: string };
+
+/** Same as `checkSessionTraceLimits`, for the folders PPM prunes by days and an optional size. */
+export function checkRetentionLimits(days: string, sizeMb: string, rules: RetentionRules): RetentionLimitsCheck {
+  const retention = parseWholeNumber(days);
+  if (retention === null || retention < rules.minDays) {
+    return { ok: false, error: `Keep for must be a whole number of at least ${rules.minDays} days.` };
+  }
+  if (rules.sizeOptional && sizeMb.trim() === "") {
+    return { ok: true, value: { retention_days: retention, max_size_mb: null } };
+  }
+  const size = parseWholeNumber(sizeMb);
+  if (size === null || size < rules.minSizeMb) {
+    const optional = rules.sizeOptional ? ", or empty for no limit" : "";
+    return { ok: false, error: `Max size must be a whole number of at least ${rules.minSizeMb} MB${optional}.` };
+  }
+  return { ok: true, value: { retention_days: retention, max_size_mb: size } };
+}
+
+/** "4.7 GB of 5.0 GB", or just the size when the folder has no size limit. */
+export function retentionUsage(sizeBytes: number, maxSizeMb: number | null): { label: string; fraction: number | null; over: boolean } {
+  if (maxSizeMb === null) return { label: `${formatBytes(sizeBytes)} · no size limit`, fraction: null, over: false };
+  return traceUsage(sizeBytes, maxSizeMb);
 }
