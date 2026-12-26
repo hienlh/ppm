@@ -194,7 +194,7 @@
   {
     "name": "settings_run",
     "title": "Run a one-off Settings action",
-    "description": "Press one of Settings' one-off buttons: refresh one Claude account's usage (claude_usage_refresh, accountId; scope-limited tokens use a one-token Haiku probe), sync PPM memory now, send a test notification (telegram, ntfy or push), check the GPU for Whisper, clear the query log, spend a Claude account's free limit reset (accountId, grantId from settings_get area accounts) or a Codex account's reset credit, or add, edit or remove a project's design app. Clearing the query log, spending a reset and removing a design app always show the user a card, Full mode included; the rest show one only in Ask mode. Recorded in settings_history, but an action cannot be undone.",
+    "description": "Press one of Settings' one-off buttons: refresh one Claude account's usage, or every Claude account's without accountId (claude_usage_refresh, accountId; scope-limited tokens use a one-token Haiku probe), sync PPM memory now, send a test notification (telegram, ntfy or push), check the GPU for Whisper, clear the query log, spend a Claude account's free limit reset (accountId, grantId from settings_get area accounts) or a Codex account's reset credit, or add, edit or remove a project's design app. Clearing the query log, spending a reset and removing a design app always show the user a card, Full mode included; the rest show one only in Ask mode. Recorded in settings_history, but an action cannot be undone.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -228,7 +228,7 @@
         },
         "accountId": {
           "type": "string",
-          "description": "claude_usage_refresh, claude_limit_reset, codex_reset_credit: the account's id."
+          "description": "claude_limit_reset, codex_reset_credit: the account's id. claude_usage_refresh: the account's id, or leave it out to read every Claude account."
         },
         "grantId": {
           "type": "string",

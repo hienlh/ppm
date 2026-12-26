@@ -371,6 +371,10 @@ fn parse_label(v: &Value) -> Result<String, api::Failure> {
     Ok(name.to_owned())
 }
 
+/// Every field `PATCH /api/accounts/:id` reads. The Assistant's catalog must have a row for each
+/// (`every_accounts_patch_field_has_a_catalog_row` in `assistant/settings_accounts.rs`).
+pub(crate) const PATCH_FIELDS: [&str; 5] = ["label", "status", "usageCaps", "dailyGuardEnabled", "priority"];
+
 pub(super) async fn patch(
     State(s): State<Server>,
     Path(id): Path<String>,
@@ -378,7 +382,7 @@ pub(super) async fn patch(
 ) -> api::Reply {
     api::db(s, move |db| {
         let mut record = store::account(db, "claude", &id)?;
-        if ["label", "status", "usageCaps", "dailyGuardEnabled", "priority"].iter().all(|k| body.get(k).is_none()) {
+        if PATCH_FIELDS.iter().all(|k| body.get(k).is_none()) {
             return Err(api::bad("label, status, dailyGuardEnabled, usageCaps or priority required"));
         }
         // Every field is checked before anything changes and the record is saved once, so a refused field never leaves

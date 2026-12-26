@@ -220,6 +220,10 @@ pub(super) async fn add_key(
     }
     result
 }
+/// Every field `PATCH /api/codex-accounts/:id` below reads, one branch each: keep it in step with the
+/// handler. The Assistant's catalog must have a row for each (`every_accounts_patch_field_has_a_catalog_row`).
+pub(crate) const PATCH_FIELDS: [&str; 5] = ["clearCreditHold", "codexReserve", "usageCaps", "status", "dailyGuardEnabled"];
+
 pub(super) async fn patch(
     State(s): State<Server>,
     Path(id): Path<String>,

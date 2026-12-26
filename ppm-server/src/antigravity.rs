@@ -435,14 +435,25 @@ pub(crate) async fn cold_refusal(s: &Server, session: &str, model: Option<&str>)
     .await
 }
 
+/// Marks each listed account whose Google sign-in was refused lately (`mark_auth_failed`): chats skip it,
+/// and Settings shows "Sign in again" instead of a healthy-looking row with its last reading.
+fn mark_sign_in_refused(rows: &mut [Value], home: &FsPath) {
+    for row in rows {
+        let failed = row["id"].as_str().is_some_and(|id| is_auth_failed(home, id));
+        row["authFailed"] = json!(failed);
+    }
+}
+
 async fn list(State(s): State<Server>) -> api::Reply {
     sync_default_account(&s).await;
-    api::db(s, |db| {
+    let home = s.home.clone();
+    api::db(s, move |db| {
         let strategy = settings_store::get(db, "ai")?
             .and_then(|v| v.pointer("/providers/antigravity/account_strategy").cloned())
             .unwrap_or(json!("round-robin"));
         let now = chrono::Utc::now().timestamp_millis();
         let mut rows = accounts(db)?;
+        mark_sign_in_refused(&mut rows, &home);
         for row in rows.iter_mut().filter(|r| usage_caps::agy_any(r)) {
             row["capState"] = usage_caps::agy_state_for(db, row, now);
         }
@@ -473,6 +484,10 @@ async fn strategy(State(s): State<Server>, raw: Bytes) -> api::Reply {
     })
     .await
 }
+
+/// Every field `PATCH /api/antigravity-accounts/:id` reads: keep it in step with `update`. The Assistant's catalog
+/// must have a row for each (`every_accounts_patch_field_has_a_catalog_row`).
+pub(crate) const PATCH_FIELDS: [&str; 3] = ["status", "usageCaps", "dailyGuardEnabled"];
 
 async fn update(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -> api::Reply {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
@@ -849,6 +864,20 @@ mod usage_cap_tests {
     }
     fn caps(group: &str, c: Value) -> Value {
         json!({"groups": {group: c}})
+    }
+
+    #[test]
+    fn the_list_marks_an_account_whose_sign_in_was_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = vec![json!({"id": "ok"}), json!({"id": "refused"}), json!({"label": "no id"})];
+        mark_auth_failed(dir.path(), "refused", "invalid_grant");
+        mark_sign_in_refused(&mut rows, dir.path());
+        assert_eq!(rows[0]["authFailed"], json!(false));
+        assert_eq!(rows[1]["authFailed"], json!(true));
+        assert_eq!(rows[2]["authFailed"], json!(false), "a row without an id is never marked");
+        clear_auth_failure(dir.path(), "refused");
+        mark_sign_in_refused(&mut rows, dir.path());
+        assert_eq!(rows[1]["authFailed"], json!(false), "signing in again clears it");
     }
     async fn resolve(s: &Server, session: &str, brain: Option<&str>, model: Option<&str>) -> Result<Option<Value>, String> {
         resolve_account_for_session(s, session, brain.map(FsPath::new), model).await

@@ -22,6 +22,8 @@ pub(crate) const ACTIONS: [&str; 10] = [
 ];
 const ASSISTANT_PROJECT: &str = "__assistant__";
 const SPENDS: &str = "It spends one of the account's free resets, which do not come back";
+/// The Settings pane's own "read every account's usage now" call (`getAllAccountUsages({ refresh: true })`).
+const ALL_USAGE_REFRESH: &str = "/api/accounts/usage?refresh=1";
 
 /// One action, worked out from the arguments before anything is asked: the route it calls and how it asks.
 #[derive(Debug, PartialEq)]
@@ -69,10 +71,14 @@ pub(crate) fn plan(args: &Value) -> Result<Planned, String> {
             _ => return Err("`channel` must be telegram, ntfy or push.".into()),
         },
         "query_log_clear" => p("DELETE", "/api/settings/query-audit/logs".into(), None, "Storage → Clear all query logs".into(), Some("It deletes the query log for good")),
-        "claude_usage_refresh" => {
-            let account = need(args, "accountId", id)?;
-            p("POST", format!("/api/accounts/{account}/usage/refresh"), Some(json!({})), "Accounts > Claude > Refresh usage (scope-limited tokens use a one-token Haiku probe)".into(), None)
-        }
+        // One account, or with no `accountId` every Claude account: Settings → Accounts' "Read all usage now".
+        "claude_usage_refresh" => match text(args, "accountId") {
+            None => p("GET", ALL_USAGE_REFRESH.into(), None, "Accounts > Claude > Read every account's usage now (scope-limited tokens use a one-token Haiku probe)".into(), None),
+            Some(account) if id(account) => {
+                p("POST", format!("/api/accounts/{account}/usage/refresh"), Some(json!({})), "Accounts > Claude > Refresh usage (scope-limited tokens use a one-token Haiku probe)".into(), None)
+            }
+            Some(_) => return Err("`accountId` is missing or not valid.".into()),
+        },
         "claude_limit_reset" => {
             let account = need(args, "accountId", id)?;
             let grant = need(args, "grantId", id)?;
@@ -122,7 +128,7 @@ pub(crate) fn plan(args: &Value) -> Result<Planned, String> {
 pub(crate) fn route_allowed(method: &str, path: &str) -> bool {
     let fixed = [
         ("POST", "/api/memory/sync"), ("POST", "/api/speech/gpu/check"), ("POST", "/api/settings/telegram/test"), ("POST", "/api/notifications/ntfy/test"),
-        ("POST", "/api/notifications/push/test"), ("DELETE", "/api/settings/query-audit/logs"),
+        ("POST", "/api/notifications/push/test"), ("DELETE", "/api/settings/query-audit/logs"), ("GET", ALL_USAGE_REFRESH),
     ];
     if fixed.iter().any(|(m, p)| *m == method && *p == path) {
         return true;
@@ -252,6 +258,12 @@ mod tests {
         let refresh=planned(json!({"action":"claude_usage_refresh","accountId":"a-1"}));
         assert_eq!(refresh.path, "/api/accounts/a-1/usage/refresh");
         assert!(route_allowed(refresh.method,&refresh.path));
+        // No account named: every Claude account, through the pane's own "read all" call, still direct.
+        let all = planned(json!({"action":"claude_usage_refresh"}));
+        assert_eq!((all.method, all.path.as_str(), all.body.clone(), all.always_ask), ("GET", "/api/accounts/usage?refresh=1", None, None));
+        assert!(route_allowed(all.method, &all.path));
+        assert!(plan(&json!({"action":"claude_usage_refresh","accountId":"../x"})).is_err(), "a bad id is refused, not read as every account");
+        assert!(!route_allowed("GET", "/api/accounts/usage?refresh=1&x=1"));
         assert!(!route_allowed("POST","/api/accounts/../usage/refresh"));
         assert_eq!(planned(json!({"action":"claude_limit_reset","accountId":"a-1","grantId":"g-1"})),
             Planned { method: "POST", path: "/api/accounts/a-1/limit-reset".into(), body: Some(json!({"grantId":"g-1"})), label: "Accounts → Claude → Use a free limit reset".into(), always_ask: Some(SPENDS) });
