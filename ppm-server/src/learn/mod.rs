@@ -201,7 +201,7 @@ fn write_one(
                     }
                 }
                 let _ = events.send(json!({"type": "run_outcome", "sessionId": id, "outcome": row}));
-                announce(server, project);
+                announce_chat(server, project, &id);
                 if reflector {
                     triggers::note(&id, project, &row);
                 }
@@ -223,7 +223,7 @@ fn write_one(
                 if shown {
                     let _ = events.send(json!({"type": "run_outcome", "sessionId": id, "outcome": row}));
                 }
-                announce(server, project);
+                announce_chat(server, project, &id);
                 if reflector {
                     triggers::note(&id, project, &row);
                 }
@@ -246,6 +246,12 @@ pub(crate) fn digest_line(db: &Connection) -> Option<Value> {
 /// `learn:changed` on `/ws/global`: the Learning window reads again.
 pub(crate) fn announce(server: &Server, project: &str) {
     let _ = server.events.send(json!({"type": "learn:changed", "projects": [project]}).to_string());
+}
+
+/// `learn:changed` for the turns of one chat: it also names the chat, so the line under every other open chat, which
+/// shows only its own chat's lessons, knows it has nothing to read again.
+fn announce_chat(server: &Server, project: &str, session: &str) {
+    let _ = server.events.send(json!({"type": "learn:changed", "projects": [project], "sessions": [session]}).to_string());
 }
 
 /// The line under a chat's last turn after a reload: its newest row when that was not clean (`runOutcome` in the
@@ -579,7 +585,9 @@ mod tests {
         }
         let rough: i64 = db.query_row("SELECT count(*) FROM run_outcomes WHERE corrected=1 AND grade='rough'", [], |r| r.get(0)).unwrap();
         assert_eq!(rough, 20, "every turn was stored before its correction");
-        assert!(global.try_recv().unwrap().contains("\"learn:changed\""));
+        // Each graded turn tells every device which chat it was in, so the other chats' lines do not read again.
+        let first: Value = serde_json::from_str(&global.try_recv().unwrap()).unwrap();
+        assert_eq!((first["type"].as_str(), &first["projects"], &first["sessions"]), (Some("learn:changed"), &json!(["alpha"]), &json!(["chat-1"])));
     }
 
     /// The totals columns and their backfill land together or not at all: a stop between them must not leave rows

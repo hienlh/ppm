@@ -3,7 +3,7 @@
  * when the reviewer proposed lessons from this chat that wait, or "PPM learned: … · Undo" when PPM's
  * auto-save kept one from it today. Read from what PPM already stores: no tokens. Review opens Learning.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Lightbulb } from "@/lib/icons";
 import { toast } from "sonner";
 import { fetchSessionLessons, undoChange } from "@/lib/learn-api";
@@ -11,19 +11,55 @@ import { openLearning } from "@/components/learning/open-learning";
 import { asSessionLessons, sessionLessonsText, type SessionLessons } from "../../../shared/learn-items";
 
 const LEARN_CHANGED_EVENT = "learn:changed";
+/** Events that arrive together (several chats grading at once) become one read, this long after the first. */
+export const LESSONS_COALESCE_MS = 1_000;
+
+/**
+ * Whether a `learn:changed` can change what this chat's line shows. Every graded turn on the machine sends one, naming
+ * its project and its chat, and the line shows only its own chat's lessons; an event that names neither (a lesson
+ * saved or undone, from any chat) is read as "maybe".
+ */
+export function concernsChat(detail: unknown, sessionId: string | null, projectName: string): boolean {
+  const d = detail as { projects?: unknown; sessions?: unknown } | null | undefined;
+  if (Array.isArray(d?.projects) && projectName && !d.projects.includes(projectName)) return false;
+  if (Array.isArray(d?.sessions) && sessionId && !d.sessions.includes(sessionId)) return false;
+  return true;
+}
 
 export function LessonsLine({ sessionId, projectName, idle }: { sessionId: string | null; projectName: string; idle: boolean }) {
   const [data, setData] = useState<SessionLessons | null>(null);
   const [busy, setBusy] = useState(false);
+  /** What is shown may be behind the server; it is read again once the line can be seen (idle, page visible). */
+  const stale = useRef(true);
+  const idleNow = useRef(idle);
+  idleNow.current = idle;
   const load = useCallback(() => {
     if (!sessionId) { setData(null); return; }
+    stale.current = false;
     fetchSessionLessons(sessionId).then((v) => setData(asSessionLessons(v))).catch(() => setData(null));
   }, [sessionId]);
-  useEffect(() => { load(); }, [load]);
+  // Another chat: nothing is known about it yet.
+  useEffect(() => { stale.current = true; }, [sessionId]);
+  // The line shows only while the chat is idle, so that is when it reads: once on opening, and again after a change.
+  useEffect(() => { if (idle && stale.current) load(); }, [idle, sessionId, load]);
   useEffect(() => {
-    window.addEventListener(LEARN_CHANGED_EVENT, load);
-    return () => window.removeEventListener(LEARN_CHANGED_EVENT, load);
-  }, [load]);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const readIfSeen = () => {
+      if (stale.current && idleNow.current && document.visibilityState === "visible") load();
+    };
+    const onChanged = (e: Event) => {
+      if (!concernsChat((e as CustomEvent).detail, sessionId, projectName)) return;
+      stale.current = true;
+      if (timer == null) timer = setTimeout(() => { timer = null; readIfSeen(); }, LESSONS_COALESCE_MS);
+    };
+    window.addEventListener(LEARN_CHANGED_EVENT, onChanged);
+    document.addEventListener("visibilitychange", readIfSeen);
+    return () => {
+      if (timer != null) clearTimeout(timer);
+      window.removeEventListener(LEARN_CHANGED_EVENT, onChanged);
+      document.removeEventListener("visibilitychange", readIfSeen);
+    };
+  }, [load, sessionId, projectName]);
   const text = sessionLessonsText(data);
   if (!idle || !text || !data) return null;
   const learned = data.learned[0];
