@@ -192,6 +192,8 @@ try {
   const [listed, list] = await call("GET", "/api/project/alpha/chat/sessions");
   assert.equal(listed, 200);
   assert.ok(!JSON.stringify(list).includes(helper), "the helper is gone from the chat list");
+  // The browser knew the helper only from its creation announcement; the delete announcement takes it out of the sidebar.
+  await waitFor("the deleted helper leaves the sidebar", async () => (await page.getByText(/\d+ sub-chats?/).count()) === 0);
   await shot(page, "desktop-direct");
   pass("stop and delete reach the chat this chat opened");
 

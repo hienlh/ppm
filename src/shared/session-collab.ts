@@ -586,7 +586,16 @@ export interface SessionCollabApprovalEvent {
   answer?: SessionCollabAnswer;
 }
 
-export type SessionCollabGlobalEvent = SessionCreatedEvent | SessionLinkChangedEvent | SessionCollabApprovalEvent;
+/** A chat was deleted on the server (by any door: the list, a tool, the CLI): it leaves every open list at once. */
+export const SESSION_DELETED_EVENT = "session:deleted";
+
+export interface SessionDeletedEvent {
+  type: typeof SESSION_DELETED_EVENT;
+  sessionId: string;
+  projectName: string;
+}
+
+export type SessionCollabGlobalEvent = SessionCreatedEvent | SessionLinkChangedEvent | SessionCollabApprovalEvent | SessionDeletedEvent;
 
 /** The longest title a session tool gives a new session, a manager chat's default title included. */
 export const MAX_COLLAB_TITLE_CHARS = 60;

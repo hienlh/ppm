@@ -743,6 +743,11 @@ async fn finish_delete_side_effects(
     }
     // `__internal__` is no project: no session list shows its chats.
     if project != crate::chat::internal::PROJECT {
+        // A list re-sync alone keeps a chat announced as created that the server never listed (it had no transcript
+        // yet), so each deleted chat is named for the browsers to drop.
+        for sid in deleted_ids {
+            let _ = events.events.send(json!({"type":"session:deleted","sessionId":sid,"projectName":project}).to_string());
+        }
         announce_list(events, project, None);
     }
 }
@@ -1498,5 +1503,41 @@ mod provider_door_tests {
     fn digest_ask_blocks_name_a_cursor_sender() {
         let out = crate::assistant::forward_blocks::encode_digest_ask_blocks("hi", "s1", "cursor", "t", 0);
         assert!(out.contains("another AI (cursor, session s1)"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod deleted_event_tests {
+    use super::*;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    /// A chat deleted through the list's route is named on `/ws/global`: a browser drops it even when it only knew the chat
+    /// from its creation announcement, which a list re-sync alone would keep showing.
+    #[tokio::test]
+    async fn a_deleted_chat_is_announced_as_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let project_dir = dir.path().join("deleted-event-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        {
+            let db = s._db_anchor.lock().unwrap();
+            db.execute("INSERT OR REPLACE INTO projects(name,path,sort_order) VALUES('gone-demo',?1,0)", [project_dir.to_string_lossy()]).unwrap();
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('c-gone','gone-demo','Helper','2026-12-27T00:00:00.000Z')", []).unwrap();
+        }
+        let mut rx = s.events.subscribe();
+        let out = remove(State(s.clone()), Path(("gone-demo".into(), "c-gone".into())), RawQuery(None)).await;
+        assert!(out.is_ok(), "the chat is deleted");
+        let mut seen = false;
+        loop {
+            match rx.try_recv() {
+                Ok(text) => {
+                    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    seen |= v["type"] == "session:deleted" && v["sessionId"] == "c-gone" && v["projectName"] == "gone-demo";
+                }
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(seen, "the delete was announced as session:deleted");
     }
 }
