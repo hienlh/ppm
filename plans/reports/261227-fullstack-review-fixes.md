@@ -6,7 +6,7 @@ Base e335a8b83, branch feat/ppm518-ai-shell-token. Nothing built or run on HIEN-
 - H1: a shell marked `PPM_AI_CHAT=1` with no chat token now gets no credential at all (never reads `auth`). The guard also catches dropping/overriding `PPM_CHAT_TOKEN`, and `env -i ppm <anything>`.
 - H2: Cursor chats and Cursor schedules open a chat token like Claude/Codex/agy. Folder schedules get none and now fail closed (accepted).
 - H3: scheduled Codex runs get `ppm-sessions` in the thread config (header token), as interactive Codex and scheduled agy do.
-- M1: `git_worktree`, `design_create`, `session_stop`, `session_delete` are no longer pre-approved for Claude.
+- M1 (reworked): the gate is inside the tools, not in Claude's pre-approval. `git_worktree add` and `design_create` now ask on the tool's own card outside Bypass (refused in an unattended turn), like remove/prune/tag; `list` stays direct. All seven CLI-replacement tools stay pre-approved, so Claude and Codex both show exactly one card.
 - M2: the chat-token 403 names the replacement tools; feature hint fixed.
 - M3: guard refusal points at Settings → AI Provider → Hold heavy commands under (GB); skill + gotcha text fixed.
 - M4: guard-only Bypass schedules accept the user's MCP tool approvals instead of declining.
@@ -35,10 +35,22 @@ Base e335a8b83, branch feat/ppm518-ai-shell-token. Nothing built or run on HIEN-
 - `specs/mcp.rs`: test-only `Tokens::contains_test`.
 - Test: `schedules::run::tests::scheduled_codex_run_gets_session_tools_in_thread_config_and_no_mcp_token_env` (fake Codex logs frames + token env names: sessions server with Bearer header and the CLI-replacement tools; no `*_MCP_TOKEN` in env; `PPM_CHAT_TOKEN` present; both tokens revoked after the run).
 
-### M1 — no pre-approval for tools that change something without a card
-- `chat/allowed_tools.rs`: removed `git_worktree`, `design_create`, `session_stop`, `session_delete` from `CLAUDE_SESSION_COLLAB_TOOLS` (54 → 50); new `CLAUDE_SESSION_TOOLS_ASKED_FIRST`; `is_preapproved_ppm_mcp_tool` also excludes that list defensively.
-- Kept: `ext_list` (read-only) and `ext_run` / `ext_install` (see Decisions).
-- Tests: `preapproved_ppm_mcp_is_exact_server_scoped_and_excludes_browser_and_external_tools` (asks-first + kept cases), `served_ppm_mcp_tool_definitions_match_preapproved_lists` (served tool must be in either list; asked-first tools are served and never both).
+### M1 — writes gated inside the tools (reworked)
+- First pass (`3e810024e`) took four tools out of Claude's pre-approval. Rejected by the coordinator: two cards for one call, and Codex not covered. Reworked as below.
+- `chat/allowed_tools.rs`: back to the original 54 entries. All seven CLI-replacement tools are pre-approved; the comment says why (each gates itself, the same for Claude and Codex, and asking here would add a second card).
+- `collab/git_worktree_tools.rs`: `add` now goes through `ask_first`, the same rule as remove/prune/tag. Bypass runs at once; any other mode asks on the tool's own `tool_action` card; an unattended turn outside Bypass is refused. The card reads "Add the worktree …" with worktree, new branch and branch. The Full-mode command line is `ppm git worktree add <path> [-b …] [--branch …] -p <project>`. `list` stays direct in every mode.
+- `collab/design_create_tool.rs`: same gate. Card "Create the design "…"" with project, kind and app; command line `ppm design create "<title>" --kind … [--system …] -p <project>`. `cli_tools.rs` passes the caller in; module docs updated.
+- `collab/tools.json`: the `git_worktree` and `design_create` descriptions say they ask outside Bypass. The Assistant's `instructions/approval.md` and `ops.md` say the same (its Full mode now judges those command lines).
+- Web `collab-approval-card.tsx`: heading "The AI wants to create a design" for a `design_create` card.
+- `session_stop` / `session_delete` stay direct: they only reach the caller's own descendants.
+- Tests (`collab/cli_tools_tests.rs`):
+  - `git_worktree_list_never_asks` (every mode, and an unattended turn)
+  - `git_worktree_add_in_default_mode_asks` (deny adds nothing, allow adds, unattended refused)
+  - `git_worktree_add_in_bypass_runs_without_a_card` (unattended too)
+  - `design_create_in_plan_mode_asks` (deny, allow, unattended)
+  - adjusted: `git_worktree_remove_and_tag_…` (allows the add's card), `design_create_makes_a_design_…` (runs in Bypass)
+  - `chat/allowed_tools.rs`: every `cli_tools::TOOLS` entry is pre-approved.
+- e2e `tests/e2e/ppm-tool-cards-e2e.mjs`: add + design_create moved out of the direct turn into a new step 1b, which allows one card each and checks only one card waits at a time. `node --check` passes; not run (needs the Mac).
 
 ### M2 — 403 names the replacements
 - `chat_cli_token_routes.rs`: `ROUTE_REFUSAL` = "This needs the user, or a PPM tool: send_to_session / create_session for chats, ext_list / ext_run / ext_install, git_worktree, design_create, session_stop / session_delete. A chat's PPM token cannot do it from the shell."
@@ -58,11 +70,9 @@ Base e335a8b83, branch feat/ppm518-ai-shell-token. Nothing built or run on HIEN-
 - Tests: `codex_guard::tests::bypass_schedule_accepts_user_mcp_calls_only_when_the_guard_alone_made_it_ask`; `run::tests::codex_prompt_schedule_sets_user_mcp_servers_to_ask_and_declines_their_calls` step 3 (Bypass) now asserts accept / "Allow" / form still -32601.
 
 ## Decisions for the coordinator
-1. **M1 `ext_run` / `ext_install` kept pre-approved.** Each already asks on its own `tool_action` card outside Bypass (`ask_first`), so removing pre-approval would ask twice (Claude's card, then PPM's). Literal brief said only `ext_list`; remove them too if double asking is acceptable.
-2. **M1 `git_worktree list` now asks too** outside Bypass (one tool for read and write); remove/tag ask twice (Claude + own card).
-3. **M1 Codex not changed.** `sessions_config` has `default_tools_approval_mode: approve`, so on Codex these four still run unasked in every mode. Per-tool approval for Codex not done.
-4. **Folder schedules fail closed** (accepted).
-5. **`PPM_AI_CHAT=1 ppm db list`** (SKILL.md top task 7, meant for outside PPM) is caught by the guard's `ppm_ai_chat=` pattern if a chat runs it. Already true before this change. The regex crate has no lookahead, so "=1 allowed" needs a separate check; left as is.
+1. **M1**: settled by the rework (one card per call, Claude and Codex alike).
+2. **Folder schedules fail closed** (accepted).
+3. **`PPM_AI_CHAT=1 ppm db list`** (SKILL.md top task 7, meant for outside PPM) is caught by the guard's `ppm_ai_chat=` pattern if a chat runs it. Already true before this change. The regex crate has no lookahead, so "=1 allowed" needs a separate check; left as is.
 
 ## Low findings left as is
 - L1 (any chat token reads file-changes of every chat in the project): read-only, and the shell can mostly read the same files.
@@ -73,8 +83,8 @@ Base e335a8b83, branch feat/ppm518-ai-shell-token. Nothing built or run on HIEN-
 - L6 (`ext_run` Full-mode text without args): Assistant-only rule nuance; out of scope.
 
 ## Unresolved questions
-- Decisions 1-3 above.
-- S1 (agy/Codex schedule `ask_first` falling back to a non-Bypass stored mode) now also applies to scheduled Codex calling `ext_run` / `git_worktree remove`: worth a check on the Mac.
+- Decision 3 above.
+- S1 (agy/Codex schedule `ask_first` falling back to a non-Bypass stored mode) now also applies to scheduled Codex calling `ext_run`, `design_create` or `git_worktree add|remove`: worth a check on the Mac.
 
-**Status:** DONE_WITH_CONCERNS
-**Summary:** All seven findings fixed with scenario tests (not compiled here; run on the Mac). The concerns are the M1 choices: `ext_run`/`ext_install` stay pre-approved to avoid asking twice, and Codex still pre-approves the four tools.
+**Status:** DONE
+**Summary:** All seven findings fixed with scenario tests; M1 reworked so writes are gated inside the tools (one card, Claude and Codex alike). Nothing compiled or run here: cargo tests and the tool-cards e2e run on the Mac.
