@@ -12419,15 +12419,11 @@ impl Turn {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env("PPM_AI_CHAT", "1")
-            .env_remove("PPM_SPEC_URL")
-            .env_remove("PPM_SPEC_TOKEN")
-            // A chat token the server inherited is never handed on.
-            .env_remove(crate::chat_cli_token::ENV);
-        for (k, v) in self.server.chat_child_env(&self.project) {
-            cmd.env(k, v);
-        }
+            .kill_on_drop(true);
+        // The chat's token for the `ppm` its shells run, held until this turn's cursor-agent has exited (the end of
+        // this function, which waits for it).
+        let chat_token = self.server.chat_cli_tokens.open(&self.id, &self.project);
+        crate::cursor::chat_env::configure(&mut cmd, &self.server.chat_child_env(&self.project), Some(&chat_token));
         if let Some(ref sa) = spec_access {
             sa.configure_cursor_child(&mut cmd);
         }

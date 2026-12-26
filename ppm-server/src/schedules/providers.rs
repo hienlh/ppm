@@ -189,15 +189,12 @@ pub(super) async fn drive_cursor(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("PPM_AI_CHAT", "1")
-        .env_remove("PPM_SPEC_URL")
-        .env_remove("PPM_SPEC_TOKEN")
-        // A chat token the server inherited is never handed on.
-        .env_remove(crate::chat_cli_token::ENV);
-    for (k, v) in s.instance_env() {
-        cmd.env(k, v);
-    }
+        .kill_on_drop(true);
+    // The chat's token for the `ppm` the run's shells use, held until this function returns (it waits for the
+    // process). A schedule that targets a folder has no project to scope a token to and gets none: its shell's `ppm`
+    // then refuses to run (the AI-chat mark without a token), which is the intended fail-closed outcome.
+    let chat_token = target.project_name.as_deref().map(|project| s.chat_cli_tokens.open(&target.session_id, project));
+    crate::cursor::chat_env::configure(&mut cmd, &s.instance_env(), chat_token.as_ref());
     if let Some(ref sa) = spec_access {
         sa.configure_cursor_child(&mut cmd);
     }
