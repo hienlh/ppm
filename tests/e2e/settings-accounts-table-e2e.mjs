@@ -196,6 +196,8 @@ const noSideScroll = async (page) => page.locator('[data-testid="accounts-table"
 
   // The design's 1024 and 900 px are the Settings *window's* widths: the app's own sidebar sits beside the maximized
   // window, so the viewport is set to whatever makes the window that wide.
+  await page.keyboard.press("Escape"); // close the row opened above
+  const header = table.locator('div[aria-hidden="true"]').first();
   const settingsWindow = page.locator('[data-window-kind="settings"]');
   const windowWidth = async () => Math.round(await settingsWindow.evaluate((el) => el.getBoundingClientRect().width));
   for (const [w, tier] of [[1024, "mid"], [900, "narrow"]]) {
@@ -209,7 +211,8 @@ const noSideScroll = async (page) => page.locator('[data-testid="accounts-table"
     console.log(`[${w}] window width`, await windowWidth(), "table width", await tableWidth());
     assert.ok(Math.abs((await windowWidth()) - w) <= 2, `the Settings window is ${w} px wide`);
     assert.equal(await table.getAttribute("data-tier"), tier, `${w}: ${tier} columns`);
-    assert.equal(await table.getByText("Fable weekly", { exact: true }).count(), 0, `${w}: Fable moves into the opened row`);
+    assert.doesNotMatch(await header.innerText(), /Fable/i, `${w}: Fable moves into the opened row`);
+    assert.doesNotMatch(await header.innerText(), /Chats/i, `${w}: no Chats column`);
     assert.equal(await table.locator('[data-account-id="work"] [data-testid="account-chats-chip"]').count(), 1, `${w}: chats under the name`);
     // Every name stays readable: none squeezed to nothing by the chips beside it.
     for (const width of await table.locator('[data-testid="account-name"]').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().width))) {
