@@ -188,7 +188,10 @@ try {
   const box = await open.boundingBox();
   assert.ok(box && box.height <= 28.5, `the open button is no taller than a text button (got ${box?.height})`);
   assert.ok((await lineOf(page, "session_delete", ["done"]))[1].includes("Deleted chat"));
-  assert.equal((await call("GET", `/api/project/alpha/chat/sessions/${helper}`))[0], 404, "the helper is gone");
+  // There is no GET of one chat (that path falls to the app shell): the helper must be gone from the project's list.
+  const [listed, list] = await call("GET", "/api/project/alpha/chat/sessions");
+  assert.equal(listed, 200);
+  assert.ok(!JSON.stringify(list).includes(helper), "the helper is gone from the chat list");
   await shot(page, "desktop-direct");
   pass("stop and delete reach the chat this chat opened");
 
