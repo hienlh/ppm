@@ -1,8 +1,8 @@
 //! The "Answered, waiting for the manager" list: a card answered in words stays in it until a card answers the reply, the
 //! user closes the reply, or the card is withdrawn; it never counts as waiting on the user.
-use super::card_awaiting_answer::list_awaiting;
-use super::card_store::memory_db;
-use super::report_cleanup::list_waiting;
+use super::list_awaiting;
+use crate::assistant::card_store::memory_db;
+use crate::assistant::report_cleanup::list_waiting;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
