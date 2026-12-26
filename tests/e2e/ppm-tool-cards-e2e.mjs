@@ -90,7 +90,9 @@ assert.equal((await call("POST", "/api/projects", { path: alpha, name: "alpha" }
 for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending ?? []) {
   await call("POST", "/api/feature-intros/" + encodeURIComponent(intro.id) + "/answer", { answer: intro.id === "session-tools-2026-11" ? "on" : "off" });
 }
-assert.ok((await call("PUT", "/api/settings/ai", { session_collab: { askBeforeCreate: false } }))[0] < 300);
+// The helper chat that session_stop and session_delete act on is opened with create_session, which a fresh install
+// leaves off.
+assert.ok((await call("PUT", "/api/settings/ai", { ppm_tools: { create_session: true }, session_collab: { askBeforeCreate: false } }))[0] < 300);
 const [created, made] = await call("POST", "/api/project/alpha/chat/sessions", { providerId: "claude", title: "Lead" });
 assert.equal(created, 201, JSON.stringify(made));
 const lead = made.data.id;
