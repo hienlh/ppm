@@ -248,15 +248,18 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
 /// Whether `chat` runs with no more permissions than `than` (both chats of one project). A message from `than` to a chat
 /// with more would need the user's card, so anything PPM starts in `chat` on `than`'s behalf must not go there either.
 /// Any doubt (an unknown chat, an unreadable setting) answers false.
-pub(crate) fn no_more_rights(db: &Connection, chat: &str, than: &str) -> bool {
-    let Ok(ai) = crate::chat::prepare::config(db) else { return false };
+///
+/// `ai` is the AI config (`chat::prepare::config`) the caller already holds: building it looks for the Codex, Cursor and
+/// Antigravity programs on the PATH, which costs tens of milliseconds on Windows, so a caller asking about many chats
+/// loads it once rather than once per question.
+pub(crate) fn no_more_rights(db: &Connection, ai: &Value, chat: &str, than: &str) -> bool {
     let project: Option<String> = db
         .query_row("SELECT s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1", [than], |r| r.get(0))
         .optional()
         .ok()
         .flatten();
     let Some(project) = project else { return false };
-    match (session(db, &project, chat, &ai), session(db, &project, than, &ai)) {
+    match (session(db, &project, chat, ai), session(db, &project, than, ai)) {
         (Ok(a), Ok(b)) => rank(&a.mode) <= rank(&b.mode),
         _ => false,
     }

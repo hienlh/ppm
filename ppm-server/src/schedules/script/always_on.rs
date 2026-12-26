@@ -246,6 +246,13 @@ fn begin_start(s: &Server, id: i64) {
 
 fn forget(s: &Server, id: i64) {
     s.schedules.always().entries.lock().unwrap().remove(&id);
+    changed(s);
+}
+
+/// Open Schedules windows read the list again: it shows each process's state (running, restarting, failed), which
+/// nothing else announces, and they no longer poll for it.
+fn changed(s: &Server) {
+    crate::schedules::announce_run(s);
 }
 
 async fn start_now(s: &Server, id: i64) {
@@ -274,6 +281,7 @@ async fn start_now(s: &Server, id: i64) {
                 Ok(())
             })
             .await;
+            changed(s);
         }
         Ok(launched) => {
             let run = Arc::new(launched);
@@ -299,6 +307,7 @@ async fn start_now(s: &Server, id: i64) {
                 return;
             }
             plog!(Info, "scheduler", "", "Schedule {id} ({name}) started: pid {}", run.child.pid);
+            changed(s);
             let s = s.clone();
             tokio::spawn(async move {
                 let exit = run.child.exited().await;
@@ -336,6 +345,7 @@ async fn on_exit(s: &Server, id: i64, run: Arc<Launched>, exit: ScriptExit) {
         if again {
             begin_start(s, id);
         }
+        changed(s);
         return;
     }
     let delay = {
@@ -361,6 +371,7 @@ async fn on_exit(s: &Server, id: i64, run: Arc<Launched>, exit: ScriptExit) {
         (delay, entry.crashes)
     };
     plog!(Warn, "scheduler", "", "Schedule {id} exited ({}); starting it again in {} s", error.as_deref().and_then(|e| e.lines().next()).unwrap_or("the script returned"), delay.0 / 1000);
+    changed(s);
     let crashes = delay.1 as i64;
     let _ = api::db(s.clone(), move |db| {
         db.execute("UPDATE schedule_runtime SET restarts=?, last_error=? WHERE schedule_id=?", rusqlite::params![crashes, error, id])?;
@@ -413,6 +424,7 @@ fn stop_entry(s: &Server, id: i64, reason: &str, restart: bool) -> Option<watch:
             Err(())
         }
     };
+    changed(s);
     match run {
         Ok((run, rx)) => {
             let reason = reason.to_owned();

@@ -72,27 +72,77 @@ fn task_row(db: &Connection, id: &str) -> rusqlite::Result<Option<TaskRow>> {
 /// manager is never woken: that would start a turn there that a message from the manager could only start after the
 /// user's card. The manager is woken instead, and can ask.
 fn target_for(db: &Connection, task: &TaskRow, chats: &mut Chats) -> rusqlite::Result<Option<String>> {
+    #[cfg(test)]
+    probes::TARGET_LOOKUPS.with(|n| n.set(n.get() + 1));
     let manager: Option<String> = db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [&task.project_key], |r| r.get(0)).optional()?;
     let working = task.working.as_deref().filter(|w| match &manager {
-        Some(m) => w == m || crate::collab::send::no_more_rights(db, w, m),
+        Some(m) => w == m || chats.no_more_rights(db, w, m),
         None => true,
     });
     Ok(working.into_iter().chain(manager.as_deref()).find_map(|chat| chats.wakeable(db, chat)))
 }
 
-/// What one pass learned about the chats it may wake. Every future task time asks for its chat, and a project's
-/// times mostly name the same few chats; resolving one (`session::resolve_target`, about seven queries) once per
-/// pass instead of once per time keeps the pass short (it took about 1.7 s on 19/12).
+/// What one pass learned. Every future task time asks for its chat, and a project's times mostly name the same few
+/// chats, so each answer is worked out once per pass and reused:
+/// - the chat a schedule can wake (`session::resolve_target`, about seven queries);
+/// - whether a working chat has no more rights than its manager (`collab::send::no_more_rights`), which needs the AI
+///   config, and building that looks for three programs on the PATH (about 40 ms on Windows, measured on HIEN-PC),
+///   so the config is read once for the whole pass, not once per time;
+/// - the project's name (`task_reminder::project_name` reads every registered project).
+///
+/// A pass once took about 1.7 s on 19/12 and still 1.8 s on 26/12 with 0 ms waiting for a lock: the time went on work
+/// done again for every time, not on the database being busy.
 #[derive(Default)]
-struct Chats(std::collections::HashMap<String, Option<String>>);
+struct Chats {
+    wakeable: std::collections::HashMap<String, Option<String>>,
+    /// Read on first use; the inner `None` is a config that could not be read (every rights question then answers no).
+    ai: Option<Option<serde_json::Value>>,
+    rights: std::collections::HashMap<(String, String), bool>,
+    projects: std::collections::HashMap<String, String>,
+}
 
 impl Chats {
     /// The chat's current id when a session schedule can wake it, else `None`.
     fn wakeable(&mut self, db: &Connection, chat: &str) -> Option<String> {
-        self.0
+        self.wakeable
             .entry(chat.to_owned())
-            .or_insert_with(|| session::resolve_target(db, chat).ok().map(|t| t.session_id))
+            .or_insert_with(|| {
+                #[cfg(test)]
+                probes::RESOLVES.with(|n| n.set(n.get() + 1));
+                session::resolve_target(db, chat).ok().map(|t| t.session_id)
+            })
             .clone()
+    }
+
+    /// Whether `chat` runs with no more permissions than `than`; asked once per pair.
+    fn no_more_rights(&mut self, db: &Connection, chat: &str, than: &str) -> bool {
+        let key = (chat.to_owned(), than.to_owned());
+        if let Some(known) = self.rights.get(&key) {
+            return *known;
+        }
+        let ai = self.ai.get_or_insert_with(|| {
+            #[cfg(test)]
+            probes::AI_LOADS.with(|n| n.set(n.get() + 1));
+            crate::chat::prepare::config(db).ok()
+        });
+        let answer = ai.as_ref().is_some_and(|ai| crate::collab::send::no_more_rights(db, ai, chat, than));
+        self.rights.insert(key, answer);
+        answer
+    }
+
+    fn project_name(&mut self, db: &Connection, key: &str) -> String {
+        self.projects.entry(key.to_owned()).or_insert_with(|| task_reminder::project_name(db, key)).clone()
+    }
+}
+
+/// How much work a pass did, for the tests: each counter is per thread, and `reconcile` runs on the calling thread.
+#[cfg(test)]
+mod probes {
+    use std::cell::Cell;
+    thread_local! {
+        pub static AI_LOADS: Cell<usize> = const { Cell::new(0) };
+        pub static RESOLVES: Cell<usize> = const { Cell::new(0) };
+        pub static TARGET_LOOKUPS: Cell<usize> = const { Cell::new(0) };
     }
 }
 
@@ -194,24 +244,33 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
         })?
         .collect::<rusqlite::Result<_>>()?;
     for m in pending {
+        // Most future times already have their schedule, so the cheap questions come first and the chat the time wakes
+        // is worked out only for a time that may still need a schedule made or moved. A schedule that was made, then
+        // deleted by the user, is never made again.
+        let existing = if let Some(schedule) = m.schedule_id {
+            let current: Option<(Option<String>, Option<String>)> =
+                db.query_row("SELECT target_session_id,last_run_at FROM schedules WHERE id=?", [schedule], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            // One that fired, or is gone, is left alone: only a schedule not fired yet can be aimed at the wrong chat.
+            let Some((aimed, None)) = current else { continue };
+            Some((schedule, aimed))
+        } else if m.scheduled_at.is_some() {
+            continue;
+        } else {
+            None
+        };
         let Some(task) = task_row(db, &m.task_id)? else { continue };
         let target = target_for(db, &task, &mut chats)?;
-        let project = task_reminder::project_name(db, &task.project_key);
-        let reference = format!("{project}/{}", task.number);
         // Not fired yet and aimed at a chat that no longer wakes for the task: moved by making it again, and the old one
         // is deleted only once the new one exists (a chat at its limit keeps the old wake-up rather than none).
         let mut replaces = None;
-        if let Some(schedule) = m.schedule_id {
-            let current: Option<(Option<String>, Option<String>)> =
-                db.query_row("SELECT target_session_id,last_run_at FROM schedules WHERE id=?", [schedule], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            let moved = matches!(&current, Some((aimed, None)) if target.is_some() && aimed != &target);
-            if !moved {
+        if let Some((schedule, aimed)) = existing {
+            if target.is_none() || aimed == target {
                 continue;
             }
             replaces = Some(schedule);
-        } else if m.scheduled_at.is_some() {
-            continue;
         }
+        let project = chats.project_name(db, &task.project_key);
+        let reference = format!("{project}/{}", task.number);
         let Some(target) = target else {
             changes.failed.push((reference, m.label, "the project has no manager chat and nobody works on the task".into()));
             continue;
@@ -295,6 +354,19 @@ pub(crate) async fn run(s: &Server) {
     }
 }
 
+/// Whether a bus event can change what `reconcile` and `sweep` look at: a task write, or a schedule made, edited, moved
+/// or deleted. A schedule running its course (`schedules::announce_run`: due, delivered, finished, failed, paused)
+/// changes none of it, yet fires every time a recurring schedule ticks, so it must not start a pass.
+fn changes_task_times(event: &str) -> bool {
+    if event.contains("\"tasks:changed\"") {
+        return true;
+    }
+    if !event.contains("\"schedules:changed\"") {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(event).map_or(true, |v| v["run"] != json!(true))
+}
+
 /// After any task write or schedule change: reminders of finished tasks go, and the task times get their schedules.
 /// Bursts of events are folded into one pass; a pass that changes nothing announces nothing, so the two events cannot
 /// keep each other going.
@@ -306,7 +378,7 @@ pub(crate) async fn follow_task_writes(s: Server) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => String::from("\"tasks:changed\""),
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         };
-        if !event.contains("\"tasks:changed\"") && !event.contains("\"schedules:changed\"") {
+        if !changes_task_times(&event) {
             continue;
         }
         while rx.try_recv().is_ok() {}
@@ -440,6 +512,103 @@ mod tests {
         assert!(schedules(&db).is_empty());
         db.execute("UPDATE tasks SET status_id='open' WHERE id='t1'", []).unwrap();
         assert_eq!(reconcile(&db, now).unwrap().created.len(), 2, "m1 and m4 again");
+    }
+
+    /// `n` more open tasks, each worked on by `CHAT`, each with one time `n` hours out; the project's manager is `MGR`.
+    fn many_times(db: &Connection, n: i64, now: i64) {
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) SELECT project_key,project_key,?,'claude','user',0 FROM tasks WHERE id='t1'",
+            [MGR],
+        )
+        .unwrap();
+        for i in 0..n {
+            let at = (now / 60_000 + 120 + i) * 60_000;
+            let local = chrono::DateTime::from_timestamp_millis(at).unwrap().format("%Y-%m-%dT%H:%M").to_string();
+            db.execute(
+                "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,working_session_id,created_at,updated_at)
+                 SELECT ?,project_key,?,'Task','open','now','must',?,0,0 FROM tasks WHERE id='t1'",
+                params![format!("x{i}"), 1000 + i, CHAT],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO task_milestones(id,task_id,kind,label,at_local,timezone,at_ms,created_at) VALUES(?,?,'milestone','go',?,'UTC',?,0)",
+                params![format!("m{i}"), format!("x{i}"), local, at],
+            )
+            .unwrap();
+        }
+    }
+
+    fn reset_probes() {
+        probes::AI_LOADS.with(|n| n.set(0));
+        probes::RESOLVES.with(|n| n.set(0));
+        probes::TARGET_LOOKUPS.with(|n| n.set(0));
+    }
+
+    fn probe(counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> usize {
+        counter.with(|n| n.get())
+    }
+
+    #[test]
+    fn a_pass_over_many_times_works_out_each_chat_once() {
+        let (_dir, db, _) = scratch();
+        let now = jiff::Timestamp::now().as_millisecond();
+        many_times(&db, 60, now);
+
+        reset_probes();
+        let started = std::time::Instant::now();
+        let first = reconcile(&db, now).unwrap();
+        let took = started.elapsed();
+        assert_eq!(first.created.len(), 60, "{first:?}");
+        // Sixty times, one working chat, one manager: the AI config is read once and each chat is resolved once.
+        assert_eq!(probe(&probes::AI_LOADS), 1, "the AI config is read once per pass, not once per time");
+        assert_eq!(probe(&probes::RESOLVES), 1, "the working chat resolves once (the manager is never asked)");
+        eprintln!("pass over 60 new times: {took:?}, ai loads {}, resolves {}", probe(&probes::AI_LOADS), probe(&probes::RESOLVES));
+
+        // A pass that finds everything scheduled still looks at each unfired schedule's chat, with the same single read.
+        reset_probes();
+        let started = std::time::Instant::now();
+        assert_eq!(reconcile(&db, now).unwrap(), Changes::default());
+        eprintln!("steady pass over 60 scheduled times: {:?}, ai loads {}, resolves {}", started.elapsed(), probe(&probes::AI_LOADS), probe(&probes::RESOLVES));
+        assert_eq!(probe(&probes::AI_LOADS), 1);
+        assert_eq!(probe(&probes::RESOLVES), 1);
+    }
+
+    #[test]
+    fn a_time_whose_schedule_fired_or_was_deleted_costs_no_chat_lookup() {
+        let (_dir, db, _) = scratch();
+        let now = jiff::Timestamp::now().as_millisecond();
+        many_times(&db, 20, now);
+        reconcile(&db, now).unwrap();
+
+        // Half of the schedules have fired.
+        db.execute("UPDATE schedules SET last_run_at='2026-12-26T00:00:00.000Z' WHERE milestone_id IN (SELECT id FROM task_milestones WHERE CAST(substr(id,2) AS INTEGER)<10)", []).unwrap();
+        reset_probes();
+        assert_eq!(reconcile(&db, now).unwrap(), Changes::default());
+        assert_eq!(probe(&probes::TARGET_LOOKUPS), 10, "only the ten that have not fired are looked at");
+
+        // All fired: nothing is looked up, the AI config is not even read.
+        db.execute("UPDATE schedules SET last_run_at='2026-12-26T00:00:00.000Z'", []).unwrap();
+        reset_probes();
+        assert_eq!(reconcile(&db, now).unwrap(), Changes::default());
+        assert_eq!((probe(&probes::TARGET_LOOKUPS), probe(&probes::AI_LOADS), probe(&probes::RESOLVES)), (0, 0, 0));
+
+        // The user deletes them all: each time remembers it was scheduled once, so none is looked up or made again.
+        db.execute("DELETE FROM schedules", []).unwrap();
+        reconcile(&db, now).unwrap();
+        reset_probes();
+        let again = reconcile(&db, now).unwrap();
+        assert!(again.created.is_empty(), "{again:?}");
+        assert_eq!(probe(&probes::TARGET_LOOKUPS), 0);
+    }
+
+    #[test]
+    fn only_a_task_write_or_a_schedule_edit_starts_a_pass() {
+        assert!(changes_task_times(r#"{"type":"tasks:changed","project":"nx","taskIds":["t1"]}"#));
+        assert!(changes_task_times(r#"{"type":"schedules:changed"}"#), "a schedule made, edited or deleted");
+        assert!(changes_task_times("not json but \"schedules:changed\""), "an event that cannot be read is treated as a change");
+        assert!(!changes_task_times(r#"{"type":"schedules:changed","run":true}"#), "a schedule running its course changes no task time");
+        assert!(!changes_task_times(r#"{"type":"session:phase_changed","sessionId":"x"}"#));
+        assert!(changes_task_times(r#"{"type":"schedules:changed","run":false}"#));
     }
 
     #[test]

@@ -172,7 +172,8 @@ pub async fn on_migrated(s: &Server, old: &str, new: &str) {
     s.schedules.dispatch().rename(old, new);
     let (old_id, new_id) = (old.to_owned(), new.to_owned());
     if q(s, move |db| session::retarget(db, &old_id, &new_id)).await.unwrap_or(0) > 0 {
-        announce(s);
+        // Schedules now aim at another chat: a change the task-time pass must see.
+        super::announce(s);
     }
 }
 
@@ -204,8 +205,9 @@ fn deliverable(row: &Value) -> bool {
     row["kind"] == "session" && row["enabled"].as_i64() == Some(1) && row["paused_reason"].is_null() && !row["pending_since"].is_null() && !row["target_session_id"].is_null()
 }
 
+/// A delivery's progress (due, started, ended, failed, held up, paused): a schedule running its course.
 fn announce(s: &Server) {
-    let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
+    super::announce_run(s);
 }
 
 fn canonical(db: &Connection, id: &str) -> String {

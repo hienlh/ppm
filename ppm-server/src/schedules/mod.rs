@@ -100,6 +100,12 @@ pub use task_reminder::after_task_write;
 pub(crate) fn announce(s: &Server) {
     let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
 }
+/// `schedules:changed` for a schedule running its course (it came due, was delivered, finished, failed or was paused),
+/// not for one made, edited, moved or deleted. Open windows read the list again on both; the task-time pass
+/// (`task_milestones::follow_task_writes`) acts only on the second, because a run changes none of what it looks at.
+pub(crate) fn announce_run(s: &Server) {
+    let _ = s.events.send(json!({"type":"schedules:changed","run":true}).to_string());
+}
 /// The schedule an id names; a non-numeric path segment is not a schedule route at all.
 pub(super) fn numeric(id: &str) -> Option<i64> {
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.parse().ok()).flatten()

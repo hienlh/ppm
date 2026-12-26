@@ -18,7 +18,7 @@ export function SchedulesSettingsSection() {
 
   const openCreate = () => { setEditing(null); setFormOpen(true); };
   const openEdit = (s: ScheduleView) => { setEditing(s); setFormOpen(true); };
-  // The list is polled; the sheet follows the latest copy of its schedule.
+  // The list re-reads when the server announces a change; the sheet follows the latest copy of its schedule.
   const logsFor = schedules.find((s) => s.id === logsId) ?? null;
 
   return (

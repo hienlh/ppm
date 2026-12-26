@@ -152,8 +152,9 @@ impl State {
     }
 }
 
+/// Every use here is a schedule coming due or finishing a run.
 fn announce(s: &Server) {
-    let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
+    super::announce_run(s);
 }
 
 /// Boot hygiene and the timer. Runs for the life of the server.
@@ -402,6 +403,7 @@ async fn fire(s: &Server, schedule: Value, trigger: &str) -> Option<i64> {
     let id = schedule["id"].as_i64().unwrap_or(0);
     if schedule["kind"] == "script" {
         s.schedules.begin(id);
+        announce(s);
         plog!(Debug, "scheduler", "", "Schedule {id} ({}) fired ({trigger})", schedule["name"].as_str().unwrap_or(""));
         let server = s.clone();
         tokio::spawn(async move {
@@ -420,6 +422,7 @@ async fn fire(s: &Server, schedule: Value, trigger: &str) -> Option<i64> {
         }
     };
     s.schedules.begin(id);
+    announce(s);
     plog!(Info, "scheduler", "", "Schedule {id} ({}) fired: run {run_id} ({trigger})", schedule["name"].as_str().unwrap_or(""));
     let server = s.clone();
     tokio::spawn(async move {

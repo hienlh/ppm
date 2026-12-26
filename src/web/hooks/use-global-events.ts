@@ -14,6 +14,7 @@ import {
 import { handleSessionCollabEvent } from "@/lib/session-collab-events";
 import { DEFERRED_APPROVALS_CHANGED_EVENT } from "../../shared/deferred-approvals";
 import { resyncManagerChats } from "./use-manager-chats";
+import { SCHEDULES_RESYNC_EVENT } from "./use-schedules";
 import { resyncAssistantCards } from "@/stores/assistant-cards-store";
 import { resyncOpenCards } from "@/stores/assistant-open-cards-store";
 import { resyncSnoozedCards } from "@/stores/assistant-snoozed-cards-store";
@@ -167,6 +168,8 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         resyncAssistantWaiting();
         resyncPpmTasks();
         resyncOrg();
+        // Schedules views no longer poll: they read again on this, unless they read a moment ago.
+        window.dispatchEvent(new CustomEvent(SCHEDULES_RESYNC_EVENT));
         notifyGlobalReady();
         return;
       }
