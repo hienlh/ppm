@@ -113,10 +113,31 @@ async fn resolve(s: &Server, tool: &str, call: &Value, chat: &str) -> Result<(Va
         card.body = Some(json!({"label": format!("Text of {name}, exactly"), "text": draft, "format": "text"}));
         return Ok((out, card));
     }
-    if bare == "send_to_session" {
-        let message = call["message"].as_str().unwrap_or("");
-        card.facts.push(json!({"label": "To chat", "value": text(call, "sessionId").unwrap_or("")}));
+    if matches!(bare, "send_to_session" | target::SESSION_COLLAB) {
+        // The user reads the exact text on the card: a proposal names it, never only its hash.
+        let (Some(message), Some(to)) = (call["message"].as_str().filter(|m| !m.trim().is_empty()), text(call, "sessionId").or_else(|| text(call, "target"))) else {
+            return Err("`call` must name `sessionId` and the exact `message`.".into());
+        };
+        let to = to.to_owned();
+        card.facts.push(json!({"label": "To chat", "value": to}));
         card.body = Some(json!({"label": "Message, exactly", "text": message, "format": "text"}));
+        // The mode the chat would run the message in now, read here and locked with the paper (never what the AI says):
+        // if the chat runs in another mode when the paper is used, it is not used.
+        let states = s.chats.chat_target_states();
+        let mode = api::db(s.clone(), move |db| super::gate::message_target_mode(db, &states, &to)).await.map_err(|e| e.1)?;
+        let mut out = call.clone();
+        match mode {
+            Some(mode) => {
+                card.facts.push(json!({"label": "While it runs in", "value": mode, "tone": "warning"}));
+                out["targetMode"] = json!(mode);
+            }
+            None => {
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("targetMode");
+                }
+            }
+        }
+        return Ok((out, card));
     }
     Ok((call.clone(), card))
 }

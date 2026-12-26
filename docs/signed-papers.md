@@ -24,6 +24,12 @@ merge once CI is green, a message to a chat.
 | `merge` | exactly `gh pr merge <N> --repo <owner/name>` with `--squash`/`--merge`/`--rebase`/`--delete-branch`/`--match-head-commit <full sha>` (never `--admin`, `--auto`, `--subject`, `--body`), repo, PR, the base and head branches GitHub named at signing, and the money and rules paths the project declared then | PR open on those branches, every check passed at the head commit (none reported is not green), GitHub's `mergeStateStatus` `CLEAN` (or `HAS_HOOKS`), a blind check when needed; Claude: PPM adds `--match-head-commit <checked sha>` through `updatedInput` and checks the result is still the one merge; Codex cannot change a command, so there the signed command must already pin the commit |
 | `session_message` | the target chat and the sha256 of the exact text (`send_to_session`, a message or escalation card) | the chat may be named by any id it goes by (the id PPM gave it, a Codex thread id, an Antigravity ACP id): signed under one, sent under another, it is the same chat (`gate::chat_aliases`) |
 
+- A message paper also locks the permission mode the target chat would run the message in when the paper is proposed
+  (`targetMode`, read by PPM with `permission_mode::target_mode`, as the card of such a message shows it; whatever the
+  AI names is replaced). When the paper is used, PPM reads the mode again (`gate::same_mode`): another mode, and the
+  paper is not used and its book gets `refused` with both modes. The signing card shows it ("While it runs in").
+  Papers signed before this name no mode and are not held to one. A proposal must name the exact text, never only
+  its sha256, so the user reads what they sign.
 - A message whose text looks like a secret (`collab::assistant_guards::looks_like_secret`) can never be signed: PPM
   shows such a message to the user each time.
 
@@ -149,8 +155,6 @@ pin `--match-head-commit <sha>`.
 - A paper names a chat by the id given at signing; a Codex chat renamed later is still matched through its ids.
 - The paper tools on `ppm-sessions` are not in Settings → Tools' switch list (`chat/tool-names.json`): they stay on.
 - A message sent on a paper whose delivery then fails still uses up that use; the book says `failed` and why.
-- A message paper does not lock the target chat's permission mode: the card a paper stands in for shows the mode and
-  refuses the send when it changed, the paper (up to 7 days) does not.
 - `paper_propose` does not refuse a project chat's message paper that would never be asked for (the target runs with no
   more permissions than the sender, so no card comes up): modes can change before the paper is used.
 

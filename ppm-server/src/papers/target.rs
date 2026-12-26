@@ -175,12 +175,22 @@ fn session_message_for_paper(args: &Value) -> Result<Target, String> {
         (None, Some(h)) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => h.to_ascii_lowercase(),
         _ => return Err("`message` is required: the exact text the paper allows.".into()),
     };
+    // The mode the target chat ran in when the user signed (read by PPM when proposing, never taken from the AI): the
+    // message goes only while it still runs in that mode (`gate::same_mode`). A paper signed before modes were locked
+    // names none.
+    let mode = match &args["targetMode"] {
+        Value::Null => None,
+        Value::String(m) if !m.is_empty() && m.len() <= 40 && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => Some(m.clone()),
+        _ => return Err("`targetMode` must be a permission mode.".into()),
+    };
     let short: String = target.chars().take(8).collect();
-    Ok(Target {
-        kind: "session_message",
-        locked: json!({"tool": SESSION_COLLAB, "target": target, "textSha256": sha}),
-        label: format!("Send chat {short} one exact message (sha256 {})", &sha[..12]),
-    })
+    let mut locked = json!({"tool": SESSION_COLLAB, "target": target, "textSha256": sha});
+    let mut label = format!("Send chat {short} one exact message (sha256 {})", &sha[..12]);
+    if let Some(mode) = mode {
+        label.push_str(&format!(" while it runs in {mode}"));
+        locked["targetMode"] = json!(mode);
+    }
+    Ok(Target { kind: "session_message", locked, label })
 }
 
 /// A chat-to-chat message card (`kind` message or escalation) as a paper sees it.

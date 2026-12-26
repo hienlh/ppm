@@ -65,13 +65,21 @@ pub(crate) async fn spend_for_call(s: &Server, chat: &str, tool: &str, input: &V
             let _ = api::db(s.clone(), move |db| Ok(store::record(db, &paper, &chat, "refused", Some(&call), Some(why.as_str()), now)?)).await;
         }
     };
-    // Matched and in force before anything slower (GitHub) is asked.
+    // Matched and in force before anything slower (GitHub) is asked. A message also goes only while its chat runs in
+    // the mode it ran in when the paper was signed.
+    let states = (call.kind == "session_message").then(|| s.chats.chat_target_states()).unwrap_or_default();
     let row = {
         let (paper, chats, call) = (paper.clone(), chats.clone(), call.clone());
         api::db(s.clone(), move |db| {
             let Some(p) = store::get(db, &paper)? else { return Ok(None) };
             let decided = match as_the_paper_names(db, &p, &call)? {
-                Ok(call) => (store::decide(&p, &chats, &call, now), call),
+                Ok(call) => {
+                    let verdict = match store::decide(&p, &chats, &call, now) {
+                        Ok(()) if call.kind == "session_message" => same_mode(db, &p, &call, &states)?,
+                        other => other,
+                    };
+                    (verdict, call)
+                }
                 Err(why) => (Err(why), call),
             };
             Ok(Some((decided.0, p, decided.1)))
@@ -137,6 +145,33 @@ fn chat_rows(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Vec<String
     )?;
     let rows: Vec<String> = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(rows)
+}
+
+/// What `chat_target_states` gives: each open chat's provider and live mode.
+pub(crate) type ChatStates = std::collections::HashMap<String, crate::schedules::scheduler::ChatTargetState>;
+
+/// The permission mode a message to chat `id` would run in now (`permission_mode::target_mode`, as the card of such a
+/// message shows it), or None when `id` names no one chat.
+pub(crate) fn message_target_mode(db: &rusqlite::Connection, chats: &ChatStates, id: &str) -> Result<Option<String>, api::Failure> {
+    let Some(row) = chat_row(db, id)? else { return Ok(None) };
+    let ai = crate::chat::prepare::config(db)?;
+    let provider = crate::basic::sessions::row_provider(db, &row);
+    Ok(Some(crate::chat::permission_mode::target_mode(db, &ai, chats, &row, provider).0))
+}
+
+/// Why a message paper does not stand for a call now because the target chat's mode moved since it was signed, or Ok.
+/// A paper signed before modes were locked names none, and is not held to one.
+fn same_mode(db: &rusqlite::Connection, p: &store::Paper, call: &target::Target, chats: &ChatStates) -> Result<Result<(), String>, api::Failure> {
+    let Some(signed) = p.target["targetMode"].as_str() else { return Ok(Ok(())) };
+    let to = call.locked["target"].as_str().unwrap_or("");
+    let now = message_target_mode(db, chats, to)?;
+    if now.as_deref() == Some(signed) {
+        return Ok(Ok(()));
+    }
+    Ok(Err(format!(
+        "the chat would now run the message in \"{}\", not in \"{signed}\" as when the paper was signed",
+        now.as_deref().unwrap_or("an unknown mode")
+    )))
 }
 
 /// Why a paper for a message refuses a call whose chat id names more than one chat.

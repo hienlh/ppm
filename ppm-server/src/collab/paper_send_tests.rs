@@ -192,6 +192,64 @@ async fn in_a_turn_the_user_opened_the_paper_stands_in_for_the_card() {
     assert_eq!(events, ["presented", "spent", "done"], "the card's road writes how the message ended too");
 }
 
+/// The mode a message to `to` would run in now, as PPM reads it when a paper is proposed and used.
+fn mode_now(s: &Server, to: &str) -> String {
+    let states = s.chats.chat_target_states();
+    crate::papers::gate::message_target_mode(&s._db_anchor.lock().unwrap(), &states, to).unwrap().expect("a known chat")
+}
+
+/// A paper as `paper_propose` would lock it: the message, and the mode its chat runs in (`mode`).
+fn sign_in_mode(s: &Server, to: &str, text: &str, mode: &str) -> String {
+    let t = target::for_paper("send_to_session", &json!({"sessionId": to, "message": text, "targetMode": mode})).unwrap();
+    assert_eq!(t.locked["targetMode"], mode);
+    let now = crate::notifications::now_ms();
+    let p = store::NewPaper {
+        target: &t, chat_id: ASSISTANT, valid_from: now, valid_until: now + HOUR, uses: 1, reason: Some("tell the chat the reset ran"),
+        proposed_by: ASSISTANT, signed_via: "telegram", request_id: None,
+    };
+    store::sign(&s._db_anchor.lock().unwrap(), &p, now).unwrap().unwrap().id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_paper_goes_only_while_the_chat_runs_in_the_mode_it_was_signed_for() {
+    let mut r = rig(TurnOrigin::Watch).await;
+    let mode = mode_now(&r.s, WORKER);
+    let other_mode = if mode == "plan" { "default" } else { "plan" };
+
+    // Signed while the chat ran in another mode: refused, nothing spent, and the book says which modes.
+    let moved = sign_in_mode(&r.s, WORKER, TEXT, other_mode);
+    present(&r.s, &moved).await;
+    let out = send(&r.s, WORKER, TEXT).await;
+    assert_eq!(said(&out), UNATTENDED_MANAGERS_ONLY);
+    assert!(r.commands.try_recv().is_err());
+    assert_eq!(uses_left(&r.s, &moved), 1);
+    let lines = book(&r.s, &moved);
+    assert!(lines.iter().any(|(e, n)| e == "refused" && n.contains(&format!("would now run the message in \"{mode}\"")) && n.contains(other_mode)), "{lines:?}");
+
+    // Signed in the mode it runs in: the message goes.
+    let same = sign_in_mode(&r.s, WORKER, "Second note, in the same mode.", &mode);
+    present(&r.s, &same).await;
+    let out = send(&r.s, WORKER, "Second note, in the same mode.").await;
+    assert_ne!(out["isError"], true, "{out}");
+    assert!(r.commands.try_recv().is_ok());
+    assert_eq!(uses_left(&r.s, &same), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proposal_locks_the_mode_ppm_reads_never_the_one_the_ai_names() {
+    let r = rig(TurnOrigin::Ws).await;
+    let mode = mode_now(&r.s, WORKER);
+    let lie = if mode == "bypassPermissions" { "plan" } else { "bypassPermissions" };
+    let args = json!({"tool": "send_to_session", "call": {"sessionId": WORKER, "message": TEXT, "targetMode": lie},
+        "validUntil": crate::notifications::now_ms() + HOUR, "reason": "tell the chat the reset ran"});
+    let (t, card) = crate::papers::propose::prepare(&r.s, ASSISTANT, &args, crate::notifications::now_ms()).await.unwrap();
+    assert_eq!(t.target.locked["targetMode"], mode.as_str(), "what PPM read, not what the AI said");
+    assert!(card["facts"].as_array().unwrap().iter().any(|f| f["label"] == "While it runs in" && f["value"] == mode.as_str()), "{card}");
+    let hash_only = json!({"tool": "send_to_session", "call": {"sessionId": WORKER, "textSha256": "a".repeat(64)},
+        "validUntil": crate::notifications::now_ms() + HOUR, "reason": "x"});
+    assert!(crate::papers::propose::prepare(&r.s, ASSISTANT, &hash_only, crate::notifications::now_ms()).await.unwrap_err().contains("exact `message`"), "the user reads the text, not a hash");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_id_that_could_name_two_chats_matches_neither() {
     let r = rig(TurnOrigin::Watch).await;
