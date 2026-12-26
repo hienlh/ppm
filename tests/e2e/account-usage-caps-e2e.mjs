@@ -14,6 +14,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createCipheriv, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { accountRow, openAccount } from "./accounts-table-helpers.mjs";
 
 // The real path: the server refuses a data folder reached through a symlink (macOS's /tmp is one).
 mkdirSync(resolve(process.argv[2] ?? assert.fail("out dir")), { recursive: true });
@@ -145,23 +146,28 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("[page error]", e.message));
   await page.goto(`${base}/?openSettings=accounts`);
-  const lan = page.locator('[data-testid="account-card"][data-account-id="lan"]');
+  // Accounts are table rows (a two-line list on a phone); the caps block is in the opened row (a sheet on a phone).
+  let lan;
   try {
-    await lan.locator('[data-testid="cap-reached-chip"]').waitFor({ timeout: 20_000 });
+    if (device === "desktop") await accountRow(page, "lan").locator('[data-testid="cap-reached-chip"]').waitFor({ timeout: 20_000 });
+    lan = await openAccount(page, "lan");
   } catch (e) {
     await page.screenshot({ path: join(out, `fail-${device}.png`) }).catch(() => {});
     throw e;
   }
-  assert.equal(await lan.locator('[data-testid="cap-reached-chip"]').innerText(), "Cap reached · 95%");
+  if (device === "desktop") assert.equal(await accountRow(page, "lan").locator('[data-testid="cap-reached-chip"]').innerText(), "Cap reached · 95%");
   assert.match(await lan.locator('[data-testid="cap-held-back"]').innerText(), /^Held back from new turns\. Weekly resets/);
-  assert.equal(await lan.locator('[data-testid="usage-cap-tick"]').count(), 2, "a tick on the 5-hour and the weekly bar");
+  assert.equal(await lan.locator('[data-testid="account-detail-limits"] [data-testid="usage-cap-tick"]').count(), 2, "a tick on the 5-hour and the weekly bar");
   assert.match(await lan.locator('[data-testid="account-usage-caps"]').innerText(), /Usage caps 5-hour 95% · Weekly 95%/);
-  const minh = page.locator('[data-testid="account-card"][data-account-id="minh"]');
-  assert.equal(await minh.locator('[data-testid="cap-reached-chip"]').count(), 0);
-  assert.match(await minh.locator('[data-testid="account-usage-caps"]').innerText(), /No usage caps/);
+  if (device === "desktop") {
+    assert.equal(await accountRow(page, "minh").locator('[data-testid="cap-reached-chip"]').count(), 0);
+    const minh = await openAccount(page, "minh");
+    assert.match(await minh.locator('[data-testid="account-usage-caps"]').innerText(), /No usage caps/);
+    lan = await openAccount(page, "lan");
+  }
 
   // Button heights follow design-guidelines §3: 28px on a desktop, 26px on a phone.
-  const edit = lan.getByRole("button", { name: "Edit" });
+  const edit = lan.locator('[data-testid="account-usage-caps"]').getByRole("button", { name: "Edit" });
   const h = (await edit.boundingBox())?.height;
   assert.equal(Math.round(h ?? 0), device === "desktop" ? 28 : 26, `${device} Edit button height`);
 
@@ -198,8 +204,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   page.on("pageerror", (e) => console.log("[page error]", e.message));
   await page.goto(base + "/?openSettings=accounts");
   await page.getByTestId("accounts-tab-antigravity").click();
-  const ag = page.locator('[data-testid="account-card"][data-account-id="ag1"]');
-  await ag.waitFor({ timeout: 20_000 });
+  const ag = await openAccount(page, "ag1");
   const gpt = ag.locator('[data-testid="agy-caps-claudeGpt"]');
   assert.match(await gpt.innerText(), /Usage caps Weekly 50% · 5-hour per day 200%/);
   assert.match(await ag.locator('[data-testid="agy-caps-gemini"]').innerText(), /No usage caps/);
@@ -215,8 +220,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   const saved = (await call("GET", "/api/antigravity-accounts"))[1].data.accounts.find((a) => a.id === "ag1");
   assert.deepEqual(saved.usageCaps, { groups: { claudeGpt: { weekly: 50, daily5h: 200 }, gemini: { weekly: 80 } } });
   // The machine's own sign-in shows the same caps controls, and what the API stored for it.
-  const own = page.locator('[data-testid="account-card"][data-account-id="default"]');
-  await own.waitFor({ timeout: 20_000 });
+  const own = await openAccount(page, "default");
   assert.match(await own.locator('[data-testid="agy-caps-gemini"]').innerText(), /Usage caps Weekly 80% · Weekly per day 25%/);
   assert.match(await own.locator('[data-testid="agy-caps-claudeGpt"]').innerText(), /No usage caps/);
   await ctx.close();

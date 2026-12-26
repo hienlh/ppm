@@ -17,13 +17,14 @@ import { UsageMeter, UsagePct } from "./account-window-cell";
 import type { AccountRowActions } from "./account-row-actions";
 
 const LABEL = "text-[10.5px] font-medium uppercase tracking-wide text-text-subtle";
+const PROVIDER_NAME = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" } as const;
 
 function Limits({ row }: { row: AccountRow }) {
   return (
     <section className="flex min-w-0 flex-col gap-2" data-testid="account-detail-limits">
       <h5 className={LABEL}>Limits</h5>
       {row.windows.map((w) => (
-        <div key={w.key} className="grid grid-cols-[96px_minmax(0,1fr)_40px] items-center gap-x-2 gap-y-0.5 text-xs">
+        <div key={w.key} className="grid grid-cols-[96px_minmax(0,1fr)_40px] items-center gap-x-2 gap-y-0.5 text-xs" data-testid="account-limit" data-window={w.key}>
           <span className="truncate text-text-secondary">{w.label}</span>
           <UsageMeter pct={w.usedPct} cap={w.capPct} dim={!row.on} />
           <UsagePct pct={w.usedPct} dim={!row.on} />
@@ -35,6 +36,7 @@ function Limits({ row }: { row: AccountRow }) {
           </span>
         </div>
       ))}
+      {row.windows.length === 0 && row.state === "unknown" && <p className="text-xs text-text-subtle">Usage unknown - fallback under lowest-usage rotation</p>}
       {row.usageError && <p className="text-[11px] leading-snug text-warning" data-testid="usage-read-error">{row.usageError}</p>}
       {row.state === "held" && row.holdUntil && (
         <div className="flex items-start gap-2 rounded-md border border-error/30 bg-error/5 p-2 text-xs" data-testid="account-hold">
@@ -95,7 +97,7 @@ function Facts({ row }: { row: AccountRow }) {
           <dd className={`truncate ${k === "Sign-in" && row.signInWarn ? "text-warning" : ""}`}>{v}</dd>
         </div>
       ))}
-      {row.sameAs?.length ? <p className="col-span-full text-[11px] text-text-subtle">Same login as {row.sameAs.join(", ")}</p> : null}
+      {row.sameAs?.map((other) => <p key={other} className="col-span-full text-[11px] text-text-subtle">Same {PROVIDER_NAME[row.provider]} account as {other}</p>)}
     </dl>
   );
 }

@@ -13,7 +13,7 @@ export function UsageMeter({ pct, cap, dim }: { pct: number | null; cap?: number
   return (
     <div className="relative h-1 flex-1 overflow-hidden rounded-full bg-border" role="meter" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
       {pct > 0 && <div className={`h-full rounded-full ${dim ? "bg-text-subtle" : barColor(pct)}`} style={{ width: `${Math.max(3, Math.min(100, pct))}%` }} />}
-      {cap != null && cap < 100 && <span className="absolute top-[-2px] h-2 w-px bg-text-primary/70" style={{ left: `${cap}%` }} aria-label={`cap ${cap}%`} />}
+      {cap != null && cap < 100 && <span className="absolute top-[-2px] h-2 w-px bg-text-primary/70" style={{ left: `${cap}%` }} aria-label={`cap ${cap}%`} data-testid="usage-cap-tick" />}
     </div>
   );
 }

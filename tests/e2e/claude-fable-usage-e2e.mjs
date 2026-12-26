@@ -18,6 +18,7 @@ import { createCipheriv, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
+import { closeSheet, openAccount } from "./accounts-table-helpers.mjs";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
@@ -108,26 +109,32 @@ const shoot = async (name, viewport) => {
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("[page error]", e.message));
   await page.goto(base + "/?openSettings=accounts");
-  const lines = page.locator('[data-testid="fable-reset-gives-back"]:visible');
-  await lines.first().waitFor({ timeout: 20_000 });
-  assert.equal(await lines.count(), 2, "one line per account");
-  const texts = await lines.allTextContents();
+  // Accounts are table rows (a two-line list on a phone); one opens at a time, and the Fable line is in its details
+  // beside the account's Fable weekly bar.
+  const rows = page.locator('[data-testid="account-row"], [data-testid="account-phone-row"]');
+  await rows.first().waitFor({ timeout: 20_000 });
+  const ids = await rows.evaluateAll((els) => els.map((e) => e.getAttribute("data-account-id")));
+  assert.equal(ids.length, 2, "two accounts");
+  const texts = [];
+  let lastDetail;
+  for (const id of ids) {
+    const detail = await openAccount(page, id);
+    const line = detail.locator('[data-testid="fable-reset-gives-back"]');
+    await line.waitFor({ timeout: 10_000 });
+    texts.push(await line.innerText());
+    assert.equal(await detail.locator('[data-testid="account-limit"][data-window="fable"]').count(), 1, `${id}: the Fable weekly bar it speaks of`);
+    // The details end inside the pane that holds them.
+    const fits = await detail.evaluate((el) => { const p = el.closest('[data-testid="accounts-pane"]'); const a = el.getBoundingClientRect(), b = p.getBoundingClientRect(); return a.left >= b.left - 1 && a.right <= b.right + 1; });
+    assert.ok(fits, `${id}: details fit the pane`);
+    lastDetail = detail;
+    if (viewport.width <= 600) await closeSheet(page);
+  }
   assert.deepEqual(texts.sort(), [
     "A Fable reset gives back ~31% of your weekly limit.",
     "Can't tell how much a Fable reset gives back: the usage read has no number for it.",
   ]);
-  assert.equal(await page.getByText("Weekly (Fable)").count(), 2, "the bar the line sits under");
-  // Every card ends inside the pane that holds it, and the line follows the Fable bar directly.
-  const layout = await page.evaluate(() => [...document.querySelectorAll('[data-testid="fable-reset-gives-back"]')].map((line) => {
-    const row = line.closest(".grid");
-    const card = [...row.children].find((c) => c.contains(line));
-    const r = card.getBoundingClientRect(), box = row.getBoundingClientRect();
-    return { inside: r.left >= box.left - 1 && r.right <= box.right + 1, overflow: row.scrollWidth - row.clientWidth, before: line.previousElementSibling?.textContent ?? "" };
-  }));
-  for (const l of layout) {
-    assert.ok(l.inside && l.overflow <= 0, JSON.stringify(layout));
-    assert.ok(l.before.includes("Weekly (Fable)"), "under the Fable bar: " + JSON.stringify(layout));
-  }
+  if (viewport.width <= 600) lastDetail = await openAccount(page, ids[ids.length - 1]);
+  const lines = lastDetail.locator('[data-testid="fable-reset-gives-back"]');
   // A scratch server runs outside an install, so the bundled Git Graph extension's files are not beside it and it
   // toasts that it could not start. Not what this picture is about: close the toast with its own button.
   const toast = page.locator("[data-sonner-toast]", { hasText: "failed to activate" });
@@ -137,13 +144,6 @@ const shoot = async (name, viewport) => {
   await lines.first().scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(out, name), fullPage: false });
   console.log("shot", name);
-  if (viewport.width > 600) {
-    // The pane scrolls inside the Settings window: a second picture shows the other account's line.
-    await lines.last().scrollIntoViewIfNeeded();
-    const second = name.replace(".png", "-2.png");
-    await page.screenshot({ path: join(out, second), fullPage: false });
-    console.log("shot", second);
-  }
   await ctx.close();
 };
 await shoot("fable-usage-desktop.png", { width: 1440, height: 900 });

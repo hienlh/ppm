@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Download, FlaskConical, KeyRound, Loader2, RefreshCw, Upload } from "@/lib/icons";
 import { getAccountSettings } from "@/lib/api-settings";
 import { claudeRows } from "@/lib/accounts-view/claude-account-rows";
+import { byPriority } from "@/lib/accounts-view/account-rank";
 import { summarizeAccounts } from "@/lib/accounts-view/accounts-summary";
 import { AccountsPaneMessage } from "./accounts-pane-header";
 import { AccountsSummaryStrip } from "./accounts-summary-strip";
@@ -40,7 +41,8 @@ export function ClaudeAccountsSection({ focusAccountId, onCount }: {
   useEffect(loadStrategy, [loadStrategy]);
   useEffect(() => { if (focusAccountId) setOpenId(focusAccountId); }, [focusAccountId]);
 
-  const rows = useMemo(() => claudeRows(accounts, usages, activeAccountId), [accounts, usages, activeAccountId]);
+  // In the order chats try them (#1 first); equal priority keeps the server's order.
+  const rows = useMemo(() => byPriority(claudeRows(accounts, usages, activeAccountId)), [accounts, usages, activeAccountId]);
   const summary = useMemo(() => summarizeAccounts(rows), [rows]);
   useEffect(() => { if (!initialLoading) onCount?.({ n: summary.usable.n, of: summary.usable.of }); }, [initialLoading, summary.usable.n, summary.usable.of, onCount]);
   const entryOf = (row: AccountRow) => usages.find((u) => u.accountId === row.id);

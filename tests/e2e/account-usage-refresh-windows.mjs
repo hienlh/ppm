@@ -6,6 +6,7 @@ import { mkdirSync, copyFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createCipheriv, randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
+import { openAccount } from "./accounts-table-helpers.mjs";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const out=resolve(process.argv[2]);
 assert.ok(out.toLowerCase().startsWith("d:\\ppm-wt\\"));
@@ -35,8 +36,8 @@ try {
     await context.addInitScript(t=>{localStorage.setItem("ppm-auth-token",t);localStorage.setItem("ppm-onboarding-v1",JSON.stringify({version:1,status:"dismissed",familiarity:null,goal:null,currentStep:null,projectName:null,sessionId:null,completed:[],skipped:[]}));},token);
     const page=await context.newPage();
     await page.goto(base+"/?openSettings=accounts");
-    const card=page.locator('[data-testid="account-card"][data-account-id="new"]');
-    await card.waitFor({timeout:20000});
+    // Accounts are table rows (a two-line list on a phone); the details are in the opened row / bottom sheet.
+    const card=await openAccount(page,"new");
     assert.match(await card.innerText(),/Usage unknown - fallback under lowest-usage rotation/);
     assert.match(await card.innerText(),/Same Claude account as Alex/);
     assert.match(await card.innerText(),/alex@example.test/);

@@ -18,8 +18,8 @@ const RESET_KIND: Record<ClaudeLimitResetGrant["kind"], string> = {
 };
 
 /** "Max 20x", "Max 5x", "Max", "Pro", "Team", "API key" — whatever the profile says, or nothing. */
-export function claudePlan(info: AccountInfo): string | undefined {
-  if (!info.expiresAt) return "API key";
+export function claudePlan(info: AccountInfo, isOAuth?: boolean): string | undefined {
+  if (isOAuth === false || (isOAuth === undefined && !info.expiresAt)) return "API key";
   const p: OAuthProfileData | null = info.profileData;
   const tier = p?.organization?.rate_limit_tier ?? "";
   const x = /max_(\d+x)/i.exec(tier)?.[1];
@@ -87,7 +87,8 @@ export function claudeRows(
     const parkedUntil = info.status === "cooldown" && (info.cooldownUntil ?? 0) * 1000 > now ? secondsToIso(info.cooldownUntil) : undefined;
     const holdUntil = secondsToIso(info.limitUntil) ?? blocked?.resetsAt ?? parkedUntil ?? fullWindowResetsAt(blocking, now);
     // An API key has no usage to read (the server keeps its card neutral on purpose), so it never needs the user for that.
-    const apiKey = !info.expiresAt || entry?.isOAuth === false;
+    // The usage entry says which it is; only without one does a missing expiry stand for an API key.
+    const apiKey = entry ? entry.isOAuth === false : !info.expiresAt;
     const usageUnknown = !apiKey && usageIsUnknown(entry?.usage.lastFetchedAt, !!entry?.usageError, now);
     const signInEnds = secondsToIso(info.grantExpiresAt);
     const on = info.status !== "disabled";
@@ -97,7 +98,7 @@ export function claudeRows(
       name: info.label || info.email || info.profileData?.account?.email || info.id,
       email: info.email ?? info.profileData?.account?.email ?? undefined,
       org: info.profileData?.organization?.name ?? undefined,
-      plan: claudePlan(info),
+      plan: claudePlan(info, entry?.isOAuth),
       rank: ranks.get(info.id),
       priority: priorityOf(info),
       on,
