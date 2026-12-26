@@ -70,8 +70,11 @@ pub(crate) async fn spend_for_call(s: &Server, chat: &str, tool: &str, input: &V
         let (paper, chats, call) = (paper.clone(), chats.clone(), call.clone());
         api::db(s.clone(), move |db| {
             let Some(p) = store::get(db, &paper)? else { return Ok(None) };
-            let call = as_the_paper_names(db, &p, &call)?;
-            Ok(Some((store::decide(&p, &chats, &call, now), p, call)))
+            let decided = match as_the_paper_names(db, &p, &call)? {
+                Ok(call) => (store::decide(&p, &chats, &call, now), call),
+                Err(why) => (Err(why), call),
+            };
+            Ok(Some((decided.0, p, decided.1)))
         })
         .await
     };
@@ -120,6 +123,12 @@ pub(crate) async fn spend_for_call(s: &Server, chat: &str, tool: &str, input: &V
 /// The chat row `id` names (the id PPM gave it, its Codex thread id or its Antigravity ACP id), or None when no chat or
 /// more than one chat goes by it: an id that could name two chats names neither.
 fn chat_row(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    let rows = chat_rows(db, id)?;
+    Ok(if rows.len() == 1 { rows.into_iter().next() } else { None })
+}
+
+/// Up to two chat rows `id` names.
+fn chat_rows(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Vec<String>> {
     let mut st = db.prepare_cached(
         "SELECT DISTINCT s.id FROM chat_sessions s
            LEFT JOIN codex_sessions c ON c.id=s.id
@@ -127,8 +136,11 @@ fn chat_row(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Stri
           WHERE s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1 LIMIT 2",
     )?;
     let rows: Vec<String> = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    Ok(if rows.len() == 1 { rows.into_iter().next() } else { None })
+    Ok(rows)
 }
+
+/// Why a paper for a message refuses a call whose chat id names more than one chat.
+const TWO_CHATS: &str = "the chat id names more than one chat, so the paper stands for neither";
 
 /// The ids one chat goes by: the id PPM gave it, its Codex thread id and its Antigravity ACP id (when it has them).
 /// Empty for an id that names no chat of a project, or more than one.
@@ -156,19 +168,26 @@ pub(crate) fn chat_aliases(db: &rusqlite::Connection, id: &str) -> rusqlite::Res
 
 /// The call as the paper names it. A message goes to a chat that may go by more than one id (a Codex chat's thread id
 /// and the id PPM gave it), and the user may have signed either: when both ids name the very same chat (and each names
-/// only that one), the call is compared under the paper's id. Anything else is compared as it came.
-fn as_the_paper_names(db: &rusqlite::Connection, p: &store::Paper, call: &target::Target) -> rusqlite::Result<target::Target> {
-    let (Some(signed), Some(asked)) = (p.target["target"].as_str(), call.locked["target"].as_str()) else { return Ok(call.clone()) };
-    if call.kind != "session_message" || signed == asked {
-        return Ok(call.clone());
+/// only that one), the call is compared under the paper's id. Anything else is compared as it came. Err when the call's
+/// chat id names more than one chat: then no paper stands for it, the same id signed included.
+fn as_the_paper_names(db: &rusqlite::Connection, p: &store::Paper, call: &target::Target) -> rusqlite::Result<Result<target::Target, String>> {
+    let (Some(signed), Some(asked)) = (p.target["target"].as_str(), call.locked["target"].as_str()) else { return Ok(Ok(call.clone())) };
+    if call.kind != "session_message" {
+        return Ok(Ok(call.clone()));
+    }
+    if chat_rows(db, asked)?.len() > 1 {
+        return Ok(Err(TWO_CHATS.into()));
+    }
+    if signed == asked {
+        return Ok(Ok(call.clone()));
     }
     let (signed_row, asked_row) = (chat_row(db, signed)?, chat_row(db, asked)?);
     if signed_row.is_none() || signed_row != asked_row {
-        return Ok(call.clone());
+        return Ok(Ok(call.clone()));
     }
     let mut same = call.clone();
     same.locked["target"] = json!(signed);
-    Ok(same)
+    Ok(Ok(same))
 }
 
 /// The tool name the session tools' cards ask under (`collab/approvals.rs`).

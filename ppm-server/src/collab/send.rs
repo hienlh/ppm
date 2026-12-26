@@ -30,21 +30,21 @@ pub(crate) fn paper_message_target(db: &Connection, sender_project: &str, id: &s
 /// The signed paper a message was allowed on, until its book says how the message ended: `done` once it is delivered,
 /// `failed` with why when delivery fails, and `failed` too when a check after the spend (a changed mode, the pair
 /// limit) stops it: then this is dropped unsettled. The use stays spent either way, so a paper never sends twice.
-struct PaperUse {
+pub(super) struct PaperUse {
     s: Server,
     spent: Option<crate::papers::gate::Spent>,
 }
 
 impl PaperUse {
-    fn new(s: &Server) -> Self {
+    pub(super) fn new(s: &Server) -> Self {
         Self { s: s.clone(), spent: None }
     }
-    fn took(&mut self, spent: Option<crate::papers::gate::Spent>) {
+    pub(super) fn took(&mut self, spent: Option<crate::papers::gate::Spent>) {
         if spent.is_some() {
             self.spent = spent;
         }
     }
-    async fn settle(&mut self, ok: bool, note: Option<String>) {
+    pub(super) async fn settle(&mut self, ok: bool, note: Option<String>) {
         if let Some(spent) = self.spent.take() {
             crate::papers::gate::finish(&self.s, &spent, ok, note).await;
         }
@@ -56,7 +56,7 @@ impl Drop for PaperUse {
         if let Some(spent) = self.spent.take() {
             let s = self.s.clone();
             tokio::spawn(async move {
-                let note = "PPM did not send the message: a check after the paper was used stopped it.".to_owned();
+                let note = "PPM did not record the message as delivered: a check after the paper was used stopped it, or the call ended first.".to_owned();
                 crate::papers::gate::finish(&s, &spent, false, Some(note)).await;
             });
         }
