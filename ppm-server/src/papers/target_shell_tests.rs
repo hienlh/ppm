@@ -60,9 +60,12 @@ fn a_merge_paper_locks_the_command_repo_pr_and_signed_branches() {
     assert!(t.label.contains("PR #412") && t.label.contains("fix/tax into develop"), "{}", t.label);
     assert!(paper_for("shell", &json!({"command": "gh pr merge 412 --repo a/b"})).is_err(), "the branches GitHub named are required");
     assert!(paper_for("shell", &merge_args("gh pr merge 412 --repo a/b --admin")).unwrap_err().contains("never --admin"));
-    for base in PROTECTED_BRANCHES {
-        let args = json!({"command": "gh pr merge 412 --repo a/b", "base": base, "head": "fix/tax"});
-        assert!(paper_for("shell", &args).unwrap_err().contains(&format!("merge into {base}")), "{base}: signed on the spot, as a push there is");
+    let into = |base: &str| paper_for("shell", &json!({"command": "gh pr merge 412 --repo a/b", "base": base, "head": "fix/tax"}));
+    for base in crate::smart_approval::tests::RELEASE_BRANCHES {
+        assert!(into(base).is_err_and(|e| e.contains(&format!("merge into {base}"))), "{base}: signed on the spot, as a push there is");
+    }
+    for base in crate::smart_approval::tests::WORK_BRANCHES {
+        assert!(into(base).is_ok(), "{base}: an ordinary branch can be signed");
     }
     let declared = json!({"command": "gh pr merge 412 --repo a/b", "base": "develop", "head": "fix/tax", "declaredPaths": ["src/payroll/**"]});
     assert_eq!(paper_for("shell", &declared).unwrap().locked["declaredPaths"], json!(["src/payroll/**"]), "locked with the paper");

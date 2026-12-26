@@ -43,7 +43,16 @@ merge once CI is green, a message to a chat.
   card and no paper book holds a secret. Slack, Telegram, Jira, mail and skill scripts cannot be signed in wave 2.
 - A merge takes no free text (`--subject`, `--body`): a value PPM reads as text is where a shell splitting words
   differently could slip in `--admin`.
-- A merge into `main`, `master`, `prod`, `production`, `release` or `live` is signed on the spot, like a push there.
+- A merge into a release branch is signed on the spot, like a push there. One rule serves both
+  (`hard_limit_shell::is_protected_branch`), in any letter case: `main`, `master`, `trunk`, `stable`, `prod`,
+  `production`, `release(s)` or `live` as the first or last part of the name (`release/1.2`, `eu/prod`); a first part
+  such as `release-1.2`, `prod2`, `production_us` or `eu-prod`; the same in the last part under `env/`, `environments/`
+  or `deploy/` (`env/prod-eu`). `staging`, `develop` and `hotfix/x` can be signed. It misses `v1.2`, `1.x`,
+  `api-prod-eu`, `eu-prod2`, `eu-live`, `app-release` and `main-v2`.
+- The base is judged when the paper is proposed (as GitHub names it) and again when it is used: PPM asks GitHub for the
+  PR's base and refuses one that differs from the signed base. **Open gap**: `gh pr merge` cannot be told which base is
+  meant, so a base changed on GitHub between that check and the moment `gh` runs is not seen. The commit is pinned; the
+  base is not.
 - Only the exact command matches: other flags, another PR, another shell, extra words are no match.
 
 ## Blind checks (`papers/blind.rs`)

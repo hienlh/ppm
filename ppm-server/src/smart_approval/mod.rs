@@ -31,7 +31,7 @@ pub(crate) mod upgrade;
 #[cfg(test)]
 mod judge_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod windows_path_holes_tests;
 #[cfg(test)]

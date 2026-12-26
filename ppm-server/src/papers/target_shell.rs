@@ -5,15 +5,15 @@
 //!   (who gets it, and where, are in it) and the sha256 of that file; the file is hashed again when the paper is used.
 //! - a pull request merged once CI is green (`kind: "merge"`): `gh pr merge <N> --repo <owner/name>` with a few safe
 //!   flags and no free text, locked to that repo and PR and to the base and head branches GitHub named when the user
-//!   signed. A merge into `main`, `master`, `prod`, `production`, `release` or `live` is signed on the spot, as a push
-//!   there is.
+//!   signed. A merge into a release branch (`main`, `release/1.2`, `prod-eu`; the rule is Smart's,
+//!   [`is_protected_branch`]) is signed on the spot, as a push there is.
 //!
 //! Both are one plain command line of a few ASCII characters ([`plain_command`]), so PPM and the shell read the same
 //! words and nothing can ride after the signed ones (or after the commit PPM pins to a merge).
 //! What PPM's floor holds back comes first ([`on_the_spot`]): its own word list, then the Smart hard limits.
 use super::target::{OnTheSpot, Target};
 use crate::smart_approval::{
-    hard_limit_shell::shell_hard_limits,
+    hard_limit_shell::{is_protected_branch, shell_hard_limits},
     shell_groups::{MARK_CLOSE, MARK_OPEN_INLINE, MARK_OPEN_SUBSHELL, MARK_TOO_DEEP, MARK_UNREADABLE},
     shell_words::{split_commands_raw, Dialect},
     types::{is_secret_path, HardLimitCategory},
@@ -23,8 +23,6 @@ use serde_json::{json, Value};
 /// The tool name a locked shell target carries, whichever provider runs the command.
 pub(crate) const SHELL: &str = "shell";
 const MAX_COMMAND: usize = 4_000;
-/// Branches a merge into is signed on the spot (the Smart hard limits' release branches).
-pub(crate) const PROTECTED_BRANCHES: [&str; 6] = ["main", "master", "prod", "production", "release", "live"];
 
 /// Claude's shell tools, and the names PPM gives a Codex command.
 pub(crate) fn is_shell_tool(bare: &str) -> bool {
@@ -240,7 +238,7 @@ pub(crate) fn for_paper(bare: &str, args: &Value) -> Result<Target, String> {
     if let Some(m) = parse_merge(command, powershell) {
         let base = super::target::text(args, "base").filter(|b| branch_shaped(b)).ok_or("The merge's base branch is missing: PPM reads it from GitHub when the paper is proposed.")?;
         let head = super::target::text(args, "head").filter(|b| branch_shaped(b)).ok_or("The merge's head branch is missing: PPM reads it from GitHub when the paper is proposed.")?;
-        if PROTECTED_BRANCHES.contains(&base) {
+        if is_protected_branch(base) {
             return Err(format!("No paper may allow a merge into {base}: like a push there, the user signs it only when it happens."));
         }
         let declared: Vec<String> = match &args["declaredPaths"] {

@@ -88,8 +88,36 @@ static DEPLOY: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 static PUBLISHERS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| HashSet::from(["npm", "pnpm", "yarn", "bun"]));
 
-static PROTECTED_BRANCH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(main|master|prod|production|release|live)$").unwrap());
+/// A name that is a release branch by itself, as the first or last `/` part: `main`, `release/1.2`, `eu/prod`.
+static RELEASE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(main|master|trunk|stable|prod|production|releases?|live)$").unwrap()
+});
+/// A release name with a version or a place joined to it: `release-1.2`, `prod2`, `production_us`, `eu-prod`.
+static RELEASE_NAME_JOINED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(releases?|prod|production)([-_.]|[0-9])|[-_.](prod|production)$").unwrap()
+});
+/// A folder whose branches are places to deploy to, so a joined name counts in the last part too: `env/prod-eu`.
+static DEPLOY_FOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(envs?|environments?|deploy|deployments?)$").unwrap());
+
+/// Whether a push to `name`, or a merge into it, may release: the one rule for Smart's hard limits and for signed
+/// papers (ppm/89). Letter case and a leading `refs/heads/` do not matter.
+/// Work branches are left alone: `product-page`, `live-preview-fix`, `feature/prod-config`; so are `staging`, `develop`
+/// and `hotfix/x`, which reach users only through another merge. A name that starts like a release branch is taken for
+/// one (`release-notes-fix`, `prod-config-fix`): a needless card costs less than an unseen release.
+/// Known misses, no one spelling being usual: `v1.2`, `1.x`, `api-prod-eu`, `eu-prod2`, `eu-live`, `app-release`,
+/// `main-v2`.
+pub(crate) fn is_protected_branch(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_prefix("refs/").unwrap_or(&name);
+    let name = name.strip_prefix("heads/").unwrap_or(name);
+    let first = name.split('/').next().unwrap_or(name);
+    let last = name.rsplit('/').next().unwrap_or(name);
+    RELEASE_NAME.is_match(first)
+        || RELEASE_NAME.is_match(last)
+        || RELEASE_NAME_JOINED.is_match(first)
+        || (DEPLOY_FOLDER.is_match(first) && RELEASE_NAME_JOINED.is_match(last))
+}
 
 static RELEASE_SCRIPT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i-u)deploy|release|publish|ship|rollout").unwrap());
@@ -922,7 +950,7 @@ fn shell_hard_limits_inner(
                 }
                 let pushes_protected = refs.get(1..).unwrap_or(&[]).iter().any(|r| {
                     let dst = r.rsplit(':').next().unwrap_or(r);
-                    PROTECTED_BRANCH.is_match(dst)
+                    is_protected_branch(dst)
                 });
                 if pushes_protected
                     || grest.iter().any(|a| a == "--tags" || a == "--all")

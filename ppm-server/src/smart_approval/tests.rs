@@ -208,6 +208,49 @@ fn hard_limits_shell_positive_and_ordinary_cases_match_ts() {
     }
 }
 
+/// Branches a push or a merge may release from, in the spellings teams use.
+pub(crate) const RELEASE_BRANCHES: [&str; 35] = [
+    "main", "master", "prod", "production", "release", "live", "releases", "trunk", "stable", // the names alone
+    "Main", "PRODUCTION", "Release/1.2", // any case
+    "release/1.2", "releases/2026-12", "release/v1.2-rc.1", "prod/eu", "live/eu", "main/eu", // a part of its own
+    "release-1.2", "release_1.2", "release.1.2", "release1.2", "releases-2026", "prod-eu", "prod_eu", "prod2", "production-us", // the start
+    "eu-prod", "api_production", // the end
+    "env/prod", "deploy/live", "environments/eu/production", "env/prod-eu", "deploy/production-us", "Deployments/eu-prod", // a folder per environment
+];
+/// Ordinary branches, some of them close to a release name.
+pub(crate) const WORK_BRANCHES: [&str; 20] = [
+    "develop", "staging", "hotfix/x", "hotfix-1.2.1", "product-page", "products", "reproduction", "live-preview-fix", "liveness", "main-nav", "maintenance",
+    "mastering", "released-notes", "feature/prod-config", "fix/release-notes", "feat/live-preview", "env/dev", "deploy/staging",
+    "trunk-cleanup", "stable-sort",
+];
+
+/// A push to a release branch asks under any spelling of its name, and an ordinary branch does not.
+#[test]
+fn a_push_to_a_release_branch_asks_under_every_spelling() {
+    let (_rt, _ht, root, _home) = fixture_dirs();
+    // No keyword of the project's own: only the branch rule may answer here.
+    let none = ProductionMarkers { keywords: vec![], hosts: vec![] };
+    let asks = |push: &str| cats(push, &root, &root, &none) == ["production"];
+    let mut missed = vec![];
+    for branch in RELEASE_BRANCHES {
+        for push in [
+            format!("git push origin {branch}"),
+            format!("git push origin HEAD:{branch}"),
+            format!("git push -u origin HEAD:refs/heads/{branch}"),
+        ] {
+            if !asks(&push) {
+                missed.push(push);
+            }
+        }
+    }
+    assert!(missed.is_empty(), "runs without a card: {missed:#?}");
+    for branch in WORK_BRANCHES {
+        for push in [format!("git push origin {branch}"), format!("git push origin HEAD:refs/heads/{branch}")] {
+            assert!(cats(&push, &root, &root, &none).is_empty(), "ordinary branch flagged: {push}");
+        }
+    }
+}
+
 /// Config files that commonly carry an API key or OAuth token always ask, by the fixed rule, whatever the judge would
 /// say: the judge cannot see inside the file, so "a config file that holds no keys" is not something it can know.
 #[test]

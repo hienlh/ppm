@@ -170,6 +170,45 @@ fn a_merge_into_a_release_branch_cannot_be_signed() {
     assert!(target::for_paper("shell", &master).is_err());
 }
 
+/// A paper signed while PPM still allowed its base is judged again when it is used, whatever its record says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paper_signed_for_a_release_branch_before_the_rule_is_not_honoured() {
+    let (_dir, s) = server();
+    let repo = "acme/merge-release-line";
+    let (command, call) = merge_call(repo, "");
+    let id = sign(&s, "shell", call, DEV, 1);
+    {
+        let db = s._db_anchor.lock().unwrap();
+        let mut target = store::get(&db, &id).unwrap().unwrap().target;
+        target["base"] = json!("release/1.2");
+        let sha = super::store::sha256_hex(&target.to_string());
+        db.execute("UPDATE approval_papers SET target_json=?1,target_sha256=?2 WHERE id=?3", rusqlite::params![target.to_string(), sha, id]).unwrap();
+    }
+    let mut pr = green_pr(SHA);
+    pr["baseRefName"] = json!("release/1.2");
+    fake_pr(repo, 412, pr);
+    let presented = format!("{:?}", tools::call_session(&s, DEV, tools::USE, &json!({"paper": id})).await);
+    assert!(presented.contains("names something no paper may allow"), "{presented}");
+    assert!(spend(&s, DEV, "Bash", &command, Pin::Command).await.is_none());
+    assert_eq!(uses_left(&s, &id), 1);
+}
+
+/// A PR moved to a release branch after its paper was signed is not merged by that paper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pr_moved_to_a_release_branch_after_signing_is_not_merged() {
+    let (_dir, s) = server();
+    let repo = "acme/merge-moved";
+    let (command, call) = merge_call(repo, "");
+    let id = sign(&s, "shell", call, DEV, 1);
+    let mut pr = green_pr(SHA);
+    pr["baseRefName"] = json!("release/1.2");
+    fake_pr(repo, 412, pr);
+    present(&s, DEV, &id).await;
+    assert!(spend(&s, DEV, "Bash", &command, Pin::Command).await.is_none());
+    assert!(last_note(&s, &id).contains("branches"), "{}", last_note(&s, &id));
+    assert_eq!(uses_left(&s, &id), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_goes_only_with_the_exact_draft_the_user_read() {
     let (dir, s) = server();
