@@ -2,19 +2,21 @@
  * Settings → Accounts on a phone (two-line rows, details in a bottom sheet) and the accounts line on
  * the AI Provider page, which says what the Accounts page's summary says.
  */
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, setSystemTime } from "bun:test";
 import { useState } from "react";
 import { installDom, mount, click, uninstallDom } from "./helpers/react-dom";
 import { CLAUDE_ACCOUNTS, CLAUDE_USAGE, NOW, ZONE } from "./accounts-view-fixtures";
 
 installDom();
+// The components read the clock themselves: hold it at the fixtures' "now".
+setSystemTime(new Date(NOW));
 const { claudeRows } = await import("../../src/web/lib/accounts-view/claude-account-rows");
 const { AccountsTable } = await import("../../src/web/components/settings/accounts/accounts-table");
 const { accountsStatusText } = await import("../../src/web/components/settings/accounts/accounts-status-callout");
 const { formatResetDateTime } = await import("../../src/web/lib/accounts-view/reset-date-time");
 type Actions = import("../../src/web/components/settings/accounts/account-row-actions").AccountRowActions;
 
-afterAll(uninstallDom);
+afterAll(() => { setSystemTime(); uninstallDom(); });
 
 const rows = claudeRows(CLAUDE_ACCOUNTS, CLAUDE_USAGE, "work", NOW);
 const actions: Actions = { toggle: () => {}, remove: () => {}, move: () => {} };

@@ -3,12 +3,14 @@
  * its details and rare actions, that each action reaches its handler, and that the detail body stands
  * on its own (the piece a later tiles-and-drawer layout reuses).
  */
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, setSystemTime } from "bun:test";
 import { useState } from "react";
 import { installDom, mount, click, uninstallDom } from "./helpers/react-dom";
 import { CLAUDE_ACCOUNTS, CLAUDE_USAGE, NOW } from "./accounts-view-fixtures";
 
 installDom();
+// The components read the clock themselves ("Refilled" once a reset has passed): hold it at the fixtures' "now".
+setSystemTime(new Date(NOW));
 const { claudeRows } = await import("../../src/web/lib/accounts-view/claude-account-rows");
 const { codexRows } = await import("../../src/web/lib/accounts-view/codex-account-rows");
 const { summarizeAccounts } = await import("../../src/web/lib/accounts-view/accounts-summary");
@@ -19,7 +21,7 @@ const { summaryCells } = await import("../../src/web/components/settings/account
 type Actions = import("../../src/web/components/settings/accounts/account-row-actions").AccountRowActions;
 type Row = import("../../src/web/lib/accounts-view/account-row-model").AccountRow;
 
-afterAll(uninstallDom);
+afterAll(() => { setSystemTime(); uninstallDom(); });
 
 const rows = claudeRows(CLAUDE_ACCOUNTS, CLAUDE_USAGE, "work", NOW);
 
