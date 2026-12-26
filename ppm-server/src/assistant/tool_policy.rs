@@ -177,7 +177,7 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-sessions__session_set_mode",
         "mcp__ppm-sessions__session_set_model",
         // CLI replacements: running or installing an extension and the worktree actions that change something ask on a
-        // card inside the tool. `session_stop`/`session_delete` are not the Assistant's: it has chat_stop/chat_delete.
+        // card inside the tool unless Full mode lets the same `ppm` command through. `session_stop`/`session_delete` are not the Assistant's: it has chat_stop/chat_delete.
         "mcp__ppm-sessions__ext_list",
         "mcp__ppm-sessions__ext_run",
         "mcp__ppm-sessions__ext_install",

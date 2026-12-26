@@ -1,6 +1,6 @@
 //! `ext_list`, `ext_run`, `ext_install`: what `ppm ext list`, `ppm ext run` and `ppm ext install` do, through the same
 //! extension routes (`extensions::catalog::routes`), called in-process. Listing is direct; running a command and
-//! installing a package each ask the user on a card first, since either runs an extension's code with PPM's rights.
+//! installing a package ask the user on a card first unless the chat's mode let the command run unasked (`ask_first`).
 use super::cli_tools::{answer, ask_first, opt_text, refuse, route_refusal, summary, EXT_INSTALL, EXT_LIST};
 use crate::{api::Failure, assistant::settings_route::{dispatch_on, RouteResult}, Server};
 use serde_json::{json, Value};
@@ -104,7 +104,8 @@ async fn run(s: &Server, caller_project: &str, caller: &str, args: &Value) -> Re
         &[("Extension", ext.clone()), ("Command", command.clone()), ("Arguments", shown_args)],
         Some("An extension command runs the extension's own code with PPM's rights."),
     );
-    if let Err(refusal) = ask_first(s, caller_project, caller, "ext_run", None, card).await? {
+    let cli = format!("ppm ext run {command}");
+    if let Err(refusal) = ask_first(s, caller_project, caller, "ext_run", None, card, &cli).await? {
         return Ok(refusal);
     }
     let body = json!({"command": command, "args": params, "timeoutMs": timeout});
@@ -137,7 +138,8 @@ async fn install(s: &Server, caller_project: &str, caller: &str, args: &Value) -
         &[("Package", name.clone())],
         Some("An extension runs its own code on this machine with PPM's rights. Install only one you trust."),
     );
-    if let Err(refusal) = ask_first(s, caller_project, caller, "ext_install", None, card).await? {
+    let cli = format!("ppm ext install {name}");
+    if let Err(refusal) = ask_first(s, caller_project, caller, EXT_INSTALL, None, card, &cli).await? {
         return Ok(refusal);
     }
     let res = route(s, "POST", "/api/extensions/install", Some(json!({"name": name}))).await;

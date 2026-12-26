@@ -119,6 +119,10 @@ const TOOLS_INSTEAD_OF_CLI: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The Assistant's shell carries a chat token, which reaches the server's `logs issues` route and nothing else of the
+/// Assistant's (`chat_cli_token_routes`): every other command below that goes through the server answers 403.
+const SHELL_TOKEN_NOTE: &str = "Your shell's `ppm` carries a narrow chat token, not the user's: of the commands that go through the running server, only `ppm logs issues` works from it; every other one is refused (403). Do not retry a refused command. The commands that need no server work as listed.";
+
 const USER_ONLY_STEPS: &[(&str, &str)] = &[
     ("Remote desktop consent (screen sharing and input permissions on the host)", "the Remote Desktop window, and Settings → Remote Desktop"),
     ("Pairing an Android device", "the Android tab"),
@@ -217,13 +221,15 @@ pub(crate) fn header(instance: &PpmInstance, provider: Option<&str>) -> String {
         lines.push(format!("- {area}: {}", tools.join(", ")));
     }
     lines.extend([
-        "Your shell's `ppm` carries a narrow token: commands these tools replace are refused there, so do not retry them.".into(),
-        "Run `ppm git` only for what the git tools and git_worktree leave out.".into(),
+        "".into(),
+        "## Your shell reaches almost nothing through the server".into(),
+        SHELL_TOKEN_NOTE.into(),
+        "What no tool covers: tell the user which PPM screen does it, or the command to type at their own terminal.".into(),
         "`ppm git` stages, unstages and discards whole files; staging single blocks of a file is done in PPM's Source Control.".into(),
         "".into(),
-        "## Commands that go through the running server (prefer these)".into(),
-        "They change the running PPM itself, with the checks PPM's screens make. With no PPM running they write".into(),
-        "the database directly and say so.".into(),
+        "## Commands that go through the running server".into(),
+        "They change the running PPM itself, with the checks PPM's screens make. From your shell they are refused (see".into(),
+        "above): this list says what the user can run at their own terminal.".into(),
         format!("- {}", cmd_list(SERVER_COMMANDS)),
         "- schedule run-now: prefer the schedule_run_now tool".into(),
         "- schedule add/edit/enable: refused from an AI chat; use schedule_save, or schedule_propose_script for a script (the user sees a card). rm and disable: prefer schedule_delete and schedule_save".into(),
@@ -393,6 +399,7 @@ mod tests {
             assert!(idx.contains(tool), "{tool}");
         }
         assert!(!idx.contains("(worktrees, for instance)"), "{idx}");
+        assert!(idx.contains(SHELL_TOKEN_NOTE), "the reference says the shell reaches only `logs issues`: {idx}");
         let every: Vec<&str> = TOOLS_INSTEAD_OF_CLI.iter().flat_map(|(_, t)| t.iter().copied()).collect();
         let sessions = crate::specs::mcp::session_tool_names();
         for tool in ["ext_list", "ext_run", "ext_install", "git_worktree", "design_create"] {

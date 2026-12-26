@@ -41,6 +41,8 @@ fn fx() -> Fx {
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES(?1,?2,0)", rusqlite::params![name, path.to_string_lossy()]).unwrap();
     }
     db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Chat','2026-12-27T00:00:00.000Z')", [CALLER]).unwrap();
+    // Ask mode: a gated action asks. A new install's provider default is Bypass, which would ask nothing.
+    db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?1,'default')", [CALLER]).unwrap();
     let live = server.chats.insert_test_handle(&server, "demo", proj.clone(), CALLER, "thinking");
     Fx { _tmp: tmp, server, proj, _live: live }
 }
@@ -78,11 +80,24 @@ async fn answered(f: &Fx, tool: &str, args: Value, answer: &str) -> (Value, Valu
     (input, task.await.unwrap())
 }
 
-fn insert_extension(f: &Fx, id: &str, command: &str) {
+/// The chat's own permission mode, as the chat's settings store it.
+fn set_mode(f: &Fx, mode: &str) {
+    let db = crate::storage::open_known(&f.server.home, Some(f.server.db_id)).unwrap();
+    db.execute("UPDATE chat_permission_modes SET mode=?2 WHERE id=?1", [CALLER, mode]).unwrap();
+}
+
+/// The chat's running turn is one nobody started (a schedule's wake, a watch, Overnight's news).
+fn unattended(f: &Fx) {
+    f.server.chats.set_test_origin("demo", CALLER, Some(crate::assistant::full_mode::TurnOrigin::Unattended));
+}
+
+/// An installed extension declaring `command`. A disabled one is refused by the execute route itself, before any
+/// extension host starts: a test sees the route was reached without running extension code.
+fn insert_extension(f: &Fx, id: &str, command: &str, enabled: bool) {
     let db = crate::storage::open_known(&f.server.home, Some(f.server.db_id)).unwrap();
     let manifest = json!({"id": id, "displayName": "Hello", "version": "1.2.3", "main": "index.js",
         "contributes": {"commands": [{"command": command, "title": "Say hello"}]}});
-    db.execute("INSERT INTO extension_catalog(id,folder,manifest,enabled) VALUES(?1,'/nowhere',?2,1)", rusqlite::params![id, manifest.to_string()]).unwrap();
+    db.execute("INSERT INTO extension_catalog(id,folder,manifest,enabled) VALUES(?1,'/nowhere',?2,?3)", rusqlite::params![id, manifest.to_string(), enabled]).unwrap();
 }
 
 #[tokio::test]
@@ -143,7 +158,7 @@ async fn git_worktree_refuses_odd_input_and_another_project_before_anything() {
 #[tokio::test]
 async fn ext_list_reads_the_catalog_without_the_manifest() {
     let f = fx();
-    insert_extension(&f, "demo.hello", "demo.hello.say");
+    insert_extension(&f, "demo.hello", "demo.hello.say", true);
     let out = json_of(&run(&f, EXT_LIST, json!({})).await);
     let ext = out["extensions"].as_array().unwrap().iter().find(|e| e["id"] == "demo.hello").cloned().unwrap();
     assert_eq!(ext["version"], "1.2.3");
@@ -152,9 +167,9 @@ async fn ext_list_reads_the_catalog_without_the_manifest() {
 }
 
 #[tokio::test]
-async fn ext_run_asks_first_and_a_no_runs_nothing() {
+async fn ext_run_in_default_mode_asks() {
     let f = fx();
-    insert_extension(&f, "demo.hello", "demo.hello.say");
+    insert_extension(&f, "demo.hello", "demo.hello.say", true);
     let (input, out) = answered(&f, EXT_RUN, json!({"command": "demo.hello.say", "args": ["x"]}), "deny").await;
     assert_eq!(input["tool"], "ext_run");
     let facts = input["summary"]["facts"].to_string();
@@ -230,4 +245,58 @@ fn every_tool_is_served_by_the_session_tools_server() {
     for tool in TOOLS {
         assert!(served.iter().any(|t| t == tool), "{tool} is missing from collab/tools.json");
     }
+}
+
+/// The command `ext_run` replaces ran unasked in a Bypass chat's shell: the tool does too, straight to the route.
+#[tokio::test]
+async fn ext_run_in_bypass_runs_without_a_card() {
+    let f = fx();
+    insert_extension(&f, "demo.hello", "demo.hello.say", false);
+    set_mode(&f, "bypassPermissions");
+    let out = run(&f, EXT_RUN, json!({"command": "demo.hello.say"})).await;
+    assert!(f.server.collab_approvals.pending_id_for(CALLER).is_none(), "no card in Bypass");
+    // Past the gate: the execute route itself answered (the extension is disabled, so no host starts).
+    assert!(text(&out).starts_with("demo.hello.say did not run to the end") && text(&out).contains("is disabled"), "{out}");
+}
+
+/// A turn nobody started: in Bypass the command ran as it always did; in any other mode nobody can answer a card.
+#[tokio::test]
+async fn scheduled_bypass_turn_runs_ext_run_as_before() {
+    let f = fx();
+    insert_extension(&f, "demo.hello", "demo.hello.say", false);
+    unattended(&f);
+    let refused = run(&f, EXT_RUN, json!({"command": "demo.hello.say"})).await;
+    assert_eq!(refused["isError"], true);
+    assert_eq!(text(&refused), crate::assistant::full_mode::UNATTENDED_REFUSAL);
+    set_mode(&f, "bypassPermissions");
+    let out = run(&f, EXT_RUN, json!({"command": "demo.hello.say"})).await;
+    assert!(text(&out).contains("is disabled"), "the execute route answered, as the shell command reached it: {out}");
+    assert!(f.server.collab_approvals.pending_id_for(CALLER).is_none());
+}
+
+#[tokio::test]
+async fn git_worktree_prune_in_bypass_runs_without_a_card() {
+    let f = fx();
+    set_mode(&f, "bypassPermissions");
+    let out = json_of(&run(&f, GIT_WORKTREE, json!({"action": "prune"})).await);
+    assert_eq!(out["action"], "prune");
+    assert!(f.server.collab_approvals.pending_id_for(CALLER).is_none(), "no card in Bypass");
+}
+
+#[tokio::test]
+async fn git_worktree_prune_in_default_mode_asks() {
+    let f = fx();
+    let (input, out) = answered(&f, GIT_WORKTREE, json!({"action": "prune"}), "allow_once").await;
+    assert_eq!(input["summary"]["headline"], "Forget the worktrees whose folders are gone");
+    assert_eq!(json_of(&out)["action"], "prune");
+}
+
+#[tokio::test]
+async fn scheduled_bypass_turn_runs_git_worktree_prune_as_before() {
+    let f = fx();
+    unattended(&f);
+    let refused = run(&f, GIT_WORKTREE, json!({"action": "prune"})).await;
+    assert_eq!(text(&refused), crate::assistant::full_mode::UNATTENDED_REFUSAL);
+    set_mode(&f, "bypassPermissions");
+    assert_eq!(json_of(&run(&f, GIT_WORKTREE, json!({"action": "prune"})).await)["action"], "prune");
 }

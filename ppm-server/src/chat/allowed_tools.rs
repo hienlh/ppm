@@ -149,7 +149,7 @@ pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 54] = [
     "mcp__ppm-sessions__paper_use",
     "mcp__ppm-sessions__blind_check_submit",
     // CLI replacements (7): running or installing an extension, and the worktree actions that change something, ask the
-    // user on a card inside the tool; stop and delete reach only the chats the caller opened.
+    // user on a card inside the tool unless the chat runs in Bypass; stop and delete reach only the chats the caller opened.
     "mcp__ppm-sessions__ext_list",
     "mcp__ppm-sessions__ext_run",
     "mcp__ppm-sessions__ext_install",

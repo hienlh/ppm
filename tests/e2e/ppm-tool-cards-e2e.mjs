@@ -136,7 +136,8 @@ const send = (frame) => new Promise((ok, no) => {
   };
   ws.onerror = () => { clearTimeout(timer); no(Error("socket")); };
 });
-const turn = (...lines) => send({ type: "message", clientMessageId: "e2e-" + Date.now(), content: lines.join("\n") });
+// Ask mode: in Bypass the gated actions run without a card, as the `ppm` commands they replace did.
+const turn = (...lines) => send({ type: "message", clientMessageId: "e2e-" + Date.now(), permissionMode: "default", content: lines.join("\n") });
 const tool = (name, input) => `VAULTTOOL: ${JSON.stringify({ name, input })}`;
 const parsed = (r) => { try { return JSON.parse(r.text); } catch { return {}; } };
 /** The one-line card of the newest call of `name`, once it reaches one of `states`. */

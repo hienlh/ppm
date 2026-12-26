@@ -64,4 +64,8 @@ Bảng trên.
   - Danh sách route của chat token còn 4 (logs issues + 3 route chat changes). Bỏ cả `GET designs` (design list), như chỉ dẫn.
   - Thêm (QL yêu cầu giữa chừng): terminal do `run_in_terminal` của chat mở mang `PPM_CHAT_TOKEN` của chat đó suốt đời terminal. Terminal người dùng mở, và `terminal_type` của Assistant, không đổi.
   - e2e `tests/e2e/ppm-tool-cards-e2e.mjs` chưa có trên nhánh Rust: viết mới theo mẫu `card-open-chat-e2e.mjs`.
+- Vòng 2 (QL quyết, 27/12):
+  - Không thêm thẻ nơi lệnh CLI không có: `ext_run`, `ext_install`, `git_worktree` remove/prune/continue/abort/tag chạy thẳng khi chat ở Bypass (cả turn không người), mode khác thì thẻ; Assistant theo Full mode như với lệnh Bash tương ứng, `ext_install` luôn hỏi.
+  - Assistant giữ chat token chặt. Báo cáo liệt kê mọi nhóm lệnh `ppm` giờ 403 với tool thay hoặc mục "cần quyết định"; instructions và `ppm_cli_reference` nói rõ shell chỉ còn `ppm logs issues` qua server.
+  - Đo context: chat mặc định thêm ~8 775 ký tự (~2 194 token), 7 tool mới ~5 123 ký tự (~1 281 token).
 - Cần trên Mac: `cargo test` (bộ lọc trong báo cáo), ghi lại golden instructions (`RECORD_INSTRUCTION_GOLDEN=1`), `bun test tests/unit/web`, `tsc`, e2e.

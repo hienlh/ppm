@@ -22,6 +22,7 @@ pub(crate) mod deferred_live;
 pub(crate) mod route;
 pub(crate) mod turn_routing;
 pub(crate) mod cli_tools;
+mod design_create_tool;
 mod ext_tools;
 mod git_worktree_tools;
 pub(crate) mod session_control_tools;

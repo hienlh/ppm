@@ -52,7 +52,8 @@ export const REPORT_TO_ASSISTANT_TOOL = "report_to_assistant";
 export const AI_MESSAGE_TOOLS = ["message_assistant", "message_manager"] as const;
 /**
  * The tools that stand in for the `ppm` commands a chat's shell can no longer run (its chat token reaches few routes):
- * `ext_run`, `ext_install` and the worktree actions that change something ask on a card (`kind: "tool_action"`);
+ * `ext_run`, `ext_install` and the worktree actions that change something ask on a card (`kind: "tool_action"`) unless
+ * the chat runs in Bypass (the Assistant: unless Full mode lets the same command through);
  * `session_stop` and `session_delete` reach only the chats the caller opened. On for every chat, never switchable.
  */
 export const CLI_REPLACEMENT_TOOLS = [
@@ -292,8 +293,9 @@ export interface SessionCollabDesignShareApproval {
 /**
  * A chat (or the PPM Assistant) asks before one of the tools that replace a `ppm` command changes something: running or
  * installing an extension (`ext_run`, `ext_install`), removing or pruning worktrees, finishing or abandoning a stopped
- * rebase, or tagging (`git_worktree`). The server's summary says what will happen. Answered once or not at all; never by
- * Full mode or a remembered rule.
+ * rebase, or tagging (`git_worktree`). Not shown when the chat runs in Bypass (or Full mode lets the Assistant's command
+ * through), as the `ppm` command it replaces ran unasked there. The server's summary says what will happen. Answered
+ * once or not at all; never remembered.
  */
 export interface SessionCollabToolActionApproval {
   kind: "tool_action";

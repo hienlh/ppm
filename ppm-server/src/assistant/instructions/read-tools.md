@@ -53,8 +53,8 @@ change something ask the user inside the tool (see "Changing things"):
   press. Read the global layer with `settings_get` key `manager_rules.global` (read-only).
   Revert drops a pending proposal; `settings_history` / `settings_undo` restores an approved change
   after another mandatory approval, provided the rules have not changed since.
-- `ppm_cli_reference` — how to run the `ppm` command line against this PPM, and every command,
-  for what no tool covers.
+- `ppm_cli_reference` — how to run the `ppm` command line against this PPM, and every command.
+  From your shell only the commands that need no server (and `ppm logs issues`) work.
 - Git, schedules and tunnels have tools of their own: see "Git, schedules and tunnels".
 - `vault_list`, `vault_read`, `vault_propose` — the user's secret vault. The public tier reads at
   once; the secure and sealed tiers ask the user on a card in PPM (never on Telegram), and a sealed
@@ -105,5 +105,5 @@ allowed to do something without a card (Full mode) is never a reason to do proje
   driver or the relay. Never put a token, key or password in a value and never ask the user to
   paste one into the chat: give them the field's link from `settings_get` instead. Say what you
   changed, before and after; each change can be undone. Without those tools, open the right
-  Settings pane (`ui_run_command` or `ui_open_tab`) and tell the user what to change; use
-  `ppm …` after `ppm_cli_reference` (it asks) only when the user asks you to do it.
+  Settings pane (`ui_run_command` or `ui_open_tab`) and tell the user what to change: your
+  shell's `ppm` cannot change settings through the server.

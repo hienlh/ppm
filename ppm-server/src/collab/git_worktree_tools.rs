@@ -1,7 +1,8 @@
 //! `git_worktree`: what `ppm git worktree list/add/remove/prune`, `ppm git continue/abort` and `ppm git tag` do, through
 //! the same git routes, called in-process. A project chat acts on its own project's repository; the Assistant names the
 //! project. Listing and adding a worktree are direct; removing or pruning worktrees, finishing or abandoning a stopped
-//! rebase (or merge, cherry-pick, revert) and tagging a commit each ask the user on a card first.
+//! rebase (or merge, cherry-pick, revert) and tagging a commit ask the user on a card first unless the chat's mode let
+//! the command run unasked (`ask_first`).
 use super::cli_tools::{answer, ask_first, opt_text, project_for, project_route, refuse, route_refusal, summary};
 use crate::{api::Failure, assistant::project_tools::encode_component, Server};
 use serde_json::{json, Value};
@@ -80,7 +81,8 @@ pub(super) async fn call(s: &Server, caller_project: &str, caller: &str, args: &
         action => ("POST", if action == "abort" { "git/operation/abort" } else { "git/operation/continue" }, Some(json!({}))),
     };
     if let Some(card) = card_for(&asked, &project, &repo_dir, target.as_deref()) {
-        if let Err(refusal) = ask_first(s, caller_project, caller, "git_worktree", Some(&project), card).await? {
+        let cli = cli_line(&asked, &project, target.as_deref());
+        if let Err(refusal) = ask_first(s, caller_project, caller, "git_worktree", Some(&project), card, &cli).await? {
             return Ok(refusal);
         }
     }
@@ -125,6 +127,17 @@ pub(super) fn card_for(asked: &Asked, project: &str, repo: &Path, target: Option
         ),
         _ => return None,
     })
+}
+
+/// The `ppm` command the action stands in for, as the chat's shell would have run it: what Full mode judges.
+fn cli_line(asked: &Asked, project: &str, target: Option<&str>) -> String {
+    let what = match asked.action {
+        "remove" => format!("worktree remove {}{}", target.unwrap_or_default(), if asked.force { " --force" } else { "" }),
+        "prune" => "worktree prune".into(),
+        "tag" => format!("tag {}{}", asked.name.as_deref().unwrap_or_default(), asked.at.as_deref().map(|h| format!(" --at {h}")).unwrap_or_default()),
+        other => other.to_owned(),
+    };
+    format!("ppm git {what} -p {project}")
 }
 
 /// The project and repository first, then what the action adds.

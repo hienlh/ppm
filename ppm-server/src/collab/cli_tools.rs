@@ -4,8 +4,10 @@
 //!
 //! Protection, for a project chat and for the PPM Assistant alike:
 //! - direct: `ext_list`, `design_create`, and `git_worktree` `list` / `add`;
-//! - a card the user answers (`kind: "tool_action"`, never Full mode, never remembered): `ext_run`, `ext_install`,
-//!   and `git_worktree` `remove` / `prune` / `continue` / `abort` / `tag`;
+//! - as the command in the chat's shell was: `ext_run`, `ext_install`, and `git_worktree` `remove` / `prune` /
+//!   `continue` / `abort` / `tag` run at once in a chat whose mode is Bypass (for the Assistant: when Full mode lets the
+//!   same `ppm` command through), and otherwise ask on a card (`kind: "tool_action"`, never remembered), which a turn
+//!   nobody started cannot get;
 //! - `session_stop` and `session_delete`: direct, and only for a chat the caller opened or one opened below it. The
 //!   Assistant is not offered them: it has `chat_stop` and `chat_delete`, which ask.
 //!
@@ -51,7 +53,7 @@ pub(crate) async fn call(s: Server, project: String, caller: String, tool: &str,
     match tool {
         EXT_LIST | EXT_RUN | EXT_INSTALL => super::ext_tools::call(&s, &project, &caller, tool, &args).await,
         GIT_WORKTREE => super::git_worktree_tools::call(&s, &project, &caller, &args).await,
-        DESIGN_CREATE => design_create(&s, &project, &args).await,
+        DESIGN_CREATE => super::design_create_tool::call(&s, &project, &args).await,
         _ => super::session_control_tools::call(&s, &project, &caller, tool, &args).await,
     }
 }
@@ -112,14 +114,51 @@ pub(super) fn project_route(project: &str, rest: &str) -> String {
     format!("/api/project/{}/{rest}", encode_component(project))
 }
 
-/// Puts a `tool_action` card in front of the user and waits. `Err` is the answer the AI reads: nothing was done.
-pub(super) async fn ask_first(s: &Server, caller_project: &str, caller: &str, tool: &str, project: Option<&str>, summary: Value) -> Result<Result<(), Value>, Failure> {
-    let (scope, me) = (caller_project.to_owned(), caller.to_owned());
-    let original = match api::db(s.clone(), move |db| crate::collab::send::caller_original(db, &scope, &me)).await {
+/// The mode in which a chat's shell runs every command without asking.
+const BYPASS: &str = "bypassPermissions";
+
+/// Lets a gated action go ahead when the `ppm` command it replaces (`cli`, as the chat's shell would have run it) would
+/// have run without asking: a chat in Bypass (its running mode first, as a message to it would run), or the Assistant
+/// when Full mode lets that command through. Otherwise puts a `tool_action` card in front of the user and waits; a turn
+/// nobody started is refused there, as a card nobody can answer. `Err` is the answer the AI reads: nothing was done.
+pub(super) async fn ask_first(s: &Server, caller_project: &str, caller: &str, tool: &str, project: Option<&str>, summary: Value, cli: &str) -> Result<Result<(), Value>, Failure> {
+    let assistant = caller_project == crate::assistant::sessions::PROJECT;
+    let (scope, me, chats) = (caller_project.to_owned(), caller.to_owned(), s.chats.chat_target_states());
+    let found = api::db(s.clone(), move |db| {
+        let original = crate::collab::send::caller_original(db, &scope, &me)?;
+        let mode = if assistant {
+            None
+        } else {
+            let ai = crate::chat::prepare::config(db)?;
+            let provider = crate::basic::sessions::row_provider(db, &original);
+            Some(crate::chat::permission_mode::target_mode(db, &ai, &chats, &original, provider).0)
+        };
+        Ok((original, mode))
+    })
+    .await;
+    let (original, mode) = match found {
         Ok(v) => v,
         Err(Failure(status, msg)) if status.is_client_error() => return Ok(Err(refuse(&msg))),
         Err(e) => return Err(e),
     };
+    if mode.as_deref() == Some(BYPASS) {
+        return Ok(Ok(()));
+    }
+    if assistant {
+        let input = json!({"command": cli});
+        let action = crate::assistant::full_mode::FullModeAction {
+            tool: "Bash",
+            input: &input,
+            connection_id: None,
+            touches_private: false,
+            // The Assistant's own installs ask even in Full mode; an extension is code the same way.
+            always_ask: (tool == EXT_INSTALL).then_some("Installing an extension asks even in Full mode."),
+        };
+        let origin = s.chats.turn_origin(crate::assistant::sessions::PROJECT, &original);
+        if crate::assistant::approval_broker::try_full_mode(s, &original, origin, &action).await {
+            return Ok(Ok(()));
+        }
+    }
     let card = json!({"kind": "tool_action", "tool": tool, "projectName": project, "summary": summary});
     Ok(approvals::ask(s, caller_project, &original, card, false).await.map(|_| ()).map_err(|message| refuse(&message)))
 }
@@ -144,44 +183,6 @@ pub(super) fn opt_text<'a>(args: &'a Value, key: &str, max: usize) -> Result<Opt
         Some(Value::String(v)) if v.chars().count() <= max && !v.chars().any(char::is_control) => Ok(Some(v.trim())),
         Some(_) => Err(format!("`{key}` must be text of at most {max} characters on one line.")),
     }
-}
-
-/// `design_create`: a new design in the project's `designs/` folder, as `ppm design create` makes it.
-async fn design_create(s: &Server, caller_project: &str, args: &Value) -> Result<Value, Failure> {
-    let title = match opt_text(args, "title", 120) {
-        Ok(Some(t)) => t.to_owned(),
-        Ok(None) => return Ok(refuse("`title` is required: what the design is, in a few words.")),
-        Err(e) => return Ok(refuse(&e)),
-    };
-    let kind = match opt_text(args, "kind", 10) {
-        Ok(None) => "page",
-        Ok(Some(k @ ("page" | "slides"))) => k,
-        _ => return Ok(refuse("`kind` must be \"page\" or \"slides\".")),
-    };
-    let system = match opt_text(args, "system", 64) {
-        Ok(v) => v.map(str::to_owned),
-        Err(e) => return Ok(refuse(&e)),
-    };
-    let (project, _) = match project_for(s, caller_project, args).await? {
-        Ok(pair) => pair,
-        Err(refusal) => return Ok(refusal),
-    };
-    let mut body = json!({"title": title, "kind": kind});
-    if let Some(system) = system {
-        body["system"] = json!(system);
-    }
-    let res = crate::assistant::settings_route::dispatch(s, "POST", &project_route(&project, "designs"), Some(body.to_string())).await;
-    let Some(made) = res.data.clone().filter(|_| res.ok) else {
-        return Ok(route_refusal("No design was created", &res));
-    };
-    let slug = made["slug"].as_str().unwrap_or_default();
-    let entry = made["entry"].as_str().unwrap_or("index.html");
-    Ok(answer(&json!({
-        "ok": true,
-        "project": project,
-        "design": made,
-        "message": format!("Created designs/{slug}/{entry}. It shows in the project's Designs list."),
-    })))
 }
 
 #[cfg(test)]
