@@ -6459,9 +6459,14 @@ impl Turn {
             self.preview.lock().unwrap().origin = Some(*origin);
         }
     }
-    /// A turn the CLI opened by itself is stopped before it spends: the account that CLI is signed in to is at its usage
-    /// cap, and the turn cannot move to another.
-    async fn stop_capped_own_turn(&mut self, conn: Connection, label: &str, block: &crate::accounts::usage_caps::CapBlock, nested_spy: Option<&mut crate::basic::subagent_merge::NestedSubagentSpy>) -> io::Result<()> {
+    /// A turn the CLI opened by itself on an account at its usage cap cannot move to another account: that CLI holds the
+    /// account's token and the notification it would answer. It goes on with another account when one can take it
+    /// (`move_capped_own_turn`); only when none can is the turn stopped before it spends, with a card and a word to the
+    /// chat's manager.
+    async fn stop_capped_own_turn(&mut self, conn: Connection, label: &str, block: &crate::accounts::usage_caps::CapBlock, fable: bool, nested_spy: Option<&mut crate::basic::subagent_merge::NestedSubagentSpy>) -> io::Result<()> {
+        if self.another_account_can_take_capped_turn(fable).await {
+            return self.move_capped_own_turn(conn, label, nested_spy).await;
+        }
         let message = crate::accounts::usage_caps::followup_stopped_message(label, block, chrono::Utc::now().timestamp_millis());
         let subtype = crate::accounts::usage_caps::STOP_SUBTYPE;
         log_warn!("chat", "session={} stopped the CLI's follow-up turn: account at its usage cap", self.id);
@@ -6474,6 +6479,20 @@ impl Turn {
         if let Err(e) = crate::accounts::session_status::waiting(&self.server, &self.project, &self.id, &message, subtype).await {
             log_warn!("chat", "session={} hold report failed: {}", self.id, e.1);
         }
+        self.close_capped_cli(conn, nested_spy).await?;
+        let session = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+        // The turn may be one no lifecycle event reports (an internal turn's follow-up), and the card can be dismissed:
+        // the chat's manager and the stall watch hear of it directly, so the chat does not stand still unseen.
+        // Not while a queued message carries the chat on (it starts at once on an account that can take it).
+        if !self.queue_ready() {
+            crate::tasks::child_alerts::chat_held_by_account(&session, message.lines().next().unwrap_or(""));
+        }
+        self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
+        Ok(())
+    }
+    /// Closes the CLI that runs on an account at its usage cap, with the background work it still holds, and marks the
+    /// chat cold: its next turn starts a new CLI, on an account that can take it.
+    async fn close_capped_cli(&self, conn: Connection, nested_spy: Option<&mut crate::basic::subagent_merge::NestedSubagentSpy>) -> io::Result<()> {
         conn.cancel().await?;
         {
             let mut p = self.preview.lock().unwrap();
@@ -6487,8 +6506,41 @@ impl Turn {
                 self.emit(child);
             }
         }
-        let session = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
-        self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
+        Ok(())
+    }
+    /// Whether the turn the CLI opened on a capped account can go on with another account (ppm/481): PPM has a background
+    /// task's end to tell the chat (else there is nothing true to say), the chat's hourly budget of such notes is not
+    /// spent, no Overnight night holds the chat to its account (it keeps the account the night's budget gave it), and
+    /// the account pick would hand another one out.
+    async fn another_account_can_take_capped_turn(&self, fable: bool) -> bool {
+        // A chat PPM opened in a loose folder (`__internal__`) cannot be handed a note: `deliver_system_note` refuses that project.
+        if self.project == super::internal::PROJECT {
+            return false;
+        }
+        let (ends, session) = {
+            let p = self.preview.lock().unwrap();
+            (p.task_ends.len(), p.canonical.clone().unwrap_or_else(|| self.id.clone()))
+        };
+        if ends == 0 || !super::background_wake::background_wake_allowed(&super::background_wake::recent(), &session, jiff::Timestamp::now().as_millisecond()) {
+            return false;
+        }
+        let id = self.id.clone();
+        // A read that fails counts as a night: the chat then keeps its account and is stopped.
+        let night = api::db(self.server.clone(), move |db| Ok(crate::overnight::store::binding(db, &id)?.is_some())).await.unwrap_or(true);
+        !night && crate::accounts::claude_account_can_take_turn(self.server.clone(), fable).await
+    }
+    /// The chat goes on with another account: PPM closes the CLI that is on the capped one before it spends and tells the
+    /// chat what ended, in a turn of its own that `session_login_for` starts on an account under its caps. No error and
+    /// no card: nothing is waiting for anyone.
+    async fn move_capped_own_turn(&mut self, conn: Connection, label: &str, nested_spy: Option<&mut crate::basic::subagent_merge::NestedSubagentSpy>) -> io::Result<()> {
+        log_info!("chat", "session={} the CLI's own turn is on {label}, at its usage cap: going on with another account", self.id);
+        if conn.through_host() {
+            super::prompt_turn_binder::forget(&self.id);
+        }
+        self.close_capped_cli(conn, nested_spy).await?;
+        // The turn that follows says it switched account ("… reached its cap; switched to …") when it picks one.
+        self.emit(json!({"type":"phase_changed","phase":"idle"}));
+        self.wake_for_task_ends("account_capped", Some(label));
         Ok(())
     }
     /// Drops `stop` from the chat and the store, and only it: one recorded since stays.
@@ -7548,7 +7600,7 @@ impl Turn {
         nested_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         if own_turn {
             if let Some((label,block))=self.account_capped(account.as_ref().map(|(id,_)|id.as_str()),fable_turn).await {
-                return self.stop_capped_own_turn(conn,&label,&block,nested_spy.as_mut()).await;
+                return self.stop_capped_own_turn(conn,&label,&block,fable_turn,nested_spy.as_mut()).await;
             }
         }
 
@@ -7887,7 +7939,7 @@ impl Turn {
                             let session=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
                             self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":"error_during_execution"}));
                             // The CLI was answering a background task's end: PPM tells the chat what it cut (ppm/371).
-                            if notification_turn {self.wake_for_task_ends("released");}
+                            if notification_turn {self.wake_for_task_ends("released", None);}
                         }
                         return Ok(());
                     }
@@ -8424,9 +8476,10 @@ impl Turn {
                             if ended {
                                 // The CLI is about to answer this notification in a turn of its own, on the account it was
                                 // started with. That turn cannot move to another account, so on an account now at its
-                                // usage cap it is stopped before it spends, as the chat's release does (`release_idle`).
+                                // usage cap this CLI is closed before it spends and the chat goes on with another account
+                                // (`move_capped_own_turn`), or is stopped when none can take it.
                                 if let Some((label,block))=self.account_capped(account.as_ref().map(|(id,_)|id.as_str()),fable_turn).await {
-                                    self.stop_capped_own_turn(conn,&label,&block,nested_spy.as_mut()).await?;
+                                    self.stop_capped_own_turn(conn,&label,&block,fable_turn,nested_spy.as_mut()).await?;
                                     return Ok(());
                                 }
                                 if owed_to_others {self.turn_without_user(&mut turn_origin);}
@@ -9720,7 +9773,8 @@ impl Turn {
     /// itself, with what ended and the last lines of its output, behind any running turn. At most
     /// `MAX_BACKGROUND_WAKES_PER_HOUR` a chat; past it the wake is only logged and the chat's manager hears of the
     /// unanswered end through the chat alerts.
-    fn wake_for_task_ends(&self, why: &str) {
+    /// `capped_account`: the label of the account at its usage cap that `why == "account_capped"` moved the chat off.
+    fn wake_for_task_ends(&self, why: &str, capped_account: Option<&str>) {
         use super::background_wake as bw;
         let (ends, session) = {
             let mut p = self.preview.lock().unwrap();
@@ -9732,10 +9786,13 @@ impl Turn {
             return;
         }
         let now = jiff::Timestamp::now().as_millisecond();
-        let reason_text = if why == "idle_output" {
-            "your CLI could not answer it: PPM had already set your CLI aside between turns and closed it when it started a turn of its own"
-        } else {
-            "PPM had to close your CLI while it was opening a turn to answer it"
+        let reason_text: String = match why {
+            "idle_output" => "your CLI could not answer it: PPM had already set your CLI aside between turns and closed it when it started a turn of its own".into(),
+            "account_capped" => format!(
+                "the account your CLI ran on ({}) reached its usage cap, so PPM closed that CLI before it answered it, and any other background task of that CLI stopped with it; this turn runs on another account",
+                capped_account.unwrap_or("its account")
+            ),
+            _ => "PPM had to close your CLI while it was opening a turn to answer it".into(),
         };
         let what: Vec<String> = ends.iter().map(|e| format!("{} {}", e.task_id, e.status)).collect();
         let reason = if what.is_empty() { format!("background task ended ({why})") } else { format!("background task ended ({why}): {}", what.join(", ")) };
@@ -9747,10 +9804,22 @@ impl Turn {
             }
             return;
         }
-        let text = bw::background_message(&ends, reason_text, bw::read_tail);
+        let text = bw::background_message(&ends, &reason_text, bw::read_tail);
         let (server, project, id) = (self.server.clone(), self.project.clone(), self.id.clone());
+        // A chat moved off a capped account whose note cannot be delivered is stopped for want of one, as before the move.
+        let moved_off = (why == "account_capped").then(|| (capped_account.unwrap_or("its account").to_owned(), server.clone(), project.clone(), id.clone()));
         tokio::spawn(async move {
             let sent = deliver_system_note(server, project, id, "claude".into(), text).await;
+            if let (Err(e), Some((label, server, project, id))) = (&sent, &moved_off) {
+                for end in &ends {
+                    crate::tasks::child_alerts::background_task_ended(session.clone(), &end.task_id, Some(end.command.as_str()).filter(|c| !c.is_empty()), &end.status);
+                }
+                let message = format!("{label} reached its usage cap, and PPM could not hand this chat on to another account: {}.\nSend a message, or press Continue, to go on.", e.1);
+                if let Err(w) = crate::accounts::session_status::waiting(server, project, id, &message, crate::accounts::usage_caps::STOP_SUBTYPE).await {
+                    log_warn!("chat", "session={session} hold report failed: {}", w.1);
+                }
+                crate::tasks::child_alerts::chat_held_by_account(&session, message.lines().next().unwrap_or(""));
+            }
             // A wake no turn answers is told to the chat's manager, as the memory guard's is.
             if let (Ok(queued), Some(ports)) = (&sent, crate::assistant::telegram::ports::get()) {
                 let _ = ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::Woken {
@@ -9826,7 +9895,7 @@ impl Turn {
                         // A parked CLI writes turn output only when it opened a turn of its own: the answer to a
                         // background task's end. It went with the CLI, so PPM tells the chat instead (ppm/371).
                         if why == "idle_output" {
-                            self.wake_for_task_ends(why);
+                            self.wake_for_task_ends(why, None);
                         }
                     }
                     Idle::Tick => self.check_warm_claude(),

@@ -199,6 +199,20 @@ impl ChatAlerts {
         self.episodes.bound(MAX_TRACKED);
     }
 
+    /// A chat stopped at an account's usage cap with no other account able to take it (ppm/481): told to its manager like
+    /// a failed turn, whether or not the lifecycle carried the stop (the end of an internal turn is not on it). The
+    /// lifecycle's own report of the same stop replaces this one's words, so the manager hears of it once.
+    pub(crate) fn held_by_account<D: AlertDeps + ?Sized>(&mut self, deps: &D, now: i64, session_id: &str, reason: &str) {
+        let id = deps.resolve(session_id);
+        let mut ep = self.episodes.get(&id).cloned().unwrap_or_default();
+        if ep.told >= MAX_FAILED_ALERTS_PER_EPISODE {
+            return;
+        }
+        ep.pending = Some((now, cleaned_detail(&format!("Stopped at an account's usage cap: {reason}"), MAX_QUOTED_CHARS)));
+        self.episodes.set(&id, ep);
+        self.episodes.bound(MAX_TRACKED);
+    }
+
     /// Someone wrote to the chat: a failure not told yet is theirs to see now, and what follows is new.
     pub(crate) fn user_message<D: AlertDeps + ?Sized>(&mut self, deps: &D, session_id: &str) {
         if self.episodes.is_empty() {

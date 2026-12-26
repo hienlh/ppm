@@ -184,6 +184,11 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
 pub(super) async fn pick_for(s: Server, fable: bool) -> Result<Value, api::Failure> {
     Ok(choose(s, true, Vec::new(), fable).await?.0["data"].clone())
 }
+/// Whether `pick_for` would hand out an account now, asked without consuming the rotation. An account at its own cap is
+/// never handed out, so asked while a chat's account is capped this says whether another can take its turn (ppm/481).
+pub(super) async fn can_pick(s: Server, fable: bool) -> bool {
+    choose(s, false, Vec::new(), fable).await.is_ok_and(|r| !r.0["data"].is_null())
+}
 /// The strategy's pick among the accounts not in `exclude`, consumed like `pick`: null when none is left. `fable`: the
 /// turn runs on a Fable model, so each account's Fable cap counts too.
 pub(super) async fn pick_excluding(s: Server, exclude: Vec<String>, fable: bool) -> Result<Value, api::Failure> {

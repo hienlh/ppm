@@ -176,3 +176,20 @@ fn an_unknown_chat_is_dropped_and_the_watch_follows_a_renamed_chat() {
     assert!(s.due(10 * MIN, 10, &|_| None).is_empty());
     assert!(s.watched().is_empty(), "looked at once");
 }
+
+/// ppm/481: a turn held for want of an account under its caps keeps its chat on the watch; a failed turn does not.
+#[test]
+fn a_chat_held_at_an_account_cap_is_watched_and_woken_when_on_duty() {
+    let mut s = StallWakes::default();
+    s.turn_held("c", 0, false);
+    assert_eq!(s.watched().len(), 1);
+    assert!(s.due(9 * MIN, 10, &|_| Some(on_task())).is_empty(), "not yet");
+    let due = s.due(10 * MIN, 10, &|_| Some(on_task()));
+    assert!(matches!(due.as_slice(), [StallAction::Wake { n: 1, .. }]), "{due:?}");
+    // A chat on no duty is left alone, and a turn that is still running is no end.
+    let mut s = StallWakes::default();
+    s.turn_held("d", 0, false);
+    s.turn_held("e", 0, true);
+    assert_eq!(s.watched().len(), 1);
+    assert!(s.due(10 * MIN, 10, &|_| Some(child())).is_empty());
+}

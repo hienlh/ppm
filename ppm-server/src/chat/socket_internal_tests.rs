@@ -1435,3 +1435,52 @@ async fn a_chat_on_a_provider_this_build_does_not_run_is_refused_never_opened_as
     assert!(open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.is_err());
     assert!(server.chats.handle(&format!("demo/{sid}")).is_none());
 }
+
+/// ppm/481 (found reading the code): the end of an internal-origin turn (a prompt schedule run, a group chat member, an
+/// agent proxy turn) is on no lifecycle event: `publish_end` skips `internal` turns (socket.rs, `ports::get().filter(|_|!internal)`)
+/// and `internal_turns_get_none_of_the_sockets_extras_and_a_persons_turn_gets_them_back` pins that on purpose, as TS runs them
+/// outside the chat socket. So when the CLI's own follow-up of such a run is stopped at an account cap, nothing that listens to
+/// the lifecycle (the chat alerts that tell a chat's manager, the stall watch) hears of it: the chat stands still unseen.
+/// This is the test of the behaviour wanted: red until such a stop is on the lifecycle, or told another way for every origin.
+#[ignore = "red on purpose (ppm/481): an internal-origin turn's stop is on no lifecycle event, so the chat alerts cannot see it; to be split into its own task"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_of_an_internal_turns_follow_up_reaches_the_lifecycle() {
+    let _ports = crate::assistant::telegram::inbound::tests::PORTS_LOCK.lock().await;
+    let st = setup(json!([]));
+    std::fs::write(st.cli_dir.join("followup.json"), json!({"pause": 4}).to_string()).unwrap();
+    let server = st.server.clone();
+    crate::assistant::chat_control::install(server.clone());
+    let mut lifecycle = crate::assistant::telegram::ports::get().unwrap().lifecycle.subscribe();
+    crate::accounts::seed_claude_account(&server, "lent", "sk-ant-oat-lent");
+    crate::accounts::seed_claude_usage(&server, "lent", 0.10, 0.50);
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()),
+    )
+    .await
+    .expect("the internal turn ends");
+    assert!(out.ok, "{out:?}");
+    {
+        crate::accounts::seed_claude_usage(&server, "lent", 0.10, 0.96);
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let mut a = crate::accounts::store::account(&db, "claude", "lent").unwrap().unwrap();
+        a["usageCaps"] = json!({"weekly": 95});
+        crate::accounts::store::update(&db, "claude", &a).unwrap();
+    }
+    // The follow-up is stopped (the chat keeps the stop), as the test above shows.
+    for _ in 0..100 {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        if db.query_row("SELECT count(*) FROM chat_turn_stops WHERE id=?1", [&sid], |r| r.get::<_, i64>(0)).unwrap() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let names = lifecycle_names(&mut lifecycle, &sid);
+    assert!(names.iter().any(|n| n == "TurnEnded"), "the stop is on the lifecycle: {names:?}");
+    drop(st.tmp);
+}
