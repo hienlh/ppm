@@ -984,7 +984,8 @@ for line in sys.stdin:
         else:
             out({"id": mid, "result": {"config": spec["config"]}})
     elif method in ("thread/start", "thread/resume"):
-        tid = msg["params"].get("threadId", "codex-mcp-thr")
+        # A fresh thread per start: PPM maps each run's chat to its thread, and a thread id is mapped once.
+        tid = msg["params"].get("threadId") or "codex-mcp-thr-" + str(len(open(log_path, encoding="utf-8").readlines()))
         out({"id": mid, "result": {"thread": {"id": tid}}})
     elif method == "turn/start":
         out({"id": mid, "result": {"turn": {"id": "turn-1"}}})
