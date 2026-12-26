@@ -192,7 +192,9 @@ pub(super) async fn drive_cursor(
         .kill_on_drop(true)
         .env("PPM_AI_CHAT", "1")
         .env_remove("PPM_SPEC_URL")
-        .env_remove("PPM_SPEC_TOKEN");
+        .env_remove("PPM_SPEC_TOKEN")
+        // A chat token the server inherited is never handed on.
+        .env_remove(crate::chat_cli_token::ENV);
     for (k, v) in s.instance_env() {
         cmd.env(k, v);
     }
@@ -433,7 +435,10 @@ pub(super) async fn drive_antigravity(
         existing.as_ref().map(|e| e.brain_dir.as_path()),
     );
 
-    let agy_env = s.chat_child_env("");
+    // A schedule's chat in a project gets its token for the `ppm` its shells run, as an opened chat does.
+    let chat_token = target.project_name.as_deref().map(|project| s.chat_cli_tokens.open(&target.session_id, project));
+    let mut agy_env = s.chat_child_env("");
+    agy_env.extend(chat_token.as_ref().map(|t| t.env()));
     let mut client = match AcpClient::spawn_with_env(
         agy_override,
         cwd,
@@ -576,6 +581,9 @@ pub(super) async fn drive_antigravity(
                 }
                 if let Some(ref ta) = tab_access {
                     ta.rekey_session(&acp_sid, &target.session_id);
+                }
+                if let Some(ref token) = chat_token {
+                    token.rekey_session(&acp_sid, &target.session_id);
                 }
             }
         }
@@ -764,6 +772,7 @@ pub(super) async fn drive_antigravity(
     drop(spec_access);
     drop(db_access);
     drop(tab_access);
+    drop(chat_token);
 
     let failed = timed_out
         || !errors.is_empty()

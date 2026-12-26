@@ -7290,7 +7290,7 @@ impl Turn {
                 cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
                 token:login.token.as_deref(),limit:&limit,one_m}).await?)
         }else{None};
-        let super::claude_spawn::Plan{args:mut spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,context_env,..}=spawn_plan;
+        let super::claude_spawn::Plan{args:mut spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,context_env,chat_token,..}=spawn_plan;
         let context_env=if long_ok {context_env} else {
             super::claude_spawn::args_without_1m(&mut spawn_args);
             super::claude_spawn::context_env("",false)
@@ -7301,7 +7301,7 @@ impl Turn {
         let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         // The "1M context" switch is said in the environment too (`context_env`): a CLI this turn starts gets the turn's own
         // entries.
-        let mut child_env = super::claude_spawn::child_env(&self.server, &self.project);
+        let mut child_env = super::claude_spawn::child_env(&self.server, &self.project, &chat_token);
         // A night's chat starts with no way to authenticate to a remote (Overnight); its fingerprint holds that too.
         child_env.extend(crate::overnight::hook::chat_env(&self.server, &self.id));
         let mut claude_env = child_env.clone();
@@ -9342,7 +9342,7 @@ impl Turn {
                             let keep=warm_keep.take().unwrap_or_else(||{
                                 let mut keep=super::claude_warm::Keep::new();
                                 keep.hold(extension_access);keep.hold(spec_access);keep.hold(db_access);keep.hold(design_access);
-                                keep.hold(tab_access);keep.hold(assistant_access);keep.hold(_spawn_guard.take());
+                                keep.hold(tab_access);keep.hold(assistant_access);keep.hold(Some(chat_token));keep.hold(_spawn_guard.take());
                                 keep
                             });
                             let ttl=warm_window.ttl(provider,login.token.as_deref());
@@ -10220,7 +10220,10 @@ impl Turn {
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
         }
-        let codex_env = self.server.chat_child_env(&self.project);
+        // The chat's token for the `ppm` its shells run, held as long as this turn's app-server runs.
+        let chat_token = self.server.chat_cli_tokens.open(&self.id, &self.project);
+        let mut codex_env = self.server.chat_child_env(&self.project);
+        codex_env.push(chat_token.env());
         #[cfg(test)]
         let fake_cli=test_cli_for(&self.cwd);
         #[cfg(not(test))]
@@ -11292,7 +11295,10 @@ impl Turn {
                 existing.as_ref().map(|e| e.brain_dir.as_path()),
             );
 
-            let agy_env = self.server.chat_child_env(&self.project);
+            // The chat's token for the `ppm` its shells run, kept with the ACP process (`LiveAcp`).
+            let chat_token = self.server.chat_cli_tokens.open(&self.id, &self.project);
+            let mut agy_env = self.server.chat_child_env(&self.project);
+            agy_env.push(chat_token.env());
             #[cfg(test)]
             let fake_cli = test_cli_for(&self.cwd).map(PathBuf::from);
             #[cfg(not(test))]
@@ -11583,6 +11589,7 @@ impl Turn {
                     if let Some(ref ta) = tab_access {
                         ta.rekey_session(&acp_session_id, &self.id);
                     }
+                    chat_token.rekey_session(&acp_session_id, &self.id);
                     self.server.devices.rekey(&self.id, &acp_session_id);
                     self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
                     self.emit(json!({
@@ -11602,6 +11609,7 @@ impl Turn {
                     if let Some(ref ta) = tab_access {
                         ta.rekey_session(&acp_session_id, &self.id);
                     }
+                    chat_token.rekey_session(&acp_session_id, &self.id);
                     self.server.devices.rekey(&self.id, &acp_session_id);
                 }
                 self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
@@ -11634,6 +11642,7 @@ impl Turn {
                 _spec_access: spec_access,
                 _db_access: db_access,
                 _tab_access: tab_access,
+                _chat_token: chat_token,
             });
         }
 
@@ -12391,7 +12400,9 @@ impl Turn {
             .kill_on_drop(true)
             .env("PPM_AI_CHAT", "1")
             .env_remove("PPM_SPEC_URL")
-            .env_remove("PPM_SPEC_TOKEN");
+            .env_remove("PPM_SPEC_TOKEN")
+            // A chat token the server inherited is never handed on.
+            .env_remove(crate::chat_cli_token::ENV);
         for (k, v) in self.server.chat_child_env(&self.project) {
             cmd.env(k, v);
         }

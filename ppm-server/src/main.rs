@@ -17,6 +17,8 @@ mod lsp;
 mod codex;
 mod provider_input;
 mod chat;
+mod chat_cli_token;
+mod chat_cli_token_routes;
 mod chat_session_processes;
 mod claude;
 mod claude_host;
@@ -129,6 +131,8 @@ pub struct Server {
     pub(crate) suggestions:suggestions::Suggestions,
     sessions_tokens:specs::mcp::Tokens,
     tab_tokens:tab_tools::Tokens,
+    /// What an AI chat's shell presents in `PPM_CHAT_TOKEN` (`chat_cli_token`).
+    chat_cli_tokens:chat_cli_token::ChatCliTokens,
     pub(crate) references:tab_tools::references::Pool,
     assistant_tokens:assistant::mcp::Tokens,
     assistant_provenance:assistant::provenance::TurnProvenance,
@@ -512,6 +516,7 @@ async fn run() -> storage::Result<()> {
         suggestions:Default::default(),
         sessions_tokens:Default::default(),
         tab_tokens:Default::default(),
+        chat_cli_tokens:Default::default(),
         references:tab_tools::references::Pool::for_home(&home),
         assistant_tokens:Default::default(),
         assistant_provenance:Default::default(),
@@ -1008,7 +1013,84 @@ async fn api_unmatched_with_auth(
 
 pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
     let guard_state = state.clone();
-    let protected = Router::new()
+    let protected = protected_routes(&state);
+    let app = protected
+        .route("/api/assistant-mcp", axum::routing::any(assistant::mcp::handle))
+        .route("/api/sessions-mcp", axum::routing::any(specs::mcp::sessions))
+        .route("/api/design-mcp", axum::routing::any(design_mcp::handle))
+        .route("/api/db-tools-mcp", axum::routing::any(database::mcp::handle))
+        .route("/api/tab-tools-mcp", axum::routing::any(tab_tools::handle))
+        .route("/api/mcp-auth/callback", get(basic::mcp_auth::callback).fallback(api_unmatched_with_auth))
+        .route("/api/specs-mcp", axum::routing::any(specs::mcp::handle))
+        .merge(design_share::routes())
+        .merge(proxy::routes())
+        .route("/api/design-preview/content/{token}/{*asset}", get(design_preview::content).fallback(api_unmatched_with_auth))
+        .route("/api/ext-mcp", axum::routing::any(extensions::mcp::handle))
+        .route("/api/html-preview/content/{token}/{*asset}", get(files::preview::content).fallback(api_unmatched_with_auth))
+        .route("/api/health", get(move || async move { api::ok(json!({"status": "running", "instanceId": instance})) }).fallback(static_files::unmatched_req))
+        .merge(ops::cli_hello::routes())
+        .route(
+            "/api/info",
+            get(|axum::extract::State(s): axum::extract::State<Server>| async move {
+                let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
+                let device_name = api::db(s.clone(), |c| {
+                    Ok(basic::settings_store::get(c, "device_name")?
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .filter(|n| !n.is_empty()))
+                })
+                .await
+                .ok()
+                .flatten();
+                api::ok(json!({"version": ops::upgrade::VERSION, "build": ops::upgrade::BUILD_SHA, "minimal_mode": s.minimal_mode, "device_name": device_name, "tunnel_active": active}))
+            })
+            .fallback(api_unmatched_with_auth),
+        )
+        .route(
+            "/ws/health",
+            get(|ws: Result<axum::extract::WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>| async {
+                match ws {
+                    Ok(ws) => ws.on_upgrade(health_socket),
+                    // What the reference answers a plain request on a socket path.
+                    Err(_) => (axum::http::StatusCode::BAD_REQUEST, "WebSocket upgrade failed").into_response(),
+                }
+            }),
+        )
+        .route("/ws/project/{project}/terminal/{id}", get(terminal::upgrade))
+        .route("/ws/project/{project}/group/{id}", get(group_chat::socket::upgrade))
+        .route("/ws/project/{project}/chat/{id}", get(chat::socket::upgrade))
+        .route("/ws/project/{name}/lsp", get(lsp::socket::upgrade))
+        .route("/ws/extensions", get(extensions::upgrade))
+        .route("/ws/web-browser", get(web_browser::ws_upgrade))
+        .route("/ws/android", get(android::ws_upgrade))
+        .route("/ws/remote-desktop", get(remote_desktop::ws_upgrade))
+        .route("/ws/console-host-relay", get(ops::console_host_relay::ws_upgrade))
+        .route("/ws/global", get(api::socket))
+        .fallback(static_files::unmatched_req)
+        .method_not_allowed_fallback(static_files::unmatched_req)
+        .with_state(state);
+    // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).
+    // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
+    let app = axum::Router::new()
+        .fallback_service(app)
+        // Bun.serve's default `maxRequestBodySize`. A route that names a limit of its own (`.layer(DefaultBodyLimit::max(..))`)
+        // sits inside this layer and wins; one that names none no longer stops at axum's 2 MiB.
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(ops::memory_diagnostics::track_requests))
+        .layer(axum::middleware::from_fn(basic::cors::headers))
+        // Outside the CORS layer: the reference refuses before any router runs.
+        .layer(axum::middleware::from_fn_with_state(guard_state, ws_guard));
+    if minimal_mode {
+        app.layer(axum::middleware::from_fn(minimal_mode_guard))
+    } else {
+        app
+    }
+}
+
+/// Every route behind `api::protect`, which decides who may call them: the user's token, a ticket, or an AI chat's own
+/// token for the few routes it reaches (`chat_cli_token_routes`). Built apart from the rest so a test can read the
+/// routes it registers.
+pub(crate) fn protected_routes(state: &Server) -> Router<Server> {
+    Router::new()
         .merge(network::routes())
         .merge(bootstrap::routes())
         .merge(basic::routes())
@@ -1104,77 +1186,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api::protect,
-        ));
-    let app = protected
-        .route("/api/assistant-mcp", axum::routing::any(assistant::mcp::handle))
-        .route("/api/sessions-mcp", axum::routing::any(specs::mcp::sessions))
-        .route("/api/design-mcp", axum::routing::any(design_mcp::handle))
-        .route("/api/db-tools-mcp", axum::routing::any(database::mcp::handle))
-        .route("/api/tab-tools-mcp", axum::routing::any(tab_tools::handle))
-        .route("/api/mcp-auth/callback", get(basic::mcp_auth::callback).fallback(api_unmatched_with_auth))
-        .route("/api/specs-mcp", axum::routing::any(specs::mcp::handle))
-        .merge(design_share::routes())
-        .merge(proxy::routes())
-        .route("/api/design-preview/content/{token}/{*asset}", get(design_preview::content).fallback(api_unmatched_with_auth))
-        .route("/api/ext-mcp", axum::routing::any(extensions::mcp::handle))
-        .route("/api/html-preview/content/{token}/{*asset}", get(files::preview::content).fallback(api_unmatched_with_auth))
-        .route("/api/health", get(move || async move { api::ok(json!({"status": "running", "instanceId": instance})) }).fallback(static_files::unmatched_req))
-        .merge(ops::cli_hello::routes())
-        .route(
-            "/api/info",
-            get(|axum::extract::State(s): axum::extract::State<Server>| async move {
-                let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
-                let device_name = api::db(s.clone(), |c| {
-                    Ok(basic::settings_store::get(c, "device_name")?
-                        .and_then(|v| v.as_str().map(str::to_string))
-                        .filter(|n| !n.is_empty()))
-                })
-                .await
-                .ok()
-                .flatten();
-                api::ok(json!({"version": ops::upgrade::VERSION, "build": ops::upgrade::BUILD_SHA, "minimal_mode": s.minimal_mode, "device_name": device_name, "tunnel_active": active}))
-            })
-            .fallback(api_unmatched_with_auth),
-        )
-        .route(
-            "/ws/health",
-            get(|ws: Result<axum::extract::WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>| async {
-                match ws {
-                    Ok(ws) => ws.on_upgrade(health_socket),
-                    // What the reference answers a plain request on a socket path.
-                    Err(_) => (axum::http::StatusCode::BAD_REQUEST, "WebSocket upgrade failed").into_response(),
-                }
-            }),
-        )
-        .route("/ws/project/{project}/terminal/{id}", get(terminal::upgrade))
-        .route("/ws/project/{project}/group/{id}", get(group_chat::socket::upgrade))
-        .route("/ws/project/{project}/chat/{id}", get(chat::socket::upgrade))
-        .route("/ws/project/{name}/lsp", get(lsp::socket::upgrade))
-        .route("/ws/extensions", get(extensions::upgrade))
-        .route("/ws/web-browser", get(web_browser::ws_upgrade))
-        .route("/ws/android", get(android::ws_upgrade))
-        .route("/ws/remote-desktop", get(remote_desktop::ws_upgrade))
-        .route("/ws/console-host-relay", get(ops::console_host_relay::ws_upgrade))
-        .route("/ws/global", get(api::socket))
-        .fallback(static_files::unmatched_req)
-        .method_not_allowed_fallback(static_files::unmatched_req)
-        .with_state(state);
-    // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).
-    // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
-    let app = axum::Router::new()
-        .fallback_service(app)
-        // Bun.serve's default `maxRequestBodySize`. A route that names a limit of its own (`.layer(DefaultBodyLimit::max(..))`)
-        // sits inside this layer and wins; one that names none no longer stops at axum's 2 MiB.
-        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
-        .layer(axum::middleware::from_fn(ops::memory_diagnostics::track_requests))
-        .layer(axum::middleware::from_fn(basic::cors::headers))
-        // Outside the CORS layer: the reference refuses before any router runs.
-        .layer(axum::middleware::from_fn_with_state(guard_state, ws_guard));
-    if minimal_mode {
-        app.layer(axum::middleware::from_fn(minimal_mode_guard))
-    } else {
-        app
-    }
+        ))
 }
 
 /// Every socket but the health probe is authenticated at upgrade time, whatever the path: `/ws/nope`
@@ -1331,6 +1343,7 @@ pub(crate) fn open_offline_server(
         suggestions: Default::default(),
         sessions_tokens: Default::default(),
         tab_tokens: Default::default(),
+        chat_cli_tokens: Default::default(),
         references: tab_tools::references::Pool::for_home(&home),
         assistant_tokens: Default::default(),
         assistant_provenance: Default::default(),
@@ -1458,6 +1471,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         suggestions: Default::default(),
         sessions_tokens: Default::default(),
         tab_tokens: Default::default(),
+        chat_cli_tokens: Default::default(),
         references: tab_tools::references::Pool::for_home(&home),
         assistant_tokens: Default::default(),
         assistant_provenance: Default::default(),

@@ -494,6 +494,8 @@ pub(crate) const ACCOUNT_SWITCH_ENV: (&str, &str) = ("CLAUDE_CODE_DISABLE_ACCOUN
 /// has room, so that stop would end the turn whenever the account changed.
 pub(crate) fn strip_claude_child_env(command: &mut Command, assistant_isolated: bool) {
     command.env_remove("EMBEDDED_SEARCH_TOOLS");
+    // A chat token in the server's own environment is never handed on; a chat's CLI is given its own after this.
+    command.env_remove(crate::chat_cli_token::ENV);
     command.env(ACCOUNT_SWITCH_ENV.0, ACCOUNT_SWITCH_ENV.1);
     if assistant_isolated {
         command.env_remove("RIPGREP_CONFIG_PATH");
@@ -1235,6 +1237,10 @@ mod tests {
         assert!(
             ord_envs.contains(&(OsStr::new("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"), Some(OsStr::new("1")))),
             "a chat resumed on another account must not stop at the CLI's account check: {ord_envs:?}"
+        );
+        assert!(
+            ord_envs.contains(&(OsStr::new("PPM_CHAT_TOKEN"), None)),
+            "a chat token the server inherited is never handed on: {ord_envs:?}"
         );
 
         let mut assistant = Command::new("claude");

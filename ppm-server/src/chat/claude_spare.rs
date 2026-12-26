@@ -349,7 +349,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         Ok(plan) => plan,
         Err(e) => return log_warn!("sdk", "prewarm failed: {e}"),
     };
-    let mut env = spawn::child_env(&server, &project);
+    let mut env = spawn::child_env(&server, &project, &plan.chat_token);
     env.extend(plan.context_env.iter().cloned());
     let login = crate::accounts::CliLogin { token: token.clone(), ..Default::default() };
     // The hooks a turn would send (`socket.rs`): the same in every mode.
@@ -388,6 +388,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
             ai: &ai,
             config_dir: None,
             session_id: Some(&id),
+            chat_token: Some(&plan.chat_token),
         });
         let user_servers = crate::basic::mcp_auth::servers_for(&server, &cwd.to_string_lossy()).await;
         let model = body["model"].as_str().filter(|s| !s.is_empty()).or(provider["model"].as_str().filter(|s| !s.is_empty()));
@@ -431,8 +432,9 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         let guard = server.spawn_tracker.track(conn.pid(), "claude", Some(session));
         let init = conn.initialize_with(hooks_init).await?;
         super::claude_models::remember(&server.home, &init["models"]);
-        let spawn::Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, .. } = plan;
+        let spawn::Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, chat_token, .. } = plan;
         let mut keep = super::claude_warm::Keep::new();
+        keep.hold(Some(chat_token));
         keep.hold(extension_access);
         keep.hold(spec_access);
         keep.hold(db_access);

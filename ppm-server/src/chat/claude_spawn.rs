@@ -7,10 +7,13 @@ use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The environment a chat's CLI gets beside the server's own (`chat_child_env` + the entrypoint label).
-pub(crate) fn child_env(server: &Server, project: &str) -> Vec<(&'static str, String)> {
+/// The environment a chat's CLI gets beside the server's own (`chat_child_env` + the entrypoint label), with the chat's
+/// own token for the `ppm` its shells run (`chat_cli_token`). The token stays the same while a process of the session
+/// holds it, so a kept CLI's fingerprint still matches the next turn's.
+pub(crate) fn child_env(server: &Server, project: &str, chat_token: &crate::chat_cli_token::ChatCliToken) -> Vec<(&'static str, String)> {
     let mut env = server.chat_child_env(project);
     env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));
+    env.push(chat_token.env());
     env
 }
 
@@ -58,6 +61,9 @@ pub(crate) struct Facts<'a> {
 /// change of the switches tears the CLI down as `assistant_permissions` and is still part of the fingerprint.
 pub(crate) fn print(args: &[&str], paths: &[String], facts: Facts<'_>) -> super::claude_warm::SpawnPrint {
     let Facts { cwd, env, restricted, assistant_cfg, binding, design, specs, config_dir, init } = facts;
+    // The chat's token is per session, as `--session-id` is: masked, so a spare started under another id still matches.
+    let env: Vec<(&str, &str)> =
+        env.iter().map(|(k, v)| (*k, if *k == crate::chat_cli_token::ENV { "<chat-token>" } else { v.as_str() })).collect();
     let assistant = if restricted {
         use crate::assistant::save_listeners::{act_on_own, full_mode};
         json!({"actOnOwn": act_on_own(assistant_cfg), "full": full_mode(assistant_cfg)})
@@ -277,6 +283,8 @@ pub(crate) struct Plan {
     pub(crate) worktree: Option<String>,
     /// The context window the CLI's environment names for the model (`context_env`): spawned with it and fingerprinted.
     pub(crate) context_env: Vec<(&'static str, String)>,
+    /// The chat's token for the `ppm` its shells run, held as long as the process it is put in.
+    pub(crate) chat_token: crate::chat_cli_token::ChatCliToken,
 }
 
 impl Plan {
@@ -418,8 +426,9 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let extension_instructions = binding["instructions"].as_str().map(str::to_owned);
     let args = args.into_iter().map(str::to_owned).collect();
     let context_env = context_env(&model, window_on(one_m, provider));
+    let chat_token = server.chat_cli_tokens.open(id, project);
     Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool,
-        allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree, context_env })
+        allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree, context_env, chat_token })
 }
 
 /// TS `resolveThinkingConfig` over the provider's `thinking_budget_tokens`: 0 turns thinking off, a budget enables it,
@@ -632,6 +641,7 @@ pub(crate) fn turn_host_options<'a>(plan: &'a Plan, t: TurnHost<'a>) -> Boxed<'a
             ai: t.ai,
             config_dir: None,
             session_id: Some(t.id),
+            chat_token: Some(&plan.chat_token),
         });
         let user_servers = if t.restricted || t.extension_policy {
             Value::Null
@@ -683,6 +693,8 @@ pub(crate) fn open_turn_host(
                 ai,
                 config_dir: None,
                 session_id: Some(id),
+                // The CLI opened again keeps the token the first open carried (`respawn_options`).
+                chat_token: None,
             });
             respawn_options(options, env, &ai["providers"]["claude"], resume)
         }
@@ -704,6 +716,10 @@ pub(crate) fn respawn_options(options: &Value, mut env: std::collections::HashMa
         if let Some(v) = options["env"][key].as_str() {
             env.insert(key.to_owned(), v.to_owned());
         }
+    }
+    // So does the chat's token: the turn that opened the CLI still holds it.
+    if let Some(v) = options["env"][crate::chat_cli_token::ENV].as_str() {
+        env.insert(crate::chat_cli_token::ENV.to_owned(), v.to_owned());
     }
     o["env"] = json!(env);
     if let Some(map) = o.as_object_mut() {
@@ -943,6 +959,16 @@ mod cli_model_tests {
         assert!(chose_off.get("betas").is_none());
         let no_key = respawn_options(&json!({"model": "claude-opus-5-6[1m]"}), env(&[]), &json!({}), false);
         assert!(no_key.get("betas").is_none(), "a subscription login sends no beta header");
+    }
+
+    #[test]
+    fn a_cli_opened_again_on_the_sdk_host_keeps_its_chat_token() {
+        use super::respawn_options;
+        let opened = json!({"model": "claude-opus-5-6", "env": {"PPM_CHAT_TOKEN": "chat-token"}});
+        let again = respawn_options(&opened, [("PATH".to_owned(), "/bin".to_owned())].into_iter().collect(), &json!({}), false);
+        assert_eq!(again["env"]["PPM_CHAT_TOKEN"], "chat-token");
+        let none = respawn_options(&json!({"model": "claude-opus-5-6"}), Default::default(), &json!({}), false);
+        assert!(none["env"].get("PPM_CHAT_TOKEN").is_none());
     }
 
     #[test]

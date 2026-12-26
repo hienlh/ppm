@@ -98,6 +98,9 @@ impl Client {
             cmd.env_remove("CODEX_HOME");
         }
         if let Some(home)=home {cmd.env("CODEX_HOME",home);}
+        // A chat token in the server's own environment (a server started from a chat's shell) is never handed on; a
+        // chat's app-server is given its own in `extra_env`.
+        cmd.env_remove(crate::chat_cli_token::ENV);
         for (k, v) in extra_env {
             cmd.env(k, v);
         }

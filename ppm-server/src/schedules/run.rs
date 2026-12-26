@@ -327,6 +327,9 @@ async fn drive_codex(
     let Some(_running) = s.chats.begin_turn(&target.session_id, target.provider_id_on_disk.as_deref()).await else {
         return Err("The chat was deleted".into());
     };
+    // A schedule's chat in a project gets its token for the `ppm` its shells run, as an opened chat does; held until
+    // the app-server below is closed.
+    let chat_token = target.project_name.as_deref().map(|project| s.chat_cli_tokens.open(&target.session_id, project));
     let mut rpc: Option<crate::codex::Client> = None;
     let mut canonical: Option<String> = None;
     let mut buffer = Buffer::default();
@@ -384,7 +387,8 @@ async fn drive_codex(
                 .map_err(|e| e.to_string())?;
         }
 
-        let codex_env = s.chat_child_env("");
+        let mut codex_env = s.chat_child_env("");
+        codex_env.extend(chat_token.as_ref().map(|t| t.env()));
         let client = crate::codex::Client::open_with_cli_env(
             cli,
             cwd,
