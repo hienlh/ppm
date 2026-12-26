@@ -3,6 +3,7 @@
  * project it belongs to; picking one opens that chat (a window on a desktop, a tab on a phone).
  */
 import { MessageSquare } from "@/lib/icons";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -22,9 +23,11 @@ export function AccountChatsChip({ row, chats, asPill }: {
   asPill?: boolean;
 }) {
   if (chats.length === 0) return asPill ? null : <span className="text-xs text-text-subtle" aria-label="No chats running">—</span>;
+  // It opens a menu, so it takes the chip size of design-guidelines rule 3 (28px, 26px on a phone);
+  // the display-only pills beside it stay small as drawn.
   const look = asPill
-    ? "inline-flex h-[18px] shrink-0 items-center gap-1 rounded-full bg-primary/10 px-1.5 text-[10.5px] font-medium text-primary"
-    : "inline-flex h-6 items-center gap-1 rounded-md px-1 font-mono text-xs font-medium text-primary hover:bg-primary/10";
+    ? `inline-flex ${TEXT_CONTROL_HEIGHT} shrink-0 items-center gap-1 rounded-full bg-primary/10 px-2 text-[11.5px] font-medium text-primary hover:bg-primary/15`
+    : `inline-flex ${TEXT_CONTROL_HEIGHT} items-center gap-1 rounded-full px-2 font-mono text-[11.5px] font-medium text-primary hover:bg-primary/10`;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>

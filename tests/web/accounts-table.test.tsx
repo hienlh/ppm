@@ -75,7 +75,11 @@ describe("table", () => {
     expect(c.querySelector('[data-account-id="work"] [data-testid="account-next-turn"]')).not.toBeNull();
     expect(c.querySelector('[data-account-id="night"]')!.textContent).toContain("Held until");
     expect(c.querySelector('[data-account-id="spare"]')!.textContent).toContain("Not in rotation");
-    expect(c.querySelector('[data-account-id="work"] [data-testid="account-chats-chip"]')!.textContent).toBe("3");
+    const chip = c.querySelector('[data-account-id="work"] [data-testid="account-chats-chip"]')!;
+    expect(chip.textContent).toBe("3");
+    // It opens a menu: rule 3's chip size, 28px / 26px on a phone, never smaller.
+    expect(chip.className).toContain("h-7");
+    expect(chip.className).toContain("max-md:h-[26px]");
     await view.unmount();
   });
 
