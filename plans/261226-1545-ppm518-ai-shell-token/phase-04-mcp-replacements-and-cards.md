@@ -21,6 +21,10 @@ Những việc chat còn được dặn làm bằng CLI có tool MCP thay thế,
 | `git_worktree` | Tạo/xoá worktree, rebase, tag cục bộ trên repo của project | card khi xoá hoặc rebase; direct khi tạo | như chat |
 | `design_create` | Tạo design | direct | direct |
 | `chat_send` / thay `ppm chat send` | Đã có `send_to_session` | — | — |
+| `session_stop` | Dừng turn đang chạy của một chat do chính chat gọi mở ra (hoặc chat con của nó, theo `spawnedBy`). Thay `ppm chat stop`, vì luật đã ghi: dừng chat thử qua PPM, không kill PID | direct với chat con/cháu của mình; chat khác: từ chối | Assistant đã có `chat_stop` (card), giữ nguyên |
+| `session_delete` | Xoá một chat do chính chat gọi mở ra (hoặc chat con của nó). Thay `ppm chat delete` | direct với chat con/cháu của mình; chat khác: từ chối | Assistant đã có `chat_delete` (card), giữ nguyên |
+
+Lý do: P2 làm `ppm chat stop` từ chối trong chat AI (vì đi qua socket), còn `ppm chat delete` dùng route không có trong danh sách của chat token. Hai tool này phải có trong cùng bản với P2, để phần 1 chỉ được cài khi đã xong P4. Lịch chạy dạng script không bị ảnh hưởng: script không mang `PPM_AI_CHAT`/`PPM_CHAT_TOKEN` (schedules/script/process.rs ~230), nên `ppm` trong script vẫn đi đường cũ.
 
 ## Files
 - **Sửa:**

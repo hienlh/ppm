@@ -68,3 +68,14 @@ Sửa:
 1. `ppm init` bị chặn toàn bộ (trừ help) trong chat AI, rộng hơn chữ của plan (`--password|--no-auth`) vì mọi lần chạy đều ghi token. Giữ vậy?
 2. Lịch chạy Claude/Codex (`schedules/`) không gọi machine guard ở đâu cả (chỉ chat có). Phase này chỉ thêm cho lịch Antigravity. Có cần thêm cho Claude/Codex trong lịch?
 3. Câu hỏi mở phase 1 về Assistant (`__assistant__`) bị 403 ở route project khác vẫn còn: CLI giờ không fallback, nên `ppm git worktree` của Assistant cho project khác sẽ báo lỗi rõ ràng chứ không âm thầm dùng token chính.
+
+## Quyết định sau review (chat điều phối)
+- **`ppm chat stop` / `ppm chat delete` hỏng trong chat AI sau P2:**
+  - `stop` đi qua socket, mà chat token không mở được socket;
+  - `delete` dùng route không có trong danh sách của chat token.
+  - Luật hiện hành bắt chat dừng chat thử qua PPM, không kill PID.
+  - Quyết định: P4 thêm tool `session_stop` và `session_delete` trên ppm-sessions, mỗi tool có thẻ. Hai tool chỉ dừng hay xoá được chat do chính chat gọi mở ra (hoặc chat con/cháu, theo spawnedBy), ở mức direct. Chat khác thì bị từ chối.
+  - Phần 1 chỉ cài sau khi P4 xong, nên không có bản nào thiếu cả lệnh lẫn tool.
+- **Lịch chạy dạng script** (`session_schedule_propose_script`): không bị ảnh hưởng. Process script được spawn với env của server, không có `PPM_AI_CHAT`/`PPM_CHAT_TOKEN` (schedules/script/process.rs ~226-236), nên `ppm chat send` trong script vẫn đi đường token của anh. P3 thêm việc bỏ `PPM_CHAT_TOKEN`/`PPM_AI_CHAT` khỏi env của script, phòng khi server được khởi động từ shell của một chat.
+- **`ppm init`** bị chặn mọi lần chạy trong chat AI: giữ, vì lần nào cũng ghi `auth`.
+- **Lịch chạy Claude/Codex chưa gọi machine guard:** làm ở P3.
