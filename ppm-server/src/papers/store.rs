@@ -194,7 +194,7 @@ pub(crate) fn presentable(p: &Paper, chats: &[String], now: i64) -> Result<(), S
         "expired" => return Err("the paper has expired".into()),
         _ => return Err("the paper's time window has not opened yet".into()),
     }
-    if !chats.iter().any(|c| *c == p.chat_id) {
+    if !chats.contains(&p.chat_id) {
         return Err("the paper names another chat; only the chat named on it may present it".into());
     }
     Ok(())

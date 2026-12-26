@@ -32,6 +32,8 @@ pub(crate) enum OnTheSpot {
 }
 
 impl OnTheSpot {
+    /// Every kind, so the tests prove each one is caught.
+    #[cfg(test)]
     pub(crate) const ALL: [OnTheSpot; 7] = [
         Self::DeployProduction,
         Self::PublicRelease,
