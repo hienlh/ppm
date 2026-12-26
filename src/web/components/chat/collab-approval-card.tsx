@@ -69,6 +69,7 @@ const TOOL_ACTION_HEADINGS: Record<string, string> = {
   ext_run: "The AI wants to run an extension command",
   ext_install: "The AI wants to install an extension",
   git_worktree: "The AI wants to change the repository",
+  design_create: "The AI wants to create a design",
 };
 
 const BYPASS_NOTE = "That chat runs every tool without asking: whatever it does after this message will not ask you first.";

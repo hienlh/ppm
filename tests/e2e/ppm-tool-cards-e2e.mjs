@@ -3,7 +3,8 @@
 // scratch ppm-rs server. The chat is a real Claude CLI driven by the scripted fake Anthropic API: a `VAULTTOOL:` line in
 // a message it reads is one call to that ppm-sessions tool, through PPM's real endpoint.
 //   1. desktop (1440): each tool's line reads from its input and answer (done), an undeclared extension command fails
-//      (error), session_stop opens the chat it stopped, session_delete deletes a chat this chat opened;
+//      (error), adding a worktree and creating a design each ask on one card of their own and run once allowed,
+//      session_stop opens the chat it stopped, session_delete deletes a chat this chat opened;
 //   2. a worktree remove waits on its card (running), the user allows it, and the line says it was removed;
 //   3. a tag waits on its card and the user stops the turn: the line ends stopped and no tag is made;
 //   4. phone (390): the lines fit the width, an install's card shows its buttons stacked, Deny leaves nothing installed.
@@ -165,7 +166,6 @@ try {
   let since = (await requests()).length;
   await turn(
     tool("ext_list", {}), tool("ext_run", { command: "nobody.declares.this" }), tool("git_worktree", { action: "list" }),
-    tool("git_worktree", { action: "add", path: "../alpha-wt", new_branch: "wt" }), tool("design_create", { title: "Landing page" }),
     tool("create_session", { title: "Helper", task: "Say hi." }),
   );
   const opened = await waitFor("create_session answered", () => resultOf("create_session", since));
@@ -173,10 +173,26 @@ try {
   assert.ok(helper, "the helper chat was opened: " + opened.text);
   assert.ok((await lineOf(page, "ext_list", ["done"]))[1].includes("Listed extensions"));
   assert.ok((await lineOf(page, "ext_run", ["error"]))[1].includes("Run extension command"));
-  assert.ok((await lineOf(page, "design_create", ["done"]))[1].includes("Created design"));
-  assert.ok(existsSync(join(alpha, "..", "alpha-wt", "README.md")), "the worktree was added at once");
-  hasParts((await lineOf(page, "git_worktree", ["done"]))[1], "Added worktree", "alpha-wt · wt");
+  assert.ok((await lineOf(page, "git_worktree", ["done"]))[1].includes("Listed worktrees"));
   pass("direct tools read their answers");
+
+  // 1b. Adding a worktree and creating a design change something: outside Bypass each asks on its own card, one card
+  //     per call, and runs once allowed.
+  await turn(tool("git_worktree", { action: "add", path: "../alpha-wt", new_branch: "wt" }), tool("design_create", { title: "Landing page" }));
+  for (const [what, heading] of [
+    ["the add card", /The AI wants to change the repository[\s\S]*Add the worktree/],
+    ["the design card", /The AI wants to create a design[\s\S]*Landing page/],
+  ]) {
+    const asked = page.locator('[data-collab-approval="tool_action"]').first();
+    await waitFor(what, async () => heading.test(await asked.innerText().catch(() => "")));
+    // One card per call: the tool's own, and no other card waiting beside it.
+    await waitFor(`${what} alone`, async () => (await page.locator('[data-collab-approval]').count()) === 1);
+    await asked.getByRole("button", { name: "Allow once" }).click();
+  }
+  hasParts((await lineOf(page, "git_worktree", ["done"]))[1], "Added worktree", "alpha-wt · wt");
+  assert.ok(existsSync(join(alpha, "..", "alpha-wt", "README.md")), "the worktree was added once allowed");
+  assert.ok((await lineOf(page, "design_create", ["done"]))[1].includes("Created design"));
+  pass("adding a worktree and creating a design ask once each");
 
   since = (await requests()).length;
   await turn(tool("session_stop", { session_id: helper }), tool("session_delete", { session_id: helper }));

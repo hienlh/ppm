@@ -3,11 +3,12 @@
 //! in-process (`settings_route::dispatch`), so it is checked exactly as the command was.
 //!
 //! Protection, for a project chat and for the PPM Assistant alike:
-//! - direct: `ext_list`, `design_create`, and `git_worktree` `list` / `add`;
-//! - as the command in the chat's shell was: `ext_run`, `ext_install`, and `git_worktree` `remove` / `prune` /
-//!   `continue` / `abort` / `tag` run at once in a chat whose mode is Bypass (for the Assistant: when Full mode lets the
-//!   same `ppm` command through), and otherwise ask on a card (`kind: "tool_action"`, never remembered), which a turn
-//!   nobody started cannot get;
+//! - direct: `ext_list` and `git_worktree` `list`, which only read;
+//! - everything that changes something: `ext_run`, `ext_install`, `design_create`, and `git_worktree` `add` / `remove` /
+//!   `prune` / `continue` / `abort` / `tag` run at once in a chat whose mode is Bypass (for the Assistant: when Full mode
+//!   lets the same `ppm` command through), and otherwise ask on a card (`kind: "tool_action"`, never remembered), which a
+//!   turn nobody started cannot get. The gate is here rather than in Claude's pre-approval so that Claude and Codex ask
+//!   the same way, and the user answers one card per call;
 //! - `session_stop` and `session_delete`: direct, and only for a chat the caller opened or one opened below it. The
 //!   Assistant is not offered them: it has `chat_stop` and `chat_delete`, which ask.
 //!
@@ -53,7 +54,7 @@ pub(crate) async fn call(s: Server, project: String, caller: String, tool: &str,
     match tool {
         EXT_LIST | EXT_RUN | EXT_INSTALL => super::ext_tools::call(&s, &project, &caller, tool, &args).await,
         GIT_WORKTREE => super::git_worktree_tools::call(&s, &project, &caller, &args).await,
-        DESIGN_CREATE => super::design_create_tool::call(&s, &project, &args).await,
+        DESIGN_CREATE => super::design_create_tool::call(&s, &project, &caller, &args).await,
         _ => super::session_control_tools::call(&s, &project, &caller, tool, &args).await,
     }
 }

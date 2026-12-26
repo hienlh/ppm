@@ -100,22 +100,66 @@ fn insert_extension(f: &Fx, id: &str, command: &str, enabled: bool) {
     db.execute("INSERT INTO extension_catalog(id,folder,manifest,enabled) VALUES(?1,'/nowhere',?2,?3)", rusqlite::params![id, manifest.to_string(), enabled]).unwrap();
 }
 
+/// Listing only reads: no card in any mode, an unattended turn's included.
 #[tokio::test]
-async fn git_worktree_lists_and_adds_without_a_card() {
+async fn git_worktree_list_never_asks() {
     let f = fx();
-    let listed = json_of(&run(&f, GIT_WORKTREE, json!({"action": "list"})).await);
-    assert_eq!(listed["worktrees"].as_array().unwrap().len(), 1, "{listed}");
+    for mode in ["default", "plan", "acceptEdits", "bypassPermissions"] {
+        set_mode(&f, mode);
+        let listed = json_of(&run(&f, GIT_WORKTREE, json!({"action": "list"})).await);
+        assert_eq!(listed["worktrees"].as_array().unwrap().len(), 1, "{mode}: {listed}");
+    }
+    set_mode(&f, "default");
+    unattended(&f);
+    assert_eq!(json_of(&run(&f, GIT_WORKTREE, json!({"action": "list"})).await)["action"], "list");
+    assert!(f.server.collab_approvals.pending_id_for(CALLER).is_none(), "listing asks nothing");
+}
+
+/// Adding makes a folder and a branch: outside Bypass it waits for the tool's own card, a no adds nothing, and a turn
+/// nobody started is refused rather than left on a card nobody answers.
+#[tokio::test]
+async fn git_worktree_add_in_default_mode_asks() {
+    let f = fx();
+    let wt = f.proj.parent().unwrap().join("demo-wt");
+    let add = json!({"action": "add", "path": "../demo-wt", "new_branch": "wt"});
+
+    let (input, out) = answered(&f, GIT_WORKTREE, add.clone(), "deny").await;
+    assert_eq!((input["kind"].as_str(), input["tool"].as_str()), (Some("tool_action"), Some("git_worktree")));
+    assert_eq!(input["summary"]["headline"], json!(format!("Add the worktree {}", wt.to_string_lossy())));
+    assert!(input["summary"]["facts"].to_string().contains("\"wt\""), "{input}");
+    assert!(out["isError"] == true && text(&out).contains("said no"), "{out}");
+    assert!(!wt.exists(), "a declined card adds nothing");
+
+    let (_, out) = answered(&f, GIT_WORKTREE, add.clone(), "allow_once").await;
+    assert_eq!(json_of(&out)["path"], json!(wt.to_string_lossy()));
+    assert!(wt.join("a.txt").is_file(), "added once allowed");
+
+    unattended(&f);
+    let refused = run(&f, GIT_WORKTREE, json!({"action": "add", "path": "../demo-wt2", "new_branch": "wt2"})).await;
+    assert_eq!(text(&refused), crate::assistant::full_mode::UNATTENDED_REFUSAL);
+    assert!(!f.proj.parent().unwrap().join("demo-wt2").exists());
+}
+
+/// The command `ppm git worktree add` ran unasked in a Bypass chat's shell, and so does the tool, an unattended turn's too.
+#[tokio::test]
+async fn git_worktree_add_in_bypass_runs_without_a_card() {
+    let f = fx();
+    set_mode(&f, "bypassPermissions");
     let added = json_of(&run(&f, GIT_WORKTREE, json!({"action": "add", "path": "../demo-wt", "new_branch": "wt"})).await);
     let wt = f.proj.parent().unwrap().join("demo-wt");
     assert_eq!(added["path"], json!(wt.to_string_lossy()));
     assert!(wt.join("a.txt").is_file(), "the worktree was checked out");
-    assert!(f.server.collab_approvals.pending_id_for(CALLER).is_none(), "adding asks nothing");
+    unattended(&f);
+    json_of(&run(&f, GIT_WORKTREE, json!({"action": "add", "path": "../demo-wt2", "new_branch": "wt2"})).await);
+    assert!(f.proj.parent().unwrap().join("demo-wt2").is_dir());
+    assert!(f.server.collab_approvals.pending_id_for(CALLER).is_none(), "no card in Bypass");
 }
 
 #[tokio::test]
 async fn git_worktree_remove_and_tag_wait_for_the_card_and_a_no_does_nothing() {
     let f = fx();
-    json_of(&run(&f, GIT_WORKTREE, json!({"action": "add", "path": "../demo-wt", "new_branch": "wt"})).await);
+    let (_, added) = answered(&f, GIT_WORKTREE, json!({"action": "add", "path": "../demo-wt", "new_branch": "wt"}), "allow_once").await;
+    json_of(&added);
     let wt = f.proj.parent().unwrap().join("demo-wt");
 
     let (input, out) = answered(&f, GIT_WORKTREE, json!({"action": "remove", "path": "../demo-wt"}), "deny").await;
@@ -204,6 +248,8 @@ async fn ext_install_asks_first_and_odd_names_are_refused() {
 #[tokio::test]
 async fn design_create_makes_a_design_in_the_chats_own_project() {
     let f = fx();
+    // Bypass: made at once, as `ppm design create` was in a Bypass chat's shell. Odd input is refused before any card.
+    set_mode(&f, "bypassPermissions");
     let out = json_of(&run(&f, DESIGN_CREATE, json!({"title": "Landing page"})).await);
     let slug = out["design"]["slug"].as_str().unwrap().to_owned();
     assert_eq!(out["project"], "demo");
@@ -217,6 +263,29 @@ async fn design_create_makes_a_design_in_the_chats_own_project() {
         let out = run(&f, DESIGN_CREATE, args.clone()).await;
         assert!(out["isError"] == true && text(&out).contains(says), "{args}: {out}");
     }
+}
+
+/// Creating a design writes files: outside Bypass (Plan included) it waits for the tool's own card, and a no creates
+/// nothing. An unattended turn outside Bypass is refused.
+#[tokio::test]
+async fn design_create_in_plan_mode_asks() {
+    let f = fx();
+    set_mode(&f, "plan");
+    let designs = f.proj.join("designs");
+    let (input, out) = answered(&f, DESIGN_CREATE, json!({"title": "Landing page", "kind": "slides"}), "deny").await;
+    assert_eq!((input["kind"].as_str(), input["tool"].as_str()), (Some("tool_action"), Some("design_create")));
+    assert_eq!(input["summary"]["headline"], "Create the design \"Landing page\"");
+    assert!(input["summary"]["facts"].to_string().contains("slides"), "{input}");
+    assert!(out["isError"] == true && text(&out).contains("said no"), "{out}");
+    assert!(!designs.exists() || std::fs::read_dir(&designs).unwrap().next().is_none(), "a declined card creates nothing");
+
+    let (_, out) = answered(&f, DESIGN_CREATE, json!({"title": "Landing page"}), "allow_once").await;
+    let slug = json_of(&out)["design"]["slug"].as_str().unwrap().to_owned();
+    assert!(designs.join(&slug).is_dir());
+
+    unattended(&f);
+    let refused = run(&f, DESIGN_CREATE, json!({"title": "Night page"})).await;
+    assert_eq!(text(&refused), crate::assistant::full_mode::UNATTENDED_REFUSAL);
 }
 
 #[test]

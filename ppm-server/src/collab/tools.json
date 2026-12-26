@@ -466,7 +466,7 @@
   {
     "name": "git_worktree",
     "title": "Worktrees, stopped rebases and tags",
-    "description": "Git work on this project's repository that a chat's shell cannot do through `ppm`: list, add, remove or prune linked worktrees (`ppm git worktree`), finish or abandon a rebase, merge, cherry-pick or revert that stopped on a conflict (`ppm git continue` / `abort`), and tag a commit locally (`ppm git tag`). list and add run at once; remove, prune, continue, abort and tag also do in a chat running in Bypass, and otherwise show the user a card first and do nothing without a yes. Plain `git` in your shell still works for everything else.",
+    "description": "Git work on this project's repository that a chat's shell cannot do through `ppm`: list, add, remove or prune linked worktrees (`ppm git worktree`), finish or abandon a rebase, merge, cherry-pick or revert that stopped on a conflict (`ppm git continue` / `abort`), and tag a commit locally (`ppm git tag`). list runs at once; add, remove, prune, continue, abort and tag also do in a chat running in Bypass, and otherwise show the user a card first and do nothing without a yes. Plain `git` in your shell still works for everything else.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -521,7 +521,7 @@
   {
     "name": "design_create",
     "title": "Create a design",
-    "description": "Create a new design (a UI mockup or a slide deck) in the project's designs/ folder and get its slug. Use it instead of `ppm design create`. Then open its Design chat with create_session {design: <slug>, task} when you have that tool.",
+    "description": "Create a new design (a UI mockup or a slide deck) in the project's designs/ folder and get its slug. Use it instead of `ppm design create`. It runs at once in a chat running in Bypass, and otherwise shows the user a card first and creates nothing without a yes. Then open its Design chat with create_session {design: <slug>, task} when you have that tool.",
     "inputSchema": {
       "type": "object",
       "properties": {

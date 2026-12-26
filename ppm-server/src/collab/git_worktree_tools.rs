@@ -1,8 +1,9 @@
 //! `git_worktree`: what `ppm git worktree list/add/remove/prune`, `ppm git continue/abort` and `ppm git tag` do, through
 //! the same git routes, called in-process. A project chat acts on its own project's repository; the Assistant names the
-//! project. Listing and adding a worktree are direct; removing or pruning worktrees, finishing or abandoning a stopped
-//! rebase (or merge, cherry-pick, revert) and tagging a commit ask the user on a card first unless the chat's mode let
-//! the command run unasked (`ask_first`).
+//! project. Listing worktrees is direct. Adding or removing a worktree, pruning, finishing or abandoning a stopped rebase
+//! (or merge, cherry-pick, revert) and tagging a commit ask the user on a card first unless the chat's mode let the
+//! command run unasked (`ask_first`). Adding asks too because it makes a new folder and branch wherever the path
+//! points: the gate lives here, in the tool, so Claude and Codex ask the same one card.
 use super::cli_tools::{answer, ask_first, opt_text, project_for, project_route, refuse, route_refusal, summary};
 use crate::{api::Failure, assistant::project_tools::encode_component, Server};
 use serde_json::{json, Value};
@@ -103,11 +104,20 @@ pub(super) async fn call(s: &Server, caller_project: &str, caller: &str, args: &
     Ok(answer(&out))
 }
 
-/// The card an action asks on, or `None` for the direct ones (`list`, `add`).
+/// The card an action asks on, or `None` for the direct one (`list`).
 pub(super) fn card_for(asked: &Asked, project: &str, repo: &Path, target: Option<&str>) -> Option<Value> {
     let repo_text = repo.to_string_lossy().into_owned();
     let base = |extra: &[(&'static str, String)]| facts(project, &repo_text, extra);
     Some(match asked.action {
+        "add" => summary(
+            format!("Add the worktree {}", target.unwrap_or_default()),
+            &base(&[
+                ("Worktree", target.unwrap_or_default().to_owned()),
+                ("New branch", asked.new_branch.clone().unwrap_or_default()),
+                ("Branch", asked.branch.clone().unwrap_or_default()),
+            ]),
+            None,
+        ),
         "remove" => summary(
             format!("Remove the worktree {}", target.unwrap_or_default()),
             &base(&[("Worktree", target.unwrap_or_default().to_owned()), ("Force", if asked.force { "yes".into() } else { String::new() })]),
@@ -132,6 +142,12 @@ pub(super) fn card_for(asked: &Asked, project: &str, repo: &Path, target: Option
 /// The `ppm` command the action stands in for, as the chat's shell would have run it: what Full mode judges.
 fn cli_line(asked: &Asked, project: &str, target: Option<&str>) -> String {
     let what = match asked.action {
+        "add" => format!(
+            "worktree add {}{}{}",
+            target.unwrap_or_default(),
+            asked.new_branch.as_deref().map(|b| format!(" -b {b}")).unwrap_or_default(),
+            asked.branch.as_deref().map(|b| format!(" --branch {b}")).unwrap_or_default(),
+        ),
         "remove" => format!("worktree remove {}{}", target.unwrap_or_default(), if asked.force { " --force" } else { "" }),
         "prune" => "worktree prune".into(),
         "tag" => format!("tag {}{}", asked.name.as_deref().unwrap_or_default(), asked.at.as_deref().map(|h| format!(" --at {h}")).unwrap_or_default()),

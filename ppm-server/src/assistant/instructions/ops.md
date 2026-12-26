@@ -44,8 +44,8 @@ update at once. Reading never asks; every change shows the user a card PPM build
 - A merge, cherry-pick or revert that stops on a conflict: report the conflicted files. Resolve
   them only if the user asks; otherwise offer `continue` after they resolve it, or `abort`.
 - Worktrees, finishing or abandoning a rebase that stopped, and local tags: `git_worktree` with
-  `project`; removing, pruning, continue, abort and tag ask the user on a card unless Full mode
-  lets them through.
+  `project`; adding, removing, pruning, continue, abort and tag ask the user on a card unless Full
+  mode lets them through.
 - The tools leave out starting a rebase (other than a pull's), pushing tags, Tailscale and named
   tunnel setup. Send the user to PPM's screens (Source Control, Git Graph, Settings → Remote
   Access) for those: your shell's `ppm` cannot do them through the server.

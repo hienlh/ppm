@@ -83,10 +83,9 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
 ];
 
 /// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`), plus ppm-rs's own `overnight_propose` (ppm/162)
-/// and the signed-paper tools `paper_use` and `blind_check_submit` (ppm/482), and three of the tools that replace the `ppm`
-/// commands a chat's shell can no longer run (`collab::cli_tools`); the other four are in
-/// `CLAUDE_SESSION_TOOLS_ASKED_FIRST`.
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 50] = [
+/// and the signed-paper tools `paper_use` and `blind_check_submit` (ppm/482), and the seven tools that replace the `ppm`
+/// commands a chat's shell can no longer run (`collab::cli_tools`).
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 54] = [
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",
@@ -149,18 +148,13 @@ pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 50] = [
     // Signed papers (2, ppm-rs only): presenting a paper and recording a blind check change nothing by themselves.
     "mcp__ppm-sessions__paper_use",
     "mcp__ppm-sessions__blind_check_submit",
-    // CLI replacements (3): listing extensions only reads; running or installing one asks the user on a card inside the
-    // tool unless the chat runs in Bypass, as the `ppm ext` command it replaces asked through the shell's permission.
+    // CLI replacements (7): pre-approved because each gates itself, the same way for Claude and Codex. Running or
+    // installing an extension, creating a design and every worktree action but `list` ask the user on the tool's own
+    // card unless the chat runs in Bypass; asking here too would put a second card in front of the same call. Stop and
+    // delete reach only the chats the caller opened.
     "mcp__ppm-sessions__ext_list",
     "mcp__ppm-sessions__ext_run",
     "mcp__ppm-sessions__ext_install",
-];
-
-/// Tools on `ppm-sessions` that are served but not pre-approved: they change something without a card of their own
-/// (a worktree and its branch, design files, a chat stopped or deleted), so outside Bypass Claude asks first, as it did
-/// for the `ppm git worktree` / `ppm design create` / `ppm chat stop|delete` commands they replace. `git_worktree` is one
-/// tool for listing and changing alike, so its listing asks too.
-pub(crate) const CLAUDE_SESSION_TOOLS_ASKED_FIRST: [&str; 4] = [
     "mcp__ppm-sessions__git_worktree",
     "mcp__ppm-sessions__design_create",
     "mcp__ppm-sessions__session_stop",
@@ -279,10 +273,7 @@ pub(crate) fn is_preapproved_ppm_mcp_tool(tool_name: &str, attached: AttachedPpm
     (attached.design_check && tool_name == CLAUDE_DESIGN_CHECK_TOOL)
         || (attached.tab_tools && CLAUDE_TAB_TOOLS.contains(&tool_name))
         || (attached.db_tools && CLAUDE_DB_TOOLS.contains(&tool_name))
-        // A tool that must ask first stays out even if it is ever listed as pre-approved by mistake.
-        || (attached.session_collab
-            && CLAUDE_SESSION_COLLAB_TOOLS.contains(&tool_name)
-            && !CLAUDE_SESSION_TOOLS_ASKED_FIRST.contains(&tool_name))
+        || (attached.session_collab && CLAUDE_SESSION_COLLAB_TOOLS.contains(&tool_name))
         || (attached.spec_tools && CLAUDE_SPEC_TOOLS.contains(&tool_name))
 }
 
@@ -443,6 +434,13 @@ mod tests {
             assert!(!is_preapproved_ppm_mcp_tool(tool, none), "expected deny when unattached for {tool}");
         }
 
+        // The tools that replace `ppm` commands are pre-approved: the ones that change something ask on their own card,
+        // so Claude's permission would only add a second card for the same call.
+        for tool in crate::collab::cli_tools::TOOLS {
+            let tool = format!("mcp__ppm-sessions__{tool}");
+            assert!(is_preapproved_ppm_mcp_tool(&tool, all), "{tool}");
+        }
+
         // Browser tools on ppm-tabs, external MCP tools, and spoofed prefixes are NEVER pre-approved.
         for blocked in [
             "mcp__ppm-tabs__browser_open",
@@ -465,16 +463,6 @@ mod tests {
             );
         }
 
-        // Tools that change something without a card of their own are not pre-approved: Claude asks outside Bypass.
-        // Listing extensions only reads, and running or installing one asks on the tool's own card.
-        for asked in ["git_worktree", "design_create", "session_stop", "session_delete"] {
-            let tool = format!("mcp__ppm-sessions__{asked}");
-            assert!(!is_preapproved_ppm_mcp_tool(&tool, all), "{tool} must ask first");
-        }
-        for tool in ["mcp__ppm-sessions__ext_list", "mcp__ppm-sessions__ext_run", "mcp__ppm-sessions__ext_install"] {
-            assert!(is_preapproved_ppm_mcp_tool(tool, all), "{tool}");
-        }
-
         // Server-scoped isolation: attaching only design_check must not allow tab/db/sessions/specs.
         let design_only = AttachedPpmMcp { design_check: true, ..Default::default() };
         assert!(is_preapproved_ppm_mcp_tool(CLAUDE_DESIGN_CHECK_TOOL, design_only));
@@ -490,18 +478,11 @@ mod tests {
                 let name = d["name"].as_str().expect("tool name");
                 let full = format!("{prefix}{name}");
                 assert!(
-                    list.contains(&full.as_str()) || CLAUDE_SESSION_TOOLS_ASKED_FIRST.contains(&full.as_str()),
-                    "served tool `{full}` is neither pre-approved nor listed as asked first"
+                    list.contains(&full.as_str()),
+                    "served tool `{full}` is missing from pre-approved list"
                 );
             }
         };
-        // Every tool listed as asked first is a served one, and never also pre-approved.
-        let served: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json")).unwrap();
-        for tool in CLAUDE_SESSION_TOOLS_ASKED_FIRST {
-            let name = tool.trim_start_matches("mcp__ppm-sessions__");
-            assert!(served.iter().any(|d| d["name"] == name), "{tool} is not served");
-            assert!(!CLAUDE_SESSION_COLLAB_TOOLS.contains(&tool), "{tool} is both");
-        }
         check_json(include_str!("../tab_tools/tools.json"), "mcp__ppm-tabs__", &CLAUDE_TAB_TOOLS);
         check_json(include_str!("../database/mcp/tools.json"), "mcp__ppm-db__", &CLAUDE_DB_TOOLS);
         check_json(include_str!("../collab/tools.json"), "mcp__ppm-sessions__", &CLAUDE_SESSION_COLLAB_TOOLS);
