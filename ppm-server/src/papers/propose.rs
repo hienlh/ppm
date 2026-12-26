@@ -147,16 +147,28 @@ fn summary(t: &Terms, card: Card, caller: &str, chat_label: &str) -> Value {
 pub(crate) async fn prepare(s: &Server, caller: &str, args: &Value, now: i64) -> Result<(Terms, Value), String> {
     let tool = text(args, "tool").ok_or("`tool` is required: settings_run, shell or send_to_session.")?;
     let chat = text(args, "chat").unwrap_or(caller).to_owned();
-    let chat_label = if chat == caller {
-        String::new()
+    let (chat_label, project) = if chat == caller {
+        (String::new(), String::new())
     } else {
         let id = chat.clone();
         let project = api::db(s.clone(), move |db| Ok(crate::ai_messages::message_assistant::chat_project(db, &id)?)).await.map_err(|e| e.1)?;
         let project = project.filter(|p| p != crate::assistant::ASSISTANT_PROJECT).ok_or("`chat` names no chat of a registered project.")?;
-        format!("chat {} in {project}", short(&chat))
+        (format!("chat {} in {project}", short(&chat)), project)
     };
     let (call, card) = resolve(s, tool, &args["call"], &chat).await?;
     let t = terms(args, tool, &call, &chat, now)?;
+    // A paper the named chat could never use (another guard always stops it, or PPM never asks for it) is not offered.
+    let (holder_chat, target) = (chat.clone(), t.target.clone());
+    let assistant = chat == caller;
+    let never = api::db(s.clone(), move |db| {
+        let holder = super::usable::Holder { chat: &holder_chat, assistant, project: &project };
+        Ok(super::usable::never_usable(db, &holder, &target)?)
+    })
+    .await
+    .map_err(|e| e.1)?;
+    if let Some(why) = never {
+        return Err(why);
+    }
     let summary = summary(&t, card, caller, &chat_label);
     Ok((t, summary))
 }

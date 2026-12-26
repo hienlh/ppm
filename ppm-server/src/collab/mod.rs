@@ -23,6 +23,8 @@ pub(crate) mod route;
 pub(crate) mod turn_routing;
 #[cfg(test)]
 mod cross_project_routing_tests;
+#[cfg(test)]
+mod paper_send_tests;
 
 /// How long a session-tool call from an Antigravity chat may take (TS `AGY_ANSWER_WITHIN_MS`): agy ends
 /// every MCP call after 3 minutes and ACP cannot lengthen it, so its cards and waits give up before that.

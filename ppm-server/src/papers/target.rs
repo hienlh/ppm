@@ -166,6 +166,11 @@ fn session_message_for_paper(args: &Value) -> Result<Target, String> {
         return Err("`sessionId` is not a chat id.".into());
     }
     let sha = match (args["message"].as_str(), text(args, "textSha256")) {
+        // The secret guard stands whatever a paper says: such a message is shown to the user each time, never signed
+        // in advance (and a card never carries a secret).
+        (Some(m), _) if crate::collab::assistant_guards::looks_like_secret(m, &[]) => {
+            return Err("The message looks like it carries a secret (a key, token or password), so no paper may allow it: PPM shows such a message to the user each time.".into())
+        }
         (Some(m), _) if !m.trim().is_empty() => super::store::sha256_hex(m),
         (None, Some(h)) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => h.to_ascii_lowercase(),
         _ => return Err("`message` is required: the exact text the paper allows.".into()),

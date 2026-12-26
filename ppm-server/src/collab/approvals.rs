@@ -168,11 +168,25 @@ pub(crate) async fn request(
 ) -> Outcome {
     // A signed paper this chat presented for exactly this message (`paper_use`): sent without a card, and without the
     // refusal a turn PPM opened on its own gets. Only a message or escalation card with its text can match one.
-    if let Some(spent) = crate::papers::gate::spend_for(s, session, "ppm:session_collab", &input).await {
-        let request = format!("paper-{}", uuid::Uuid::new_v4());
-        s.chats.emit_auto_event(project, session, crate::papers::gate::auto_approved_event(&request, "ppm:session_collab", &spent));
+    if crate::papers::gate::spend_and_announce(s, project, session, &input).await.is_some() {
         return Outcome::Allowed("allow_once".into());
     }
+    let outcome = ask_without_paper(s, project, session, &input, allow_session).await;
+    // A paper the chat held and did not use here says in its book what stopped the call.
+    if let Outcome::Refused { message, .. } = &outcome {
+        crate::papers::gate::note_refusal(s, session, crate::papers::gate::SESSION_TOOL, &input, message).await;
+    }
+    outcome
+}
+
+async fn ask_without_paper(
+    s: &Server,
+    project: &str,
+    session: &str,
+    input: &Value,
+    allow_session: bool,
+) -> Outcome {
+    let input = input.clone();
     if s.chats.any_turn_origin(session).is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended) {
         return Outcome::Refused {
             reason: "unattended",

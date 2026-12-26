@@ -68,11 +68,16 @@ pub(crate) async fn spend_for_call(s: &Server, chat: &str, tool: &str, input: &V
     // Matched and in force before anything slower (GitHub) is asked.
     let row = {
         let (paper, chats, call) = (paper.clone(), chats.clone(), call.clone());
-        api::db(s.clone(), move |db| Ok(store::get(db, &paper)?.map(|p| (store::decide(&p, &chats, &call, now), p)))).await
+        api::db(s.clone(), move |db| {
+            let Some(p) = store::get(db, &paper)? else { return Ok(None) };
+            let call = as_the_paper_names(db, &p, &call)?;
+            Ok(Some((store::decide(&p, &chats, &call, now), p, call)))
+        })
+        .await
     };
-    let found = match row {
-        Ok(Some((Ok(()), p))) => p,
-        Ok(Some((Err(why), _))) => {
+    let (found, call) = match row {
+        Ok(Some((Ok(()), p, call))) => (p, call),
+        Ok(Some((Err(why), _, _))) => {
             refuse(why).await;
             s.paper_holds.put_back(&held_under, &paper, presented_at);
             return None;
@@ -109,6 +114,88 @@ pub(crate) async fn spend_for_call(s: &Server, chat: &str, tool: &str, input: &V
             s.paper_holds.put_back(&held_under, &paper, presented_at);
             None
         }
+    }
+}
+
+/// The ids one chat goes by: the id PPM gave it, its Codex thread id and its Antigravity ACP id (when it has them).
+/// Empty for an id no chat of a project goes by.
+pub(crate) fn chat_aliases(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Vec<String>> {
+    use rusqlite::OptionalExtension;
+    let row = db
+        .query_row(
+            "SELECT s.id, c.thread_id, a.acp_id FROM chat_sessions s
+               LEFT JOIN codex_sessions c ON c.id=s.id
+               LEFT JOIN antigravity_sessions a ON a.id=s.id
+              WHERE s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1 LIMIT 1",
+            [id],
+            |r| Ok([r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?]),
+        )
+        .optional()?;
+    let mut out: Vec<String> = Vec::new();
+    for alias in row.into_iter().flatten().flatten() {
+        if !alias.is_empty() && !out.contains(&alias) {
+            out.push(alias);
+        }
+    }
+    Ok(out)
+}
+
+/// The call as the paper names it. A message goes to a chat that may go by more than one id (a Codex chat's thread id
+/// and the id PPM gave it), and the user may have signed either: when the call's chat is the paper's chat under
+/// another id, the call is compared under the paper's id. Anything else is compared as it came.
+fn as_the_paper_names(db: &rusqlite::Connection, p: &store::Paper, call: &target::Target) -> rusqlite::Result<target::Target> {
+    let (Some(signed), Some(asked)) = (p.target["target"].as_str(), call.locked["target"].as_str()) else { return Ok(call.clone()) };
+    if call.kind != "session_message" || signed == asked || !chat_aliases(db, asked)?.iter().any(|a| a == signed) {
+        return Ok(call.clone());
+    }
+    let mut same = call.clone();
+    same.locked["target"] = json!(signed);
+    Ok(same)
+}
+
+/// The tool name the session tools' cards ask under (`collab/approvals.rs`).
+pub(crate) const SESSION_TOOL: &str = "ppm:session_collab";
+
+/// Spends the paper `chat` holds for this session-tool card (a message to a chat) and tells the chat the call ran on
+/// it, as a remembered rule's auto-approval does. The session tools' cards (`collab::approvals::request`) and the PPM
+/// Assistant's message in a turn PPM opened on its own (`collab::send`) both go through it.
+pub(crate) async fn spend_and_announce(s: &Server, project: &str, chat: &str, input: &Value) -> Option<Spent> {
+    let spent = spend_for(s, chat, SESSION_TOOL, input).await?;
+    let request = format!("paper-{}", uuid::Uuid::new_v4());
+    s.chats.emit_auto_event(project, chat, auto_approved_event(&request, SESSION_TOOL, &spent));
+    Some(spent)
+}
+
+/// The one of `ids` (the ids one chat goes by) under which that chat holds a paper now, or None.
+pub(crate) fn holder(s: &Server, ids: &[&str]) -> Option<String> {
+    if s.paper_holds.is_empty() {
+        return None;
+    }
+    let now = crate::notifications::now_ms();
+    ids.iter().find(|id| s.paper_holds.peek(&chat_ids(s, id), now).is_some()).map(|id| (*id).to_owned())
+}
+
+/// Whether `tool` is one a paper may ever name: a shell command, a message to a chat, a Settings action.
+fn paper_tool(tool: &str) -> bool {
+    let bare = target::bare_tool(tool);
+    super::target_shell::is_shell_tool(bare) || bare == target::SESSION_COLLAB || bare == crate::assistant::settings_actions::RUN_TOOL
+}
+
+/// Writes in the book of the paper `chat` holds that PPM refused this call, and why: every guard that refuses a call a
+/// paper could name calls it, so a held paper that was not used says what stopped it. Nothing when the chat holds no
+/// paper. The line names only what a paper would lock (a message's chat and the sha256 of its text, never the text).
+pub(crate) async fn note_refusal(s: &Server, chat: &str, tool: &str, input: &Value, why: &str) {
+    if s.paper_holds.is_empty() || !paper_tool(tool) {
+        return;
+    }
+    let now = crate::notifications::now_ms();
+    let Some((held_under, paper)) = s.paper_holds.peek(&chat_ids(s, chat), now) else { return };
+    let call = target::of_call(tool, input).map(|t| t.locked).unwrap_or_else(|| json!({"tool": target::bare_tool(tool)}));
+    let why: String = why.chars().take(300).collect();
+    log_info!("papers", "paper={paper} held by chat={held_under}: a call was refused: {why}");
+    let p = paper.clone();
+    if let Err(e) = api::db(s.clone(), move |db| Ok(store::record(db, &p, &held_under, "refused", Some(&call), Some(&why), now)?)).await {
+        log_warn!("papers", "paper={paper} refusal not recorded: {}", e.1);
     }
 }
 

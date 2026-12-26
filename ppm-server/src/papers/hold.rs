@@ -35,6 +35,12 @@ impl Holds {
         let chat = chats.iter().find(|c| map.contains_key(*c))?.clone();
         map.remove(&chat).map(|h| (chat, h.paper, h.at))
     }
+    /// The paper held for any of the ids a chat goes by, without taking it: the id it was held under and the paper.
+    /// For writing in the book why a call was refused while the chat held one.
+    pub(crate) fn peek(&self, chats: &[String], now: i64) -> Option<(String, String)> {
+        let map = self.0.lock().unwrap();
+        chats.iter().find_map(|c| map.get(c).filter(|h| now - h.at < HOLD_MS && h.at - now < 60_000).map(|h| (c.clone(), h.paper.clone())))
+    }
     /// Puts back a paper taken for a call it did not stand for (keeping when it was presented), unless the chat
     /// presented another one meanwhile.
     pub(crate) fn put_back(&self, chat: &str, paper: &str, at: i64) {
@@ -59,6 +65,8 @@ mod tests {
         let h = Holds::default();
         h.hold("chat-a", "P-1", 0);
         assert_eq!(h.take(&ids(&["chat-b"]), 1), None, "another chat holds nothing");
+        assert_eq!(h.peek(&ids(&["thread-x", "chat-a"]), 1), Some(("chat-a".into(), "P-1".into())), "peeking leaves it held");
+        assert_eq!(h.peek(&ids(&["chat-a"]), HOLD_MS), None, "a lapsed hold is not seen");
         assert_eq!(h.take(&ids(&["thread-x", "chat-a"]), 1), Some(("chat-a".into(), "P-1".into(), 0)), "found under either id");
         assert_eq!(h.take(&ids(&["chat-a"]), 1), None, "a second call at once finds it taken");
         h.put_back("chat-a", "P-1", 0);

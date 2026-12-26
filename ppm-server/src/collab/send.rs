@@ -16,6 +16,20 @@ fn is_project_manager(db: &rusqlite::Connection, project_path: &str, original: &
     db.query_row(sql, params![project_path, original, id], |r| r.get::<_, bool>(0))
 }
 
+/// Where a message from a chat of `sender_project` (the PPM Assistant's own project included) to `id` would go, as a
+/// paper's proposal needs to know it: the ids that chat goes by, and whether it is its project's manager chat (only
+/// asked for the Assistant, whose messages to a manager chat never ask). Err is why no such message could be sent.
+pub(crate) fn paper_message_target(db: &Connection, sender_project: &str, id: &str) -> Result<(Vec<String>, bool), String> {
+    let ai = crate::chat::prepare::config(db).map_err(|e| e.1)?;
+    let to = session(db, sender_project, id, &ai).map_err(|e| e.1)?;
+    let manager = sender_project == crate::assistant::sessions::PROJECT
+        && is_project_manager(db, &to.project_path, &to.original, &to.id, cfg!(windows)).map_err(|e| e.to_string())?;
+    Ok((vec![to.original, to.id], manager))
+}
+
+/// A message the PPM Assistant sends on a signed paper went to the same chat with the same text within the hour.
+const DUPLICATE_TO_CHAT_REFUSAL: &str = "Already sent: the same message went to this chat within the last hour, so it was not sent again.";
+
 fn restart_news_text_for(assistant: &str, project: &str) -> Vec<String> {
     let Some(started) = crate::assistant::startup::started() else {
         return vec![];
@@ -370,6 +384,20 @@ async fn call_inner(
     // credit instead (given back the same way).
     let mut counted = false;
     let mut card_credit = false;
+    // The signed paper this message ran on, when one did (a turn PPM opened on its own): its book says how it ended.
+    let mut paper_spent = None;
+    // The chat id under which the Assistant holds a paper now, if it does: every refusal below goes in that paper's book.
+    let paper_holder = if is_assistant { crate::papers::gate::holder(&s, &[&from.original, &from.id]) } else { None };
+    let paper_card = json!({"kind": "message", "targetSessionId": to.id, "targetTitle": to.title, "projectName": to.project, "message": message});
+    let refused = |text: String| {
+        let (s, holder, card) = (s.clone(), paper_holder.clone(), paper_card.clone());
+        async move {
+            if let Some(holder) = holder {
+                crate::papers::gate::note_refusal(&s, &holder, crate::papers::gate::SESSION_TOOL, &card, &text).await;
+            }
+            Ok::<Value, Failure>(text_result(&text, true))
+        }
+    };
     if is_assistant {
         if is_manager {
             // The Assistant and this manager paused each other (`ai_messages::pairs`): only the user reopens it.
@@ -380,7 +408,7 @@ async fn call_inner(
             })
             .await?
             {
-                return Ok(text_result(crate::ai_messages::pairs::PAUSED_REFUSAL, true));
+                return refused(crate::ai_messages::pairs::PAUSED_REFUSAL.into()).await;
             }
             let restart_text = restart_news_text_for(&from.id, &to.project);
             let findings = assistant_guards::secret_findings(message, &restart_text);
@@ -391,14 +419,14 @@ async fn call_inner(
                 log_warn!("collab", "message to {} held by the secret guard ({}): {}", to.id, if unattended { "refused" } else { "needs approval" }, kinds.join(", "));
             }
             if secret && unattended {
-                return Ok(text_result(&super::secret_guard::refusal(&findings), true));
+                return refused(super::secret_guard::refusal(&findings)).await;
             }
             let Some(body_claim) = s.collab_send_guards.claim_body(&from.id, &to.id, message) else {
-                return Ok(text_result(assistant_guards::DUPLICATE_REFUSAL, true));
+                return refused(assistant_guards::DUPLICATE_REFUSAL.into()).await;
             };
             if secret {
-                if let Some(refused) = assistant_send_check(&s, &project, &from, &to, message).await? {
-                    return Ok(refused);
+                if let Some(refusal) = assistant_send_check(&s, &project, &from, &to, message).await? {
+                    return Ok(refusal);
                 }
             }
             if unattended {
@@ -414,15 +442,35 @@ async fn call_inner(
                         if let (true, Some(reason)) = (err.paused_now, err.reason) {
                             assistant_guards::record_budget_card(&s, &from.id, reason).await;
                         }
-                        return Ok(text_result(&err.message, true));
+                        return refused(err.message).await;
                     }
                 }
             }
             manager_body_claim = Some(body_claim);
         } else if unattended {
-            return Ok(text_result(assistant_guards::UNATTENDED_MANAGERS_ONLY, true));
-        } else if let Some(refused) = assistant_send_check(&s, &project, &from, &to, message).await? {
-            return Ok(refused);
+            // A turn PPM opened on its own reaches only a project's manager chat, unless the Assistant holds a paper the
+            // user signed for exactly this message to exactly this chat (`paper_use`). Then it goes without a card, past
+            // the same secret and duplicate guards a message to a manager chat passes, and one use is spent.
+            let Some(holder) = paper_holder.clone() else {
+                return Ok(text_result(assistant_guards::UNATTENDED_MANAGERS_ONLY, true));
+            };
+            let findings = assistant_guards::secret_findings(message, &restart_news_text_for(&from.id, &to.project));
+            if !findings.is_empty() {
+                let kinds: Vec<&str> = findings.iter().map(|f| f.kind).collect();
+                log_warn!("collab", "message to {} held by the secret guard (refused, paper held): {}", to.id, kinds.join(", "));
+                return refused(super::secret_guard::refusal(&findings)).await;
+            }
+            let Some(body_claim) = s.collab_send_guards.claim_body(&from.id, &to.id, message) else {
+                return refused(DUPLICATE_TO_CHAT_REFUSAL.into()).await;
+            };
+            let Some(spent) = crate::papers::gate::spend_and_announce(&s, &project, &holder, &paper_card).await else {
+                return refused(assistant_guards::UNATTENDED_MANAGERS_ONLY.into()).await;
+            };
+            plog!(Info, "collab", &from.original, "send_to_session to {} runs on signed paper {} ({} uses left)", to.original, spent.paper, spent.uses_left);
+            paper_spent = Some(spent);
+            manager_body_claim = Some(body_claim);
+        } else if let Some(refusal) = assistant_send_check(&s, &project, &from, &to, message).await? {
+            return Ok(refusal);
         }
     } else {
         if rank(&to.mode) > rank(&from.mode) && !replying && !allowed {
@@ -615,6 +663,9 @@ async fn call_inner(
     .await;
     let (delivered, wait) = match outcome {
         Ok(v) => {
+            if let Some(spent) = &paper_spent {
+                crate::papers::gate::finish(&s, spent, true, None).await;
+            }
             if let Some(claim) = manager_body_claim {
                 claim.keep();
             }
@@ -636,6 +687,10 @@ async fn call_inner(
             v
         }
         Err(e) => {
+            // The use stays spent: a paper never sends its message twice.
+            if let Some(spent) = &paper_spent {
+                crate::papers::gate::finish(&s, spent, false, Some(e.1.clone())).await;
+            }
             if card_credit {
                 super::pair_limit::note_card_answer(&[&from.id, &from.original], jiff::Timestamp::now().as_millisecond());
             }
