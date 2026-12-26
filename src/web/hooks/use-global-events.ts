@@ -17,6 +17,7 @@ import { resyncManagerChats } from "./use-manager-chats";
 import { resyncAssistantCards } from "@/stores/assistant-cards-store";
 import { resyncOpenCards } from "@/stores/assistant-open-cards-store";
 import { resyncSnoozedCards } from "@/stores/assistant-snoozed-cards-store";
+import { resyncAwaitingCards } from "@/stores/assistant-awaiting-cards-store";
 import { resyncMcpSignInNotices } from "@/stores/mcp-sign-in-notices-store";
 import { resyncAssistantWaiting } from "@/stores/assistant-waiting-store";
 import { resyncPpmTasks } from "@/stores/ppm-tasks-store";
@@ -163,6 +164,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         resyncAssistantCards();
         resyncOpenCards();
         resyncSnoozedCards();
+        resyncAwaitingCards();
         resyncMcpSignInNotices();
         resyncAssistantWaiting();
         resyncPpmTasks();

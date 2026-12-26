@@ -50,6 +50,10 @@ export const fetchSnoozeChoices = (id: string): Promise<{ choices: SnoozeChoice[
 export const fetchSnoozedCards = (): Promise<{ cards: AssistantCard[]; zone?: string }> =>
   api.get<{ cards: AssistantCard[]; zone?: string }>("/api/assistant/cards/open?snoozed=1");
 
+/** The cards answered in words whose answer the manager still owes, the oldest reply first. */
+export const fetchAwaitingCards = (): Promise<{ cards: AssistantCard[] }> =>
+  api.get<{ cards: AssistantCard[] }>("/api/assistant/cards/open?awaiting=1");
+
 /**
  * Snoozes a card to one of the offered times (`choice`) or a time picked by hand (`until`, ms). It answers nothing: the
  * chat that asked keeps waiting. A time after the card's deadline is refused unless `confirmPastDeadline`.
