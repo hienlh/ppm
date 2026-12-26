@@ -160,7 +160,8 @@
     "provenance": "Written by the ppm manager AI",
     "outbound": "pending",
     "createdAt": 1796119200000,
-    "updatedAt": 1796119200000
+    "updatedAt": 1796119200000,
+    "okWithheld": "hidden"
    }
   }
  },
@@ -282,7 +283,7 @@
   "result": {
    "ok": false,
    "status": 400,
-   "error": "This card is not shown in full here; open the manager chat to decide."
+   "error": "A part of this card was hidden as a secret, so it cannot be approved with a press. Answer it in words, or open the manager chat."
   },
   "calls": [],
   "changed": {}

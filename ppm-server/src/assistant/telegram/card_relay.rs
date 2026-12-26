@@ -572,7 +572,8 @@ impl Relay {
     }
 
     fn view<'a>(card: &'a Value, file_link_base: Option<&'a str>) -> CardView<'a> {
-        CardView { card, ok_offered: card["okOffered"] == true, file_link_base, no_manager: !crate::assistant::card_actions::replies_to_manager(card) && !crate::assistant::card_actions::overnight_pressable(card) }
+        // `okOffered` is PPM's rule, where a card shows whole; a press on Telegram also needs the decision to fit one message.
+        CardView { card, ok_offered: card["okOffered"] == true && crate::assistant::card_ok::card_ok_offered(card), file_link_base, no_manager: !crate::assistant::card_actions::replies_to_manager(card) && !crate::assistant::card_actions::overnight_pressable(card) }
     }
 
     fn superseded_thread(&self, card: &Value, chat: &str) -> Option<(i64, bool)> {
@@ -628,9 +629,18 @@ impl Relay {
     }
 
     /// For a chat that has no message of the older card to thread under: the card says which card it answers, with a link.
+    /// A card that took the place of an earlier one (`supersedes`) names that card the same way, so the conversation can
+    /// still be followed back from a chat that never got the earlier message.
     fn name_replied_card(&self, card: &mut Value) {
-        let link = card["payload"]["replyTo"].clone();
-        let (Some(id), Some(title)) = (link["cardId"].as_str(), link["title"].as_str()) else { return };
+        let link = &card["payload"]["replyTo"];
+        let replaced = &card["payload"]["supersedes"][0];
+        let (id, title) = match (link["cardId"].as_str(), link["title"].as_str()) {
+            (Some(id), Some(title)) => (id.to_owned(), title.to_owned()),
+            _ => match (replaced["id"].as_str(), replaced["title"].as_str()) {
+                (Some(id), Some(title)) => (id.to_owned(), title.to_owned()),
+                _ => return,
+            },
+        };
         let url = self.file_link_base.as_ref().and_then(|f| f()).map(|base| format!("{}/waiting?card={id}", base.trim_end_matches('/')));
         card["payload"]["replyingTo"] = json!({"title": title, "url": url});
     }
@@ -2221,6 +2231,56 @@ mod tests {
         r.relay.queue.when_idle().await;
         let sent = r.fake.sent("sendMessage");
         assert_ne!(sent[0]["disable_notification"], true, "the user is holding the phone");
+    }
+
+    /// Three cards in a row, each answering what the user typed on the one before (or replacing it): every card goes under
+    /// the message of the card before it, so the whole conversation is followed back by tapping the quoted message.
+    #[tokio::test]
+    async fn a_chain_of_three_cards_threads_each_under_the_one_before() {
+        let r = rig(vec!["5"], Detail::Full);
+        r.store.add_ref("a", "5", 41);
+        let mut b = decision("b");
+        b["payload"] = json!({"replyTo": {"cardId": "a", "replyId": "r1", "title": "First"}});
+        r.relay.send(&[b], None);
+        r.relay.queue.when_idle().await;
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent[0]["reply_parameters"]["message_id"], 41, "the second card under the first");
+        let b_msg = r.store.refs("b").into_iter().find(|(c, _)| c == "5").map(|(_, m)| m).expect("the second card's message is kept");
+        let mut c = decision("c");
+        c["payload"] = json!({"supersedes": [{"id": "b", "title": "Second"}]});
+        r.relay.send(&[c], None);
+        r.relay.queue.when_idle().await;
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent[1]["reply_parameters"]["message_id"], b_msg, "the third card under the second");
+    }
+
+    #[tokio::test]
+    async fn a_card_that_replaces_one_this_chat_never_got_names_it_with_a_link() {
+        let mut r = rig(vec!["6"], Detail::Full);
+        r.relay.file_link_base = Some(Arc::new(|| Some("http://localhost:8403".into())));
+        let mut card = decision("c12");
+        card["payload"] = json!({"supersedes": [{"id": "old-card", "title": "Old question"}]});
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+        let line = r.fake.sent("sendMessage")[0]["text"].as_str().unwrap().to_owned();
+        assert!(line.contains("Replies to: <a href=\"http://localhost:8403/waiting?card=old-card\">Old question</a>"), "{line}");
+    }
+
+    /// PPM offers the OK on a long draft (it shows the card whole); Telegram keeps its one-message limit: the card goes
+    /// there with no OK button, a preview of the draft and the line saying to open it in PPM.
+    #[tokio::test]
+    async fn a_draft_too_long_for_telegram_goes_without_ok_even_when_ppm_offers_it() {
+        let r = rig(vec!["5"], Detail::Full);
+        let mut card = decision("c13");
+        card["sessionId"] = json!("mgr");
+        card["payload"] = json!({"draft": {"to": "#releases", "text": "Line of the release notes.\n".repeat(140)}, "does": "Posts the notes."});
+        assert_eq!(card["okOffered"], true, "PPM's rule offers it");
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+        let sent = r.fake.sent("sendMessage");
+        let text = sent[0]["text"].as_str().unwrap();
+        assert!(text.contains("open it in PPM to decide"), "{text}");
+        assert!(!sent[0]["reply_markup"].to_string().contains("OK"), "no OK button on Telegram: {}", sent[0]["reply_markup"]);
     }
 
     #[tokio::test]

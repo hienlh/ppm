@@ -277,6 +277,9 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
     if let Some(f)=follow{result["followUp"]=f;}
     if !rounds.is_empty(){result["followUps"]=Value::Array(rounds);}
     if super::card_ok::card_ok_shown(&result){result["okOffered"]=json!(true);}
+    // Why an open decision shows no OK, so the card says the real reason (a hidden value; length never withholds it in PPM).
+    else if result["status"]=="open" && super::card_ok::ok_withheld(&result)==Some(super::card_ok::OkWithheld::Hidden)
+        && super::card_ok::OK_CARD_KINDS.contains(&result["kind"].as_str().unwrap_or("")){result["okWithheld"]=json!("hidden");}
     super::card_snooze::render_snooze(row,&mut result);
     Ok(result)
 }

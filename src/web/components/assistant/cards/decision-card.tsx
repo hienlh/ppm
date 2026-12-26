@@ -14,6 +14,7 @@ import { CardDraft } from "./card-draft";
 import { CardImages } from "./card-images";
 import { CardFiles } from "./card-files";
 import { chooseAssistantCardOption, chooseAssistantCardOptions, dismissAssistantCard, okAssistantCard } from "@/lib/assistant-cards-api";
+import { noPressReason } from "@/lib/card-no-press-reason";
 import { CardChoices } from "./card-choices";
 import { CardMultiChoices } from "./card-multi-choices";
 import { multiSelectLimits, okDoes, okIrreversible, type AssistantCard } from "../../../../shared/assistant-cards";
@@ -94,7 +95,7 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
         />
       )}
       {options.length > 0 && !card.okOffered && open && (
-        <p className="text-xs text-text-subtle">These choices are too long or hold a hidden value, so they cannot be pressed here. Answer with Reply, or open the manager chat.</p>
+        <p className="text-xs text-text-subtle" data-card-no-press="">{noPressReason(card, "Answer with Reply")}</p>
       )}
       {draft && <CardDraft draft={draft} />}
       {does && (
@@ -114,7 +115,7 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
         />
       )}
       {draft && !card.okOffered && open && (
-        <p className="text-xs text-text-subtle">This draft is too long or holds a hidden value, so it cannot be approved here. Answer with Reply, or open the manager chat.</p>
+        <p className="text-xs text-text-subtle" data-card-no-press="">{noPressReason(card, "Answer with Reply")}</p>
       )}
       {card.payload.updatedAt && card.payload.updateNote && (
         <p className="text-xs text-text-subtle" data-card-updated="">

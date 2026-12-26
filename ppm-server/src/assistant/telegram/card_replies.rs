@@ -180,7 +180,12 @@ pub struct CardReplies {
     /// The options ticked so far on each multi-select card, per chat, in the order they were ticked. Memory only: the
     /// buttons on the message show it, and a restart that forgets it leaves them showing a set that sends nothing.
     ticked: Mutex<std::collections::HashMap<(String, String), Vec<String>>>,
+    /// The link that opens a card in PPM, for the refusals that send the user there to press it.
+    card_link: Option<CardLink>,
 }
+
+/// Builds the link that opens a card (by id) in PPM, when PPM has an address to link to.
+pub type CardLink = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// How many multi-select cards' ticks are kept before the oldest answers are let go.
 const MAX_TICKED_CARDS: usize = 200;
@@ -228,7 +233,7 @@ fn image_chars(images: &[Value]) -> usize {
 
 impl CardReplies {
     pub fn new(actions: Box<dyn Actions>) -> Self {
-        Self { actions, pending: Mutex::default(), uploads: None, reoffer: None, ticked: Mutex::default() }
+        Self { actions, pending: Mutex::default(), uploads: None, reoffer: None, ticked: Mutex::default(), card_link: None }
     }
 
     /// Ticks the option if it is not ticked, unticks it if it is; the set as it is now.
@@ -256,6 +261,10 @@ impl CardReplies {
         self.ticked.lock().unwrap().remove(&(chat.to_owned(), card_id.to_owned()));
     }
     /// Removes the files of a reply that will not be sent from `uploads`.
+    pub fn with_card_link(mut self, link: CardLink) -> Self {
+        self.card_link = Some(link);
+        self
+    }
     pub fn with_uploads(mut self, uploads: PathBuf) -> Self {
         self.uploads = Some(uploads);
         self
@@ -418,7 +427,14 @@ impl CardReplies {
         }
         // Only a reply sent, or one held for "Send anyway", keeps its files.
         self.discard(&extras.files);
-        plain(format!("⚠️ {}", escape_html(&fail.error)));
+        // A typed "ok" on a card that takes no OK here says where to press it: the card in PPM, one tap away.
+        let open_in_ppm = [crate::assistant::card_actions::PRESS_TOO_LONG_FOR_TELEGRAM, crate::assistant::card_actions::OK_WORD_HIDDEN]
+            .contains(&fail.error.as_str())
+            .then(|| self.card_link.as_ref().and_then(|link| link(card_id)))
+            .flatten()
+            .map(|url| format!("\n<a href=\"{}\">Open this card in PPM</a>", escape_html(&url)))
+            .unwrap_or_default();
+        plain(format!("⚠️ {}{open_in_ppm}", escape_html(&fail.error)));
     }
 
     /// A button on one of the Assistant's cards: the toast to show, after acting. `drop_group` spends the card's codes;
@@ -658,6 +674,25 @@ mod tests {
         let said = Mutex::new(vec![]);
         let handled = r.reply("5", m, &|c, p| format!("code:{c}:{p}"), &|s| said.lock().unwrap().push(s)).await;
         (handled, said.into_inner().unwrap())
+    }
+
+    /// A typed "ok" refused because the card takes no OK on the phone says where to press it, with the card's link in PPM;
+    /// any other refusal is said as before, with no link.
+    #[tokio::test]
+    async fn a_refused_ok_word_says_where_to_press_with_the_cards_link() {
+        use crate::assistant::card_actions::{OK_WORD_HIDDEN, PRESS_TOO_LONG_FOR_TELEGRAM};
+        for why in [PRESS_TOO_LONG_FOR_TELEGRAM, OK_WORD_HIDDEN] {
+            let (r, _) = rig(json!({"id":"c1","status":"open"}), vec![fail(why, 400, None, None)]);
+            let r = r.with_card_link(Arc::new(|id| Some(format!("https://ppm.example/waiting?card={id}"))));
+            let (_, said) = reply(&r, msg("ok")).await;
+            let html = &said[0].html;
+            assert!(html.starts_with("⚠️ "), "{html}");
+            assert!(html.contains("<a href=\"https://ppm.example/waiting?card=c1\">Open this card in PPM</a>"), "{html}");
+        }
+        let (r, _) = rig(json!({"id":"c1","status":"open"}), vec![fail("text is required", 400, None, None)]);
+        let r = r.with_card_link(Arc::new(|id| Some(format!("https://ppm.example/waiting?card={id}"))));
+        let (_, said) = reply(&r, msg("ok")).await;
+        assert_eq!(said[0].html, "⚠️ text is required");
     }
 
     #[test]

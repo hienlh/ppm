@@ -1,6 +1,9 @@
 // Scratch-server E2E for "a reply answers its card" (ppm/364): the card leaves Waiting on you, the window never moves by itself,
 // the next card in the walking order opens, a card that arrives (the answer card) never takes the screen, and the answer card shows the
 // older card and the user's reply under "Previous card". Desktop and a 390px phone.
+// A question typed on a card is a reply like any other: the card leaves Waiting on you and carries no "Waiting for result" frame. From the
+// newest card of a chain the whole conversation reads back, each older card with what the user typed on it and when; a card that took
+// the place of an older one (`supersedes`) leads back to it the same way.
 // (the manager's own turn is not run here: the card PPM files for it is seeded as the server writes it.)
 // Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome.exe> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> node reply-answer-card-e2e.mjs <out dir>
 import assert from "node:assert/strict";
@@ -101,6 +104,7 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   await waitFor("B leaves the list", async () => (await win.locator(`[data-waiting-item="${idOf(2)}"]`).count()) === 0);
   // (three left; the card PPM files for the reply may already be the fourth, so at most four)
   assert.ok(await rowCount() <= 4, "the replied card is no longer waiting");
+  assert.equal(await win.locator("[data-card-reply-requests]").count(), 0, "no 'Waiting for result' frame on any waiting card");
   assert.equal(await detailId(), idOf(3), "the next card in the walking order opens, not the first");
   assert.equal(sql(`SELECT status FROM assistant_cards WHERE id='${idOf(2)}'`), "answered", "the reply answered the card");
   // (the card is answered first and the reply request is written a moment later while the words are handed to the manager)
@@ -159,6 +163,7 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
 
   // answering the report twice more: the title never stacks its prefix
   let last = answerId;
+  const chain = [idOf(2), answerId];
   for (let round = 2; round <= 3; round++) {
     const [status] = await call("POST", `/api/assistant/cards/${last}/reply`, { text: `and again, round ${round}?`, force: true });
     assert.equal(status, 200, `reply round ${round}`);
@@ -168,7 +173,54 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
     assert.equal(sql(`SELECT title FROM assistant_cards WHERE id='${next}'`), "No answer: B second", `round ${round}: the prefix is not stacked`);
     assert.equal(sql(`SELECT kind FROM assistant_cards WHERE id='${next}'`), "failed");
     last = next;
+    chain.push(next);
   }
+
+  // ---- from the newest card the whole chain reads back: each older card, what the user typed on it, and when
+  const said = { [idOf(2)]: "Why this one?", [chain[1]]: "and again, round 2?", [chain[2]]: "and again, round 3?" };
+  const openCard = async (id) => {
+    if (phone && await win.getByRole("button", { name: "Back to the list" }).isVisible().catch(() => false)) await win.getByRole("button", { name: "Back to the list" }).click();
+    await waitFor("listed " + id, async () => (await win.locator(`[data-waiting-item="${id}"]`).count()) === 1);
+    await win.locator(`[data-waiting-item="${id}"]`).first().click();
+    await waitFor("detail " + id, async () => (await detailId()) === id);
+  };
+  await openCard(last);
+  const back = win.locator("[data-previous-card]");
+  await back.locator("[data-previous-card-toggle]").click();
+  const walked = [];
+  for (;;) {
+    const shown = back.locator("[data-previous-card-shown]");
+    await shown.waitFor();
+    const id = await shown.getAttribute("data-previous-card-shown");
+    walked.push(id);
+    const reply = await back.locator("[data-previous-card-reply]").innerText();
+    assert.ok(reply.includes(said[id]) && /Your reply · \S/.test(reply), `card ${id}: the words typed on it and when (${reply})`);
+    const older = back.locator("[data-previous-card-older]");
+    if (await older.count() === 0) break;
+    await older.click();
+    await waitFor("the next older card", async () => (await back.locator("[data-previous-card-shown]").getAttribute("data-previous-card-shown").catch(() => id)) !== id);
+  }
+  assert.deepEqual(walked, [chain[2], chain[1], idOf(2)], "every older card of the chain, newest first");
+  assert.ok(await win.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), "no sideways scroll on the chain");
+  await shot("chain-read-back");
+
+  // ---- a card the manager filed in place of one the user had asked a question on leads back to it and to the question
+  const asked = Date.now() - 5 * MIN;
+  const withdrawnBy = JSON.stringify({ by: "manager", channel: "chat", at: asked + MIN, note: "Withdrawn", withdrawn: { reason: "replaced", supersededBy: { id: idOf(11), title: "Release notes, again" } } });
+  sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,answer_json,created_at,updated_at) VALUES('${idOf(10)}','needs_decision','${esc(project)}','${manager}','Release notes','Ship the notes as they are?','${esc(JSON.stringify({ options: OPTIONS, rev: 1 }))}','dismissed','${esc(withdrawnBy)}',${asked - MIN},${asked + MIN})`);
+  sql(`INSERT INTO assistant_card_replies(id,card_id,session_id,origin_json,reply,state,created_at,updated_at,due_at) VALUES('q-real','${idOf(10)}','${manager}','{"channel":"ppm"}','${esc("Ủa đợt này ko có new feature gì à?")}','closed',${asked},${asked},${asked})`);
+  sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at) VALUES('${idOf(11)}','needs_decision','${esc(project)}','${manager}','Release notes, again','Two new features this round.','${esc(JSON.stringify({ options: OPTIONS, rev: 1, supersedes: [{ id: idOf(10), title: "Release notes" }] }))}','open',${asked + MIN},${asked + MIN})`);
+  await pg.reload();
+  await win.waitFor({ timeout: 45000 });
+  await openCard(idOf(11));
+  const replaced = win.locator("[data-previous-card]");
+  assert.ok((await replaced.locator("[data-previous-card-toggle]").innerText()).includes("Release notes"), "it names the card it replaced");
+  await replaced.locator("[data-previous-card-toggle]").click();
+  await win.locator(`[data-previous-card-shown="${idOf(10)}"]`).waitFor();
+  const old = await replaced.innerText();
+  assert.ok(old.includes("Ship the notes as they are?"), "the replaced card's words");
+  assert.ok((await replaced.locator("[data-previous-card-reply]").innerText()).includes("Ủa đợt này ko có new feature gì à?"), "the question the user typed on it");
+  await shot("replaced-card-previous");
 
   // ---- a card arriving while reading never moves the screen: C open, a new card lands, scrollTop unchanged
   await open(3);
@@ -186,7 +238,7 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   await ctx.close();
 }
 assert.deepEqual(errors, [], "page errors");
-console.log("PASS reply-answer-card: desktop + phone, reply leaves Waiting on you, neighbour opens, answer card with Previous card, nothing moves by itself");
+console.log("PASS reply-answer-card: desktop + phone, a question reply leaves Waiting on you, neighbour opens, answer card with Previous card, the chain reads back, a replacing card leads back, nothing moves by itself");
 } finally {
   await browser?.close().catch(() => {});
   try { process.kill(server.pid, "SIGTERM"); } catch { /* gone */ }

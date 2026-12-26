@@ -275,8 +275,8 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
         card_store::announce(&s, &after, false, "updated").await;
     }
     let mut out = json!({"cardId": id, "rev": rev, "note": "Updated in place: the user sees one card for this matter, in its new version, and was told once. A press on the old buttons is refused."});
-    if after["okOffered"] != true && (after["payload"]["options"].is_array() || after["payload"]["draft"].is_object()) {
-        out["note"] = json!(format!("{} {}", out["note"].as_str().unwrap_or(""), super::report_tools::CHOICES_NOT_PRESSABLE_NOTE));
+    if let Some(missing) = super::card_ok::no_buttons_note(&after) {
+        out["note"] = json!(format!("{} {missing}", out["note"].as_str().unwrap_or("")));
     }
     let mut body = out.to_string();
     for note in [check_note.as_deref(), lint_note.as_deref()].into_iter().flatten() {

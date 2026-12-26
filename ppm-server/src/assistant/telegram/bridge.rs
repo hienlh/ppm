@@ -452,7 +452,12 @@ impl Bridge {
                     let relay = slot.lock().unwrap().clone();
                     relay.is_some_and(|r| r.offer(chat, card, head, Some(reply_to), Some(row)))
                 });
+                let link_server = s.clone();
                 CardReplies::new(Box::new(LiveActions(s.clone())))
+                    .with_card_link(Arc::new(move |id| {
+                        let base = crate::notifications::cached_link_base(&link_server);
+                        Some(format!("{}/waiting?card={id}", base.trim_end_matches('/')))
+                    }))
                     .with_uploads(super::documents::uploads_dir(&s.home))
                     .with_reoffer(pick, offer)
             }

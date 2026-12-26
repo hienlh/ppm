@@ -18,9 +18,8 @@
 //! with a card waiting skips the duplicate guard's "what is this to the waiting card?" question and goes straight into
 //! line, unless its title is nearly the same as a waiting one: that is the same question asked again, and the guard asks.
 //!
-//! A card is never held for long, nor behind a card the user put aside: a snoozed card, or one the user asked a question
-//! on (`askOnCard`), does not hold its series, and a held card goes to the user after `HOLD_MAX_MS` (6 hours) whatever
-//! waits ahead of it. The open card says how many cards of its matter wait behind it (`heldBehind`).
+//! A card is never held for long, nor behind a card the user put aside: a snoozed card does not hold its series, and a
+//! held card goes to the user after `HOLD_MAX_MS` (6 hours) whatever waits ahead of it. The open card says how many cards of its matter wait behind it (`heldBehind`).
 //!
 //! Nothing happens to a held card unseen. A manager drops one with `report_withdraw` and its `q-…` id. PPM tells the
 //! manager chat when a held card went to the user because it had waited 6 hours, when its turn came but filing refused
@@ -62,13 +61,12 @@ pub fn series_key(project_key: &str, session_id: &str, title: &str, task_id: Opt
     Some(format!("series\n{session_id}\n{stem}\n{total}"))
 }
 
-/// The open decision card of this series that holds the rest back, as (id, title). A snoozed card, or one the user asked
-/// a question on (`askOnCard`), is open but put aside: it holds nothing.
+/// The open decision card of this series that holds the rest back, as (id, title). A snoozed card is open but put aside:
+/// it holds nothing.
 fn open_in_series(db: &Connection, project_key: &str, key: &str) -> rusqlite::Result<Option<(String, String)>> {
     let mut stmt = db.prepare(
         "SELECT id, session_id, title, json_extract(payload_json,'$.aboutTask.taskId') FROM assistant_cards
          WHERE status='open' AND kind='needs_decision' AND project_key=?1 AND snoozed_until IS NULL
-           AND json_extract(payload_json,'$.askOnCard') IS NOT 1
          ORDER BY created_at",
     )?;
     let rows = stmt.query_map(params![project_key], |r| {
