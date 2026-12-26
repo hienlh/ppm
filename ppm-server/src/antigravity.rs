@@ -871,6 +871,17 @@ mod usage_cap_tests {
         json!({"groups": {group: c}})
     }
 
+    /// A body naming none of `PATCH_FIELDS` is refused before anything is read, in the reference's words.
+    #[tokio::test]
+    async fn a_patch_naming_none_of_its_fields_is_refused_with_the_reference_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        for body in ["{}", "{\"label\":\"x\"}", "not json"] {
+            let err = update(State(s.clone()), Path("nope".to_owned()), Bytes::from(body)).await.unwrap_err();
+            assert_eq!(err.1, "status must be active or disabled", "{body}");
+        }
+    }
+
     #[test]
     fn the_list_marks_an_account_whose_sign_in_was_refused() {
         let dir = tempfile::tempdir().unwrap();

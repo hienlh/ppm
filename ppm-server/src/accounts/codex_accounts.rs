@@ -1130,3 +1130,19 @@ pub(super) async fn reset(
     let usage = super::codex_usage_cache::refresh(&s, a["id"].as_str().unwrap_or_default()).await;
     Ok(api::ok(json!({"outcome":result["outcome"],"usage":usage})))
 }
+
+#[cfg(test)]
+mod patch_field_tests {
+    use super::*;
+
+    /// A body naming none of `PATCH_FIELDS` is refused before anything is read, in the reference's words.
+    #[tokio::test]
+    async fn a_patch_naming_none_of_its_fields_is_refused_with_the_reference_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        for body in ["{}", "{\"label\":\"x\"}", "not json"] {
+            let err = patch(State(s.clone()), Path("nope".to_owned()), Bytes::from(body)).await.unwrap_err();
+            assert_eq!(err.1, "status, dailyGuardEnabled or usageCaps is required", "{body}");
+        }
+    }
+}
