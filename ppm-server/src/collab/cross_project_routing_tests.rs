@@ -13,9 +13,10 @@
 //! - A turn opened by another project's message carries that project: what the chat hands down and what comes back up
 //!   from there reaches that project's manager with no chat naming it.
 //! - A manager's turn that another chat opened, that sent nothing, is passed on by PPM to another project's manager only
-//!   when a message that reached it named that project itself (`forProject`, `about.task`) and its last words name it
+//!   when the message that opened it named that project itself (`forProject`, `about.task`) and its last words name it
 //!   too. Never because the words alone name a project (ppm/536: "nhường máy cho Pex" sent three answers to Pex), nor
-//!   when the turn sent something.
+//!   when the turn sent something. When another project's manager asked about a third project's task, the answer goes
+//!   back to the manager that asked, under the pair's loop guard.
 //! - A manager passes on a message that is not its project's (`message_manager` with `forward`); what it passes on
 //!   stays another AI's words, with who wrote it.
 //! - A message PPM could not take to the project it belongs to (no manager chat there, a forward back to the project it
@@ -324,11 +325,11 @@ async fn an_answer_to_the_managers_own_chat_that_names_a_project_stays_home() {
     assert!(for_assistant(&w.s).await.is_empty());
 }
 
-/// What the net is still for: another project's manager wrote about a task of a third project (pex/12), the nxsys
-/// manager sent nothing and said it is Pex's. PPM passes it to Pex's manager and logs why. Pex's manager refusing it,
-/// naming PPM, goes nowhere: no project is guessed from its words.
+/// QL's decision (28/12) on a question about a third project's task: the ppm manager asks nxsys whether pex/12's
+/// build machine is free; nxsys answers in its words, naming Pex, and sends nothing. The answer is the asker's: PPM
+/// brings it back to the ppm manager, never to Pex's manager and never to the Assistant.
 #[tokio::test]
-async fn a_turn_reached_by_a_message_naming_a_third_project_is_passed_there() {
+async fn an_answer_about_a_third_projects_task_goes_back_to_the_manager_that_asked() {
     let mut w = world(true).await;
     let asked = "Can you check whether pex/12's build machine is free tonight?";
     let (out, failed) = message_manager(&w.s, &w.mgr_ppm, json!({"project": "nxsys", "text": asked, "about": {"task": "pex/12"}})).await;
@@ -338,23 +339,49 @@ async fn a_turn_reached_by_a_message_naming_a_third_project_is_passed_there() {
     heard(message_in(&w.mgr_nx, &got[0]));
     assert_eq!(TRACKER.origin(&[w.mgr_nx.as_str()]), None, "a task of a third project gives the turn no origin");
 
-    let words = "pex/12 là việc của Pex, không phải Nxsys.";
+    let words = "Máy rảnh tối nay, Pex cứ dùng cho pex/12.";
     let ended = heard(turn_ends(&w.mgr_nx, words)).expect("looked at");
-    let out = turn_routing::pass_on(&w.s, ended).await.expect("passed on");
+    let out = turn_routing::pass_on(&w.s, ended).await.expect("answered back");
     assert!(matches!(out["state"].as_str(), Some("started" | "queued")), "{out}");
-    let pex = inbox(&mut w.pex_in);
-    assert_eq!(pex.len(), 1, "{pex:?}");
-    assert!(pex[0].contains(words) && pex[0].contains(asked) && pex[0].contains("Passed on by PPM"), "{}", pex[0]);
-    assert!(inbox(&mut w.ppm_in).is_empty(), "not back to ppm");
-    let row = messages(&w.s).await.into_iter().find(|r| r.text.contains(words)).expect("kept for the Assistant");
-    assert_eq!((row.via.as_str(), row.to_project.as_deref()), ("auto", Some("pex")));
+    let ppm = inbox(&mut w.ppm_in);
+    assert_eq!(ppm.len(), 1, "the manager that asked gets the answer: {ppm:?}");
+    assert!(ppm[0].contains(words) && ppm[0].contains("brings its last words back"), "{}", ppm[0]);
+    assert!(ppm[0].contains("\"projectName\":\"nxsys\"") && ppm[0].contains(&w.mgr_nx), "as the nxsys manager's message: {}", ppm[0]);
+    assert!(inbox(&mut w.pex_in).is_empty(), "never to the project the question named");
+    assert!(for_assistant(&w.s).await.is_empty(), "nor to the Assistant");
+    let row = messages(&w.s).await.into_iter().find(|r| r.text.contains(words)).expect("kept for the Assistant's history");
+    assert_eq!((row.via.as_str(), row.to_project.as_deref(), row.from_session.as_str()), (turn_routing::VIA_TURN_END, Some("ppm"), w.mgr_nx.as_str()));
+}
 
-    // Pex's manager says it is not its business and names PPM: nothing goes anywhere.
-    heard(message_in(&w.mgr_pex, &pex[0]));
-    let ended = heard(turn_ends(&w.mgr_pex, "Không phải việc của Pex; lỗi PPM chuyển nhầm.")).expect("looked at");
-    assert_eq!(turn_routing::pass_on(&w.s, ended).await, None);
-    assert!(inbox(&mut w.ppm_in).is_empty() && inbox(&mut w.nx_in).is_empty());
-    assert!(for_assistant(&w.s).await.is_empty(), "no forProject guessed for the Assistant");
+/// The answers PPM brings back count in the pair's loop guard like any message between two managers: with the lowest
+/// cap the user can set (4), ppm asking and nxsys "answering" by its last words is paused on the third round, and the
+/// held answer reaches neither the ppm manager nor the Assistant.
+#[tokio::test]
+async fn answers_brought_back_still_count_in_the_pairs_loop_guard() {
+    let mut w = world(true).await;
+    crate::api::db(w.s.clone(), |db| {
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('assistant','{\"ai_messaging_level\":\"managers\",\"ai_pair_cap\":4}')", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let mut rounds = Vec::new();
+    for round in 1..=3 {
+        let text = format!("Round {round}: is the build machine free for pex/12?");
+        let (out, failed) = message_manager(&w.s, &w.mgr_ppm, json!({"project": "nxsys", "text": text, "about": {"task": "pex/12"}})).await;
+        assert!(!failed, "round {round}: the question goes: {out}");
+        let got = inbox(&mut w.nx_in);
+        assert_eq!(got.len(), 1, "round {round}: {got:?}");
+        heard(message_in(&w.mgr_nx, &got[0]));
+        let ended = heard(turn_ends(&w.mgr_nx, &format!("Round {round}: máy rảnh, Pex cứ dùng."))).expect("looked at");
+        let out = turn_routing::pass_on(&w.s, ended).await.expect("acted on");
+        rounds.push((out["state"].as_str().unwrap_or("?").to_owned(), inbox(&mut w.ppm_in).len()));
+    }
+    assert!(matches!(rounds[0].0.as_str(), "started" | "queued") && rounds[0].1 == 1, "{rounds:?}");
+    assert!(matches!(rounds[1].0.as_str(), "started" | "queued") && rounds[1].1 == 1, "{rounds:?}");
+    assert_eq!((rounds[2].0.as_str(), rounds[2].1), ("refused", 0), "the pair is paused: the third answer is held: {rounds:?}");
+    assert!(for_assistant(&w.s).await.is_empty(), "a held answer never goes to the Assistant");
+    assert!(inbox(&mut w.pex_in).is_empty());
 }
 
 /// The safety net stays quiet when the manager acted (any message sent out of the turn), even if its words say "PPM".

@@ -79,6 +79,8 @@ pub(crate) struct Inbound {
     /// It opened the turn. Only that message may name where the turn is passed on: one that arrived while the turn ran
     /// (joined mid-turn, or queued behind it) may not have been read when the last words were written.
     pub opened_turn: bool,
+    /// Another project's manager wrote it (`message_manager`: kind `manager`, cross-project).
+    pub from_manager: bool,
 }
 
 /// A project a message that reached the turn named itself, and how: what the safety net may pass the turn on to.
@@ -89,7 +91,16 @@ pub(crate) struct Named {
     pub by_chat: String,
     /// `forProject`, or `about.task <ref>`.
     pub how: String,
+    /// The task the opening message's `about` named, as written.
+    pub task: Option<String>,
+    /// Set when another project's manager asked about a task of a third project: the answer goes back to the asker's
+    /// project (this one), never to the project named.
+    pub back_to: Option<String>,
 }
+
+/// The `via` of the answer PPM brings back to the manager that asked: it counts in the pair's loop guard as any
+/// message between two managers does (`ai_messages::pairs::counts_via`).
+pub(crate) const VIA_TURN_END: &str = "turn_end";
 
 /// A chat id cut to its first 8 characters, as log lines name chats.
 pub(crate) fn id8(id: &str) -> String {
@@ -241,6 +252,7 @@ impl TurnRouting {
                                     for_project: meta["forProject"].as_str().map(str::to_owned),
                                     task: meta["about"]["task"].as_str().map(str::to_owned),
                                     opened_turn: opens,
+                                    from_manager: meta["kind"] == "manager" && meta["crossProject"] == true,
                                 });
                             }
                         }
@@ -346,13 +358,15 @@ fn named_by(m: &Inbound, projects: &[String]) -> Option<(String, String)> {
 /// Where the safety net may pass an ended turn on to: the registered project other than `own` that the message which
 /// opened the turn named itself ([`named_by`]), when the last words name it too. Never one a message came straight
 /// from (naming it is answering it), and never from a message a manager or PPM already passed on: a second pass is the
-/// user's to decide (such a block names the receiver's own project anyway).
+/// user's to decide (such a block names the receiver's own project anyway). When the opening message was another
+/// project's manager asking about a third project's task, the answer is that manager's: `back_to` names its project.
 pub(crate) fn named_target(e: &Ended, projects: &[String], own: &str) -> Option<Named> {
     let opener = e.inbound.iter().find(|m| m.opened_turn && !m.passed_on)?;
     let (project, how) = named_by(opener, projects)?;
     let answered = e.inbound.iter().filter(|m| !m.passed_on).any(|m| m.project.eq_ignore_ascii_case(&project));
     let fits = !project.eq_ignore_ascii_case(own) && !answered && names(&e.final_text.to_lowercase(), &project);
-    fits.then(|| Named { project, by_chat: opener.session_id.clone(), how })
+    let back_to = (opener.from_manager && !opener.project.is_empty() && !opener.project.eq_ignore_ascii_case(own)).then(|| opener.project.clone());
+    fits.then(|| Named { project, by_chat: opener.session_id.clone(), how, task: opener.task.clone(), back_to })
 }
 
 /// What PPM passes on: the manager's last words, then the messages that reached its turn, each with who wrote it; at
@@ -368,7 +382,8 @@ pub(crate) fn passed_text(e: &Ended) -> String {
 
 /// The safety net for one ended turn: when it is a manager's and the message that opened it named another project
 /// that its last words name too ([`named_target`]), PPM passes it on there (or to the PPM Assistant when it cannot).
-/// Answers what it did, `None` when nothing applied.
+/// When another project's manager opened the turn asking about that project's task, PPM brings the answer back to the
+/// manager that asked instead ([`answer_back`]). Answers what it did, `None` when nothing applied.
 pub(crate) async fn pass_on(s: &Server, e: Ended) -> Option<Value> {
     let sid = e.session_id.clone();
     let (own, projects) = api::db(s.clone(), move |db| {
@@ -380,6 +395,22 @@ pub(crate) async fn pass_on(s: &Server, e: Ended) -> Option<Value> {
     .ok()
     .flatten()?;
     let named = named_target(&e, &projects, &own)?;
+    if let Some(asker) = &named.back_to {
+        let out = answer_back(s, &e, asker, &named).await;
+        plog!(
+            Info,
+            "ai-messages",
+            &id8(&e.session_id),
+            "turn of manager chat {} ended with nothing sent; answered back to project {} (chat {} asked about {}, {}): {}",
+            id8(&e.session_id),
+            asker,
+            id8(&named.by_chat),
+            named.project,
+            named.how,
+            out["state"].as_str().unwrap_or("?")
+        );
+        return Some(out);
+    }
     let body = passed_text(&e);
     let came_from: Vec<String> = e.inbound.iter().map(|m| m.project.clone()).filter(|p| !p.is_empty()).collect();
     let out = route::deliver(s, Routed { sender: &e.session_id, project: &named.project, text: &body, about: None, via: Via::Auto, forwarded_from: None, came_from }).await;
@@ -395,6 +426,25 @@ pub(crate) async fn pass_on(s: &Server, e: Ended) -> Option<Value> {
         named.how
     );
     Some(out)
+}
+
+/// Another project's manager asked this manager about a third project's task, and the turn ended with nothing sent:
+/// PPM brings the last words back to the manager that asked, as this manager's own message (`message_manager`, via
+/// [`VIA_TURN_END`]), so every check of `ai_messages::guard` applies, the pair's loop guard included. What is refused
+/// (a paused pair, the hourly cap, the level) is only logged: it never goes to the PPM Assistant.
+async fn answer_back(s: &Server, e: &Ended, asker: &str, named: &Named) -> Value {
+    let text = cut(
+        &format!(
+            "{}\n\n[PPM] This manager ended its turn after your message about {} and sent nothing itself, so PPM brings its last words back to you.",
+            e.final_text, named.project
+        ),
+        crate::ai_messages::message_assistant::TEXT_MAX - 1,
+    );
+    let about = named.task.as_ref().map(|t| json!({"task": t}));
+    match super::message_manager::send(s, &e.session_id, asker, &text, about, VIA_TURN_END, false, false).await {
+        Ok(out) => out,
+        Err(err) => json!({"state": "refused", "reason": format!("The answer could not be sent: {}", err.1)}),
+    }
 }
 
 /// Starts the listener on the chat lifecycle. Does nothing until the chat engine has installed its ports.
@@ -551,6 +601,7 @@ mod tests {
             for_project: for_project.map(str::to_owned),
             task: task.map(str::to_owned),
             opened_turn: true,
+            from_manager: false,
         }
     }
     fn turn(text: &str, inbound: Vec<Inbound>) -> Ended {
@@ -595,7 +646,10 @@ mod tests {
         // Another project's manager wrote about a task of a third project, and the last words say it is that one's.
         let about_pex = inbound("ppm", false, None, Some("PEX/12"));
         let e = turn("pex/12 là việc của Pex, không phải Nxsys.", vec![about_pex.clone()]);
-        assert_eq!(named_target(&e, &projects(), "nxsys"), Some(Named { project: "pex".into(), by_chat: "ppm-chat-0001".into(), how: "about.task PEX/12".into() }));
+        assert_eq!(named_target(&e, &projects(), "nxsys"), Some(Named { project: "pex".into(), by_chat: "ppm-chat-0001".into(), how: "about.task PEX/12".into(), task: Some("PEX/12".into()), back_to: None }));
+        // The same question from ppm's manager: the answer is ppm's, never pex's.
+        let asked = Inbound { from_manager: true, ..about_pex.clone() };
+        assert_eq!(named_target(&turn("Máy rảnh, Pex cứ dùng.", vec![asked]), &projects(), "nxsys").and_then(|n| n.back_to), Some("ppm".into()));
         assert!(targets(&turn("Đã ghi nhận.", vec![about_pex.clone()]), "nxsys").is_empty(), "named by the message, not by the words: no pass");
         let for_pex = inbound("nxsys", false, Some("Pex"), None);
         assert_eq!(targets(&turn("Pex's, not ours", vec![for_pex]), "ai"), vec!["pex".to_owned()], "forProject, in any case");

@@ -26,7 +26,8 @@ pub(crate) struct NewMessage {
     pub about: Option<Value>,
     pub urgent: bool,
     /// `tool` (`message_assistant`), `blocked_card` (a card's `needs`), `route` / `forward` / `auto` (`collab::route`),
-    /// or `route_failed` (one of those that went to the Assistant instead).
+    /// `turn_end` (a manager's last words PPM brought back to the manager that asked, `collab::turn_routing`), or
+    /// `route_failed` (one of those that went to the Assistant instead).
     pub via: &'static str,
 }
 
