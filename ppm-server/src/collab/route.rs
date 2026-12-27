@@ -7,8 +7,9 @@
 //!   names any project; any other chat only the project its turn was opened for, else it is told to go through its
 //!   own manager (a watch chat reading outside text never reaches another project's manager on its own);
 //! - `forward`: a manager's `message_manager` with `forward`, "not this project's, pass it on";
-//! - `auto`: a manager's turn that another chat opened ended saying it is another project's work, with nothing sent
-//!   (`turn_routing::pass_on`).
+//! - `auto`: a manager's turn that another chat opened ended with nothing sent, and a message that reached it named
+//!   another project itself (`forProject`, `about.task`) that its last words name too (`turn_routing::pass_on`). A
+//!   project name in the words alone never picks where it goes.
 //!
 //! What holds for all three:
 //! - What arrives is another AI's words with who wrote them (the from-session block, kind `routed`), never the user's
@@ -225,6 +226,14 @@ pub(crate) async fn plan_send(s: &Server, project: &str, caller: &str, args: &Va
         let replying = [caller.to_owned(), s.chats.canonical_of(caller)];
         waiting.iter().any(|w| replying.iter().any(|r| s.collab_waits.is_waiting(w, r)))
     });
+    // Why it goes where it goes, for the log line of a routed message.
+    let why = if for_project.is_some() {
+        "for_project".to_owned()
+    } else if about.as_ref().is_some_and(|a| a.contains_key("task")) {
+        "about.task".to_owned()
+    } else {
+        origin.as_ref().map(|o| format!("the turn's origin, named by chat {}", super::turn_routing::id8(&o.from_chat))).unwrap_or_default()
+    };
     let (own, about_in, origin_in, caller_id) = (project.to_owned(), about, origin, caller.to_owned());
     let decided = api::db(s.clone(), move |db| {
         let mut about = about_in;
@@ -302,7 +311,14 @@ pub(crate) async fn plan_send(s: &Server, project: &str, caller: &str, args: &Va
     if args["wait"] == true {
         result["note"] = json!("A message routed to another project's manager is not waited on: that manager answers with message_manager.");
     }
-    plog!(Info, "collab", caller, "send_to_session routed to project {dest}: {}", result["routedTo"]["state"].as_str().unwrap_or("?"));
+    plog!(
+        Info,
+        "collab",
+        caller,
+        "send_to_session of chat {} routed to project {dest} by {why}: {}",
+        super::turn_routing::id8(caller),
+        result["routedTo"]["state"].as_str().unwrap_or("?")
+    );
     Ok(SendPlan::Answer(text_result(&serde_json::to_string_pretty(&result).unwrap_or_default(), refused)))
 }
 

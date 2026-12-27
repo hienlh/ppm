@@ -12,8 +12,10 @@
 //!   to the sender's own manager or to no chat, goes to that project's manager chat.
 //! - A turn opened by another project's message carries that project: what the chat hands down and what comes back up
 //!   from there reaches that project's manager with no chat naming it.
-//! - A manager's turn that another chat opened, that sent nothing and whose last words name another project, is passed
-//!   on by PPM to that project's manager. Not when the turn sent something, nor when it names no project.
+//! - A manager's turn that another chat opened, that sent nothing, is passed on by PPM to another project's manager only
+//!   when a message that reached it named that project itself (`forProject`, `about.task`) and its last words name it
+//!   too. Never because the words alone name a project (ppm/536: "nhường máy cho Pex" sent three answers to Pex), nor
+//!   when the turn sent something.
 //! - A manager passes on a message that is not its project's (`message_manager` with `forward`); what it passes on
 //!   stays another AI's words, with who wrote it.
 //! - A message PPM could not take to the project it belongs to (no manager chat there, a forward back to the project it
@@ -38,33 +40,39 @@ struct World {
     slack: String,
     mgr_ppm: String,
     ppm_chat: String,
+    mgr_pex: String,
     nx_in: Receiver<Value>,
     slack_in: Receiver<Value>,
     ppm_in: Receiver<Value>,
+    pex_in: Receiver<Value>,
 }
 
-/// Two projects: nxsys (its manager and its Slack watch chat) and ppm (a worker chat, and its manager chat when
-/// `ppm_has_manager`). Managers may message each other (`ai_messaging_level = managers`, as on the user's machine).
+/// Three projects: nxsys (its manager and its Slack watch chat), ppm (a worker chat, and its manager chat when
+/// `ppm_has_manager`) and pex (its manager chat). Managers may message each other (`ai_messaging_level = managers`, as on the user's machine).
 /// Every world has chat ids of its own: the turn tracker is shared by the whole process.
 async fn world(ppm_has_manager: bool) -> World {
     let dir = tempfile::tempdir().unwrap();
     let s = crate::test_server(dir.path());
-    let (nx, pp) = (dir.path().join("nxsys"), dir.path().join("ppm"));
-    for d in [&nx, &pp] {
+    let (nx, pp, px) = (dir.path().join("nxsys"), dir.path().join("ppm"), dir.path().join("pex"));
+    for d in [&nx, &pp, &px] {
         std::fs::create_dir_all(d).unwrap();
     }
     let id = || uuid::Uuid::new_v4().to_string();
-    let (mgr_nx, slack, mgr_ppm, ppm_chat) = (id(), id(), id(), id());
-    let (nx_path, pp_path) = (nx.to_string_lossy().into_owned(), pp.to_string_lossy().into_owned());
-    let ids = [mgr_nx.clone(), slack.clone(), mgr_ppm.clone(), ppm_chat.clone()];
+    let (mgr_nx, slack, mgr_ppm, ppm_chat, mgr_pex) = (id(), id(), id(), id(), id());
+    let (nx_path, pp_path, px_path) = (nx.to_string_lossy().into_owned(), pp.to_string_lossy().into_owned(), px.to_string_lossy().into_owned());
+    let ids = [mgr_nx.clone(), slack.clone(), mgr_ppm.clone(), ppm_chat.clone(), mgr_pex.clone()];
     crate::api::db(s.clone(), move |db| {
-        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('nxsys',?1,0),('ppm',?2,1)", [&nx_path, &pp_path])?;
-        for (id, project, title) in [(&ids[0], "nxsys", "QL Nxsys"), (&ids[1], "nxsys", "QL Slack"), (&ids[2], "ppm", "QL PPM"), (&ids[3], "ppm", "ppm/396 merge")] {
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('nxsys',?1,0),('ppm',?2,1),('pex',?3,2)", [&nx_path, &pp_path, &px_path])?;
+        for (id, project, title) in [(&ids[0], "nxsys", "QL Nxsys"), (&ids[1], "nxsys", "QL Slack"), (&ids[2], "ppm", "QL PPM"), (&ids[3], "ppm", "ppm/396 merge"), (&ids[4], "pex", "QL Pex")] {
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,?2,?3,'2026-12-24T00:00:00Z')", rusqlite::params![id, project, title])?;
         }
         db.execute(
             "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?1,?1,?2,'claude','user',1)",
             rusqlite::params![nx_path, ids[0]],
+        )?;
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?1,?1,?2,'claude','user',1)",
+            rusqlite::params![px_path, ids[4]],
         )?;
         if ppm_has_manager {
             db.execute(
@@ -80,7 +88,8 @@ async fn world(ppm_has_manager: bool) -> World {
     let (nx_in, _) = s.chats.insert_test_handle(&s, "nxsys", nx.clone(), &mgr_nx, "thinking");
     let (slack_in, _) = s.chats.insert_test_handle(&s, "nxsys", nx.clone(), &slack, "thinking");
     let (ppm_in, _) = s.chats.insert_test_handle(&s, "ppm", pp.clone(), &mgr_ppm, "thinking");
-    World { s, _dir: dir, mgr_nx, slack, mgr_ppm, ppm_chat, nx_in, slack_in, ppm_in }
+    let (pex_in, _) = s.chats.insert_test_handle(&s, "pex", px.clone(), &mgr_pex, "thinking");
+    World { s, _dir: dir, mgr_nx, slack, mgr_ppm, ppm_chat, mgr_pex, nx_in, slack_in, ppm_in, pex_in }
 }
 
 /// The text of every message that reached a chat so far.
@@ -267,31 +276,73 @@ async fn a_notice_from_another_manager_never_marks_the_work_it_reaches_as_that_p
     assert!(for_assistant(&w.s).await.is_empty(), "the Assistant is not woken by a status line");
 }
 
-/// 25/12 01:05 UK, word for word: the nxsys manager's turn, opened by the Slack watch chat's report, ends with "this is
-/// the PPM manager's, not Nxsys's, so I do nothing" and no message sent. PPM passes the words and the report on to the
-/// ppm manager.
+/// 25/12 01:05 UK, word for word: the nxsys manager's turn, opened by the Slack watch chat's report (which named no
+/// project), ends with "this is the PPM manager's, not Nxsys's, so I do nothing" and no message sent. Since ppm/536 the
+/// words alone pick no destination: nothing reaches the ppm manager or the Assistant (the manager forwards it itself).
 #[tokio::test]
-async fn a_manager_that_says_it_is_another_projects_work_and_sends_nothing_is_passed_on() {
+async fn a_manager_whose_words_alone_name_another_project_is_not_passed_on() {
     let mut w = world(true).await;
     let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"session_id": w.mgr_nx, "message": THANG_REPLY})).await;
     assert!(!failed, "{out}");
     let report = inbox(&mut w.nx_in);
     assert_eq!(report.len(), 1, "a report naming no project goes to the manager as before: {report:?}");
-    assert!(inbox(&mut w.ppm_in).is_empty());
 
     assert_eq!(heard(message_in(&w.mgr_nx, &report[0])), None);
     let ended = heard(turn_ends(&w.mgr_nx, NOT_OURS)).expect("a turn another chat opened, nothing sent");
-    let out = turn_routing::pass_on(&w.s, ended).await.expect("PPM passed it on");
-    assert!(matches!(out["state"].as_str(), Some("started" | "queued")), "{out}");
+    assert_eq!(turn_routing::pass_on(&w.s, ended).await, None);
+    assert!(inbox(&mut w.ppm_in).is_empty());
+    assert!(for_assistant(&w.s).await.is_empty());
+}
 
-    let ppm = inbox(&mut w.ppm_in);
-    assert_eq!(ppm.len(), 1, "{ppm:?}");
-    let got = &ppm[0];
-    assert!(got.contains(NOT_OURS) && got.contains(THANG_REPLY), "the manager's words and the report it got: {got}");
-    assert!(got.contains(&w.slack) && got.contains(&w.mgr_nx), "who wrote what: {got}");
-    assert!(got.contains("Passed on by PPM") && got.contains("never an approval"), "{got}");
-    let row = messages(&w.s).await.into_iter().find(|r| r.text.contains(NOT_OURS)).expect("kept for the Assistant");
-    assert_eq!((row.via.as_str(), row.to_project.as_deref()), ("auto", Some("ppm")));
+/// ppm/536, 27/12 15:29 UK: the affiliate-video manager's own chat reported on video 14's thumbnail; the manager
+/// answered with words that said it would leave the machine to Pex, and sent nothing. PPM passed the answer to Pex's
+/// manager, which said it was not its business, and PPM then told the Assistant it was "ppm"'s. Neither hop may happen.
+#[tokio::test]
+async fn an_answer_to_the_managers_own_chat_that_names_a_project_stays_home() {
+    let mut w = world(true).await;
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"session_id": w.mgr_nx, "message": "Thumbnail for video 14 is ready; SEO title drafted."})).await;
+    assert!(!failed && out.get("routedTo").is_none(), "{out}");
+    let report = inbox(&mut w.nx_in);
+    heard(message_in(&w.mgr_nx, &report[0]));
+    let words = "OK. Đăng video 14 lúc 19:00; render video 13 dời sang 22:00 để nhường máy cho Pex.";
+    let ended = heard(turn_ends(&w.mgr_nx, words)).expect("looked at");
+    assert_eq!(turn_routing::pass_on(&w.s, ended).await, None, "Pex is named in the words, by no message");
+    assert!(inbox(&mut w.pex_in).is_empty(), "nothing reaches Pex's manager");
+    assert!(inbox(&mut w.ppm_in).is_empty());
+    assert!(for_assistant(&w.s).await.is_empty(), "nor the Assistant");
+}
+
+/// What the net is still for: another project's manager wrote about a task of a third project (pex/12), the nxsys
+/// manager sent nothing and said it is Pex's. PPM passes it to Pex's manager and logs why. Pex's manager refusing it,
+/// naming PPM, goes nowhere: no project is guessed from its words.
+#[tokio::test]
+async fn a_turn_reached_by_a_message_naming_a_third_project_is_passed_there() {
+    let mut w = world(true).await;
+    let asked = "Can you check whether pex/12's build machine is free tonight?";
+    let (out, failed) = message_manager(&w.s, &w.mgr_ppm, json!({"project": "nxsys", "text": asked, "about": {"task": "pex/12"}})).await;
+    assert!(!failed, "{out}");
+    let got = inbox(&mut w.nx_in);
+    assert_eq!(got.len(), 1, "{got:?}");
+    heard(message_in(&w.mgr_nx, &got[0]));
+    assert_eq!(TRACKER.origin(&[w.mgr_nx.as_str()]), None, "a task of a third project gives the turn no origin");
+
+    let words = "pex/12 là việc của Pex, không phải Nxsys.";
+    let ended = heard(turn_ends(&w.mgr_nx, words)).expect("looked at");
+    let out = turn_routing::pass_on(&w.s, ended).await.expect("passed on");
+    assert!(matches!(out["state"].as_str(), Some("started" | "queued")), "{out}");
+    let pex = inbox(&mut w.pex_in);
+    assert_eq!(pex.len(), 1, "{pex:?}");
+    assert!(pex[0].contains(words) && pex[0].contains(asked) && pex[0].contains("Passed on by PPM"), "{}", pex[0]);
+    assert!(inbox(&mut w.ppm_in).is_empty(), "not back to ppm");
+    let row = messages(&w.s).await.into_iter().find(|r| r.text.contains(words)).expect("kept for the Assistant");
+    assert_eq!((row.via.as_str(), row.to_project.as_deref()), ("auto", Some("pex")));
+
+    // Pex's manager says it is not its business and names PPM: nothing goes anywhere.
+    heard(message_in(&w.mgr_pex, &pex[0]));
+    let ended = heard(turn_ends(&w.mgr_pex, "Không phải việc của Pex; lỗi PPM chuyển nhầm.")).expect("looked at");
+    assert_eq!(turn_routing::pass_on(&w.s, ended).await, None);
+    assert!(inbox(&mut w.ppm_in).is_empty() && inbox(&mut w.nx_in).is_empty());
+    assert!(for_assistant(&w.s).await.is_empty(), "no forProject guessed for the Assistant");
 }
 
 /// The safety net stays quiet when the manager acted (any message sent out of the turn), even if its words say "PPM".
@@ -495,12 +546,11 @@ async fn two_managers_cannot_pass_a_message_back_and_forth() {
     assert!(failed, "{out}");
     assert!(inbox(&mut w.nx_in).is_empty());
 
-    // And PPM never passes on by itself what was already passed on once: the ppm manager's "it is Nxsys's" goes to the
-    // Assistant, not back to nxsys.
+    // And PPM never passes on by itself what was already passed on once: the forward named ppm itself, so the ppm
+    // manager's "it is Nxsys's" names no destination, and nothing goes back to nxsys.
     heard(message_in(&w.mgr_ppm, &got[0]));
     let ended = heard(turn_ends(&w.mgr_ppm, "This belongs to Nxsys, not PPM.")).expect("looked at");
-    let out = turn_routing::pass_on(&w.s, ended).await.expect("acted on");
-    assert_eq!(out["state"], "handed_to_assistant", "{out}");
+    assert_eq!(turn_routing::pass_on(&w.s, ended).await, None);
     assert!(inbox(&mut w.nx_in).is_empty());
 
     let queued = for_assistant(&w.s).await;

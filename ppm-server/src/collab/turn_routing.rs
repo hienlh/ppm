@@ -11,14 +11,16 @@
 //!   never marks the children's later reports as the other project's (ppm/507).
 //! - Safety net: a manager's turn that another chat's message reached, which ended `done` with nothing done through a
 //!   session tool (any `ppm-sessions` tool but the read-only ones, [`READ_ONLY_TOOLS`]), with no word from the user in
-//!   it, and whose last words name exactly one other registered project, is passed on by PPM to that project's manager
-//!   with the message(s) that reached the turn ([`pass_on`]). A name counts as written, whatever its case, as a word of
-//!   its own (not inside `ppm-rs`, a URL or a path); `ppm/396` names `ppm`. Names shorter than [`MIN_NAME_CHARS`] are
-//!   not matched. Words naming several projects, or a turn reached by a message PPM or a manager already passed on
-//!   once, go to the PPM Assistant instead. The project a message came straight from is not counted as named: saying
-//!   its name is answering it, not passing work on.
+//!   it, is passed on by PPM to another project's manager only when a message that reached the turn named that project
+//!   itself (`forProject`, or `about.task` a task of it) and the last words name it too ([`named_targets`]). A project
+//!   name merely written in the last words never picks a destination: "nhường máy cho Pex" in an answer to the
+//!   manager's own chat sent three answers to Pex's manager (ppm/536). The manager's own project and the project a
+//!   message came straight from (saying its name is answering it) never count. A name counts as written, whatever its
+//!   case, as a word of its own (not inside `ppm-rs`, a URL or a path); `ppm/396` names `ppm`. Several named projects,
+//!   or a turn reached by a message PPM or a manager already passed on once, go to the PPM Assistant instead, with the
+//!   project(s) named, never one guessed from the words.
 //!
-//! The rules are pure ([`TurnRouting::on_event`], [`mentioned`]); [`pass_on`] and [`start`] are the live wiring.
+//! The rules are pure ([`TurnRouting::on_event`], [`named_targets`]); [`pass_on`] and [`start`] are the live wiring.
 use super::route::{self, Routed, Via};
 use crate::{
     api,
@@ -40,8 +42,6 @@ pub(crate) const READ_ONLY_TOOLS: [&str; 10] = [
     "session_status", "session_schedule_list", "design_screenshot", "design_share_list", "vault_list", "vault_read",
     "ppm_task_list", "ppm_task_get", "ppm_task_project", "manager_spec_status",
 ];
-/// Project names shorter than this are never matched in a turn's last words.
-pub(crate) const MIN_NAME_CHARS: usize = 3;
 const MAX_TRACKED: usize = 2000;
 const MAX_INBOUND: usize = 5;
 const BODY_CHARS: usize = 1500;
@@ -58,6 +58,8 @@ const USER_WORDS: &str = "<ppm-user-words-v1>";
 pub(crate) struct Origin {
     pub project: String,
     pub task: Option<String>,
+    /// The chat whose message opened the turn and named the project, for the log line of what follows it.
+    pub from_chat: String,
 }
 
 /// A message from another chat that reached the turn.
@@ -70,6 +72,25 @@ pub(crate) struct Inbound {
     pub body: String,
     /// It was itself passed on by a manager or by PPM (`kind: routed`, via `forward` or `auto`).
     pub passed_on: bool,
+    /// The project its block names as the one the work is for (`forProject`), as written.
+    pub for_project: Option<String>,
+    /// The task its block's `about` names, as written.
+    pub task: Option<String>,
+}
+
+/// A project a message that reached the turn named itself, and how: what the safety net may pass the turn on to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Named {
+    pub project: String,
+    /// The chat whose message named it.
+    pub by_chat: String,
+    /// `forProject`, or `about.task <ref>`.
+    pub how: String,
+}
+
+/// A chat id cut to its first 8 characters, as log lines name chats.
+pub(crate) fn id8(id: &str) -> String {
+    id.chars().take(8).collect()
 }
 
 /// A turn that ended the way the safety net looks at: another chat's message reached it, nothing was done through a
@@ -146,13 +167,14 @@ fn cut(text: &str, max: usize) -> String {
 /// none: the receiver's own work stays its own, and what it hands down or reports carries no other project (ppm/507).
 pub(crate) fn origin_of(meta: &Value) -> Option<Origin> {
     let task = meta["about"]["task"].as_str().map(str::to_owned);
+    let from_chat = meta["sessionId"].as_str().unwrap_or_default().to_owned();
     if let Some(p) = meta["forProject"].as_str().filter(|p| !p.trim().is_empty()) {
-        return Some(Origin { project: p.to_owned(), task });
+        return Some(Origin { project: p.to_owned(), task, from_chat });
     }
     if meta["kind"] == "manager" && meta["crossProject"] == true {
         let p = meta["projectName"].as_str().filter(|p| !p.trim().is_empty())?;
         let (task_project, _) = task.as_deref()?.trim().rsplit_once('/')?;
-        return task_project.trim().eq_ignore_ascii_case(p).then(|| Origin { project: p.to_owned(), task });
+        return task_project.trim().eq_ignore_ascii_case(p).then(|| Origin { project: p.to_owned(), task, from_chat });
     }
     None
 }
@@ -213,6 +235,8 @@ impl TurnRouting {
                                     title: meta["title"].as_str().unwrap_or_default().to_owned(),
                                     body: cut(body, BODY_CHARS),
                                     passed_on: meta["kind"] == "routed" && meta["via"] != "route",
+                                    for_project: meta["forProject"].as_str().map(str::to_owned),
+                                    task: meta["about"]["task"].as_str().map(str::to_owned),
                                 });
                             }
                         }
@@ -300,15 +324,40 @@ fn names(text_lower: &str, name: &str) -> bool {
     false
 }
 
-/// The registered projects other than `own` that `text` names, in the order given.
-pub(crate) fn mentioned(text: &str, projects: &[String], own: &str) -> Vec<String> {
-    let lower = text.to_lowercase();
-    projects
-        .iter()
-        .filter(|p| p.chars().count() >= MIN_NAME_CHARS && !p.eq_ignore_ascii_case(own))
-        .filter(|p| names(&lower, p))
-        .cloned()
-        .collect()
+/// The registered project a message's block named itself: `forProject`, else the project of the task its `about`
+/// names (`ppm/396`). Never read from the message's words.
+fn named_by(m: &Inbound, projects: &[String]) -> Option<(String, String)> {
+    let registered = |name: &str| projects.iter().find(|p| p.eq_ignore_ascii_case(name.trim())).cloned();
+    if let Some(p) = m.for_project.as_deref().and_then(registered) {
+        return Some((p, "forProject".to_owned()));
+    }
+    let task = m.task.as_deref()?.trim();
+    let (name, number) = task.rsplit_once('/')?;
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    registered(name).map(|p| (p, format!("about.task {task}")))
+}
+
+/// Where the safety net may pass an ended turn on to: the registered projects other than `own` that a message reaching
+/// the turn named itself ([`named_by`]) and that the last words name too, in the order the messages came. A project a
+/// message came straight from is left out (naming it is answering it); one a manager or PPM passed on is not, so the
+/// loop guard of `route::deliver` and the Assistant still see it.
+pub(crate) fn named_targets(e: &Ended, projects: &[String], own: &str) -> Vec<Named> {
+    let lower = e.final_text.to_lowercase();
+    let answered: Vec<&str> = e.inbound.iter().filter(|m| !m.passed_on).map(|m| m.project.as_str()).collect();
+    let mut out: Vec<Named> = Vec::new();
+    for m in &e.inbound {
+        let Some((project, how)) = named_by(m, projects) else { continue };
+        let skip = project.eq_ignore_ascii_case(own)
+            || answered.iter().any(|a| a.eq_ignore_ascii_case(&project))
+            || out.iter().any(|n| n.project == project)
+            || !names(&lower, &project);
+        if !skip {
+            out.push(Named { project, by_chat: m.session_id.clone(), how });
+        }
+    }
+    out
 }
 
 /// What PPM passes on: the manager's last words, then the messages that reached its turn, each with who wrote it; at
@@ -322,26 +371,24 @@ pub(crate) fn passed_text(e: &Ended) -> String {
     cut(&out, crate::ai_messages::message_assistant::TEXT_MAX - 1)
 }
 
-/// The safety net for one ended turn: when it is a manager's and its last words name exactly one other project, PPM
-/// passes it on there (or to the PPM Assistant when it cannot). Answers what it did, `None` when nothing applied.
+/// The safety net for one ended turn: when it is a manager's and a message that reached it named exactly one other
+/// project that its last words name too ([`named_targets`]), PPM passes it on there (or to the PPM Assistant when it
+/// cannot). Answers what it did, `None` when nothing applied.
 pub(crate) async fn pass_on(s: &Server, e: Ended) -> Option<Value> {
-    let (sid, text) = (e.session_id.clone(), e.final_text.clone());
-    let found = api::db(s.clone(), move |db| {
+    let sid = e.session_id.clone();
+    let (own, projects) = api::db(s.clone(), move |db| {
         let Some(me) = manager_for_session(db, &sid)? else { return Ok(None) };
         let projects: Vec<String> = db.prepare("SELECT name FROM projects ORDER BY sort_order, name")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(Some(mentioned(&text, &projects, &me.project_name)))
+        Ok(Some((me.project_name, projects)))
     })
     .await
     .ok()
     .flatten()?;
-    // Naming the project a message came straight from is answering it ("told QL Nxsys", "Pex's notice noted"), not
-    // passing work on: those names are left out, so a status line wakes nobody (ppm/507). Words a manager or PPM passed
-    // on as "yours" are not left out: refusing them still reaches the Assistant.
-    let answered: Vec<&str> = e.inbound.iter().filter(|m| !m.passed_on).map(|m| m.project.as_str()).collect();
-    let found: Vec<String> = found.into_iter().filter(|p| !answered.iter().any(|a| a.eq_ignore_ascii_case(p))).collect();
-    if found.is_empty() {
+    let named = named_targets(&e, &projects, &own);
+    if named.is_empty() {
         return None;
     }
+    let found: Vec<String> = named.iter().map(|n| n.project.clone()).collect();
     let body = passed_text(&e);
     let came_from: Vec<String> = e.inbound.iter().map(|m| m.project.clone()).filter(|p| !p.is_empty()).collect();
     let once = e.inbound.iter().any(|m| m.passed_on);
@@ -349,17 +396,27 @@ pub(crate) async fn pass_on(s: &Server, e: Ended) -> Option<Value> {
         // Passed on once already: a second pass is the user's to decide, through the Assistant.
         [project] if once => {
             let about = json!({"forProject": project});
-            let told = route::to_assistant(s, &e.session_id, &body, about, "that manager got it passed on from another project and says it is a third one's, so PPM does not pass it again").await;
+            let told = route::to_assistant(s, &e.session_id, &body, about, "that manager got it passed on from another project and a message that reached it names a third one, so PPM does not pass it again").await;
             json!({"state": "handed_to_assistant", "assistant": told})
         }
         [project] => route::deliver(s, Routed { sender: &e.session_id, project, text: &body, about: None, via: Via::Auto, forwarded_from: None, came_from }).await,
         several => {
             let about = json!({"forProjects": several});
-            let told = route::to_assistant(s, &e.session_id, &body, about, "that manager's last words name several projects, so PPM could not tell which one").await;
+            let told = route::to_assistant(s, &e.session_id, &body, about, "the messages that reached that manager's turn name several projects, and its last words name them too, so PPM could not tell which one").await;
             json!({"state": "handed_to_assistant", "assistant": told})
         }
     };
-    plog!(Info, "ai-messages", &e.session_id, "turn ended naming {:?} with nothing sent: {}", found, out["state"].as_str().unwrap_or("?"));
+    let why: Vec<String> = named.iter().map(|n| format!("{} named by chat {} ({})", n.project, id8(&n.by_chat), n.how)).collect();
+    plog!(
+        Info,
+        "ai-messages",
+        &e.session_id,
+        "turn of manager chat {} ended with nothing sent; passed to {:?}: {}; because {}",
+        id8(&e.session_id),
+        found,
+        out["state"].as_str().unwrap_or("?"),
+        why.join("; ")
+    );
     Some(out)
 }
 
@@ -461,7 +518,7 @@ mod tests {
         let t = TurnRouting::default();
         let manager = "Watch the DM.\n\n<ppm-from-session-v1>\nh\n{\"version\":1,\"sessionId\":\"m\",\"projectName\":\"ppm\",\"title\":\"QL PPM\",\"kind\":\"manager\",\"crossProject\":true,\"about\":{\"task\":\"ppm/396\"}}\n</ppm-from-session-v1>";
         t.on_event(&delivered(&t, "nx", manager), str::to_owned);
-        assert_eq!(t.origin(&["nx"]), Some(Origin { project: "ppm".into(), task: Some("ppm/396".into()) }));
+        assert_eq!(t.origin(&["nx"]), Some(Origin { project: "ppm".into(), task: Some("ppm/396".into()), from_chat: "m".into() }));
         t.on_event(&delivered(&t, "nx", REPORT), str::to_owned);
         assert_eq!(t.origin(&["other", "nx"]).map(|o| o.project), Some("ppm".into()), "the first one keeps it");
         t.on_event(&ended("nx", "ok"), str::to_owned);
@@ -484,7 +541,7 @@ mod tests {
         assert_eq!(origin_of(&meta(Value::Null)), None, "a notice: pause for the install");
         assert_eq!(origin_of(&meta(json!({"card": "c1"}))), None, "a card is no task");
         assert_eq!(origin_of(&meta(json!({"task": "pex/12"}))), None, "a task of the receiver's project is the receiver's own work");
-        assert_eq!(origin_of(&meta(json!({"task": "PPM/396"}))), Some(Origin { project: "ppm".into(), task: Some("PPM/396".into()) }));
+        assert_eq!(origin_of(&meta(json!({"task": "PPM/396"}))), Some(Origin { project: "ppm".into(), task: Some("PPM/396".into()), from_chat: String::new() }));
         let routed = json!({"version": 1, "projectName": "nxsys", "kind": "routed", "forProject": "ppm"});
         assert_eq!(origin_of(&routed).map(|o| o.project), Some("ppm".into()), "a named forProject still counts");
     }
@@ -507,21 +564,98 @@ mod tests {
         assert!(!t.on_event(&ended("mgr", "web's"), str::to_owned).unwrap().inbound[0].passed_on, "a chat's own routed report is not a pass");
     }
 
+    fn inbound(project: &str, passed_on: bool, for_project: Option<&str>, task: Option<&str>) -> Inbound {
+        Inbound {
+            session_id: format!("{project}-chat-0001"),
+            project: project.into(),
+            title: "t".into(),
+            body: "b".into(),
+            passed_on,
+            for_project: for_project.map(str::to_owned),
+            task: task.map(str::to_owned),
+        }
+    }
+    fn turn(text: &str, inbound: Vec<Inbound>) -> Ended {
+        Ended { session_id: "mgr".into(), final_text: text.into(), inbound }
+    }
+    fn projects() -> Vec<String> {
+        ["affiliate-video", "pex", "ppm", "nxsys", "ai"].iter().map(|s| s.to_string()).collect()
+    }
+    fn targets(e: &Ended, own: &str) -> Vec<String> {
+        named_targets(e, &projects(), own).into_iter().map(|n| n.project).collect()
+    }
+
+    /// ppm/536, 27/12 11:28 and 15:29 UK: the affiliate-video manager answered its own chat's report on video 14 with
+    /// words that said "nhường máy cho Pex", and PPM passed the answer to Pex's manager. A name in the words alone never
+    /// picks a destination.
+    #[test]
+    fn a_project_named_only_in_the_last_words_is_never_a_destination() {
+        let child = inbound("affiliate-video", false, None, None);
+        let words = "Bìa video 14 ổn, đăng lúc 19:00. Render video 13 dời sang 22:00 để nhường máy cho Pex.";
+        assert!(targets(&turn(words, vec![child.clone()]), "affiliate-video").is_empty());
+        assert!(targets(&turn("Việc này thuộc PPM, không phải của mình.", vec![child.clone()]), "affiliate-video").is_empty(), "nor a refusal naming one");
+        let own_task = inbound("affiliate-video", false, None, Some("affiliate-video/14"));
+        assert!(targets(&turn(words, vec![own_task]), "affiliate-video").is_empty(), "a task of its own project names no other");
+    }
+
+    /// The second hop of 15:29 UK: Pex's manager got the answer PPM passed on (forProject its own) and said it was not
+    /// its business, naming PPM; PPM told the Assistant with forProject "ppm", a project neither side belongs to.
+    #[test]
+    fn a_refused_pass_names_no_third_project_from_the_words() {
+        let passed = inbound("affiliate-video", true, Some("pex"), None);
+        let words = "Không phải việc của Pex: lỗi PPM chuyển nhầm, Affiliate Video tự lo.";
+        assert!(targets(&turn(words, vec![passed]), "pex").is_empty());
+    }
+
+    #[test]
+    fn only_a_project_a_message_named_itself_and_the_words_name_too_is_a_destination() {
+        // Another project's manager wrote about a task of a third project, and the last words say it is that one's.
+        let about_pex = inbound("ppm", false, None, Some("PEX/12"));
+        let e = turn("pex/12 là việc của Pex, không phải Nxsys.", vec![about_pex.clone()]);
+        assert_eq!(named_targets(&e, &projects(), "nxsys"), vec![Named { project: "pex".into(), by_chat: "ppm-chat-0001".into(), how: "about.task PEX/12".into() }]);
+        assert!(targets(&turn("Đã ghi nhận.", vec![about_pex.clone()]), "nxsys").is_empty(), "named by the message, not by the words: no pass");
+        let for_pex = inbound("nxsys", false, Some("Pex"), None);
+        assert_eq!(targets(&turn("Pex's, not ours", vec![for_pex]), "ai"), vec!["pex".to_owned()], "forProject, in any case");
+        // The manager's own project, the project the message came from, and names PPM does not know never count.
+        assert!(targets(&turn("ours: nxsys", vec![inbound("ppm", false, Some("nxsys"), None)]), "nxsys").is_empty());
+        assert!(targets(&turn("answered ppm", vec![inbound("ppm", false, None, Some("ppm/396"))]), "nxsys").is_empty());
+        assert!(targets(&turn("web's", vec![inbound("ppm", false, Some("web"), Some("web/1"))]), "nxsys").is_empty());
+        assert!(targets(&turn("pex", vec![inbound("ppm", false, None, Some("pex/abc"))]), "nxsys").is_empty(), "no task reference");
+        // Two messages naming the same project count once; two projects are both returned (the Assistant decides).
+        let both = vec![about_pex.clone(), about_pex.clone(), inbound("nxsys", false, Some("affiliate-video"), None)];
+        assert_eq!(targets(&turn("pex and affiliate-video", both), "ai"), vec!["pex".to_owned(), "affiliate-video".to_owned()]);
+    }
+
+    /// The origin and the messages of a finished turn are gone: a later turn the manager's own chat opened carries none.
+    #[test]
+    fn nothing_of_an_earlier_turn_is_left_for_the_next_one() {
+        let t = TurnRouting::default();
+        let for_pex = "Ask Pex.\n\n<ppm-from-session-v1>\nh\n{\"version\":1,\"sessionId\":\"q1\",\"projectName\":\"ppm\",\"title\":\"QL\",\"kind\":\"routed\",\"crossProject\":true,\"via\":\"route\",\"forProject\":\"pex\"}\n</ppm-from-session-v1>";
+        t.on_event(&delivered(&t, "av", for_pex), str::to_owned);
+        assert_eq!(t.origin(&["av"]).map(|o| (o.project, o.from_chat)), Some(("pex".into(), "q1".into())));
+        t.on_event(&tool("av", "mcp__ppm-sessions__send_to_session"), str::to_owned);
+        assert_eq!(t.on_event(&ended("av", "Asked Pex."), str::to_owned), None);
+        let child = "Thumbnail 14 done.\n\n<ppm-from-session-v1>\nh\n{\"version\":1,\"sessionId\":\"yt\",\"projectName\":\"affiliate-video\",\"title\":\"YT UK\"}\n</ppm-from-session-v1>";
+        t.on_event(&delivered(&t, "av", child), str::to_owned);
+        assert_eq!(t.origin(&["av"]), None, "no origin left over");
+        let e = t.on_event(&ended("av", "OK, nhường máy cho Pex tới 22:00."), str::to_owned).expect("looked at");
+        assert_eq!(e.inbound.len(), 1, "only the child's report: {:?}", e.inbound);
+        assert!(targets(&e, "affiliate-video").is_empty());
+    }
+
     #[test]
     fn names_are_matched_whole_and_in_any_case_never_guessed() {
-        let projects: Vec<String> = ["nxsys", "ppm", "web", "ai", "ppm-rs"].iter().map(|s| s.to_string()).collect();
+        let named = |text: &str, name: &str| names(&text.to_lowercase(), name);
         let real = "Việc này thuộc chat quản lý dự án PPM, không phải Nxsys, nên em không làm gì";
-        assert_eq!(mentioned(real, &projects, "nxsys"), vec!["ppm".to_owned()]);
-        assert_eq!(mentioned("Thuộc ppm/396.", &projects, "nxsys"), vec!["ppm".to_owned()]);
-        assert_eq!(mentioned("That is PPM's work.", &projects, "nxsys"), vec!["ppm".to_owned()]);
-        assert_eq!(mentioned("Hand it to PPM.", &projects, "nxsys"), vec!["ppm".to_owned()]);
-        assert!(mentioned("Đã ghi nhận, không cần làm gì thêm.", &projects, "nxsys").is_empty());
-        assert!(mentioned("the ppmx build and appm", &projects, "nxsys").is_empty(), "inside another word");
-        assert!(mentioned("AI said so", &projects, "nxsys").is_empty(), "too short to match");
-        assert_eq!(mentioned("built on ppm-rs today", &projects, "nxsys"), vec!["ppm-rs".to_owned()], "the hyphenated name, not ppm");
-        assert!(mentioned("see github.com/hienlh/ppm/pull/12 and C:\\Users\\PC\\ppm\\src", &projects, "nxsys").is_empty(), "URLs and paths");
-        assert!(mentioned("file ppm.db and api.ppm.dev", &projects, "nxsys").is_empty(), "file and host names");
-        assert_eq!(mentioned("ppm and web both", &projects, "nxsys"), vec!["ppm".to_owned(), "web".to_owned()]);
+        assert!(named(real, "ppm") && named(real, "nxsys"));
+        assert!(named("Thuộc ppm/396.", "ppm"));
+        assert!(named("That is PPM's work.", "ppm"));
+        assert!(named("Hand it to PPM.", "ppm"));
+        assert!(!named("Đã ghi nhận, không cần làm gì thêm.", "ppm"));
+        assert!(!named("the ppmx build and appm", "ppm"), "inside another word");
+        assert!(named("built on ppm-rs today", "ppm-rs") && !named("built on ppm-rs today", "ppm"), "the hyphenated name, not ppm");
+        assert!(!named("see github.com/hienlh/ppm/pull/12 and C:\\Users\\PC\\ppm\\src", "ppm"), "URLs and paths");
+        assert!(!named("file ppm.db and api.ppm.dev", "ppm"), "file and host names");
         assert_eq!(session_tool("mcp__ppm-sessions__send_to_session"), Some("send_to_session"));
         assert_eq!(session_tool("ppm_sessions:report_reply"), Some("report_reply"));
         assert_eq!(session_tool("Bash"), None);
