@@ -257,10 +257,12 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
             onOpenChat={() => openCardManagerChat(current)} openChatDisabled={!current.sessionId} busy={dismissing}
             onDismiss={() => void dismiss(current)} dismissable={current.status !== "open" || DISMISSABLE_CARD_KINDS.includes(current.kind)}
             onSnooze={snooze.toggle} snoozable={snooze.snoozable} snoozeOpen={snooze.menuOpen} snoozeMenu={snooze.menu} />
-          <div className="min-h-0 flex-1" key={current.id} data-waiting-detail={current.id}>
+          {/* A column: the line above a finished card takes its own height and the card the rest, so the card's bottom row
+              (actions and reply field) is never pushed below the window. */}
+          <div className="flex min-h-0 flex-1 flex-col" key={current.id} data-waiting-detail={current.id}>
             <CardReplyHostContext.Provider value={host}><CardWindowContext.Provider value={win}>
-              {linkId && current.status !== "open" && <p className="px-4 py-2 text-sm text-text-secondary" data-finished-card="">{isAwaitingCard(current) ? "You answered this card · the manager's answer comes as a new card" : "Finished request"}</p>}
-              {current.status === "open" && isDecisionCard(current) ? <WaitingDecisionCard card={current} /> : <AssistantCard card={current} onCard={changed} />}
+              {linkId && current.status !== "open" && <p className="shrink-0 px-4 py-2 text-sm text-text-secondary" data-finished-card="">{isAwaitingCard(current) ? "You answered this card · the manager's answer comes as a new card" : "Finished request"}</p>}
+              <div className="min-h-0 flex-1">{current.status === "open" && isDecisionCard(current) ? <WaitingDecisionCard card={current} /> : <AssistantCard card={current} onCard={changed} />}</div>
             </CardWindowContext.Provider></CardReplyHostContext.Provider>
           </div></>
           : <div className="relative flex flex-1 flex-col items-center justify-center gap-1.5 p-8 text-center" data-waiting-empty="">
