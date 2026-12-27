@@ -108,6 +108,15 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   assert.ok((await win.locator("[data-finished-card]").innerText()).includes("the manager's answer comes as a new card"), "it says what comes next");
   assert.ok((await win.locator("[data-waiting-detail]").innerText()).includes("Ủa đợt này ko có new feature gì à?"), "the reply on the card");
   await shot("awaiting-card");
+  // The answered card's bottom row (its actions and reply field) is shown whole, inside the detail and the screen: the line
+  // above the card must not push it down out of sight.
+  const fit = await win.locator("[data-waiting-detail]").evaluate((detail) => {
+    const pane = detail.getBoundingClientRect();
+    const row = detail.querySelector("[data-card-actions]")?.getBoundingClientRect();
+    return row ? { paneBottom: pane.bottom, rowTop: row.top, rowBottom: row.bottom, screen: window.innerHeight } : null;
+  });
+  assert.ok(fit, "the card has its bottom row");
+  assert.ok(fit.rowBottom <= fit.paneBottom + 0.5 && fit.rowBottom <= fit.screen + 0.5 && fit.rowTop < fit.rowBottom, `the bottom row is shown whole: ${JSON.stringify(fit)}`);
   // A card answers the reply: the row leaves the section.
   sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at) VALUES('${idOf(4)}','done','${esc(project)}','${manager}','Two new features this round','Body','${esc(JSON.stringify({ replyTo: { cardId: idOf(2), replyId: "r2", title: "Release notes for 0.27" } }))}','open',${Date.now()},${Date.now()})`);
   await pg.reload();
