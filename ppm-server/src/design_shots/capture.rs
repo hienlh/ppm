@@ -60,7 +60,7 @@ pub(crate) struct CapturedShot {
     pub(crate) png: Vec<u8>,
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -91,7 +91,7 @@ pub(crate) fn shot_request_allowed(url: &str, own_prefix: &str) -> bool {
             .is_some_and(|h| DESIGN_CDN_HOSTS.contains(&h))
 }
 
-fn content_url(base: &str, token: &str, slug: &str, file: &str) -> String {
+pub(crate) fn content_url(base: &str, token: &str, slug: &str, file: &str) -> String {
     let encoded = file
         .split('/')
         .map(|seg| utf8_percent_encode(seg, JS_ENCODE_URI_COMPONENT).to_string())
@@ -155,7 +155,7 @@ pub(crate) async fn prune_shots(dir: &Path, now_ms: i64) {
     }
 }
 
-async fn wait_load_event(
+pub(crate) async fn wait_load_event(
     cdp: &Arc<CdpConnection>,
     load_rx: &mut tokio::sync::broadcast::Receiver<crate::web_browser::cdp::CdpEvent>,
     session_id: &str,
@@ -198,18 +198,18 @@ async fn wait_load_event(
     }
 }
 
-async fn render_png(
+/// Fails every request the page makes that `shot_request_allowed` refuses, for as long as the
+/// returned guard lives. Must be installed before the page navigates; covers frames of the page.
+pub(crate) async fn install_request_guard(
     cdp: &Arc<CdpConnection>,
     session_id: &str,
-    url: &str,
     own_prefix: &str,
-    settle: Duration,
-) -> Result<(Vec<u8>, u32), String> {
+) -> Result<AbortOnDrop, String> {
     let mut guard_rx = cdp.subscribe();
     let cdp_guard = cdp.clone();
     let sid_guard = session_id.to_owned();
     let prefix_guard = own_prefix.to_owned();
-    let _guard_task = AbortOnDrop(tokio::spawn(async move {
+    let guard_task = AbortOnDrop(tokio::spawn(async move {
         loop {
             match guard_rx.recv().await {
                 Ok(ev) => {
@@ -261,7 +261,17 @@ async fn render_png(
         Duration::from_secs(20),
     )
     .await?;
+    Ok(guard_task)
+}
 
+async fn render_png(
+    cdp: &Arc<CdpConnection>,
+    session_id: &str,
+    url: &str,
+    own_prefix: &str,
+    settle: Duration,
+) -> Result<(Vec<u8>, u32), String> {
+    let _guard = install_request_guard(cdp, session_id, own_prefix).await?;
     render_guarded(cdp, session_id, url, own_prefix, settle).await
 }
 
@@ -381,7 +391,7 @@ async fn render_guarded(
     Ok((png, height))
 }
 
-fn variants_of_summary(design: &Value) -> Vec<(String, String)> {
+pub(crate) fn variants_of_summary(design: &Value) -> Vec<(String, String)> {
     if let Some(arr) = design["variants"].as_array().filter(|a| !a.is_empty()) {
         return arr
             .iter()
@@ -410,16 +420,20 @@ pub(crate) async fn capture_design_shots_with(
     let srv = s.clone();
     let proj_path = project_path.to_owned();
     let slug_owned = slug.to_owned();
-    let (design_dir, design) = tokio::task::spawn_blocking(move || {
+    let (design_dir, design, hidden) = tokio::task::spawn_blocking(move || {
         let dir = crate::design_comments::resolve_design_dir(&srv, &proj_path, &slug_owned)?;
         let summary = crate::design_crud::store::get(&dir, &slug_owned)?;
-        Ok::<_, crate::design_comments::model::Refusal>((dir, summary))
+        let hidden = crate::design_crud::store::hidden_variants(&dir, &slug_owned)?;
+        Ok::<_, crate::design_comments::model::Refusal>((dir, summary, hidden))
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|r| r.message)?;
 
-    let all = variants_of_summary(&design);
+    // The canvas shows at most five variants, but design.json may list more: a page the canvas
+    // hides can still be named here, while "every variant" means the ones the canvas shows.
+    let shown = variants_of_summary(&design);
+    let all: Vec<(String, String)> = shown.iter().cloned().chain(hidden).collect();
     let wanted_non_empty = wanted.filter(|w| !w.is_empty());
     if let Some(w) = wanted_non_empty {
         let missing: Vec<&str> = w
@@ -438,8 +452,13 @@ pub(crate) async fn capture_design_shots_with(
                 .map(|(f, _)| f.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let warnings = design["variantWarnings"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                .filter(|w| !w.is_empty())
+                .map_or_else(String::new, |w| format!(" design.json warnings: {w}"));
             return Err(format!(
-                "Design \"{slug}\" has no variant {quoted}; its variants are {avail}."
+                "Design \"{slug}\" has no variant {quoted}; its variants are {avail}.{warnings}"
             ));
         }
     }
@@ -448,7 +467,7 @@ pub(crate) async fn capture_design_shots_with(
             .into_iter()
             .filter(|(f, _)| w.iter().any(|name| name == f))
             .collect(),
-        None => all,
+        None => shown,
     };
     if variants.len() > MAX_SHOTS_PER_CALL {
         return Err(format!(
@@ -579,6 +598,20 @@ pub(crate) async fn capture_design_shots_with(
             capture_deadline.as_secs()
         )),
     }
+}
+
+/// The variant files design.json lists that the canvas does not show; empty when none or unreadable.
+async fn hidden_variant_files(s: &Server, project_path: &str, slug: &str) -> Vec<String> {
+    let (srv, proj, slug) = (s.clone(), project_path.to_owned(), slug.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let dir = crate::design_comments::resolve_design_dir(&srv, &proj, &slug).ok()?;
+        crate::design_crud::store::hidden_variants(&dir, &slug).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(|v| v.into_iter().map(|(f, _)| f).collect())
+    .unwrap_or_default()
 }
 
 pub(crate) fn format_mcp_result(project_name: &str, shots: &[CapturedShot]) -> Value {
@@ -716,7 +749,22 @@ pub(crate) async fn mcp_call(
     )
     .await
     {
-        Ok(shots) => Ok(format_mcp_result(&project_name, &shots)),
+        Ok(shots) => {
+            let mut result = format_mcp_result(&project_name, &shots);
+            if wanted.is_none() {
+                let hidden = hidden_variant_files(&s, &project_path, slug).await;
+                if !hidden.is_empty() {
+                    result["content"].as_array_mut().unwrap().push(json!({
+                        "type": "text",
+                        "text": format!(
+                            "design.json also lists {}, which the canvas does not show (it shows five variants), so they were not rendered. Name them in `variants` to render them.",
+                            hidden.join(", ")
+                        ),
+                    }));
+                }
+            }
+            Ok(result)
+        }
         Err(msg) => Ok(text_result(&format!("No screenshot was taken: {msg}"), true)),
     }
 }

@@ -2,13 +2,17 @@
   {
     "name": "design_check",
     "title": "Check the design canvas",
-    "description": "Check the live design canvas open in the user's browser and report what is wrong with the rendered page: grid items pushed into implicit tracks, content overflowing the page or cut off by a parent, elements squeezed to nothing, blocks drawn over each other, and script or loading errors. Also returns the frame size and, unless screenshot is false, a screenshot. Call it after changing the design and fix every finding before saying you are done. Needs the design's tab to be open in PPM.",
+    "description": "Check the rendered design page and report what is wrong with it: grid items pushed into implicit tracks, content overflowing the page or cut off by a parent, elements squeezed to nothing, blocks drawn over each other, and script or loading errors. Also returns the frame size and, unless screenshot is false, a screenshot you can look at. Call it after changing the design and fix every finding before saying you are done. It uses the design's canvas when that tab is open in PPM; otherwise (or when you name a `file`) PPM renders the page itself in a headless browser, so you never need a server or browser of your own. To see a variant, pass its file name.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "screenshot": {
           "type": "boolean",
-          "description": "Include a screenshot of the canvas (default true)."
+          "description": "Include a screenshot of the page (default true)."
+        },
+        "file": {
+          "type": "string",
+          "description": "A variant file of this design to check and picture (e.g. \"variant-2.html\"; any file design.json lists). Default: the open canvas, else the design's entry page."
         }
       },
       "additionalProperties": false

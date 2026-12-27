@@ -11,7 +11,7 @@ use crate::design_preview::slug_ok;
 pub const FILE: &str = "design.json";
 pub const DEFAULT_ENTRY: &str = "index.html";
 const MAX_TITLE: usize = 120;
-const MAX_VARIANTS: usize = 5;
+pub const MAX_VARIANTS: usize = 5;
 const MAX_VARIANT_LABEL: usize = 40;
 const OWN: [&str; 5] = ["title", "kind", "entry", "createdAt", "updatedAt"];
 
@@ -133,8 +133,19 @@ fn shown(v: &str) -> String {
     out
 }
 pub type Variants = (Vec<(String, String)>, Vec<String>);
-/// `parseDesignVariants`: every bad entry is dropped with a warning; entry 1 is always the entry page.
+/// `parseDesignVariants`: every bad entry is dropped with a warning; entry 1 is always the entry
+/// page, and the canvas shows at most `MAX_VARIANTS`.
 pub fn parse_variants(value: Option<&J>, entry: &str) -> Variants {
+    let (mut list, mut warnings) = parse_variants_uncapped(value, entry);
+    if list.len() > MAX_VARIANTS {
+        warnings.push(format!("design.json lists {} variants; only the first {MAX_VARIANTS} are shown.", list.len()));
+        list.truncate(MAX_VARIANTS);
+    }
+    (list, warnings)
+}
+/// Every well-formed variant design.json lists, past the canvas's cap too: `design_screenshot`
+/// and `design_check` may name a page the canvas does not show.
+pub fn parse_variants_uncapped(value: Option<&J>, entry: &str) -> Variants {
     let entry_item = |label: String| (entry.to_owned(), label);
     let mut warnings = Vec::new();
     let list_in = match value {
@@ -174,9 +185,5 @@ pub fn parse_variants(value: Option<&J>, entry: &str) -> Variants {
         _ => {}
     }
     list[0].0 = entry.to_owned();
-    if list.len() > MAX_VARIANTS {
-        warnings.push(format!("design.json lists {} variants; only the first {MAX_VARIANTS} are shown.", list.len()));
-        list.truncate(MAX_VARIANTS);
-    }
     (list, warnings)
 }

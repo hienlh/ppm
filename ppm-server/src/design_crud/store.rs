@@ -110,6 +110,20 @@ pub fn summarize(dir: &Path, slug: &str, m: &Manifest) -> Result<(i64, Value), R
     Ok((updated, out))
 }
 
+/// The variants design.json lists past the canvas's cap, in order, that exist as files: the canvas
+/// does not show them, but `design_screenshot` and `design_check` can still name them.
+pub fn hidden_variants(dir: &Path, slug: &str) -> Result<Vec<(String, String)>, Refusal> {
+    let (m, _, _) = load(dir, slug)?;
+    let (all, _) = manifest::parse_variants_uncapped(m.extra.iter().find(|(k, _)| k == "variants").map(|(_, v)| v), &m.entry);
+    let mut out = Vec::new();
+    for v in all.into_iter().skip(manifest::MAX_VARIANTS) {
+        if regular(&dir.join(&v.0))?.is_some() {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
 pub fn get(dir: &Path, slug: &str) -> Result<Value, Refusal> {
     Ok(summarize(dir, slug, &load(dir, slug)?.0)?.1)
 }

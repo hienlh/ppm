@@ -314,6 +314,16 @@ fn print_page(mut html: String, slides: bool) -> String {
 }
 
 impl Tokens {
+    /// A canvas-purpose token: pages come back with the design bridge, so a headless browser can
+    /// ask them to run the canvas self-check.
+    pub(crate) fn mint_canvas(&self, dir: PathBuf, slug: &str) -> Result<String, Failure> {
+        let (cap, _) = self.issue_at(dir, slug, "canvas", None, now())?;
+        Ok(cap.token)
+    }
+    /// Ends a token early (a check that is over has no use for its 30 minutes).
+    pub(crate) fn revoke(&self, token: &str) {
+        self.0.lock().unwrap().retain(|c| c.token != token);
+    }
     pub(crate) fn mint_standalone(&self, dir: PathBuf, slug: &str) -> Result<String, Failure> {
         let (cap, _) = self.issue_at(dir, slug, "standalone", None, now())?;
         Ok(cap.token)
@@ -407,6 +417,15 @@ impl Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_revoked_token_stops_serving_at_once() {
+        let store = Tokens::default();
+        let token = store.mint_canvas(PathBuf::from("/designs/sample"), "sample").ok().unwrap();
+        assert!(store.resolve_at(&token, now()).is_some());
+        store.revoke(&token);
+        assert!(store.resolve_at(&token, now()).is_none());
+    }
+
     #[test]
     fn canvas_rotates_and_old_token_expires_at_hard_cap() {
         const MINUTE: u64 = 60000;
