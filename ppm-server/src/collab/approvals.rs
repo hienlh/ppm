@@ -577,4 +577,43 @@ mod tests {
             assert_eq!(task.await.unwrap(), Outcome::Allowed(expect.into()), "offered={offered} until={until}");
         }
     }
+
+    /// ppm/479: the browser card is a grant the browser call makes itself on any Allow. Nothing here widens
+    /// `allow_session`: no other kind (a browser, create, message or escalation card) turns into it from Telegram or an
+    /// Assistant card, even when the press asks for "until the task closes", and a card that did not offer it refuses it.
+    #[tokio::test]
+    async fn only_a_pair_limit_card_with_a_task_ever_becomes_allow_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let _chat = s.chats.insert_test_handle(&s, "proj", proj.clone(), "chat-3", "thinking");
+        let task = json!({"id":"t-1","ref":"nx/464","title":"DR"});
+        let cards = [
+            json!({"kind":"browser","url":"https://example.com","grantHours":4}),
+            json!({"kind":"create","title":"x","task":"y","projectName":"proj"}),
+            json!({"kind":"message","targetSessionId":"t1","targetTitle":"DR","message":"hi","task":task.clone(),"projectName":"proj"}),
+            json!({"kind":"escalation","targetSessionId":"t1","targetTitle":"DR","message":"hi","task":task}),
+        ];
+        for input in cards {
+            for by in ["telegram", "assistant_card"] {
+                let (s2, i2) = (s.clone(), input.clone());
+                // The caller offers allow_session = true: even then these kinds keep a plain Allow.
+                let call = tokio::spawn(async move { request(&s2, "proj", "chat-3", i2, true).await });
+                let id = first_pending(&s, "chat-3").await;
+                assert!(s.collab_approvals.settle_from_server(&s, &["chat-3"], &id, true, false, true, by), "{} by {by} settles", input["kind"]);
+                assert_eq!(call.await.unwrap(), Outcome::Allowed("allow_once".into()), "{} by {by}", input["kind"]);
+            }
+        }
+        // The browser card does not offer allow_session: pressing it in PPM is refused, not remembered.
+        let (s2, input) = (s.clone(), json!({"kind":"browser","url":null,"grantHours":4}));
+        let call = tokio::spawn(async move { request(&s2, "proj", "chat-3", input, false).await });
+        let id = first_pending(&s, "chat-3").await;
+        let refused = answer(State(s.clone()), Path(id.clone()), Bytes::from_static(br#"{"answer":"allow_session"}"#)).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(s.collab_approvals.has(&id), "the card still waits");
+        let ok = answer(State(s.clone()), Path(id), Bytes::from_static(br#"{"answer":"allow_once"}"#)).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(call.await.unwrap(), Outcome::Allowed("allow_once".into()));
+    }
 }

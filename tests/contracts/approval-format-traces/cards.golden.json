@@ -796,7 +796,7 @@
    "name": "collab browser",
    "deciding": {
     "kind": "endpoint",
-    "title": "Let this chat drive PPM's web browser",
+    "title": "Let this chat drive PPM's web browser for 4 hours",
     "facts": [
      {
       "label": "First page",
@@ -805,6 +805,10 @@
      {
       "label": "What it can do",
       "value": "Open pages, read them, click and type, on its own tab of PPM's browser"
+     },
+     {
+      "label": "How long",
+      "value": "One Allow covers this whole chat for 4 hours (or until PPM restarts, if that comes first). It asks no more in that time, and you can take it back by asking the PPM Assistant to revoke it"
      },
      {
       "label": "Logins",
@@ -816,7 +820,7 @@
     "complete": true
    },
    "formatted": {
-    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Let this chat drive PPM's web browser</b>\n<b>First page:</b> https://example.com\n<b>What it can do:</b> Open pages, read them, click and type, on its own tab of PPM's browser\n<b>Logins:</b> Sites the browser is signed in to are signed in for the AI too",
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Let this chat drive PPM's web browser for 4 hours</b>\n<b>First page:</b> https://example.com\n<b>What it can do:</b> Open pages, read them, click and type, on its own tab of PPM's browser\n<b>How long:</b> One Allow covers this whole chat for 4 hours (or until PPM restarts, if that comes first). It asks no more in that time, and you can take it back by asking the PPM Assistant to revoke it\n<b>Logins:</b> Sites the browser is signed in to are signed in for the AI too",
     "allow": true
    }
   },

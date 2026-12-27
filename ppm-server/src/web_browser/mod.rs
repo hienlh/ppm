@@ -4,6 +4,7 @@ pub mod ai_control;
 pub mod cdp;
 pub mod egress;
 pub mod files;
+pub mod grant_asks;
 pub mod host;
 pub mod input_queue;
 pub mod locate;

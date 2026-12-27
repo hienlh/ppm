@@ -165,26 +165,42 @@ await runPaired("AI browser tab tools", async (kit) => {
   const viewer = await openViewer();
 
   try {
-    // 5a. Deny approval card (and verify a second concurrent call while pending gets busy refusal).
+    // The card's input without the wording the Rust server adds (how many hours one Allow lasts).
+    const shape = (card) => { const { grantHours, ...input } = card.input; return { tool: card.tool, input }; };
+    // 5a. Deny approval card. A second call from the chat while it waits: the reference refuses it as busy, Rust
+    // shares the card, so the call ends with the same refusal once the card is denied. Either way it is an error.
     const denyCall = callTool("browser_open", { url: "http://example.test/denied" });
     const denyCard = await nextApproval();
-    rec("5a. deny card shape", { tool: denyCard.tool, input: denyCard.input });
-    rec("5a. busy while pending", await callTool("browser_snapshot", {}));
+    rec("5a. deny card shape", shape(denyCard));
+    const secondCall = callTool("browser_snapshot", {});
+    // Rust: the second call reads the chat's rows before it joins the card; denying first would close the card's slot.
+    if (label === "rust") await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (label !== "rust") rec("5a. second call refused while pending", { isError: (await secondCall).isError });
     assert.equal((await call("POST", `/api/sessions-collab/approvals/${denyCard.requestId}`, { answer: "deny" }))[0], 200);
     rec("5a. deny result", await denyCall);
+    if (label === "rust") {
+      const shared = await secondCall;
+      assert.equal(shared.isError, true, "rust: the second call is refused with the card");
+      assert.ok(shared.content[0]?.text?.includes("The user said no"), "rust: it reads the same refusal");
+      rec("5a. second call refused while pending", { isError: shared.isError });
+    }
 
-    // 5b. allow_once succeeds once and does NOT grant the session.
+    // 5b. allow_once succeeds. The reference lets it cover that one call; Rust takes any Allow as the whole chat's.
     const onceCall = callTool("browser_open", { url: "http://example.test/once" });
     const onceCard = await nextApproval();
-    rec("5b. allow_once card shape", { tool: onceCard.tool, input: onceCard.input });
+    rec("5b. allow_once card shape", shape(onceCard));
     assert.equal((await call("POST", `/api/sessions-collab/approvals/${onceCard.requestId}`, { answer: "allow_once" }))[0], 200);
     rec("5b. allow_once result", await onceCall);
 
-    // 5c. Next call asks again; allow_session remembers the chat so subsequent calls ask no card.
-    const sessCall = callTool("browser_open", { url: "http://example.test/page-a" });
-    const sessCard = await nextApproval();
-    assert.equal((await call("POST", `/api/sessions-collab/approvals/${sessCard.requestId}`, { answer: "allow_session" }))[0], 200);
-    rec("5c. allow_session result", await sessCall);
+    // 5c. The reference asks again and takes allow_session; Rust asks nothing (one Allow covers the chat).
+    if (label === "rust") {
+      rec("5c. allow_session result", await callTool("browser_open", { url: "http://example.test/page-a" }));
+    } else {
+      const sessCall = callTool("browser_open", { url: "http://example.test/page-a" });
+      const sessCard = await nextApproval();
+      assert.equal((await call("POST", `/api/sessions-collab/approvals/${sessCard.requestId}`, { answer: "allow_session" }))[0], 200);
+      rec("5c. allow_session result", await sessCall);
+    }
 
     // Viewer saw active AI control state and an AI-marked tab.
     assert.ok(await viewer.waitFor(() => viewer.msgs.some((m) => m.type === "ai" && m.active === true && m.heldByUser === false)));
@@ -265,7 +281,7 @@ await runPaired("AI browser tab tools", async (kit) => {
     rec("7c. refused after user pointer input", await callTool("browser_snapshot", {}));
 
     // 8. Documented deviation: turning aiControl off while an approval card is open (browser already running)
-    // must refuse on approval without recording allow_session or dispatching any CDP action on Rust.
+    // must refuse on approval without recording a grant or dispatching any CDP action on Rust.
     viewer.msgs.length = 0;
     viewer.send({ type: "ai.return" });
     assert.ok(await viewer.waitFor(() => viewer.msgs.some((m) => m.type === "ai" && m.heldByUser === false)));
@@ -302,7 +318,7 @@ await runPaired("AI browser tab tools", async (kit) => {
       assert.equal(midRevokeCard.input?.kind, "browser");
 
       assert.equal((await call("PUT", "/api/web-browser/settings", { enabled: true, aiControl: false }))[0], 200);
-      assert.equal((await call("POST", `/api/sessions-collab/approvals/${midRevokeCard.requestId}`, { answer: "allow_session" }))[0], 200);
+      assert.equal((await call("POST", `/api/sessions-collab/approvals/${midRevokeCard.requestId}`, { answer: label === "rust" ? "allow_once" : "allow_session" }))[0], 200);
       const midRevokeRes = await midRevokeCall;
       const delta = readCdpEvents().slice(cdpBefore);
 
@@ -318,7 +334,7 @@ await runPaired("AI browser tab tools", async (kit) => {
           0,
           "rust: no navigation sent after mid-card aiControl revoke",
         );
-        // Confirm allow_session was NOT granted: re-enabling aiControl still prompts a fresh approval card.
+        // Confirm no grant was made: re-enabling aiControl still prompts a fresh approval card.
         const againCall = callToolWith(chat2.mcpToken, "browser_open", { url: "http://example.test/after-re-enable" });
         const againCard = await nextApproval2();
         assert.equal(againCard.input?.url, "http://example.test/after-re-enable");

@@ -6,6 +6,7 @@
 //! every token), is looked up by its SHA-256, stays the same for as long as its session lives (a Claude query keeps the MCP config
 //! it started with), and goes when the session is deleted. A request that carries an `Origin` came from a browser and is refused.
 mod browser;
+mod browser_grant;
 pub(crate) mod codex_turns;
 mod journal;
 mod memory;

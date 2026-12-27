@@ -330,7 +330,7 @@ pub fn collab_approval_title(input: &serde_json::Map<String, Value>) -> String {
                 .unwrap_or("");
             format!("AI asks: {headline}")
         }
-        "browser" => "AI wants to use PPM's web browser".to_owned(),
+        "browser" => "AI wants to use PPM's web browser for this whole chat".to_owned(),
         "spec_manager" => "The manager chat asks to manage specs for you".to_owned(),
         _ => format!(
             "AI wants to message a session with more permissions: {}",
@@ -366,8 +366,8 @@ pub fn describe_approval_input(tool: &str, input: &Value) -> (Option<String>, Op
                 "Everything you can do in the Spec pane, until you revoke it in Settings".to_owned()
             }
             "browser" => match collab.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) {
-                Some(url) => format!("Drive PPM's web browser, starting at {url}"),
-                None => "Drive PPM's web browser".to_owned(),
+                Some(url) => format!("Drive PPM's web browser, starting at {url}. Allow covers this whole chat for {h} hours.", h = crate::web_browser::ai_control::AI_GRANT_HOURS),
+                None => format!("Drive PPM's web browser. Allow covers this whole chat for {h} hours.", h = crate::web_browser::ai_control::AI_GRANT_HOURS),
             },
             _ => format!("To: {}", s("targetTitle")),
         };
