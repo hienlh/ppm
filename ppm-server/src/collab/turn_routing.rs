@@ -572,6 +572,11 @@ mod tests {
         let words = "Bìa video 14 ổn, đăng lúc 19:00. Render video 13 dời sang 22:00 để nhường máy cho Pex.";
         assert!(targets(&turn(words, vec![child.clone()]), "affiliate-video").is_empty());
         assert!(targets(&turn("Việc này thuộc PPM, không phải của mình.", vec![child.clone()]), "affiliate-video").is_empty(), "nor a refusal naming one");
+        // 27/12 17:20 UK: QL Nxsys answered its own "Pension spec 42" chat, saying it stopped using PPM's browser; PPM
+        // passed that to QL PPM.
+        let pension = inbound("nxsys", false, None, None);
+        let words = "Chat Pension spec 42 đã thôi dùng trình duyệt PPM (browser_*), chuyển sang đọc file spec.";
+        assert!(targets(&turn(words, vec![pension]), "nxsys").is_empty());
         let own_task = inbound("affiliate-video", false, None, Some("affiliate-video/14"));
         assert!(targets(&turn(words, vec![own_task]), "affiliate-video").is_empty(), "a task of its own project names no other");
     }

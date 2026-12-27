@@ -310,6 +310,18 @@ async fn an_answer_to_the_managers_own_chat_that_names_a_project_stays_home() {
     assert!(inbox(&mut w.pex_in).is_empty(), "nothing reaches Pex's manager");
     assert!(inbox(&mut w.ppm_in).is_empty());
     assert!(for_assistant(&w.s).await.is_empty(), "nor the Assistant");
+
+    // 27/12 17:20 UK, the same family: the nxsys manager answered its own spec chat, which had stopped using PPM's
+    // browser, and PPM passed the answer to the ppm manager as "this project's work".
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"session_id": w.mgr_nx, "message": "Pension spec 42: browser_open keeps timing out, switching to the spec file."})).await;
+    assert!(!failed && out.get("routedTo").is_none(), "{out}");
+    let report = inbox(&mut w.nx_in);
+    heard(message_in(&w.mgr_nx, &report[0]));
+    let words = "Chat Pension spec 42 đã thôi dùng trình duyệt PPM (browser_*), chuyển sang đọc file spec.";
+    let ended = heard(turn_ends(&w.mgr_nx, words)).expect("looked at");
+    assert_eq!(turn_routing::pass_on(&w.s, ended).await, None, "PPM is named in the words, by no message");
+    assert!(inbox(&mut w.ppm_in).is_empty(), "nothing reaches the ppm manager");
+    assert!(for_assistant(&w.s).await.is_empty());
 }
 
 /// What the net is still for: another project's manager wrote about a task of a third project (pex/12), the nxsys
