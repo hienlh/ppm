@@ -498,6 +498,8 @@ pub struct WebBrowserState {
     restream_lock: Arc<tokio::sync::Mutex<()>>,
     pub nonces: Arc<NonceStore>,
     pub downloads: Arc<DownloadManager>,
+    /// The browser card a chat's AI waits on, shared by that chat's simultaneous calls (ppm/479).
+    pub asks: Arc<super::grant_asks::GrantAsks>,
     frame_seq: Arc<AtomicU32>,
 }
 
@@ -509,6 +511,7 @@ impl Default for WebBrowserState {
             restream_lock: Arc::new(tokio::sync::Mutex::new(())),
             nonces: Arc::new(NonceStore::default()),
             downloads: Arc::new(DownloadManager::default()),
+            asks: Arc::default(),
             frame_seq: Arc::new(AtomicU32::new(0)),
         }
     }
@@ -591,8 +594,24 @@ impl WebBrowserState {
         self.inner.lock().unwrap().ai_control.is_granted(session_id)
     }
 
+    /// Lets the chat use the browser for [`super::ai_control::AI_GRANT_TTL_MS`] (memory only: a restart ends it).
     pub fn ai_grant(&self, session_id: &str) {
         self.inner.lock().unwrap().ai_control.grant(session_id);
+    }
+
+    /// The grants running now: (chat id, when each ends in ms since the epoch), the soonest end first.
+    pub fn ai_grants(&self) -> Vec<(String, i64)> {
+        self.inner.lock().unwrap().ai_control.grants_at(now_ms())
+    }
+
+    /// Ends one chat's grant; false when it had none running.
+    pub fn ai_revoke(&self, session_id: &str) -> bool {
+        self.inner.lock().unwrap().ai_control.revoke(session_id)
+    }
+
+    /// Ends every grant; how many were running.
+    pub fn ai_revoke_all(&self) -> usize {
+        self.inner.lock().unwrap().ai_control.revoke_all()
     }
 
     pub(crate) fn has_dialog(&self, session_id: &str) -> bool {

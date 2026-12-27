@@ -3,7 +3,8 @@
 //!
 //! Governed by Settings → Web Browser (`enabled` + `aiControl`) and `PPM_WEB_BROWSER`, not by
 //! Settings → Tools. A chat's first call asks the user on a `ppm:session_collab` approval card
-//! (`kind: "browser"`); `"allow_session"` is remembered in memory until PPM restarts.
+//! (`kind: "browser"`); one Allow, wherever it is pressed, lets that whole chat use the browser for a few hours
+//! (`browser_grant.rs`), and calls that arrive while the card waits share it.
 use crate::{
     api::{self, Failure},
     mcp_http::text_result,
@@ -136,7 +137,7 @@ fn str_arg(v: Option<&Value>, max_utf16: usize) -> Option<&str> {
     (s.encode_utf16().count() <= max_utf16).then_some(s)
 }
 
-async fn read_wb_setting(s: &Server) -> Result<Value, Failure> {
+pub(super) async fn read_wb_setting(s: &Server) -> Result<Value, Failure> {
     api::db(s.clone(), |db| {
         let raw: Option<String> = db
             .query_row("SELECT value FROM settings WHERE key='web_browser'", [], |r| r.get(0))
@@ -202,34 +203,8 @@ async fn call_within(
     };
 
     let (orig_id, project, title) = session_info(s, session).await?;
-    if !s.web_browser.ai_is_granted(&orig_id) {
-        let unattended = s
-            .chats
-            .turn_origin(&project, &orig_id)
-            .or_else(|| s.chats.any_turn_origin(session)).is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended);
-        if unattended {
-            return Ok(text_result(crate::assistant::full_mode::UNATTENDED_REFUSAL, true));
-        }
-        let card = json!({
-            "kind": "browser",
-            "url": url,
-        });
-        log_info!("web-browser", "{tool}: asking the user (session {orig_id})");
-        let asked_at = std::time::Instant::now();
-        let asked = crate::collab::approvals::ask(s, &project, &orig_id, card, true).await;
-        log_info!("web-browser", "{tool}: card {} after {} ms (session {orig_id})", if asked.is_ok() { "answered" } else { "ended unanswered" }, asked_at.elapsed().as_millis());
-        match asked {
-            Ok(answer) => {
-                let fresh_wb = read_wb_setting(s).await?;
-                if let Some(off) = unavailable(&fresh_wb) {
-                    return Ok(text_result(off, true));
-                }
-                if answer == "allow_session" {
-                    s.web_browser.ai_grant(&orig_id);
-                }
-            }
-            Err(message) => return Ok(text_result(&message, true)),
-        }
+    if let Some(text) = super::browser_grant::ensure(s, &project, &orig_id, session, tool, url).await? {
+        return Ok(text_result(&text, true));
     }
 
     if !s.web_browser.ai_begin(&orig_id, title) {

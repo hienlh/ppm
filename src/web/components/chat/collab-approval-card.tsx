@@ -12,7 +12,7 @@ import { useState } from "react";
 import { ShieldAlert } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { answerCollabApproval, providerLabel } from "@/lib/session-collab-client";
-import { answerLabel, pairLimitCountText, workKindText } from "@/lib/session-collab-card-text";
+import { answerLabel, browserGrantHours, pairLimitCountText, workKindText } from "@/lib/session-collab-card-text";
 import {
   sessionCollabAnswersFor, type SessionCollabAnswer, type SessionCollabApprovalInput,
 } from "../../../shared/session-collab";
@@ -53,7 +53,7 @@ function heading(input: SessionCollabApprovalInput): string {
   }
   if (input.kind === "org") return input.action === "create_agent" ? "The AI wants to create an agent" : "The AI wants to change an agent";
   if (input.kind === "message") return `The Assistant wants to message a chat in ${input.projectName}`;
-  if (input.kind === "browser") return "The AI wants to use PPM's web browser";
+  if (input.kind === "browser") return "The AI wants to use PPM's web browser for this whole chat";
   if (input.kind === "design_share") return `The AI wants to share the design ${input.design}`;
   if (input.kind === "tool_action") return TOOL_ACTION_HEADINGS[input.tool] ?? "The AI wants to change something in PPM";
   if (input.kind === "mode") {
@@ -204,7 +204,11 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
         <p className="text-xs text-text-primary">
           It opens pages, reads them, clicks and types on its own tab. You watch it in the Browser window and can take it back at any time.
         </p>
-        <p className="text-xs text-text-subtle">Sites that browser is signed in to are signed in for the AI too. Allow for this chat lasts until PPM restarts.</p>
+        <p className="text-xs font-medium text-text-primary">
+          One Allow covers this whole chat for {browserGrantHours(input)} hours (or until PPM restarts, if that comes first): it asks no more in that time.
+          Ask the PPM Assistant to revoke it any time.
+        </p>
+        <p className="text-xs text-text-subtle">Sites that browser is signed in to are signed in for the AI too.</p>
       </>
     );
   }

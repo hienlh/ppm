@@ -304,11 +304,18 @@ fn collab_parts(input: &Value) -> (String, Vec<(String, String)>, String, Option
             None,
         ),
         "browser" => (
-            "Let this chat drive PPM's web browser".to_owned(),
+            format!("Let this chat drive PPM's web browser for {} hours", crate::web_browser::ai_control::AI_GRANT_HOURS),
             [
                 fact("First page", &input["url"]),
                 vec![
                     ("What it can do".to_owned(), "Open pages, read them, click and type, on its own tab of PPM's browser".to_owned()),
+                    (
+                        "How long".to_owned(),
+                        format!(
+                            "One Allow covers this whole chat for {h} hours (or until PPM restarts, if that comes first). It asks no more in that time, and you can take it back by asking the PPM Assistant to revoke it",
+                            h = crate::web_browser::ai_control::AI_GRANT_HOURS
+                        ),
+                    ),
                     ("Logins".to_owned(), "Sites the browser is signed in to are signed in for the AI too".to_owned()),
                 ],
             ]

@@ -3,14 +3,21 @@
  * button label, the pair-limit card's count and a create card's kind of work. Kept apart from the card component so they are
  * tested without React.
  */
-import type {
-  SessionCollabAnswer, SessionCollabApprovalInput, SessionCollabCreateApproval, SessionCollabPairLimitApproval,
+import {
+  BROWSER_GRANT_HOURS_DEFAULT,
+  type SessionCollabAnswer, type SessionCollabApprovalInput, type SessionCollabCreateApproval, type SessionCollabPairLimitApproval,
 } from "../../shared/session-collab";
 
 export function answerLabel(input: SessionCollabApprovalInput, answer: SessionCollabAnswer): string {
   if (answer === "deny") return "Deny";
   if (answer === "allow_session") return input.kind === "pair_limit" && input.task ? `Allow until ${input.task.ref} closes` : "Allow for this session";
+  if (input.kind === "browser") return `Allow this chat for ${browserGrantHours(input)} hours`;
   return input.kind === "pair_limit" ? `Allow ${input.grant} more` : "Allow once";
+}
+
+/** How many hours one Allow on a browser card lasts, as the card says it. */
+export function browserGrantHours(input: { grantHours?: number }): number {
+  return typeof input.grantHours === "number" && input.grantHours > 0 ? input.grantHours : BROWSER_GRANT_HOURS_DEFAULT;
 }
 
 /**

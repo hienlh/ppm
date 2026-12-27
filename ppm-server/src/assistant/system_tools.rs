@@ -33,6 +33,8 @@ pub(crate) const TOOLS: &[&str] = &[
     "codex_usage_curve",
     "background_work",
     "heavy_queue",
+    "browser_grants",
+    "browser_grant_revoke",
 ];
 
 pub(crate) const SYSTEM_TOOL_MAX_BYTES: usize = 32 * 1024;
@@ -234,6 +236,8 @@ pub(crate) async fn call(s: &Server, session: &str, name: &str, args: &Value) ->
         "codex_usage_curve" => super::codex_quota_tools::curve(s, &args).await,
         "background_work" => super::background_work_tool::call(s, &args).await,
         "heavy_queue" => super::heavy_queue_tool::call(s, &args).await,
+        "browser_grants" => super::browser_grant_tool::list(s).await,
+        "browser_grant_revoke" => super::browser_grant_tool::revoke(s, &args).await,
         _ => Err(format!("Unknown system tool: {name}")),
     }
 }

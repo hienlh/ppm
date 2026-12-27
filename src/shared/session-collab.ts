@@ -228,14 +228,20 @@ export interface SessionCollabOrgApproval {
 
 /**
  * A chat's AI asks to drive PPM's own web browser (a Chrome on the host, shown in a PPM window);
- * shown in the asking chat at its first browser call. Allowing for this chat lasts until PPM
- * restarts; the user can take the browser back in its window at any time.
+ * shown in the asking chat at its first browser call. The one Allow covers the whole chat for
+ * `grantHours` hours (until PPM restarts if that comes first), however it is pressed; the user can
+ * take the browser back in its window at any time and revoke the permission through the PPM Assistant.
  */
 export interface SessionCollabBrowserApproval {
   kind: "browser";
   /** The address the first call opens, when it opens one. */
   url: string | null;
+  /** How many hours one Allow lasts; absent on a card from an older server. */
+  grantHours?: number;
 }
+
+/** How long one Allow on a browser card lasts when the card does not say (the server's own default). */
+export const BROWSER_GRANT_HOURS_DEFAULT = 4;
 
 /**
  * An AI (the PPM Assistant, or a manager chat for its own project) or the `ppm chat mode` command
@@ -380,7 +386,8 @@ export function sessionCollabAnswersFor(card: SessionCollabApprovalKind | Sessio
     return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" || card === "mode" || card === "design_share" || card === "tool_action" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
   }
   if (card.kind === "pair_limit") return card.task ? SESSION_COLLAB_ANSWERS : ONCE_OR_DENY;
-  if (card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager" || card.kind === "design_share" || card.kind === "tool_action") return ONCE_OR_DENY;
+  // One Allow is already the whole chat's: there is no second, wider answer to offer.
+  if (card.kind === "browser" || card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager" || card.kind === "design_share" || card.kind === "tool_action") return ONCE_OR_DENY;
   return card.kind === "create" && (card.askedBy === "assistant" || !!card.moreRightsThanCreator) ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
 }
 
