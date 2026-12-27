@@ -20,7 +20,6 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
