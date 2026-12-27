@@ -77,6 +77,16 @@ const miu = await chat("__assistant__", "Miu");
 for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending ?? []) await call("POST", "/api/feature-intros/" + encodeURIComponent(intro.id) + "/answer", { answer: "off" });
 setAssistant({ ai_messaging_level: "managers", ai_messaging_per_hour: 30 });
 
+// A signed-in page at one size (the browser is launched once, at the first screen check).
+const openPage = async (width, height) => {
+  const ctx = await browser.newContext({ viewport: { width, height }, serviceWorkers: "block" });
+  await ctx.addInitScript(({ t }) => {
+    localStorage.setItem("ppm-auth-token", t);
+    localStorage.setItem("ppm-onboarding-v1", JSON.stringify({ version: 1, status: "dismissed", completed: [], skipped: [] }));
+  }, { t: token });
+  return { ctx, pg: await ctx.newPage() };
+};
+
 // A user message typed into a chat, over the chat's own socket (origin: the user).
 const say = (project, id, content) => new Promise((done, fail) => {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/project/${project}/chat/${id}?providerId=claude&token=${encodeURIComponent(token)}`);
@@ -151,16 +161,40 @@ await say("alpha", alpha, CALL("ppm-sessions", "message_manager", { project: "be
 assert.ok(["started", "queued"].includes(resultJson(lastCall("message_manager")).state));
 ok("a real loop pauses at the 8th answer, the held message is on the card, the user writing reopens");
 
-// The card's button reopens it too, and the chat whose message was held is told to send it again.
+// The card's button reopens it too, and the chat whose message was held is told to send it again. The card is shot on
+// a 390px phone and on the desktop, then its button is pressed for real on the desktop.
 loop = await pingPong("second");
 assert.equal(resultJson(loop[9]).state, "refused");
 const [cardRow] = pauseCard();
 const heldBy = loop[9].sid;
-const [status] = await call("POST", `/api/assistant/cards/${cardRow.id}/resume-pair`);
-assert.equal(status, 200);
+browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
+for (const [device, width, height] of [["phone", 390, 844], ["desktop", 1440, 900]]) {
+  const { ctx, pg } = await openPage(width, height);
+  await pg.goto(`${base}/waiting?card=${cardRow.id}`, { waitUntil: "domcontentloaded" });
+  const resume = pg.getByRole("button", { name: "Let them keep talking" }).first();
+  try {
+    await resume.waitFor({ state: "visible", timeout: 30000 });
+    await waitFor(device + ": held message shown", async () => (await pg.locator("body").innerText()).includes("Held while paused"), 15000);
+  } catch (e) {
+    await pg.screenshot({ path: join(out, `${device}-FAIL-pause-card.png`) }).catch(() => {});
+    writeFileSync(join(out, `${device}-FAIL-pause-card.txt`), await pg.locator("body").innerText().catch(() => ""));
+    throw e;
+  }
+  const text = await pg.locator("body").innerText();
+  assert.ok(text.includes("they kept answering each other") && text.includes("PINGPONG 0"), device + ": the card says what happened and what was held");
+  assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1), false, device + ": no sideways scroll");
+  await pg.screenshot({ path: join(out, `${device}-ai-pair-pause-card.png`) });
+  if (device === "desktop") {
+    await resume.click();
+    await waitFor("the pause card resolved by its button", () => pauseCard().length === 0);
+    await pg.screenshot({ path: join(out, `${device}-ai-pair-pause-card-after.png`) });
+  }
+  await ctx.close();
+}
 assert.equal(pauseCard().length, 0);
+assert.equal(one(`SELECT json_extract(answer_json,'$.note') FROM assistant_cards WHERE id='${cardRow.id}'`), "Let them keep talking");
 await waitFor("the sender of the held message was told", () => jsonl("inputs.jsonl").find((i) => i.sid === heldBy && i.text.includes("The user let you keep talking")));
-ok("Let them keep talking reopens the pair and tells the sender to resend");
+ok("Let them keep talking (pressed on the desktop) reopens the pair and tells the sender to resend; card shot on desktop and 390px");
 
 // 5. A card's `needs`: to another project (direct, the level allows it) and to the Assistant.
 await say("alpha", alpha, CALL("ppm-sessions", "report_to_assistant", { kind: "failed", title: "Blocked: Beta's design chat", body: "Not ours to open.", needs: { from: "beta", ask: "Open design chat d637 for the user." } }));
@@ -197,14 +231,8 @@ assert.match(lastCall("message_assistant").result.content[0].text, /in the last 
 ok("level off and the hourly cap refuse");
 
 // Screens.
-browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
 for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]]) {
-  const ctx = await browser.newContext({ viewport: { width, height }, serviceWorkers: "block" });
-  await ctx.addInitScript(({ t }) => {
-    localStorage.setItem("ppm-auth-token", t);
-    localStorage.setItem("ppm-onboarding-v1", JSON.stringify({ version: 1, status: "dismissed", completed: [], skipped: [] }));
-  }, { t: token });
-  const pg = await ctx.newPage();
+  const { ctx, pg } = await openPage(width, height);
   const overflow = async () => pg.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
 
   // A screen check that times out leaves its screenshot and the page's text behind.
