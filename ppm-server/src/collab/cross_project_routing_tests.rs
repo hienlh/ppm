@@ -193,11 +193,11 @@ async fn a_watch_chats_report_on_another_projects_task_reaches_that_projects_man
     assert!(ppm.len() == 1 && ppm[0].contains("wait until Monday"), "{ppm:?}");
 }
 
-/// The origin travels by cause, with nobody naming it: the ppm manager asks nxsys about ppm/396; in the turn that
-/// message opens, the nxsys manager hands the watch down without naming any project; in the turn that opens, the watch
-/// chat reports up without naming any project either, and the report reaches the ppm manager.
+/// ppm/507: the ppm manager asks nxsys about ppm/396. In the turn that opens, the nxsys manager's own report up (to no
+/// chat) follows that origin to the ppm manager. What it hands down carries the project only when it names it: handed
+/// down plainly, the watch chat's turn is nxsys's own, and its reports stay with the nxsys manager.
 #[tokio::test]
-async fn the_origin_of_a_turn_follows_what_it_hands_down_and_what_comes_back_up() {
+async fn the_origin_of_a_turn_reaches_its_own_reports_but_not_what_it_hands_down_unnamed() {
     let mut w = world(true).await;
 
     let (out, failed) = message_manager(&w.s, &w.mgr_ppm, json!({
@@ -215,23 +215,56 @@ async fn the_origin_of_a_turn_follows_what_it_hands_down_and_what_comes_back_up(
     assert!(!failed, "{out}");
     let handed = inbox(&mut w.slack_in);
     assert_eq!(handed.len(), 1, "{handed:?}");
-    assert!(handed[0].contains("\"forProject\":\"ppm\"") && handed[0].contains("ppm/396"), "the origin rides along: {}", handed[0]);
+    assert!(!handed[0].contains("forProject") && !handed[0].contains("ppm/396"), "nothing named, nothing carried: {}", handed[0]);
     heard(message_in(&w.slack, &handed[0]));
 
     let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"session_id": w.mgr_nx, "message": THANG_REPLY})).await;
     assert!(!failed, "{out}");
+    assert!(out.get("routedTo").is_none(), "the watch chat's report stays at home: {out}");
+    assert!(inbox(&mut w.nx_in).iter().any(|m| m.contains(THANG_REPLY)));
+    assert!(inbox(&mut w.ppm_in).is_empty());
+
+    // The nxsys manager's own report, in the turn ppm's message opened, follows the origin with its task.
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.mgr_nx, json!({"message": "Thang replied: the branch is frozen."})).await;
+    assert!(!failed, "{out}");
     assert_eq!(out["routedTo"]["project"], "ppm", "{out}");
     let ppm = inbox(&mut w.ppm_in);
-    assert!(ppm.len() == 1 && ppm[0].contains(THANG_REPLY) && ppm[0].contains("ppm/396"), "{ppm:?}");
-
-    // Naming one's own project keeps a message at home, origin or not.
-    let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"session_id": w.mgr_nx, "message": "Slack token renewed.", "for_project": "nxsys"})).await;
-    assert!(!failed, "{out}");
-    assert!(inbox(&mut w.nx_in).iter().any(|m| m.contains("Slack token renewed.")));
-    assert!(inbox(&mut w.ppm_in).is_empty());
+    assert!(ppm.len() == 1 && ppm[0].contains("branch is frozen") && ppm[0].contains("ppm/396"), "{ppm:?}");
 
     heard(turn_ends(&w.slack, "Reported."));
     heard(turn_ends(&w.mgr_nx, "Handed to the watch chat."));
+}
+
+/// ppm/507, 26/12 12:26–12:56 UK: the ppm manager told Pex's manager to pause for an install (a notice, no task). Pex's
+/// manager forwarded it down; later its chats' reports on Pex's own research reached the ppm manager, and its status
+/// line naming ppm was passed there by itself. Now: the notice opens no ppm turn, what is handed down carries nothing,
+/// the reports stay home, and a last line naming the project the notice came from wakes nobody.
+#[tokio::test]
+async fn a_notice_from_another_manager_never_marks_the_work_it_reaches_as_that_projects() {
+    let mut w = world(true).await;
+    let (out, failed) = message_manager(&w.s, &w.mgr_ppm, json!({"project": "nxsys", "text": "PPM installs a new build in 10 minutes: pause your chats until I say."})).await;
+    assert!(!failed, "{out}");
+    let notice = inbox(&mut w.nx_in);
+    heard(message_in(&w.mgr_nx, &notice[0]));
+    assert_eq!(TRACKER.origin(&[w.mgr_nx.as_str()]), None, "a notice gives the turn no other project");
+
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.mgr_nx, json!({"session_id": w.slack, "message": "Pause: PPM installs in 10 minutes."})).await;
+    assert!(!failed, "{out}");
+    let handed = inbox(&mut w.slack_in);
+    assert!(!handed[0].contains("forProject"), "{}", handed[0]);
+    heard(message_in(&w.slack, &handed[0]));
+    let (out, failed) = send_to_session(&w.s, "nxsys", &w.slack, json!({"session_id": w.mgr_nx, "message": "Research on source 3 checked: two claims hold."})).await;
+    assert!(!failed && out.get("routedTo").is_none(), "{out}");
+    assert!(inbox(&mut w.ppm_in).is_empty(), "nothing of nxsys's own work reaches the ppm manager");
+    heard(turn_ends(&w.slack, "Paused."));
+
+    // The nxsys manager's turn: the notice reached it, it acted on nothing PPM watches, and its last words name ppm.
+    let ended = heard(turn_ends(&w.mgr_nx, "Paused all chats for PPM's install; told the watch chat."));
+    if let Some(ended) = ended {
+        assert_eq!(turn_routing::pass_on(&w.s, ended).await, None, "naming the project the notice came from is answering it");
+    }
+    assert!(inbox(&mut w.ppm_in).is_empty());
+    assert!(for_assistant(&w.s).await.is_empty(), "the Assistant is not woken by a status line");
 }
 
 /// 25/12 01:05 UK, word for word: the nxsys manager's turn, opened by the Slack watch chat's report, ends with "this is

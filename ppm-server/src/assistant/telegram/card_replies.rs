@@ -100,6 +100,10 @@ pub trait Actions: Send + Sync {
     fn lesson(&self, _item: &str, _action: &str, _target: &str) -> BoxFut<Result<String, String>> {
         Box::pin(async { Err("lessons are not available".into()) })
     }
+    /// A pause card's "Let them keep talking": reopens the two AI chats (`ai_messages::pairs::resume`).
+    fn resume_pair(&self, _id: &str) -> BoxFut<Result<(), String>> {
+        Box::pin(async { Err("not available here".into()) })
+    }
 }
 
 /// A build with no card store behind it: no message shows a card.
@@ -461,6 +465,13 @@ impl CardReplies {
                 }
                 Err(f) if f.error == "already_answered" => "This card was already answered or dismissed.".into(),
                 Err(f) => units_prefix(f.question.as_deref().unwrap_or(&f.error), TOAST_MAX_UNITS),
+            },
+            "resume_pair" => match self.actions.resume_pair(&press.card_id).await {
+                Ok(()) => {
+                    drop_group();
+                    "They can keep talking now; PPM told them to resend what was held.".into()
+                }
+                Err(e) => units_prefix(&e, TOAST_MAX_UNITS),
             },
             "ok" | "choose" | "send_choices" => {
                 // The card is checked again by the action (still open, still offering this choice): a code outlives

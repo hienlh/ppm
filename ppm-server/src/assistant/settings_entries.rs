@@ -42,10 +42,11 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out, which `write_assistant` therefore
 /// leaves out when unchanged. The instructions, providers and MCP servers are kept too when left out (ppm/398), but
 /// `write_assistant` still sends them as stored.
-const KEPT_WHEN_UNNAMED: [&str; 31] = [
+const KEPT_WHEN_UNNAMED: [&str; 34] = [
     "digest", "quiet_hours", "timezone", "timezone_secondary", "watched_machines", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai", "card_lint", "card_weekly_stats", "card_queue",
     "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget", "ai_messaging_level", "ai_messaging_per_hour",
+    "ai_pair_cap", "ai_pair_cap_assistant", "ai_pair_reopen_minutes",
     "full_mode_uncapped", "full_mode_escalation", "telegram_script_approval",
 ];
 
@@ -503,6 +504,28 @@ fn assistant_rows() -> Vec<Entry> {
         )
         .when(|before, after| matches!((before.as_f64(), after.as_f64()), (Some(b), Some(a)) if a > b), "when it raises the limit")
         .reason("It bounds how often a manager can wake the Assistant on its own"),
+        // The loop guard between two AI chats (`ai_messages::pairs`): letting them talk longer asks, holding them sooner does not.
+        assistant_row(
+            "ai_pair_cap", "Answers back and forth two manager chats may trade before PPM pauses them", direct,
+            int(crate::ai_messages::pairs::CAP_MIN, crate::ai_messages::pairs::CAP_MAX, "answers"),
+            |s| json!(crate::ai_messages::pairs::cap(s)), |s, v| s[crate::ai_messages::pairs::CAP_KEY] = v.clone(),
+        )
+        .when(crate::ai_messages::pairs::cap_raised, "when it raises the limit")
+        .reason("It decides how long two AI chats may answer each other without you before PPM stops a loop"),
+        assistant_row(
+            "ai_pair_cap_assistant", "Answers back and forth a manager chat and I may trade before PPM pauses us", direct,
+            int(crate::ai_messages::pairs::CAP_MIN, crate::ai_messages::pairs::CAP_MAX, "answers"),
+            |s| json!(crate::ai_messages::pairs::cap_assistant(s)), |s, v| s[crate::ai_messages::pairs::CAP_ASSISTANT_KEY] = v.clone(),
+        )
+        .when(crate::ai_messages::pairs::cap_raised, "when it raises the limit")
+        .reason("It decides how long a manager and the Assistant may answer each other without you before PPM stops a loop"),
+        assistant_row(
+            "ai_pair_reopen_minutes", "Paused AI chats go on by themselves after (minutes, 0 = only when I say)", direct,
+            Spec::Int { min: 0, max: crate::ai_messages::pairs::REOPEN_MAX, unit: Some("minutes") },
+            |s| json!(crate::ai_messages::pairs::reopen_minutes(s)), |s, v| s[crate::ai_messages::pairs::REOPEN_KEY] = v.clone(),
+        )
+        .when(crate::ai_messages::pairs::reopen_loosened, "when paused chats go on sooner")
+        .reason("A paused loop starts again by itself after this time, without you"),
         assistant_row("instructions", "Instructions", card, text(INSTRUCTIONS_MAX_CHARS), |s| s["instructions"].clone(), |s, v| s["instructions"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.name", "Persona → Name", card, Spec::Text { max_length: 32, multiline: false }, |s| s["persona"]["name"].clone(), |s, v| s["persona"]["name"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.soul", "Persona → Personality", card, text(2000), |s| s["persona"]["soul"].clone(), |s, v| s["persona"]["soul"] = v.clone()).reason(TRUSTED_TEXT),
@@ -1080,6 +1103,27 @@ mod tests {
         assert_eq!((level.read)(&db), json!("off"));
         let body = (level.write)(&db, &json!("managers")).body;
         assert_eq!(body["ai_messaging_level"], "managers");
+    }
+
+    /// The loop guard between two AI chats (ppm/504): letting them talk longer, or go on sooner, asks on a card; holding
+    /// them sooner, or only on the user's word, is done at once. Each reads its default when unset.
+    #[test]
+    fn ai_pair_limits_ask_only_when_loosened() {
+        let db = scratch();
+        for (key, default) in [("assistant.ai_pair_cap", 8), ("assistant.ai_pair_cap_assistant", 16)] {
+            let cap = entry(&db, key);
+            assert_eq!((cap.read)(&db), json!(default), "{key}");
+            assert_eq!(change_tier(&cap, &json!(default), &json!(default + 4)), Tier::Card, "{key} raised");
+            assert_eq!(change_tier(&cap, &json!(default), &json!(4)), Tier::Direct, "{key} lowered");
+        }
+        let reopen = entry(&db, "assistant.ai_pair_reopen_minutes");
+        assert_eq!((reopen.read)(&db), json!(60));
+        assert_eq!(change_tier(&reopen, &json!(60), &json!(15)), Tier::Card, "sooner");
+        assert_eq!(change_tier(&reopen, &json!(0), &json!(60)), Tier::Card, "from only-the-user to a time");
+        assert_eq!(change_tier(&reopen, &json!(60), &json!(0)), Tier::Direct, "only the user");
+        assert_eq!(change_tier(&reopen, &json!(60), &json!(240)), Tier::Direct, "later");
+        let body = (reopen.write)(&db, &json!(0)).body;
+        assert_eq!(body["ai_pair_reopen_minutes"], 0);
     }
 
     /// The unattended-send budget is on for everyone until someone switches it off; switching it off asks.

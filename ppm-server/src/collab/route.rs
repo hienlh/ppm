@@ -229,6 +229,8 @@ pub(crate) async fn plan_send(s: &Server, project: &str, caller: &str, args: &Va
     let decided = api::db(s.clone(), move |db| {
         let mut about = about_in;
         let task_ref: Option<String> = about.as_ref().and_then(|a| a.get("task")).and_then(Value::as_str).map(str::to_owned);
+        // The destination comes from the turn's origin alone, the chat naming nothing.
+        let from_origin = for_project.is_none() && task_ref.is_none() && origin_in.is_some();
         let dest = if let Some(p) = &for_project {
             match project_named(db, p)? {
                 Some(name) => Some(name),
@@ -240,9 +242,6 @@ pub(crate) async fn plan_send(s: &Server, project: &str, caller: &str, args: &Va
                 Err(e) => return Ok(Err(e)),
             }
         } else if let Some(o) = &origin_in {
-            if let Some(task) = &o.task {
-                about.get_or_insert_with(Map::new).insert("task".into(), json!(task));
-            }
             Some(o.project.clone())
         } else {
             None
@@ -262,6 +261,16 @@ pub(crate) async fn plan_send(s: &Server, project: &str, caller: &str, args: &Va
                 _ => false,
             },
         };
+        // Work handed down inside the project carries another project only when the chat names it: a notice the turn
+        // got (and forwards) must not mark the children's later reports as that project's (ppm/507).
+        if from_origin && !to_manager {
+            return Ok(Ok((None, about, false)));
+        }
+        if from_origin {
+            if let Some(task) = origin_in.as_ref().and_then(|o| o.task.as_ref()) {
+                about.get_or_insert_with(Map::new).insert("task".into(), json!(task));
+            }
+        }
         // Only a manager reaches another project's manager of its own accord. Any other chat (a watch chat reading
         // outside text, say) routes only to the project its turn was opened for; else its own manager decides.
         if to_manager && !answers_a_wait && manager_for_session(db, &caller_id)?.is_none() && !allowed_for.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&dest)) {

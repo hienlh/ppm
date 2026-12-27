@@ -125,6 +125,16 @@ while True:
         if line.startswith("HOLD "):
             hold(float(line.split()[1]))
             continue
+        # `PINGPONG <k> <to> <back> <run>`: answer the manager of project <to> with the same line, k one lower and the two
+        # projects swapped, until k is 0. Two manager chats running on this CLI then answer each other k times on their
+        # own, with no user message in between: a real loop for the loop guard (ppm/504). <run> keeps two runs' words
+        # apart, so the second is no duplicate of the first.
+        if line.startswith("PINGPONG "):
+            parts = line.split()
+            k, to, back, run = int(parts[1]), parts[2], parts[3], (parts[4] if len(parts) > 4 else "run")
+            if k <= 0:
+                continue
+            line = "CALL ppm-sessions message_manager " + json.dumps({"project": to, "text": "PINGPONG %d %s %s %s" % (k - 1, back, to, run)})
         if not line.startswith("CALL "):
             continue
         _, server, tool, rest = line.split(" ", 3)

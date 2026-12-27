@@ -543,6 +543,20 @@ fn read_ai_messaging_per_hour(raw: Option<&Value>, errors: &mut Vec<String>) -> 
     }
 }
 
+/// A whole number from `min` to `max` under `key`; `default` when absent, and an error when it is anything else.
+fn read_whole(raw: &Map<String, Value>, key: &str, (min, max, default): (i64, i64, i64), errors: &mut Vec<String>) -> i64 {
+    match raw.get(key) {
+        None | Some(Value::Null) => default,
+        Some(v) => match v.as_f64().filter(|n| n.fract() == 0.0 && ((min as f64)..=(max as f64)).contains(n)) {
+            Some(n) => n as i64,
+            None => {
+                errors.push(format!("{key} must be a whole number from {min} to {max}"));
+                default
+            }
+        },
+    }
+}
+
 fn read_main_session(raw: &Value) -> Value {
     let Some(raw) = record(raw) else { return Value::Null };
     match (raw.get("provider_id").and_then(Value::as_str), raw.get("session_id").and_then(Value::as_str)) {
@@ -640,6 +654,15 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let telegram_script_approval = read_switch(raw, super::full_mode_options::TELEGRAM_SCRIPTS, false, &mut errors);
     let ai_messaging_level = read_ai_messaging_level(raw.get(crate::ai_messages::guard::LEVEL_KEY), &mut errors);
     let ai_messaging_per_hour = read_ai_messaging_per_hour(raw.get(crate::ai_messages::guard::PER_HOUR_KEY), &mut errors);
+    // The loop guard between two AI chats (`ai_messages::pairs`).
+    let (ai_pair_cap, ai_pair_cap_assistant, ai_pair_reopen_minutes) = {
+        use crate::ai_messages::pairs as p;
+        (
+            read_whole(raw, p::CAP_KEY, (p::CAP_MIN, p::CAP_MAX, p::CAP_DEFAULT), &mut errors),
+            read_whole(raw, p::CAP_ASSISTANT_KEY, (p::CAP_MIN, p::CAP_MAX, p::CAP_ASSISTANT_DEFAULT), &mut errors),
+            read_whole(raw, p::REOPEN_KEY, (0, p::REOPEN_MAX, p::REOPEN_DEFAULT), &mut errors),
+        )
+    };
 
     let timezone = read_time_zone(raw.get("timezone"), "timezone", &mut errors);
     // A second clock the Assistant's `Now:` line also shows (ppm/404); unset for everyone who did not ask for one.
@@ -678,6 +701,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
         "duplicate_card_guard": duplicate_card_guard, "duplicate_title_percent": duplicate_title_percent,
         "unattended_budget": unattended_budget,
         "ai_messaging_level": ai_messaging_level, "ai_messaging_per_hour": ai_messaging_per_hour,
+        "ai_pair_cap": ai_pair_cap, "ai_pair_cap_assistant": ai_pair_cap_assistant, "ai_pair_reopen_minutes": ai_pair_reopen_minutes,
         "full_mode_uncapped": full_mode_uncapped, "full_mode_escalation": full_mode_escalation,
         "telegram_script_approval": telegram_script_approval,
     });

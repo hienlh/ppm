@@ -146,6 +146,7 @@ mod tests {
             Op::LessonLock => "lesson_lock",
             Op::LessonsSaveAll => "lessons_save_all",
             Op::LessonsReviewEach => "lessons_review_each",
+            Op::ResumePair => "resume_pair",
         };
         let buttons: Vec<Value> = f
             .buttons

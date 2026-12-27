@@ -14,6 +14,7 @@ pub(crate) mod block;
 pub(crate) mod blocked;
 pub(crate) mod guard;
 pub(crate) mod message_assistant;
+pub(crate) mod pair_pause;
 pub(crate) mod pairs;
 pub(crate) mod read_tool;
 pub(crate) mod store;
@@ -52,12 +53,20 @@ pub(crate) fn enqueue(db: &mut Connection, m: &NewMessage, now: i64) -> rusqlite
     let out = match guard::check(&tx, m, now)? {
         guard::Verdict::Pass => {
             let id = store::insert(&tx, m, "queued", None, now)?;
-            paused_now = pairs::count(&tx, &m.from_session, &guard::pair_member(m), now)?;
+            // Only two AIs answering each other count; PPM's own passes never do (`pairs::counts_via`).
+            if pairs::counts_via(m.via) {
+                let subject = pairs::subject(m.about.as_ref());
+                paused_now = pairs::count(&tx, &m.from_session, &guard::pair_member(m), subject.as_deref(), now)?;
+            }
             Outcome::Queued(id)
         }
         guard::Verdict::Duplicate(id) => Outcome::Duplicate(id),
         guard::Verdict::Refused(reason) => {
             store::insert(&tx, m, "refused", Some(&reason), now)?;
+            // Refused because the pair is paused: the user reads it on the pause card, and its sender is told later.
+            if reason == pairs::PAUSED_REFUSAL {
+                pairs::hold(&tx, &m.from_session, &guard::pair_member(m), &m.from_session, &m.from_project, &m.from_title, &m.text, now)?;
+            }
             Outcome::Refused(reason)
         }
         guard::Verdict::Secret(reason) => {

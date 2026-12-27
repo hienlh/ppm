@@ -95,7 +95,7 @@ pub(crate) fn check(db: &Connection, m: &NewMessage, now: i64) -> rusqlite::Resu
     if !findings.is_empty() {
         return Ok(Verdict::Secret(crate::collab::secret_guard::refusal(&findings)));
     }
-    if super::pairs::is_paused(db, &m.from_session, &pair_member(m))? {
+    if super::pairs::is_paused(db, &m.from_session, &pair_member(m), now)? {
         return Ok(Verdict::Refused(super::pairs::PAUSED_REFUSAL.into()));
     }
     if let Some(id) = store::duplicate_of(db, m, &store::body_hash(&m.text), now - DUPLICATE_WINDOW_MS)? {

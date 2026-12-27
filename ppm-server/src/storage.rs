@@ -640,6 +640,12 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name='outbound_error')", [], |r| r.get::<_, bool>(0))? {
         db.execute("ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT", [])?;
     }
+    // Who sent a pair's last message and what about (`ai_messages::pairs`): a row from before counts again from 0.
+    for column in crate::ai_messages::pairs::PAIR_COLUMNS {
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_message_pairs') WHERE name=?1)", [column], |r| r.get::<_, bool>(0))? {
+            db.execute(&format!("ALTER TABLE ai_message_pairs ADD COLUMN {column} TEXT"), [])?;
+        }
+    }
     crate::learn::schema::ensure(&db)?;
     // A card's snooze (`assistant/card_snooze.rs`). The index goes after the columns: in `schema.sql` it would fail on a
     // database that does not have them yet.
