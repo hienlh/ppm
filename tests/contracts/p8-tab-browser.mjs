@@ -173,6 +173,8 @@ await runPaired("AI browser tab tools", async (kit) => {
     const denyCard = await nextApproval();
     rec("5a. deny card shape", shape(denyCard));
     const secondCall = callTool("browser_snapshot", {});
+    // Rust: the second call reads the chat's rows before it joins the card; denying first would close the card's slot.
+    if (label === "rust") await new Promise((resolve) => setTimeout(resolve, 1500));
     if (label !== "rust") rec("5a. second call refused while pending", { isError: (await secondCall).isError });
     assert.equal((await call("POST", `/api/sessions-collab/approvals/${denyCard.requestId}`, { answer: "deny" }))[0], 200);
     rec("5a. deny result", await denyCall);

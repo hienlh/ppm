@@ -38,12 +38,14 @@ pub(super) async fn ensure(
         .turn_origin(project, orig_id)
         .or_else(|| s.chats.any_turn_origin(session))
         .is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended);
+    // Refused even for a chat that holds a grant: nobody is in this turn, and a grant is the user's Allow for
+    // the turns they are in.
+    if unattended {
+        return Ok(Some(crate::assistant::full_mode::UNATTENDED_REFUSAL.to_owned()));
+    }
     loop {
         if s.web_browser.ai_is_granted(orig_id) {
             return Ok(None);
-        }
-        if unattended {
-            return Ok(Some(crate::assistant::full_mode::UNATTENDED_REFUSAL.to_owned()));
         }
         match s.web_browser.asks.join(orig_id) {
             Place::Waiter(rx) => {
@@ -173,6 +175,22 @@ mod tests {
         assert_eq!(s.web_browser.ai_grants().len(), 1);
         assert_eq!(call_ensure(&s).await.unwrap(), None);
         assert_eq!(s.collab_approvals.pending_id_for(CHAT), None, "a granted chat is not asked again");
+    }
+
+    /// Nobody is in a turn PPM opened on its own: it is refused with or without a grant, and asks no card.
+    #[tokio::test]
+    async fn an_unattended_turn_is_refused_even_when_the_chat_holds_a_grant() {
+        use crate::assistant::full_mode::{TurnOrigin, UNATTENDED_REFUSAL};
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _chat) = server_with_chat(&dir);
+        browser_setting(&s, true).await;
+        s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Watch));
+        assert_eq!(call_ensure(&s).await.unwrap().as_deref(), Some(UNATTENDED_REFUSAL), "no grant");
+        assert_eq!(s.collab_approvals.pending_id_for(CHAT), None, "no card for a turn nobody is in");
+        s.web_browser.ai_grant(CHAT);
+        assert_eq!(call_ensure(&s).await.unwrap().as_deref(), Some(UNATTENDED_REFUSAL), "with a grant");
+        s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Ws));
+        assert_eq!(call_ensure(&s).await.unwrap(), None, "the user's own turn runs on the grant");
     }
 
     /// The same one Allow when it is pressed from an Assistant card or in the chat's own card.

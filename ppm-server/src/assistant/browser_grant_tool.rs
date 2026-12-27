@@ -30,7 +30,8 @@ async fn chat_rows(s: &Server, ids: Vec<String>) -> Vec<Option<(String, String)>
             .iter()
             .map(|id| {
                 db.query_row(
-                    "SELECT coalesce(project, ''), coalesce(title, '') FROM chat_sessions WHERE id = ?1",
+                    "SELECT coalesce(s.project, ''), coalesce((SELECT t.title FROM session_titles t WHERE t.session_id = s.id AND t.title <> '' LIMIT 1), NULLIF(s.title, ''), '') \
+                     FROM chat_sessions s WHERE s.id = ?1",
                     [id],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
@@ -63,6 +64,10 @@ pub(crate) async fn list(s: &Server) -> Result<String, String> {
 fn target(args: &Value, granted: &[String]) -> Result<Vec<String>, String> {
     let all = args["all"] == true;
     let prefix = args["session_id"].as_str().map(str::trim).filter(|p| !p.is_empty());
+    // A whole id always names its chat, even when it also starts another granted id.
+    if let Some(exact) = prefix.filter(|p| !all && granted.iter().any(|id| id == p)) {
+        return Ok(vec![exact.to_owned()]);
+    }
     match (all, prefix) {
         (true, None) => Ok(granted.to_vec()),
         (false, Some(p)) if p.chars().count() >= MIN_PREFIX => {
@@ -81,7 +86,12 @@ fn target(args: &Value, granted: &[String]) -> Result<Vec<String>, String> {
 pub(crate) async fn revoke(s: &Server, args: &Value) -> Result<String, String> {
     let granted: Vec<String> = s.web_browser.ai_grants().into_iter().map(|(id, _)| id).collect();
     let ids = target(args, &granted)?;
-    let ended: Vec<&String> = ids.iter().filter(|id| s.web_browser.ai_revoke(id)).collect();
+    let ended: Vec<&String> = if args["all"] == true {
+        s.web_browser.ai_revoke_all();
+        ids.iter().collect()
+    } else {
+        ids.iter().filter(|id| s.web_browser.ai_revoke(id)).collect()
+    };
     Ok(json!({
         "revoked": ended,
         "note": "The next browser call of each of these chats asks the user on a card again. A call already running is not stopped.",
@@ -112,9 +122,10 @@ mod tests {
     }
 
     #[test]
-    fn an_id_prefix_that_fits_two_chats_is_refused() {
-        let two = vec!["abcd-1".to_owned(), "abcd-2".to_owned()];
+    fn an_id_prefix_that_fits_two_chats_is_refused_but_a_whole_id_is_not() {
+        let two = vec!["abcd-1".to_owned(), "abcd-2".to_owned(), "abcd-22".to_owned()];
         assert!(target(&json!({"session_id": "abcd"}), &two).unwrap_err().contains("more than one"));
+        assert_eq!(target(&json!({"session_id": "abcd-2"}), &two).unwrap(), vec!["abcd-2".to_owned()]);
     }
 
     #[tokio::test]

@@ -601,10 +601,7 @@ mod tests {
                 // The caller offers allow_session = true: even then these kinds keep a plain Allow.
                 let call = tokio::spawn(async move { request(&s2, "proj", "chat-3", i2, true).await });
                 let id = first_pending(&s, "chat-3").await;
-                if !s.collab_approvals.settle_from_server(&s, &["chat-3"], &id, true, false, true, by) {
-                    // A card whose deciding input is incomplete cannot be allowed from outside PPM at all.
-                    assert!(s.collab_approvals.settle_test(&id, "allow_once"));
-                }
+                assert!(s.collab_approvals.settle_from_server(&s, &["chat-3"], &id, true, false, true, by), "{} by {by} settles", input["kind"]);
                 assert_eq!(call.await.unwrap(), Outcome::Allowed("allow_once".into()), "{} by {by}", input["kind"]);
             }
         }
