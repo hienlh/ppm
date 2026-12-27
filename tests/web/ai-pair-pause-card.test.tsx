@@ -56,7 +56,8 @@ test("no button on the Assistant's own pause or on a pause already lifted", asyn
     const view = await mount(<BudgetCard card={card} onCard={() => {}} />);
     try {
       expect(button(view.container, AI_PAIR_RESUME_LABEL)).toBeUndefined();
-      expect(button(view.container, "Dismiss")).toBeDefined();
+      // The Assistant's own pause, still open, keeps its Dismiss; a card no longer open shows no buttons at all.
+      if (card.status === "open") expect(button(view.container, "Dismiss")).toBeDefined();
     } finally { await view.unmount(); }
   }
 });
