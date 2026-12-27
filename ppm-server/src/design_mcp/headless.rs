@@ -178,7 +178,8 @@ async fn measure(
         Some(session),
         (READY_MS + LOAD_MS + SETTLE_MS + CHECK_MS) / 1000 + 4,
     )
-    .await?;
+    .await
+    .map_err(left_the_design)?;
     if ran["exceptionDetails"].is_object() {
         return Err("The check script failed in the browser.".to_owned());
     }
@@ -225,12 +226,21 @@ async fn measure(
 }
 
 async fn ensure_still_on_design(cdp: &Arc<CdpConnection>, session: &str, own_prefix: &str) -> Result<(), String> {
-    let at = send(cdp, "Runtime.evaluate", json!({ "expression": "location.href", "returnByValue": true }), Some(session), 10).await?;
+    let at = send(cdp, "Runtime.evaluate", json!({ "expression": "location.href", "returnByValue": true }), Some(session), 10)
+        .await
+        .map_err(left_the_design)?;
     if at["result"]["value"].as_str().unwrap_or("").starts_with(own_prefix) {
         Ok(())
     } else {
-        Err("The page navigated away from the design, so it was not checked.".to_owned())
+        Err(NAVIGATED_AWAY.to_owned())
     }
+}
+
+const NAVIGATED_AWAY: &str = "The page navigated away from the design, so it was not checked.";
+
+/// A page that navigates while the browser is asked about it makes the browser drop the question.
+fn left_the_design(e: String) -> String {
+    if e.contains("navigated or closed") { NAVIGATED_AWAY.to_owned() } else { e }
 }
 
 /// A JPEG of the page at its full height, small enough for the report; `None` when no quality
