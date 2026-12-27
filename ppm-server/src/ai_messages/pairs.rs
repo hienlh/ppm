@@ -185,6 +185,11 @@ pub(crate) fn hold(db: &Connection, a: &str, b: &str, notify: &str, project: &st
         return Ok(None);
     }
     let mut held = payload["aiPair"]["held"].as_array().cloned().unwrap_or_default();
+    // A retry of the same words is held once.
+    let cut_text = crate::schedules::neutralize_ppm_tags(&text.trim().chars().take(HELD_CHARS).collect::<String>());
+    if held.iter().any(|h| h["from"] == notify && h["text"].as_str().is_some_and(|t| t.trim_end_matches('…') == cut_text)) {
+        return Ok(None);
+    }
     if held.len() >= HELD_MAX {
         payload["aiPair"]["heldMore"] = json!(payload["aiPair"]["heldMore"].as_i64().unwrap_or(0) + 1);
     } else {

@@ -141,6 +141,7 @@ fn a_held_message_lands_on_the_card_cut_and_capped() {
     let id = pause_card(&db);
     let long = "x".repeat(HELD_CHARS + 50);
     assert_eq!(hold(&db, "m2", "m1", "s-pex", "Pex", "QL Pex", &long, 5).unwrap().as_deref(), Some(id.as_str()));
+    assert_eq!(hold(&db, "m2", "m1", "s-pex", "Pex", "QL Pex", &long, 6).unwrap(), None, "a retry of the same words is held once");
     for i in 0..HELD_MAX + 2 {
         hold(&db, "m1", "m2", "s-ppm", "ppm", "QL PPM", &format!("msg {i}"), 6).unwrap();
     }

@@ -605,15 +605,24 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
         }
     } else if kind == "budget" && payload["aiPair"].is_object() && full {
         // A pause between two AI chats: what they tried to say meanwhile, and the button that lets them go on.
+        // At most HELD_SHOWN lines of HELD_LINE characters, so the card stays well inside one Telegram message; PPM shows
+        // every held message whole.
+        const HELD_SHOWN: usize = 5;
+        const HELD_LINE: usize = 160;
         let held = payload["aiPair"]["held"].as_array().unwrap_or(&empty);
         if !held.is_empty() {
             lines.push(String::new());
             lines.push("<i>Held while paused:</i>".into());
-            for h in held {
-                lines.push(format!("• <b>{}</b>: {}", clean(&one_line(s(h, "title")), &mut hidden), clean(&one_line(s(h, "text")), &mut hidden)));
+            let short = |t: &str, max: usize| -> String {
+                let flat = one_line(t);
+                if flat.chars().count() > max { format!("{}…", flat.chars().take(max).collect::<String>()) } else { flat }
+            };
+            for h in held.iter().take(HELD_SHOWN) {
+                lines.push(format!("• <b>{}</b>: {}", clean(&short(s(h, "title"), 60), &mut hidden), clean(&short(s(h, "text"), HELD_LINE), &mut hidden)));
             }
-            if let Some(more) = payload["aiPair"]["heldMore"].as_i64().filter(|n| *n > 0) {
-                lines.push(format!("<i>…and {more} more</i>"));
+            let more = held.len().saturating_sub(HELD_SHOWN) as i64 + payload["aiPair"]["heldMore"].as_i64().unwrap_or(0).max(0);
+            if more > 0 {
+                lines.push(format!("<i>…and {more} more (all of them in PPM)</i>"));
             }
         }
         if s(card, "status") == "open" {
@@ -837,6 +846,11 @@ mod tests {
             "payload": {"aiPair": {"key": "a|b", "held": [{"title": "QL Pex", "text": "release <S59> done"}], "heldMore": 2}}});
         let out = format_manager_card(view(&card, false), Detail::Full);
         assert!(out.html.contains("AI chats paused") && out.html.contains("<b>QL Pex</b>: release &lt;S59&gt; done") && out.html.contains("…and 2 more"), "{}", out.html);
+        // Ten long held messages stay inside one Telegram message: five lines, cut, and a count of the rest.
+        let long: Vec<Value> = (0..10).map(|i| json!({"title": "QL Pex", "text": format!("{i} {}", "x".repeat(400))})).collect();
+        let many = json!({"id": "c", "kind": "budget", "status": "open", "title": "t", "body": "b", "payload": {"aiPair": {"key": "a|b", "held": long, "heldMore": 3}}});
+        let html = format_manager_card(view(&many, false), Detail::Full).html;
+        assert!(html.contains("…and 8 more") && html.chars().count() < 1600, "{} chars: {html}", html.chars().count());
         assert_eq!(out.buttons.iter().map(|b| (b.op, b.text.as_str())).collect::<Vec<_>>(), vec![(Op::ResumePair, "Let them keep talking")]);
         let resolved = json!({"id": "c", "kind": "budget", "status": "resolved", "title": "t", "payload": {"aiPair": {"key": "a|b"}}});
         assert!(format_manager_card(view(&resolved, false), Detail::Full).buttons.is_empty(), "no button once it is lifted");

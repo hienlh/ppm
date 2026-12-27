@@ -256,6 +256,11 @@ pub(crate) async fn send_as(s: &Server, caller: &str, any_chat: bool, target: &s
             return Ok(out);
         }
     };
+    // The card goes up before the message is delivered: an answer the target sends at once is refused and held on it,
+    // never dropped for want of a card.
+    if paused_now {
+        crate::ai_messages::pairs::file_pause_card(s, (&me.session_id, &m.from_title), (m.to_session.as_deref().unwrap_or(&to.original), &to.title)).await;
+    }
     let delivery = format!("{}{}", crate::chat::turn_bindings::CLIENT_ID_PREFIX, uuid::Uuid::new_v4());
     let body = match &kind {
         EnvKind::Manager => envelope(&m.text, &m.from_project, &m.from_title, from.provider, &from.id, m.about.as_ref()),
@@ -320,9 +325,6 @@ pub(crate) async fn send_as(s: &Server, caller: &str, any_chat: bool, target: &s
     }
     s.collab_waits.incoming(&to.original, json!({"kind": "session", "sessionId": from.id, "title": m.from_title}));
     crate::tasks::child_alerts::chat_message_sent(&from.id, &to.id, &m.text, false);
-    if paused_now {
-        crate::ai_messages::pairs::file_pause_card(s, (&me.session_id, &m.from_title), (m.to_session.as_deref().unwrap_or(&to.original), &to.title)).await;
-    }
     let mut out = json!({"state": if queued { "queued" } else { "started" }, "id": id, "target": target_json});
     if let Some(why) = behind.waiting_behind_card() {
         out["waitingBehindCard"] = json!(why);

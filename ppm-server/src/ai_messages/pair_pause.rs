@@ -54,9 +54,16 @@ async fn tell_held(s: &Server, held: Vec<Value>, a_title: String, b_title: Strin
         let sender_title = mine.first().and_then(|h| h["title"].as_str()).unwrap_or("");
         let other = if sender_title == a_title { b_title.as_str() } else { a_title.as_str() };
         let note = resumed_note(other, by_user, &mine);
-        let id = from.clone();
-        let provider = api::db(s.clone(), move |db| Ok(crate::basic::sessions::chat_provider(db, &id).unwrap_or("claude"))).await.unwrap_or("claude");
-        if let Err(e) = crate::chat::socket::deliver_system_note(s.clone(), project.clone(), from.clone(), provider.to_owned(), note).await {
+        // The Assistant's session ids change: its note goes to the main session it has now, not the one that sent.
+        let (id, assistant) = (from.clone(), project == crate::assistant::sessions::PROJECT);
+        let (to, provider) = api::db(s.clone(), move |db| {
+            let to = if assistant { crate::assistant::sessions::main_id(db).ok().flatten().unwrap_or(id) } else { id };
+            let provider = crate::basic::sessions::chat_provider(db, &to).unwrap_or("claude");
+            Ok((to, provider))
+        })
+        .await
+        .unwrap_or_else(|_| (from.clone(), "claude"));
+        if let Err(e) = crate::chat::socket::deliver_system_note(s.clone(), project.clone(), to, provider.to_owned(), note).await {
             log_warn!("ai-messages", "pause lifted: could not tell chat {from}: {}", e.1);
         }
     }
@@ -135,8 +142,10 @@ pub(crate) fn on_user_wrote(s: &Server, ids: Vec<String>) {
             Ok(out)
         })
         .await;
+        // The chats whose messages were held are told to resend, as when the card's button is pressed.
         for (card, waiting_moved) in moved.unwrap_or_default() {
-            card_store::announce(&s, &card, waiting_moved, "changed").await;
+            let held = card["payload"]["aiPair"]["held"].as_array().cloned().unwrap_or_default();
+            reopened(&s, card, waiting_moved, held, true).await;
         }
     });
 }
