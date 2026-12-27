@@ -102,7 +102,8 @@ pub(crate) fn announce(s: &Server) {
     let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
 }
 /// `schedules:changed` for a schedule running its course (it came due, was delivered, finished, failed or was paused),
-/// not for one made, edited, moved or deleted. Open windows read the list again on both; the task-time pass
+/// not for one made, edited, moved or deleted (a one-shot that finished is deleted, so its end is `announce`d: its
+/// place in the chat is free for a task time that waited for one). Open windows read the list again on both; the task-time pass
 /// (`task_milestones::follow_task_writes`) acts only on the second, because a run changes none of what it looks at.
 pub(crate) fn announce_run(s: &Server) {
     let _ = s.events.send(json!({"type":"schedules:changed","run":true}).to_string());

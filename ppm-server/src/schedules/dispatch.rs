@@ -718,17 +718,19 @@ async fn end_flight(s: &Server, session: &str, end: End, unheard: bool) {
             }
         }
         other => {
-            if let Some(schedule) = other.filter(|r| r["recurring"].as_i64() != Some(1)) {
-                let _ = schedule;
-                q(s, move |db| {
-                    db.execute("DELETE FROM schedules WHERE id=?", [id])?;
-                    Ok(())
-                })
-                .await;
+            let mut deleted = false;
+            if other.filter(|r| r["recurring"].as_i64() != Some(1)).is_some() {
+                deleted = q(s, move |db| db.execute("DELETE FROM schedules WHERE id=?", [id])).await.unwrap_or(0) > 0;
             }
             // Counted only once the turn is over: a turn that fails before doing anything is retried.
             succeeded(s, session);
-            announce(s);
+            // A one-shot that is gone frees a place in its chat (at most `MAX_PER_CHAT` schedules), which a task time
+            // may be waiting for: that is a change the task-time pass must see, unlike a schedule merely finishing a run.
+            if deleted {
+                super::announce(s);
+            } else {
+                announce(s);
+            }
         }
     }
     wake_after(s, session);
@@ -1241,3 +1243,7 @@ mod tests {
 #[cfg(test)]
 #[path = "dispatch_pause_tests.rs"]
 mod pause_tests;
+
+#[cfg(test)]
+#[path = "dispatch_one_shot_tests.rs"]
+mod one_shot_tests;
