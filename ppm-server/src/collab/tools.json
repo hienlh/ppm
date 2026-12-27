@@ -252,7 +252,7 @@
   {
     "name": "design_screenshot",
     "title": "Screenshot a design",
-    "description": "Render the variants (pages) of an existing design of this project to PNG, the way the page looks in a browser 1280 px wide, and return the pictures with an id for each. Use it to look at what a Design chat built, and to show the user: a manager chat puts the ids in `report_to_assistant`'s `images`, and PPM sends those pictures to the user's phone with the card. Every variant by default, at most 6 per call. Ids stop working after seven days. Web fonts and images from other sites may come out substituted.",
+    "description": "Render the variants (pages) of an existing design of this project to PNG, the way the page looks in a browser 1280 px wide, and return the pictures with an id for each. Use it to look at what a Design chat built, and to show the user: a manager chat puts the ids in `report_to_assistant`'s `images`, and PPM sends those pictures to the user's phone with the card. By default the variants the canvas shows (at most five); at most 6 per call. Ids stop working after seven days. Web fonts and images from other sites may come out substituted.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -266,7 +266,7 @@
             "type": "string"
           },
           "maxItems": 6,
-          "description": "The variant files to render (e.g. \"index.html\", \"variant-2.html\"); all by default."
+          "description": "The variant files to render (e.g. \"index.html\", \"variant-2.html\"); by default the ones the canvas shows. A page design.json lists beyond the canvas five can be named here."
         },
         "project": {
           "type": "string",

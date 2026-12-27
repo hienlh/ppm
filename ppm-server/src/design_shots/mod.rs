@@ -1,5 +1,7 @@
 pub(crate) mod browser;
 pub(crate) mod capture;
+#[cfg(test)]
+mod variants_tests;
 pub(crate) use capture::mcp_call;
 
 use crate::Server;

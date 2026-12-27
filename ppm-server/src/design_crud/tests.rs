@@ -108,6 +108,17 @@ fn variants() {
 }
 
 #[test]
+fn uncapped_variants_keep_everything_the_canvas_cap_drops() {
+    let list = json::parse(r#"[{"file":"index.html"},{"file":"b.html"},{"file":"c.html"},{"file":"d.html"},{"file":"e.html"},{"file":"f.html"},{"file":"g.html"}]"#).unwrap();
+    let (all, warnings) = manifest::parse_variants_uncapped(Some(&list), "index.html");
+    assert_eq!(all.len(), 7);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (capped, warnings) = parse_variants(Some(&list), "index.html");
+    assert_eq!(capped, all[..manifest::MAX_VARIANTS]);
+    assert_eq!(warnings, ["design.json lists 7 variants; only the first 5 are shown."]);
+}
+
+#[test]
 fn staleness_classification() {
     use super::system_writes::{is_theme_config_file, stale_from_changed_paths};
     let v = |p: &[&str]| stale_from_changed_paths(&p.iter().map(|s| s.to_string()).collect::<Vec<_>>());
