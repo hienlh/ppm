@@ -11,16 +11,16 @@
 //!   never marks the children's later reports as the other project's (ppm/507).
 //! - Safety net: a manager's turn that another chat's message reached, which ended `done` with nothing done through a
 //!   session tool (any `ppm-sessions` tool but the read-only ones, [`READ_ONLY_TOOLS`]), with no word from the user in
-//!   it, is passed on by PPM to another project's manager only when a message that reached the turn named that project
-//!   itself (`forProject`, or `about.task` a task of it) and the last words name it too ([`named_targets`]). A project
+//!   it, is passed on by PPM to another project's manager only when the message that opened the turn named that project
+//!   itself (`forProject`, or `about.task` a task of it) and the last words name it too ([`named_target`]). A project
 //!   name merely written in the last words never picks a destination: "nhường máy cho Pex" in an answer to the
 //!   manager's own chat sent three answers to Pex's manager (ppm/536). The manager's own project and the project a
 //!   message came straight from (saying its name is answering it) never count. A name counts as written, whatever its
-//!   case, as a word of its own (not inside `ppm-rs`, a URL or a path); `ppm/396` names `ppm`. Several named projects,
-//!   or a turn reached by a message PPM or a manager already passed on once, go to the PPM Assistant instead, with the
-//!   project(s) named, never one guessed from the words.
+//!   case, as a word of its own (not inside `ppm-rs`, a URL or a path); `ppm/396` names `ppm`. A message that arrived
+//!   while the turn ran names nothing (it may not have been read), and one a manager or PPM already passed on is never
+//!   passed again by PPM.
 //!
-//! The rules are pure ([`TurnRouting::on_event`], [`named_targets`]); [`pass_on`] and [`start`] are the live wiring.
+//! The rules are pure ([`TurnRouting::on_event`], [`named_target`]); [`pass_on`] and [`start`] are the live wiring.
 use super::route::{self, Routed, Via};
 use crate::{
     api,
@@ -76,6 +76,9 @@ pub(crate) struct Inbound {
     pub for_project: Option<String>,
     /// The task its block's `about` names, as written.
     pub task: Option<String>,
+    /// It opened the turn. Only that message may name where the turn is passed on: one that arrived while the turn ran
+    /// (joined mid-turn, or queued behind it) may not have been read when the last words were written.
+    pub opened_turn: bool,
 }
 
 /// A project a message that reached the turn named itself, and how: what the safety net may pass the turn on to.
@@ -237,6 +240,7 @@ impl TurnRouting {
                                     passed_on: meta["kind"] == "routed" && meta["via"] != "route",
                                     for_project: meta["forProject"].as_str().map(str::to_owned),
                                     task: meta["about"]["task"].as_str().map(str::to_owned),
+                                    opened_turn: opens,
                                 });
                             }
                         }
@@ -339,25 +343,16 @@ fn named_by(m: &Inbound, projects: &[String]) -> Option<(String, String)> {
     registered(name).map(|p| (p, format!("about.task {task}")))
 }
 
-/// Where the safety net may pass an ended turn on to: the registered projects other than `own` that a message reaching
-/// the turn named itself ([`named_by`]) and that the last words name too, in the order the messages came. A project a
-/// message came straight from is left out (naming it is answering it); one a manager or PPM passed on is not, so the
-/// loop guard of `route::deliver` and the Assistant still see it.
-pub(crate) fn named_targets(e: &Ended, projects: &[String], own: &str) -> Vec<Named> {
-    let lower = e.final_text.to_lowercase();
-    let answered: Vec<&str> = e.inbound.iter().filter(|m| !m.passed_on).map(|m| m.project.as_str()).collect();
-    let mut out: Vec<Named> = Vec::new();
-    for m in &e.inbound {
-        let Some((project, how)) = named_by(m, projects) else { continue };
-        let skip = project.eq_ignore_ascii_case(own)
-            || answered.iter().any(|a| a.eq_ignore_ascii_case(&project))
-            || out.iter().any(|n| n.project == project)
-            || !names(&lower, &project);
-        if !skip {
-            out.push(Named { project, by_chat: m.session_id.clone(), how });
-        }
-    }
-    out
+/// Where the safety net may pass an ended turn on to: the registered project other than `own` that the message which
+/// opened the turn named itself ([`named_by`]), when the last words name it too. Never one a message came straight
+/// from (naming it is answering it), and never from a message a manager or PPM already passed on: a second pass is the
+/// user's to decide (such a block names the receiver's own project anyway).
+pub(crate) fn named_target(e: &Ended, projects: &[String], own: &str) -> Option<Named> {
+    let opener = e.inbound.iter().find(|m| m.opened_turn && !m.passed_on)?;
+    let (project, how) = named_by(opener, projects)?;
+    let answered = e.inbound.iter().filter(|m| !m.passed_on).any(|m| m.project.eq_ignore_ascii_case(&project));
+    let fits = !project.eq_ignore_ascii_case(own) && !answered && names(&e.final_text.to_lowercase(), &project);
+    fits.then(|| Named { project, by_chat: opener.session_id.clone(), how })
 }
 
 /// What PPM passes on: the manager's last words, then the messages that reached its turn, each with who wrote it; at
@@ -371,9 +366,9 @@ pub(crate) fn passed_text(e: &Ended) -> String {
     cut(&out, crate::ai_messages::message_assistant::TEXT_MAX - 1)
 }
 
-/// The safety net for one ended turn: when it is a manager's and a message that reached it named exactly one other
-/// project that its last words name too ([`named_targets`]), PPM passes it on there (or to the PPM Assistant when it
-/// cannot). Answers what it did, `None` when nothing applied.
+/// The safety net for one ended turn: when it is a manager's and the message that opened it named another project
+/// that its last words name too ([`named_target`]), PPM passes it on there (or to the PPM Assistant when it cannot).
+/// Answers what it did, `None` when nothing applied.
 pub(crate) async fn pass_on(s: &Server, e: Ended) -> Option<Value> {
     let sid = e.session_id.clone();
     let (own, projects) = api::db(s.clone(), move |db| {
@@ -384,38 +379,20 @@ pub(crate) async fn pass_on(s: &Server, e: Ended) -> Option<Value> {
     .await
     .ok()
     .flatten()?;
-    let named = named_targets(&e, &projects, &own);
-    if named.is_empty() {
-        return None;
-    }
-    let found: Vec<String> = named.iter().map(|n| n.project.clone()).collect();
+    let named = named_target(&e, &projects, &own)?;
     let body = passed_text(&e);
     let came_from: Vec<String> = e.inbound.iter().map(|m| m.project.clone()).filter(|p| !p.is_empty()).collect();
-    let once = e.inbound.iter().any(|m| m.passed_on);
-    let out = match found.as_slice() {
-        // Passed on once already: a second pass is the user's to decide, through the Assistant.
-        [project] if once => {
-            let about = json!({"forProject": project});
-            let told = route::to_assistant(s, &e.session_id, &body, about, "that manager got it passed on from another project and a message that reached it names a third one, so PPM does not pass it again").await;
-            json!({"state": "handed_to_assistant", "assistant": told})
-        }
-        [project] => route::deliver(s, Routed { sender: &e.session_id, project, text: &body, about: None, via: Via::Auto, forwarded_from: None, came_from }).await,
-        several => {
-            let about = json!({"forProjects": several});
-            let told = route::to_assistant(s, &e.session_id, &body, about, "the messages that reached that manager's turn name several projects, and its last words name them too, so PPM could not tell which one").await;
-            json!({"state": "handed_to_assistant", "assistant": told})
-        }
-    };
-    let why: Vec<String> = named.iter().map(|n| format!("{} named by chat {} ({})", n.project, id8(&n.by_chat), n.how)).collect();
+    let out = route::deliver(s, Routed { sender: &e.session_id, project: &named.project, text: &body, about: None, via: Via::Auto, forwarded_from: None, came_from }).await;
     plog!(
         Info,
         "ai-messages",
-        &e.session_id,
-        "turn of manager chat {} ended with nothing sent; passed to {:?}: {}; because {}",
+        &id8(&e.session_id),
+        "turn of manager chat {} ended with nothing sent; passed to project {}: {}; because chat {} named it ({})",
         id8(&e.session_id),
-        found,
+        named.project,
         out["state"].as_str().unwrap_or("?"),
-        why.join("; ")
+        id8(&named.by_chat),
+        named.how
     );
     Some(out)
 }
@@ -573,6 +550,7 @@ mod tests {
             passed_on,
             for_project: for_project.map(str::to_owned),
             task: task.map(str::to_owned),
+            opened_turn: true,
         }
     }
     fn turn(text: &str, inbound: Vec<Inbound>) -> Ended {
@@ -582,7 +560,7 @@ mod tests {
         ["affiliate-video", "pex", "ppm", "nxsys", "ai"].iter().map(|s| s.to_string()).collect()
     }
     fn targets(e: &Ended, own: &str) -> Vec<String> {
-        named_targets(e, &projects(), own).into_iter().map(|n| n.project).collect()
+        named_target(e, &projects(), own).into_iter().map(|n| n.project).collect()
     }
 
     /// ppm/536, 27/12 11:28 and 15:29 UK: the affiliate-video manager answered its own chat's report on video 14 with
@@ -612,7 +590,7 @@ mod tests {
         // Another project's manager wrote about a task of a third project, and the last words say it is that one's.
         let about_pex = inbound("ppm", false, None, Some("PEX/12"));
         let e = turn("pex/12 là việc của Pex, không phải Nxsys.", vec![about_pex.clone()]);
-        assert_eq!(named_targets(&e, &projects(), "nxsys"), vec![Named { project: "pex".into(), by_chat: "ppm-chat-0001".into(), how: "about.task PEX/12".into() }]);
+        assert_eq!(named_target(&e, &projects(), "nxsys"), Some(Named { project: "pex".into(), by_chat: "ppm-chat-0001".into(), how: "about.task PEX/12".into() }));
         assert!(targets(&turn("Đã ghi nhận.", vec![about_pex.clone()]), "nxsys").is_empty(), "named by the message, not by the words: no pass");
         let for_pex = inbound("nxsys", false, Some("Pex"), None);
         assert_eq!(targets(&turn("Pex's, not ours", vec![for_pex]), "ai"), vec!["pex".to_owned()], "forProject, in any case");
@@ -621,9 +599,29 @@ mod tests {
         assert!(targets(&turn("answered ppm", vec![inbound("ppm", false, None, Some("ppm/396"))]), "nxsys").is_empty());
         assert!(targets(&turn("web's", vec![inbound("ppm", false, Some("web"), Some("web/1"))]), "nxsys").is_empty());
         assert!(targets(&turn("pex", vec![inbound("ppm", false, None, Some("pex/abc"))]), "nxsys").is_empty(), "no task reference");
-        // Two messages naming the same project count once; two projects are both returned (the Assistant decides).
-        let both = vec![about_pex.clone(), about_pex.clone(), inbound("nxsys", false, Some("affiliate-video"), None)];
-        assert_eq!(targets(&turn("pex and affiliate-video", both), "ai"), vec!["pex".to_owned(), "affiliate-video".to_owned()]);
+        // Only the message that opened the turn names a destination.
+        let joined = Inbound { opened_turn: false, ..about_pex.clone() };
+        assert!(targets(&turn("pex/12 là việc của Pex", vec![joined]), "nxsys").is_empty());
+    }
+
+    /// A message naming Pex that arrived while the manager's turn ran (joined, or queued behind it so that the turns
+    /// run on as one) never makes an answer to the manager's own chat Pex's.
+    #[test]
+    fn a_message_that_arrived_mid_turn_names_no_destination() {
+        let t = TurnRouting::default();
+        let child = "Thumbnail 14 done.\n\n<ppm-from-session-v1>\nh\n{\"version\":1,\"sessionId\":\"yt\",\"projectName\":\"affiliate-video\",\"title\":\"YT UK\"}\n</ppm-from-session-v1>";
+        let for_pex = "Pex needs the GPU at 22:00.\n\n<ppm-from-session-v1>\nh\n{\"version\":1,\"sessionId\":\"miu\",\"projectName\":\"ppm\",\"title\":\"Miu\",\"kind\":\"routed\",\"crossProject\":true,\"via\":\"route\",\"forProject\":\"pex\"}\n</ppm-from-session-v1>";
+        t.on_event(&delivered(&t, "av", child), str::to_owned);
+        t.on_event(&delivered(&t, "av", for_pex), str::to_owned);
+        let mut first = ended("av", "OK, nhường máy cho Pex.");
+        if let Lifecycle::TurnEnded { turn_still_running, .. } = &mut first {
+            *turn_still_running = true;
+        }
+        assert_eq!(t.on_event(&first, str::to_owned), None, "the run goes on with the queued message");
+        assert_eq!(t.origin(&["av"]), None, "the joining message gave no origin");
+        let e = t.on_event(&ended("av", "Đã dời render, nhường máy cho Pex tới 22:00."), str::to_owned).expect("looked at");
+        assert_eq!(e.inbound.iter().map(|m| m.opened_turn).collect::<Vec<_>>(), vec![true, false]);
+        assert!(targets(&e, "affiliate-video").is_empty());
     }
 
     /// The origin and the messages of a finished turn are gone: a later turn the manager's own chat opened carries none.
