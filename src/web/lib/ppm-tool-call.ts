@@ -96,7 +96,7 @@ function genericSummary(ctx: PpmToolContext): PpmToolSummary {
  */
 export const PPM_TOOLS_NAMED_ONLY: Readonly<Record<string, string>> = {
   design_screenshot: "its pictures are the card: the ordinary card previews them",
-  design_check: "a design chat's check of its own canvas; the report it returns is the output",
+  design_check: "a design chat's check of its own page (canvas, or PPM's headless render); the report it returns is the output",
 };
 
 /** Whether a PPM tool has a line of its own read from its input and output. */

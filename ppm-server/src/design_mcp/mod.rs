@@ -1,3 +1,4 @@
+mod headless;
 mod report;
 pub(crate) use report::{format_preview, neutralize as neutralize_fences};
 use crate::{
@@ -38,8 +39,9 @@ pub(crate) struct Checks {
     tokens: Arc<Mutex<HashMap<String, Binding>>>,
     pending: Arc<Mutex<HashMap<String, Check>>>,
 }
-/// Claude's per-call timeout for `ppm-design` (`DESIGN_CHECK_TOOL_TIMEOUT_MS` in the TS PPM): a check
-/// waits up to 20 s for a browser; matches `tool_timeout_sec: 45` for Codex.
+/// Claude's per-call timeout for `ppm-design` (`DESIGN_CHECK_TOOL_TIMEOUT_MS` in the TS PPM); matches
+/// `tool_timeout_sec: 45` for Codex. A check waits up to `CANVAS_WAIT` for an open canvas, then
+/// `headless::OVERALL` for PPM's own render: the two must stay under it.
 const DESIGN_CHECK_TOOL_TIMEOUT_MS: u64 = 45_000;
 pub(crate) struct Access {
     checks: Checks,
@@ -63,7 +65,7 @@ impl Access {
         })
         .await
         .map_err(|e| io::Error::other(e.1))?;
-        let instructions=format!("Work on designs/{slug}/. Read its design.json and the associated design system before editing. After changing the design, call design_check to inspect the rendered canvas and address its findings.");
+        let instructions=format!("Work on designs/{slug}/. Read its design.json and the associated design system before editing. After changing the design, call design_check to inspect the rendered page and address its findings. design_check works without an open canvas, and `file` names another variant to check and see; never start a web server or a browser of your own to look at the design.");
         let token = uuid::Uuid::new_v4().simple().to_string();
         let port = s.loopback_port();
         let url = format!("http://127.0.0.1:{port}/api/design-mcp");
@@ -136,7 +138,21 @@ impl Drop for Waiting {
         self.checks.pending.lock().unwrap().remove(&self.id);
     }
 }
-async fn check(s: &Server, b: Binding, shot: bool) -> Value {
+/// How long an open canvas gets to answer before PPM renders the page itself.
+const CANVAS_WAIT: Duration = Duration::from_secs(6);
+
+/// The check of the design's page: the open canvas answers when there is one, and a named
+/// variant (which the canvas cannot switch to) or a closed canvas is rendered by PPM headlessly.
+async fn check(s: &Server, b: Binding, shot: bool, file: Option<String>) -> Value {
+    if file.is_none() {
+        if let Some(answer) = canvas_check(s, b.clone(), shot).await {
+            return answer;
+        }
+    }
+    headless::run(s, &b, shot, file.as_deref()).await
+}
+/// `None` when no canvas answered in time.
+async fn canvas_check(s: &Server, b: Binding, shot: bool) -> Option<Value> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let (send, recv) = oneshot::channel();
     let event = json!({"type":"design:check_request","projectName":b.project,"slug":b.slug,"requestId":id,"screenshot":shot});
@@ -148,16 +164,16 @@ async fn check(s: &Server, b: Binding, shot: bool) -> Value {
             .count()
             >= 2
         {
-            return text_result(
+            return Some(text_result(
                 "A canvas check is already running for this design; wait for it.",
                 true,
-            );
+            ));
         }
         if pending.len() >= 32 {
-            return text_result(
+            return Some(text_result(
                 "Too many canvas checks are waiting; try again in a few seconds.",
                 true,
-            );
+            ));
         }
 
         pending.insert(
@@ -173,7 +189,7 @@ async fn check(s: &Server, b: Binding, shot: bool) -> Value {
         id,
     };
     let _ = s.events.send(event.to_string());
-    tokio::time::timeout(Duration::from_secs(20),recv).await.ok().and_then(Result::ok).unwrap_or_else(||text_result("No open design canvas answered. Open this design's tab in PPM to check the canvas, then call design_check again.",true))
+    tokio::time::timeout(CANVAS_WAIT,recv).await.ok().and_then(Result::ok)
 }
 pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
     let token = match bearer(&req) {
@@ -203,7 +219,12 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
             json!({"tools":serde_json::from_str::<Value>(include_str!("tools.json")).unwrap()})
         }
         Some("tools/call") if p["name"] == "design_check" => {
-            check(&s, b, p["arguments"]["screenshot"] != false).await
+            let file = match &p["arguments"]["file"] {
+                Value::Null => None,
+                Value::String(f) if !f.is_empty() && f.encode_utf16().count() <= 200 => Some(f.clone()),
+                _ => return Json(err(id, -32602, "`file` is a variant file name of this design, e.g. \"variant-2.html\"")).into_response(),
+            };
+            check(&s, b, p["arguments"]["screenshot"] != false, file).await
         }
         Some("tools/call") => {
             return Json(err(

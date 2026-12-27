@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-const KINDS: [&str; 7] = [
+pub(super) const KINDS: [&str; 7] = [
     "implicit-grid",
     "runtime",
     "page-overflow",

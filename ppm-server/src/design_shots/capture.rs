@@ -60,7 +60,7 @@ pub(crate) struct CapturedShot {
     pub(crate) png: Vec<u8>,
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -91,7 +91,7 @@ pub(crate) fn shot_request_allowed(url: &str, own_prefix: &str) -> bool {
             .is_some_and(|h| DESIGN_CDN_HOSTS.contains(&h))
 }
 
-fn content_url(base: &str, token: &str, slug: &str, file: &str) -> String {
+pub(crate) fn content_url(base: &str, token: &str, slug: &str, file: &str) -> String {
     let encoded = file
         .split('/')
         .map(|seg| utf8_percent_encode(seg, JS_ENCODE_URI_COMPONENT).to_string())
@@ -155,7 +155,7 @@ pub(crate) async fn prune_shots(dir: &Path, now_ms: i64) {
     }
 }
 
-async fn wait_load_event(
+pub(crate) async fn wait_load_event(
     cdp: &Arc<CdpConnection>,
     load_rx: &mut tokio::sync::broadcast::Receiver<crate::web_browser::cdp::CdpEvent>,
     session_id: &str,
@@ -198,18 +198,18 @@ async fn wait_load_event(
     }
 }
 
-async fn render_png(
+/// Fails every request the page makes that `shot_request_allowed` refuses, for as long as the
+/// returned guard lives. Must be installed before the page navigates; covers frames of the page.
+pub(crate) async fn install_request_guard(
     cdp: &Arc<CdpConnection>,
     session_id: &str,
-    url: &str,
     own_prefix: &str,
-    settle: Duration,
-) -> Result<(Vec<u8>, u32), String> {
+) -> Result<AbortOnDrop, String> {
     let mut guard_rx = cdp.subscribe();
     let cdp_guard = cdp.clone();
     let sid_guard = session_id.to_owned();
     let prefix_guard = own_prefix.to_owned();
-    let _guard_task = AbortOnDrop(tokio::spawn(async move {
+    let guard_task = AbortOnDrop(tokio::spawn(async move {
         loop {
             match guard_rx.recv().await {
                 Ok(ev) => {
@@ -261,7 +261,17 @@ async fn render_png(
         Duration::from_secs(20),
     )
     .await?;
+    Ok(guard_task)
+}
 
+async fn render_png(
+    cdp: &Arc<CdpConnection>,
+    session_id: &str,
+    url: &str,
+    own_prefix: &str,
+    settle: Duration,
+) -> Result<(Vec<u8>, u32), String> {
+    let _guard = install_request_guard(cdp, session_id, own_prefix).await?;
     render_guarded(cdp, session_id, url, own_prefix, settle).await
 }
 
@@ -381,7 +391,7 @@ async fn render_guarded(
     Ok((png, height))
 }
 
-fn variants_of_summary(design: &Value) -> Vec<(String, String)> {
+pub(crate) fn variants_of_summary(design: &Value) -> Vec<(String, String)> {
     if let Some(arr) = design["variants"].as_array().filter(|a| !a.is_empty()) {
         return arr
             .iter()
