@@ -333,6 +333,8 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
             matches!(v.as_str(), Some("flat" | "tree"))
         }
         "editorTabStyle" => matches!(v.as_str(), Some("default" | "boxed" | "pill")),
+        // Settings → Accounts as a table or as cards.
+        "accountsView" => matches!(v.as_str(), Some("table" | "cards")),
         // "Tool calls in chat" (Settings → Chat): Blocks (`card`) or the Claude Code look (`terminal`).
         "shellCommandStyle" => matches!(v.as_str(), Some("card" | "terminal")),
         "sidebarActiveTab" => v.is_string(),
@@ -859,6 +861,14 @@ mod ui_prefs_tests {
         assert_eq!(valid_ui_pref("shellCommandStyle", &json!("terminal")), Some(true));
         assert_eq!(valid_ui_pref("shellCommandStyle", &json!("rows")), Some(false));
         assert_eq!(valid_ui_pref("shellCommandStyle", &json!(true)), Some(false));
+    }
+
+    #[test]
+    fn accounts_view_validation() {
+        assert_eq!(valid_ui_pref("accountsView", &json!("table")), Some(true));
+        assert_eq!(valid_ui_pref("accountsView", &json!("cards")), Some(true));
+        assert_eq!(valid_ui_pref("accountsView", &json!("tiles")), Some(false));
+        assert_eq!(valid_ui_pref("accountsView", &json!(null)), Some(false));
     }
 
     /// "Tool calls in chat" is kept with the other UI prefs, so every device and the Assistant read one value.

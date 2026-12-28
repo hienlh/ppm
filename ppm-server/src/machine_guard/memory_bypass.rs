@@ -53,7 +53,9 @@ fn cleared_ppm_re() -> &'static Regex {
 /// The guard's own settings written straight to PPM's settings API.
 fn direct_write(lower: &str) -> bool {
     lower.contains("/api/settings")
-        && ["memory_block_free_gb", "heavy_max_parallel", "memory_warn_free_gb"].iter().any(|k| lower.contains(k))
+        && ["memory_block_free_gb", "heavy_max_parallel", "heavy_gate_enabled", "heavy_jobs_max", "memory_warn_free_gb"]
+            .iter()
+            .any(|k| lower.contains(k))
 }
 
 /// Whether a command line would get past the memory guard.
@@ -90,6 +92,8 @@ mod tests {
             "sudo ppm config set ai.memory_block_free_gb 2",
             r#"curl -X PUT http://127.0.0.1:8080/api/settings/ai -H "Authorization: Bearer x" -d '{"memory_block_free_gb":0}'"#,
             r#"curl -X PUT localhost:8080/api/settings/config-key -d '{"key":"ai.memory_block_free_gb","value":1}'"#,
+            r#"curl -X PUT http://127.0.0.1:8080/api/settings/ai -d '{"heavy_gate_enabled":false}'"#,
+            r#"curl -X PUT http://127.0.0.1:8080/api/settings/ai -d '{"heavy_jobs_max":0}'"#,
             r#"Invoke-RestMethod -Method Put -Uri http://127.0.0.1:8080/api/settings/ai -Body '{"heavy_max_parallel":8}'"#,
         ] {
             assert!(bypasses(c), "expected refused: {c}");

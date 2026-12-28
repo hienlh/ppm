@@ -1,14 +1,13 @@
 //! `heavy_queue` (ppm/467): the machine's heavy-job queue for the PPM Assistant. Read-only and asks nothing (direct);
 //! it is not listed as free of outside text, because commands come from chats. Changing who may run is not here: the
-//! limit is `ai.heavy_max_parallel` and the floor `ai.memory_block_free_gb`, both through `settings_set` and its tiers
-//! (raising the limit or lowering the floor asks on a card).
+//! switch is `ai.heavy_gate_enabled`, the limit `ai.heavy_max_parallel` and the floor `ai.memory_block_free_gb`, all
+//! through `settings_set` and its tiers (switching the queue off, raising the limit or lowering the floor asks on a card).
 //!
-//! It answers: free memory and the floor, the limit, `running` (each lease: chat, project, provider, kind, the memory
-//! held for it, since when, seconds left in its start-up), `waiting` (in order, how long each has waited) and
-//! `outsideProcesses` (heavy processes running that no lease accounts for).
+//! It answers: whether the queue is on, free memory and the floor, the limit (0 = none), `running` (each lease: chat,
+//! project, provider, kind, the memory held for it, since when, seconds left in its start-up), `waiting` (in order,
+//! how long each has waited) and `outsideProcesses` (heavy processes running that no lease accounts for).
 use super::system_tools::{bounded_json_32k, DropFrom};
-use crate::{api, Server};
-use rusqlite::OptionalExtension;
+use crate::Server;
 use serde_json::Value;
 
 /// The answer, from the gate's snapshot; filtered by the optional `project` and `session_id` (or its first characters).
@@ -28,16 +27,7 @@ pub(crate) fn answer(mut snapshot: Value, args: &Value) -> String {
 }
 
 pub(crate) async fn call(s: &Server, args: &Value) -> Result<String, String> {
-    let (block_gb, max_parallel) = api::db(s.clone(), |db| {
-        let raw: Option<String> = db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0)).optional()?;
-        let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}")).unwrap_or(Value::Null);
-        Ok((
-            crate::memory_guard::config::memory_guard_settings(&ai).block_free_gb,
-            crate::memory_guard::heavy_queue::heavy_max_parallel_from_ai(&ai),
-        ))
-    })
-    .await
-    .map_err(|e| e.1)?;
+    let settings = crate::memory_guard::heavy_queue::QueueSettings::read(s).await.map_err(|e| e.1)?;
     let (free_mb, procs) = tokio::task::spawn_blocking(|| {
         (crate::metrics::read_system_commit().map(|c| c.free_mb), crate::memory_guard::heavy_queue::heavy_processes())
     })
@@ -45,7 +35,7 @@ pub(crate) async fn call(s: &Server, args: &Value) -> Result<String, String> {
     .map_err(|e| e.to_string())?;
     // Process command lines can carry what a chat typed: scrubbed whole, then shortened.
     let procs = crate::memory_guard::heavy_queue::scrub_procs(s, procs);
-    let snapshot = s.memory_heavy_gate.snapshot(&procs, free_mb, block_gb, max_parallel);
+    let snapshot = s.memory_heavy_gate.snapshot(&procs, free_mb, &settings);
     Ok(answer(snapshot, args))
 }
 
@@ -98,8 +88,10 @@ mod tests {
     #[test]
     fn the_gate_snapshot_has_the_fields_described() {
         let gate = crate::memory_guard::heavy_queue::HeavyCommandGate::default();
-        let v = gate.snapshot(&[], Some(14 * 1024), 10.0, 1);
-        for key in ["freeGb", "floorGb", "maxParallel", "running", "waiting", "outsideProcesses"] {
+        let settings = crate::memory_guard::heavy_queue::QueueSettings { enabled: false, block_gb: 10.0, max_parallel: 0 };
+        let v = gate.snapshot(&[], Some(14 * 1024), &settings);
+        assert_eq!((&v["enabled"], &v["maxParallel"]), (&json!(false), &json!(0)));
+        for key in ["enabled", "freeGb", "floorGb", "maxParallel", "running", "waiting", "outsideProcesses"] {
             assert!(v.get(key).is_some(), "{key}");
         }
         assert_eq!(v["freeGb"], 14.0);

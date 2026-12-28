@@ -1,7 +1,8 @@
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import {
-  MAX_CHAT_MEMORY_MAX_GB, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB, memoryGuardSettings,
+  MAX_CHAT_MEMORY_MAX_GB, MAX_HEAVY_MAX_PARALLEL, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB, memoryGuardSettings,
   type MemoryGuardConfig,
 } from "../../../shared/memory-guard";
 
@@ -68,6 +69,29 @@ export function MemoryGuardSettingsFields({
         "ai-memory-block", "Hold heavy commands under (GB, 0 = off)", current.blockFreeGB, MAX_MEMORY_FREE_GB, 0.5,
         "Under this, test runs, type checks, builds and e2e runs a chat starts are refused with a note to wait for memory, chats quiet for 2 minutes are released, and PPM waits for memory before restarting itself.",
         (n) => onSave({ memory_block_free_gb: n }),
+      )}
+      <div className="flex items-start justify-between gap-3 rounded-md border border-border p-3">
+        <div className={fieldGap}>
+          <Label htmlFor="ai-heavy-gate" className={compact ? labelSize : undefined}>
+            Queue heavy jobs (tests, builds)
+          </Label>
+          <p id="ai-heavy-gate-description" className={note}>
+            On: test runs, type checks, builds and e2e runs of all chats wait for each other, and so does a commit whose git
+            hooks run one. Off: a job never waits for another one, but it is still held while free memory is under the
+            number above (0 there holds nothing).
+          </p>
+        </div>
+        <Switch
+          id="ai-heavy-gate"
+          aria-describedby="ai-heavy-gate-description"
+          checked={current.heavyGateEnabled}
+          onCheckedChange={(checked) => onSave({ heavy_gate_enabled: checked })}
+        />
+      </div>
+      {current.heavyGateEnabled && field(
+        "ai-heavy-jobs-max", "Heavy jobs at once (0 = no limit, 1 = one at a time)", current.heavyMaxParallel, MAX_HEAVY_MAX_PARALLEL, 1,
+        "How many may run side by side on this machine, each only when it fits above the number of free GB set above. Heavy jobs started outside PPM count too. A job waits up to 5 minutes for its turn.",
+        (n) => onSave({ heavy_max_parallel: n }),
       )}
       {field(
         "ai-idle-cli-release", "Release a quiet chat's subprocess after (minutes, 0 = never)", current.idleCliReleaseMinutes, MAX_IDLE_CLI_RELEASE_MINUTES, 1,

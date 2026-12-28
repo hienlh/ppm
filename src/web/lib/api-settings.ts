@@ -284,6 +284,9 @@ export interface AISettings {
   memory_block_free_gb?: number;
   idle_cli_release_minutes?: number;
   chat_memory_max_gb?: number;
+  heavy_gate_enabled?: boolean;
+  heavy_max_parallel?: number;
+  heavy_jobs_max?: number;
   /** PPM wakes a quiet chat on duty after this many minutes (10 when unset, 0 = off): `src/shared/chat-wakes.ts`. */
   stall_wake_minutes?: number;
   /** PPM wakes a chat another chat waits on after this many minutes (15 when unset, 0 = off). */

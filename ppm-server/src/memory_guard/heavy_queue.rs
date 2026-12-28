@@ -6,14 +6,19 @@
 //!
 //! How it decides (`Ledger::decide`), for the job at the head of the queue:
 //! - free memory under the floor (`ai.memory_block_free_gb`): refused at once, pointing to `memory_wait`, as before;
-//! - fewer jobs running than `ai.heavy_max_parallel` (1 unless the user raised it), counting the leases this queue
-//!   gave and heavy processes it did not start (a terminal, another PPM, a hook it could not see);
+//! - fewer jobs running than `ai.heavy_max_parallel` (1 unless the user changed it, 0 = no limit), counting the leases
+//!   this queue gave and heavy processes it did not start (a terminal, another PPM, a hook it could not see);
 //! - and room for it: free − what the jobs still starting have not taken yet − its estimate ≥ the floor. A job is
 //!   "still starting" for its kind's ramp (3 or 5 minutes); after that its memory is in the reading and is not held
 //!   again. A job that does not fit while nothing else runs is refused at once, pointing to `memory_wait`.
 //!
 //! Otherwise it waits, first come first served, woken when a lease is let go and every 15 s, for at most
 //! `HEAVY_QUEUE_WAIT_MS` (inside the CLI's 600 s hook timeout), then is refused with `memory_wait` named.
+//!
+//! `ai.heavy_gate_enabled` false (the user's switch, ppm/89) turns the queue off: nothing waits for another job, no
+//! estimate is asked for and no lease is kept, while a command under the floor is still refused, git hooks included. A
+//! job already waiting goes at its next look. Jobs that started meanwhile have no lease; once the queue is on again
+//! they count as processes it did not start.
 //!
 //! A lease is let go when its call's result comes back (Claude's `tool_result`, Codex's `item/completed`), when a
 //! background command's task ends, when its chat's loop ends (`SessionLeases`), or after `LEASE_MAX_MS`. Every release
@@ -35,15 +40,59 @@ pub const DEFAULT_HEAVY_MAX_PARALLEL: u64 = 1;
 pub const MAX_HEAVY_MAX_PARALLEL: u64 = 8;
 const MB_PER_GB: f64 = 1024.0;
 
-/// `ai.heavy_max_parallel`: a whole number from 1 to 8.
+/// `ai.heavy_max_parallel`: a whole number from 0 (no limit) to 8.
 pub fn valid_heavy_max_parallel(v: &Value) -> Option<u64> {
     v.as_f64()
-        .filter(|n| n.fract() == 0.0 && (1.0..=MAX_HEAVY_MAX_PARALLEL as f64).contains(n))
+        .filter(|n| n.fract() == 0.0 && (0.0..=MAX_HEAVY_MAX_PARALLEL as f64).contains(n))
         .map(|n| n as u64)
 }
 
+/// The limit in force. `heavy_jobs_max` is the same setting as an older version saved it, read only while
+/// `heavy_max_parallel` is missing or invalid.
 pub fn heavy_max_parallel_from_ai(ai: &Value) -> u64 {
-    ai.get("heavy_max_parallel").and_then(valid_heavy_max_parallel).unwrap_or(DEFAULT_HEAVY_MAX_PARALLEL)
+    ["heavy_max_parallel", "heavy_jobs_max"]
+        .iter()
+        .find_map(|key| ai.get(key).and_then(valid_heavy_max_parallel))
+        .unwrap_or(DEFAULT_HEAVY_MAX_PARALLEL)
+}
+
+/// `ai.heavy_gate_enabled`: whether heavy jobs queue behind each other. On unless switched off.
+pub fn heavy_queue_enabled_from_ai(ai: &Value) -> bool {
+    ai.get("heavy_gate_enabled").and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// The settings one check reads, again at every look while it waits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct QueueSettings {
+    pub enabled: bool,
+    pub block_gb: f64,
+    /// 0 = no limit.
+    pub max_parallel: u64,
+}
+
+impl QueueSettings {
+    pub(crate) async fn read(server: &Server) -> Result<QueueSettings, api::Failure> {
+        api::db(server.clone(), |db| {
+            let raw: Option<String> =
+                db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0)).optional()?;
+            let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}")).unwrap_or(Value::Null);
+            Ok(QueueSettings {
+                enabled: heavy_queue_enabled_from_ai(&ai),
+                block_gb: memory_guard_settings(&ai).block_free_gb,
+                max_parallel: heavy_max_parallel_from_ai(&ai),
+            })
+        })
+        .await
+    }
+
+    /// For a gate that has to answer: the defaults when the settings cannot be read.
+    async fn read_or_default(server: &Server) -> QueueSettings {
+        QueueSettings::read(server).await.unwrap_or(QueueSettings {
+            enabled: true,
+            block_gb: super::config::DEFAULT_MEMORY_BLOCK_FREE_GB,
+            max_parallel: DEFAULT_HEAVY_MAX_PARALLEL,
+        })
+    }
 }
 
 /// A shell call a chat wants to run.
@@ -142,6 +191,7 @@ pub struct OutsideJob {
 pub struct Reading {
     pub free_mb: Option<i64>,
     pub block_gb: f64,
+    /// 0 = no limit.
     pub max_parallel: u64,
     pub now: i64,
 }
@@ -372,7 +422,7 @@ impl Ledger {
             // Nothing running could give memory back: waiting in the queue would only time out.
             return Verdict::Refuse(no_room_message(r.free_mb.unwrap_or(0), r.block_gb, job));
         }
-        if first && fits && (active as u64) < r.max_parallel.max(1) {
+        if first && fits && (r.max_parallel == 0 || (active as u64) < r.max_parallel) {
             return Verdict::Admit;
         }
         let behind = if !first {
@@ -388,14 +438,13 @@ impl Ledger {
         if waited_ms < HEAVY_QUEUE_WAIT_MS {
             return Verdict::Hold(behind);
         }
-        let at_a_time = if r.max_parallel <= 1 {
-            "only one heavy job (tests, type checks, builds, e2e, model runs) runs on this machine at a time".to_owned()
-        } else {
-            format!(
-                "heavy jobs (tests, type checks, builds, e2e, model runs) on this machine run at most {} at a time, with memory \
-                 held for each",
-                r.max_parallel
-            )
+        let at_a_time = match r.max_parallel {
+            0 => "heavy jobs (tests, type checks, builds, e2e, model runs) on this machine run with memory held for each".to_owned(),
+            1 => "only one heavy job (tests, type checks, builds, e2e, model runs) runs on this machine at a time".to_owned(),
+            n => format!(
+                "heavy jobs (tests, type checks, builds, e2e, model runs) on this machine run at most {n} at a time, with memory \
+                 held for each"
+            ),
         };
         let needs = fmt_gb_number(needs_gb(r.block_gb, job.estimate_gb));
         Verdict::Refuse(format!(
@@ -579,8 +628,13 @@ impl HeavyCommandGate {
     }
 
     /// Returns `None` to let the command run (holding a lease when it is heavy), or `Some(reason)` to refuse it.
-    /// Returns `None` at once if `cancel` fires while it waits.
+    /// Returns `None` at once if `cancel` fires while it waits. With the queue switched off nothing waits and no lease
+    /// is held: only the floor refuses.
     pub async fn check(&self, server: &Server, req: HeavyRequest, mut cancel: watch::Receiver<bool>) -> Option<String> {
+        let settings = QueueSettings::read_or_default(server).await;
+        if !settings.enabled && settings.block_gb <= 0.0 {
+            return None;
+        }
         let (command, cwd) = (req.command.clone(), req.cwd.clone());
         let job = match tokio::task::spawn_blocking(move || heavy_job_for(&command, cwd.as_deref())).await {
             Ok(job) => job?,
@@ -600,6 +654,9 @@ impl HeavyCommandGate {
                 }
             }
         }
+        if !settings.enabled {
+            return self.floor_only(&settings, &req, &job).await;
+        }
         let shown = {
             let scrubbed = crate::assistant::restart_scan::scrub_command(&req.command);
             short(&server.vault.scrubber.scrub(&scrubbed, Some(&req.session_id)), 160)
@@ -615,14 +672,12 @@ impl HeavyCommandGate {
             let notified = self.0.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (block_gb, max_parallel) = api::db(server.clone(), |db| {
-                let raw: Option<String> =
-                    db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0)).optional()?;
-                let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}")).unwrap_or(Value::Null);
-                Ok((memory_guard_settings(&ai).block_free_gb, heavy_max_parallel_from_ai(&ai)))
-            })
-            .await
-            .unwrap_or((super::config::DEFAULT_MEMORY_BLOCK_FREE_GB, DEFAULT_HEAVY_MAX_PARALLEL));
+            let settings = QueueSettings::read_or_default(server).await;
+            if !settings.enabled {
+                // Switched off while it waited: `_in_queue` takes it out of the line.
+                return self.floor_only(&settings, &req, &job).await;
+            }
+            let QueueSettings { block_gb, max_parallel, .. } = settings;
             let reader = self.0.machine.unwrap_or(read_machine);
             let (free_mb, procs) = tokio::task::spawn_blocking(reader).await.unwrap_or((None, Vec::new()));
             let procs = scrub_procs(server, procs);
@@ -680,6 +735,15 @@ impl HeavyCommandGate {
         }
     }
 
+    /// The queue switched off: the command runs, unless free memory is under the floor.
+    async fn floor_only(&self, settings: &QueueSettings, req: &HeavyRequest, job: &HeavyJob) -> Option<String> {
+        let reader = self.0.machine.unwrap_or(read_machine);
+        let (free_mb, _) = tokio::task::spawn_blocking(reader).await.unwrap_or((None, Vec::new()));
+        let mb = free_mb.filter(|mb| below_free_gb(*mb, settings.block_gb))?;
+        log_info!("heavy-gate", "refused session={} kind={:?} under the floor, the queue is off", req.session_id, job.kind);
+        Some(low_memory_message(mb, settings.block_gb, job))
+    }
+
     /// A call's result came back (Claude's `tool_result`, Codex's `item/completed`).
     pub fn call_finished(&self, session: &str, call_id: &str) {
         if call_id.is_empty() {
@@ -723,7 +787,7 @@ impl HeavyCommandGate {
     }
 
     /// What the queue holds now, for the PPM Assistant's `heavy_queue`.
-    pub fn snapshot(&self, procs: &[HeavyProc], free_mb: Option<i64>, block_gb: f64, max_parallel: u64) -> Value {
+    pub(crate) fn snapshot(&self, procs: &[HeavyProc], free_mb: Option<i64>, settings: &QueueSettings) -> Value {
         let mut ledger = self.lock();
         let now = now_ms();
         ledger.observe_processes(procs, now);
@@ -758,9 +822,10 @@ impl HeavyCommandGate {
             .map(|o| json!({"pid": o.pid, "kind": o.kind.label(), "seenSince": iso(o.first_seen), "commandLine": o.cmdline}))
             .collect();
         json!({
+            "enabled": settings.enabled,
             "freeGb": free_mb.map(|mb| (mb as f64 / MB_PER_GB * 10.0).round() / 10.0),
-            "floorGb": block_gb,
-            "maxParallel": max_parallel,
+            "floorGb": settings.block_gb,
+            "maxParallel": settings.max_parallel,
             "running": running,
             "waiting": waiting,
             "outsideProcesses": others,
@@ -1038,7 +1103,7 @@ mod tests {
         let second = tokio::spawn(async move { g2.check(&s2, ask("s2", "c2", "npx jest"), rx2).await });
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!second.is_finished(), "one heavy job at a time");
-        let snap = gate.snapshot(&[], Some(30 * GB), 10.0, 1);
+        let snap = gate.snapshot(&[], Some(30 * GB), &QueueSettings { enabled: true, block_gb: 10.0, max_parallel: 1 });
         assert_eq!(snap["running"][0]["sessionId"], "s1");
         assert_eq!(snap["waiting"][0]["sessionId"], "s2");
         assert_eq!(snap["running"][0]["command"], "npx tsc --noEmit");
@@ -1131,6 +1196,119 @@ mod tests {
         assert!(gate.lock().waiting.is_empty());
     }
 
+    /// A limit of 0 is no limit: any number run side by side, while each still needs room above the floor.
+    #[test]
+    fn a_limit_of_0_lets_any_number_run_but_still_keeps_the_floor() {
+        let mut l = Ledger::default();
+        let tsc = job(HeavyKind::TypeCheck);
+        for i in 0..9 {
+            let call = format!("c{i}");
+            let w = l.enqueue(&req("many", &call), &tsc, String::new(), 0);
+            l.admit(w, &req("many", &call), &tsc, Some(60 * GB), 0);
+        }
+        let w = l.enqueue(&req("more", "x"), &tsc, String::new(), 0);
+        // Past every ramp, their memory is in the reading.
+        let none = |free| Reading { max_parallel: 0, ..reading(free, 400_000) };
+        assert_eq!(l.decide(w, &tsc, &[], &none(30), 0), Verdict::Admit);
+        assert!(matches!(l.decide(w, &tsc, &[], &none(12), 0), Verdict::Hold(_)), "12 - 3 is under the floor of 10");
+        let Verdict::Refuse(r) = l.decide(w, &tsc, &[], &none(12), HEAVY_QUEUE_WAIT_MS) else { panic!() };
+        assert!(!r.contains("only one heavy job") && !r.contains("at most 0"), "{r}");
+        assert!(r.contains("memory held for each"), "{r}");
+        assert!(matches!(l.decide(w, &tsc, &[], &none(5), 0), Verdict::Refuse(_)), "under the floor");
+    }
+
+    async fn store_ai(server: &Server, ai: Value) {
+        api::db(server.clone(), move |db| {
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [ai.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The queue switched off, with room: a heavy command goes at once beside another, and takes no place in the ledger.
+    #[tokio::test]
+    async fn switched_off_with_enough_memory_runs_at_once_and_keeps_no_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let gate = HeavyCommandGate::with_machine(roomy);
+        let (_keep, rx) = watch::channel(false);
+        assert_eq!(gate.check(&server, ask("s1", "c1", "npx tsc --noEmit"), rx.clone()).await, None);
+        store_ai(&server, json!({"heavy_gate_enabled": false})).await;
+        let second = tokio::time::timeout(Duration::from_secs(5), gate.check(&server, ask("s2", "c2", "npx jest"), rx.clone()))
+            .await
+            .expect("not held behind the first");
+        assert_eq!(second, None);
+        assert_eq!(gate.lock().leases.len(), 1, "only the one the queue gave while it was on");
+        assert!(gate.lock().waiting.is_empty());
+
+        // On again, a job that started without a lease counts as a process the queue did not start.
+        store_ai(&server, json!({"heavy_gate_enabled": true})).await;
+        gate.release_session("s1", "test");
+        let jest = vec![HeavyProc { pid: 9, kind: HeavyKind::TestRunner, cmdline: "node jest.js".into() }];
+        let mut l = gate.lock();
+        l.observe_processes(&jest, 0);
+        let w = l.enqueue(&req("s3", "c3"), &job(HeavyKind::TypeCheck), String::new(), 0);
+        assert!(matches!(l.decide(w, &job(HeavyKind::TypeCheck), &jest, &reading(30, 1_000), 1_000), Verdict::Hold(_)));
+    }
+
+    /// The switch leaves the memory hold alone, for a git command whose hook runs a heavy job as for any other; only a
+    /// floor of 0 lets everything through.
+    #[tokio::test]
+    async fn switched_off_under_the_floor_still_refuses_git_hooks_included() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git/hooks")).unwrap();
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.path().join(".git/hooks/pre-commit"), "#!/bin/sh\nnpx tsc --noEmit\n").unwrap();
+        let commit = || HeavyRequest { cwd: Some(repo.path().to_path_buf()), ..ask("s1", "g1", "git commit -m x") };
+        let (_keep, rx) = watch::channel(false);
+        let low = HeavyCommandGate::with_machine(|| (Some(4 * GB), Vec::new()));
+
+        store_ai(&server, json!({"heavy_gate_enabled": false})).await;
+        for asked in [ask("s1", "c1", "npx jest"), commit()] {
+            let reason = low.check(&server, asked, rx.clone()).await.expect("refused under the floor");
+            assert!(reason.contains("only 4.0 GB of memory free (under 10 GB)"), "{reason}");
+        }
+        assert_eq!(low.check(&server, ask("s1", "c2", "git status"), rx.clone()).await, None, "a light command");
+        assert!(low.lock().leases.is_empty() && low.lock().waiting.is_empty());
+
+        // With room, the same commit runs at once although another heavy job is running.
+        let busy = HeavyCommandGate::with_machine(|| {
+            (Some(30 * GB), vec![HeavyProc { pid: 7, kind: HeavyKind::TestRunner, cmdline: "node jest.js".into() }])
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(5), busy.check(&server, commit(), rx.clone())).await.expect("not held");
+        assert_eq!(answer, None);
+
+        store_ai(&server, json!({"heavy_gate_enabled": false, "memory_block_free_gb": 0})).await;
+        assert_eq!(low.check(&server, ask("s1", "c3", "npx jest"), rx).await, None, "no floor, no queue");
+    }
+
+    /// Switched off while a job waits: at its next look it goes and leaves the line.
+    #[tokio::test]
+    async fn switching_off_lets_a_waiting_job_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let gate = HeavyCommandGate::with_machine(roomy);
+        let (_keep, rx) = watch::channel(false);
+        assert_eq!(gate.check(&server, ask("s1", "c1", "npx tsc"), rx.clone()).await, None);
+        let (g2, s2) = (gate.clone(), server.clone());
+        let waiting = tokio::spawn(async move { g2.check(&s2, ask("s2", "c2", "npx jest"), rx).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(gate.lock().waiting.len(), 1);
+        store_ai(&server, json!({"heavy_gate_enabled": false})).await;
+        // Stands for the 15 s poll: the waiter looks again.
+        gate.0.changed.notify_waiters();
+        let answer = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("let go").unwrap();
+        assert_eq!(answer, None);
+        assert!(gate.lock().waiting.is_empty());
+        assert_eq!(gate.lock().leases.len(), 1, "s1's alone");
+    }
+
     #[test]
     fn a_shell_request_names_its_folder_call_and_background() {
         let chat = std::path::Path::new("/w/chat");
@@ -1147,12 +1325,21 @@ mod tests {
     }
 
     #[test]
-    fn the_parallel_setting_is_a_whole_number_from_1_to_8() {
+    fn the_parallel_setting_is_a_whole_number_from_0_to_8() {
         assert_eq!(heavy_max_parallel_from_ai(&json!({})), 1);
         assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_max_parallel": 2})), 2);
-        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_max_parallel": 0})), 1);
+        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_max_parallel": 0})), 0, "no limit");
         assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_max_parallel": 9})), 1);
         assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_max_parallel": 1.5})), 1);
+        // The older name counts only while the new one is missing or invalid.
+        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 3})), 3);
+        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 0})), 0);
+        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 3, "heavy_max_parallel": 2})), 2);
+        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 3, "heavy_max_parallel": 9})), 3);
+        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 12})), 1);
+        assert!(heavy_queue_enabled_from_ai(&json!({})), "on when never set");
+        assert!(heavy_queue_enabled_from_ai(&json!({"heavy_gate_enabled": "no"})));
+        assert!(!heavy_queue_enabled_from_ai(&json!({"heavy_gate_enabled": false})));
         assert_eq!(needs_gb(10.0, 3.0), 13.0);
         assert_eq!(needs_gb(0.0, 4.5), 4.5);
     }

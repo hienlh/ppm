@@ -5,6 +5,7 @@
  */
 import { MoreHorizontal, Plus, RefreshCw, RotateCw } from "@/lib/icons";
 import { formatLastUpdated } from "./account-usage-format";
+import { AccountsViewToggle } from "./accounts-list";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON, ICON_CONTROL_SIZE } from "@/lib/control-size";
 import {
@@ -49,13 +50,13 @@ export function AccountsToolbar({ strategy, onRotation, onAdd, addLabel = "Add a
   );
   return (
     <>
-    {/* On a phone the bar below moves to the bottom with only Add · Rotation · ⋯; the read time stays above the list. */}
-    {readLine && <div className="flex justify-end md:hidden">{readLine}</div>}
+    {/* On a phone the bar below moves to the bottom with only Add · Rotation · ⋯; the read time stays above the list, beside the Table / Cards switch. */}
+    <div className="flex items-center justify-between gap-2 md:hidden"><AccountsViewToggle />{readLine}</div>
     {/* On a phone the bar sits at the bottom of the pane, in the thumb's reach, with Add account widest
         (its parent is a flex column, so `order-last` moves it below the list). */}
     <div className="flex items-center gap-2 max-md:sticky max-md:bottom-0 max-md:z-10 max-md:order-last max-md:-mx-1 max-md:border-t max-md:border-border/50 max-md:bg-background max-md:px-1 max-md:py-2"
       data-testid="accounts-toolbar">
-      {readLine && <span className="contents max-md:hidden">{readLine}</span>}
+      <span className="contents max-md:hidden"><AccountsViewToggle />{readLine}</span>
       <span className="flex-1 max-md:hidden" />
       <Button size="sm" variant="outline" className={TEXT_BUTTON} onClick={onRotation} data-testid="accounts-rotation">
         <RotateCw className="size-3.5" />Rotation{strategy && STRATEGY_LABEL[strategy] ? `: ${STRATEGY_LABEL[strategy]}` : ""}

@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { Download, File, FileText, Image, Music, Play, Table } from "@/lib/icons";
+import { AppWindow, Download, File, FileText, Image, Music, Play, Table } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
@@ -18,7 +18,8 @@ import { claimPlayback, releasePlayback } from "./card-media-exclusive";
  * is still there, else PPM's copy, with the editor's own viewers and its Code / Preview switch.
  * Which files offer it is `cardFileView` (`lib/card-file-view.ts`): anything the editor can show
  * (pictures, video, PDF, workbooks, documents, Markdown, text, HTML); a binary or a file too large
- * to load is Download only. A small picture also shows a thumbnail on the card; a video plays right
+ * to load is Download only. On a desktop the window button beside Open opens the same tab in a floating
+ * window, so the cards and other chats stay in view while it is read. A small picture also shows a thumbnail on the card; a video plays right
  * on the card; an audio file (`lib/card-file-media.ts`) gets a player with a seek bar and its length,
  * and a card with several clips plays them one after another (one at a time, see
  * `card-media-exclusive.ts`), so they can be compared.
@@ -60,7 +61,7 @@ interface RowProps {
 }
 
 function CardFileRow({ file, onEnded, audioHandle }: RowProps) {
-  const open = () => void openCardFile({ id: file.id });
+  const open = (inWindow = false) => void openCardFile({ id: file.id, inWindow });
   const view = cardFileView(file);
   const audio = cardAudioPlan(file);
   const Icon = audio.play ? Music : view.mode === "sheet" ? Table : view.mode === "markdown" || view.mode === "code" || view.mode === "document" ? FileText : KIND_ICON[file.kind];
@@ -79,6 +80,13 @@ function CardFileRow({ file, onEnded, audioHandle }: RowProps) {
         {canOpen && (
           <Button variant="outline" size="sm" className={TEXT_BUTTON} onClick={() => open()} data-card-file-open>
             {file.kind === "video" && <Play className="size-3.5" />}Open
+          </Button>
+        )}
+        {/* The window layer exists from `md` up; a phone opens the tab. */}
+        {canOpen && (
+          <Button variant="outline" size="icon-xs" className="max-md:hidden" onClick={() => open(true)}
+            aria-label={`Open ${file.name} in a window`} title="Open in a window" data-card-file-window>
+            <AppWindow className="size-3.5" />
           </Button>
         )}
         {/* Below `md` Download is an icon (its name stays for screen readers): the small icon button's 22px. */}
