@@ -9,6 +9,7 @@ import { BellRing, ExternalLink, Lock, TriangleAlert, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { QuestionOptionTile, type QuestionTone } from "@/components/chat/question-form-parts";
 import { cardOffersAnswers, decisionTiles, isOvernightCard, isTicked, sameAnswer, toggleOption, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { escapeHiddenCharacters } from "../../../../../shared/reveal-hidden-characters";
 import { noPressReason } from "@/lib/card-no-press-reason";
 import { multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../../shared/assistant-cards";
 import { CardText, cardTime } from "../card-shell";
@@ -162,6 +163,7 @@ export function DecisionSetCard({
                 onAnswer(sameAnswer(answer, tile.answer) ? null : tile.answer);
               }}
             >
+              {tile.effectsText && <span className="break-words text-[11px] italic text-text-subtle" data-card-choice-effects="">{escapeHiddenCharacters(tile.effectsText)}</span>}
               {tile.irreversible && (
                 <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-error-ink [&_svg]:size-3" data-irreversible="">
                   <TriangleAlert />Cannot be undone: PPM asks again before sending it

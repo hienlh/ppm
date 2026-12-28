@@ -42,6 +42,8 @@ export interface DecisionTile {
   key: string;
   label: string;
   description: string;
+  /** PPM's line about the settings a press changes. */
+  effectsText?: string;
   answer: Extract<DecisionAnswer, { kind: "ok" | "choose" }>;
   /** The OK names this draft hash. */
   draftSha256?: string;
@@ -123,8 +125,10 @@ export function decisionTiles(card: AssistantCard): DecisionTile[] {
     return options.map((o) => ({
       key: `choose:${o.id}`, label: o.label, description: o.description ?? "", answer: { kind: "choose", optionId: o.id },
       ...(o.irreversible ? { irreversible: true } : {}),
+      ...(o.effectsText ? { effectsText: o.effectsText } : {}),
     }));
   }
+  const effects = card.payload.effectsText ? { effectsText: card.payload.effectsText } : {};
   const draft = card.payload.draft;
   if (draft) {
     return [{
@@ -132,11 +136,12 @@ export function decisionTiles(card: AssistantCard): DecisionTile[] {
       description: `Sends the draft above to ${escapeHiddenCharacters(draft.to)}, character for character.`,
       answer: { kind: "ok", draftSha256: draft.sha256 }, draftSha256: draft.sha256,
       ...(okIrreversible(card.payload) ? { irreversible: true } : {}),
+      ...effects,
     }];
   }
   return [{
     key: "ok", label: "OK, go ahead", description: okDoes(card.payload) ?? "Tells the manager to go ahead as the card describes.",
-    answer: { kind: "ok", draftSha256: null }, ...(okIrreversible(card.payload) ? { irreversible: true } : {}),
+    answer: { kind: "ok", draftSha256: null }, ...(okIrreversible(card.payload) ? { irreversible: true } : {}), ...effects,
   }];
 }
 

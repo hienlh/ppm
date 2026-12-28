@@ -8,6 +8,7 @@
 import { useMemo, useRef, type RefObject } from "react";
 import { TriangleAlert, Lock } from "@/lib/icons";
 import { answerIsReady, decisionTiles, isTicked, sameAnswer, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { escapeHiddenCharacters } from "../../../../shared/reveal-hidden-characters";
 import { noPressReason } from "@/lib/card-no-press-reason";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
 import { multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../shared/assistant-cards";
@@ -101,6 +102,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
                     if (limits && tile.answer.kind === "choose") { onToggle?.(tile.answer.optionId); return; }
                     onSelect(i); requestAnimationFrame(() => sendRef.current?.focus({ preventScroll: true }));
                   }}>
+                  {tile.effectsText && <span className="break-words text-[11.5px] italic leading-4 text-text-secondary @max-[40rem]/win:text-[13px] @max-[40rem]/win:leading-[18px]" data-card-choice-effects="">{escapeHiddenCharacters(tile.effectsText)}</span>}
                   {tile.irreversible && <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-error-ink [&_svg]:size-3" data-irreversible=""><TriangleAlert />Cannot be undone: PPM asks again before sending it</span>}
                   {tile.draftSha256 && <span className="inline-flex items-center gap-1 text-[10.5px] text-text-secondary [&_svg]:size-3"><Lock />Bound to this draft (sha256 {tile.draftSha256.slice(0, 8)}…)</span>}
                 </WaitingChoiceTile>
