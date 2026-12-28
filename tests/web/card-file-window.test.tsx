@@ -17,6 +17,7 @@ const { useWindowStore } = await import("../../src/web/components/floating-windo
 const { MAX_WINDOWS } = await import("../../src/web/components/floating-window/window-geometry");
 const { DOCK_PANEL_ID, windowIdFromPanelId } = await import("../../src/web/stores/panel-utils");
 const { toast } = await import("sonner");
+const { TEXT_CONTROL_HEIGHT } = await import("../../src/web/lib/control-size");
 type CardFile = import("../../src/shared/card-files").CardFile;
 type Panel = import("../../src/web/stores/panel-utils").Panel;
 
@@ -74,6 +75,9 @@ describe("the window button", () => {
     const button = q("[data-card-file-window]")!;
     expect(button.className).toContain("max-md:hidden");
     expect(button.getAttribute("aria-label")).toBe("Open budget.xlsx in a window");
+    // A labelled text button by the design rule, not the bare icon that was dropped as unclear.
+    expect(button.textContent).toBe("Open in a window");
+    expect(button.className).toContain(TEXT_CONTROL_HEIGHT);
   });
 
   it("opens the file straight in a window, marked as coming from a card", async () => {

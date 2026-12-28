@@ -82,11 +82,12 @@ function CardFileRow({ file, onEnded, audioHandle }: RowProps) {
             {file.kind === "video" && <Play className="size-3.5" />}Open
           </Button>
         )}
-        {/* The window layer exists from `md` up; a phone opens the tab. */}
+        {/* The window layer exists from `md` up; a phone opens the tab. A text button, not a bare icon: the icon
+            alone was too unclear to keep on the card. */}
         {canOpen && (
-          <Button variant="outline" size="icon-xs" className="max-md:hidden" onClick={() => open(true)}
-            aria-label={`Open ${file.name} in a window`} title="Open in a window" data-card-file-window>
-            <AppWindow className="size-3.5" />
+          <Button variant="outline" size="sm" className={cn(TEXT_BUTTON, "max-md:hidden")} onClick={() => open(true)}
+            aria-label={`Open ${file.name} in a window`} data-card-file-window>
+            <AppWindow className="size-3.5" />Open in a window
           </Button>
         )}
         {/* Below `md` Download is an icon (its name stays for screen readers): the small icon button's 22px. */}
