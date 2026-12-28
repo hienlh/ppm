@@ -3,6 +3,7 @@ import { Loader2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { newMediaSessionId, rawMediaUrl, stopTranscode, transcodeMediaUrl } from "@/lib/media-url";
 import { downloadFile } from "@/lib/file-download";
+import { TEXT_BUTTON } from "@/lib/control-size";
 import { toast } from "sonner";
 import { VideoPlayerControls } from "./video-player-controls";
 import {
@@ -347,7 +348,7 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
             onDoubleClick={(e) => e.stopPropagation()}
           >
             <p className="text-sm">{error}</p>
-            <Button variant="outline" size="sm" className="h-11 px-4" onClick={retry}>Retry</Button>
+            <Button variant="outline" size="sm" className={TEXT_BUTTON} onClick={retry}>Retry</Button>
           </div>
         )}
       </div>

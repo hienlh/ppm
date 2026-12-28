@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "@/lib/icons";
 import { cn } from "@/lib/utils";
+import { ICON_CONTROL_SIZE } from "@/lib/control-size";
 import { isIdentity, type VideoTransform } from "./video-transform";
 
 export const SPEED_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const;
@@ -76,9 +77,9 @@ export function PageHeader({ title, onBack }: { title: string; onBack: () => voi
         role="menuitem"
         aria-label="Back"
         onClick={onBack}
-        className="flex size-8 items-center justify-center rounded-lg text-text-2 can-hover:hover:bg-surface-hover focus-visible:bg-surface-hover outline-none max-md:size-11"
+        className={cn("flex items-center justify-center rounded-lg text-text-2 can-hover:hover:bg-surface-hover focus-visible:bg-surface-hover outline-none", ICON_CONTROL_SIZE)}
       >
-        <ChevronLeft className="size-4 max-md:size-5" />
+        <ChevronLeft className="size-3.5" />
       </button>
       <span className="text-[13px] font-medium text-text max-md:text-[15px]">{title}</span>
     </div>

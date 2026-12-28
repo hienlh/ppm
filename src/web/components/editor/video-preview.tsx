@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { extensionOf } from "@/components/os-explorer/can-open-in-ppm";
 import { probeMedia, rawMediaUrl, type MediaProbeInfo } from "@/lib/media-url";
 import { VideoPlayer } from "./video-player/video-player";
+import { TEXT_BUTTON } from "@/lib/control-size";
 import { QualityToggle } from "@/components/media/quality-toggle";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { readVideoQuality, writeVideoQuality } from "@/lib/video-quality-pref";
@@ -118,7 +119,7 @@ function UnsupportedVideo({ filePath, projectName, probe }: { filePath: string; 
         Install <code>ffmpeg</code> on the PPM server (e.g. <code>winget install ffmpeg</code>, <code>brew install ffmpeg</code>,{" "}
         <code>apt install ffmpeg</code>) and restart PPM to transcode it on the fly.
       </p>
-      <Button asChild variant="outline" size="sm" className="h-11 px-4">
+      <Button asChild variant="outline" size="sm" className={TEXT_BUTTON}>
         <a href={`${rawMediaUrl(filePath, projectName)}&download=true`} download>
           <Download className="size-4 mr-2" /> Download file
         </a>

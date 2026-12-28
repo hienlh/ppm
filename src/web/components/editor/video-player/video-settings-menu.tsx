@@ -3,6 +3,14 @@ import { Popover as PopoverPrimitive } from "radix-ui";
 import { Settings } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
+import { ICON_CONTROL_SIZE } from "@/lib/control-size";
+
+/**
+ * The player's icon buttons (play, mute, fullscreen, the gear): the standard small icon button, 24px tall on a
+ * desktop and 22px on a phone (docs/design-guidelines.md rule 3). Give the `Button` `size="icon-xs"` (24px square):
+ * `ICON_CONTROL_SIZE` widens it to 26px and its `max-md:` height wins on a phone.
+ */
+export const VIDEO_ICON_BUTTON = `shrink-0 ${ICON_CONTROL_SIZE}`;
 import { PortalContainerProvider } from "@/components/ui/portal-container-context";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import type { VideoTransform } from "./video-transform";
@@ -91,14 +99,14 @@ export function VideoSettingsMenu({ hideShortcuts = false, fullscreen = false, .
   const trigger = (
     <Button
       variant="ghost"
-      size="icon"
-      className="size-11 shrink-0 relative"
+      size="icon-xs"
+      className={`${VIDEO_ICON_BUTTON} relative`}
       aria-label="Playback settings"
       aria-haspopup="menu"
       aria-expanded={open}
       onClick={isMobile ? () => openChange(!open) : undefined}
     >
-      <Settings className="size-5" />
+      <Settings className="size-3.5" />
       {p.speed !== 1 && (
         <span className="absolute top-1 right-0.5 text-[9px] font-semibold leading-none px-1 py-0.5 rounded bg-primary text-primary-foreground tabular-nums">
           {p.speed}x
@@ -112,7 +120,7 @@ export function VideoSettingsMenu({ hideShortcuts = false, fullscreen = false, .
       {isMobile ? (
         <>
           {trigger}
-          <BottomSheet open={open} onClose={close} className="px-2 pb-2">
+          <BottomSheet open={open} onClose={close} className="px-2">
             {body}
           </BottomSheet>
         </>

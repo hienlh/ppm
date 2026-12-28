@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { Check, Download, FlipHorizontal2, FlipVertical2, Gauge, Keyboard, PictureInPicture2, RotateCcw, RotateCw, Undo2 } from "@/lib/icons";
 import { cn } from "@/lib/utils";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { isIdentity } from "./video-transform";
 import { VIDEO_SHORTCUTS } from "./use-video-keyboard-shortcuts";
 import {
@@ -81,7 +82,7 @@ export function VideoMenuPages(p: VideoMenuBodyProps) {
             role="menuitem"
             disabled={isIdentity(t)}
             onClick={p.onResetTransform}
-            className="inline-flex items-center gap-1 rounded-md px-1.5 h-6 text-text-2 can-hover:hover:bg-surface-hover disabled:opacity-40 max-md:h-9 max-md:px-2"
+            className={cn("inline-flex items-center gap-1 rounded-md px-1.5 text-text-2 can-hover:hover:bg-surface-hover disabled:opacity-40", TEXT_CONTROL_HEIGHT)}
           >
             <Undo2 className="size-3.5" /> Reset
           </button>
