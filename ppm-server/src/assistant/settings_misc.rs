@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 /// The interface preferences a settings write may send, as `(catalog key, category, label, ui-pref key, spec)`.
-pub(crate) const UI_PREF_WRITES: [&str; 10] = [
+pub(crate) const UI_PREF_WRITES: [&str; 11] = [
     "tabWrap",
     "wordWrap",
     "gutterChanges",
@@ -22,6 +22,7 @@ pub(crate) const UI_PREF_WRITES: [&str; 10] = [
     "railClassic",
     "railPlacements",
     "shellCommandStyle",
+    "accountsView",
 ];
 
 fn ui_pref(db: &Connection, key: &str) -> Value {
@@ -96,6 +97,18 @@ pub(super) fn misc_rows(_db: &Connection) -> Vec<Entry> {
             labels: &[("card", "Blocks"), ("terminal", "Claude Code")],
         })
         .with(|db| ui_pref(db, "shellCommandStyle"), |_, v| put("/api/settings/ui-prefs", json!({"shellCommandStyle": v}))),
+    );
+    // How Settings → Accounts lists the accounts: only a way of looking at them, so direct both ways. The table
+    // unless "cards" was saved, as the pane reads it.
+    out.push(
+        Base::direct("accounts.view", "accounts", "Accounts → Show accounts as a table or as cards", Spec::Enum {
+            values: vec!["table".into(), "cards".into()],
+            labels: &[("table", "Table"), ("cards", "Cards")],
+        })
+        .with(
+            |db| if ui_pref(db, "accountsView") == json!("cards") { json!("cards") } else { json!("table") },
+            |_, v| put("/api/settings/ui-prefs", json!({"accountsView": v})),
+        ),
     );
     // File Filters → Project scope: a project's own filters, over the global ones ("Not set" = the global list).
     let projects: Vec<String> = _db
@@ -236,6 +249,23 @@ mod tests {
             assert_eq!(body_refusal("/api/settings/ui-prefs", &body), None, "{body}");
         }
         assert!(body_refusal("/api/settings/ui-prefs", &json!({"sidebarWidth": 300})).is_some());
+    }
+
+    /// The Accounts view is only a way of looking: the Assistant reads it (the table when nothing is saved), changes it
+    /// directly both ways, sends only its own key, and takes only table or cards.
+    #[test]
+    fn the_accounts_view_is_direct_reads_the_table_by_default_and_writes_its_own_key() {
+        let db = scratch();
+        let view = entry(&db, "accounts.view");
+        assert_eq!((view.read)(&db), json!("table"), "the table when nothing is saved");
+        assert_eq!(change_tier(&view, &json!("table"), &json!("cards")), Tier::Direct);
+        assert_eq!(change_tier(&view, &json!("cards"), &json!("table")), Tier::Direct);
+        let write = (view.write)(&db, &json!("cards"));
+        assert_eq!((write.path.as_str(), &write.body), ("/api/settings/ui-prefs", &json!({"accountsView": "cards"})));
+        assert!(crate::assistant::settings_catalog::check_value(&view, &json!("tiles")).is_err());
+        assert_eq!(body_refusal("/api/settings/ui-prefs", &json!({"accountsView": "cards"})), None);
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ui_prefs',?)", [r#"{"accountsView":"cards"}"#]).unwrap();
+        assert_eq!((view.read)(&db), json!("cards"));
     }
 
     /// Switching tool pass-through on hands raw subscription use to the proxy key's holder: a card. Off is direct.
