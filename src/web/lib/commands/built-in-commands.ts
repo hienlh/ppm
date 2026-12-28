@@ -67,11 +67,11 @@ export function builtInCommands(ctx: CommandContext): AppCommand[] {
   const bound = (binding: string) => ({ binding, shortcut: formatShortcut(ctx.getBinding(binding)) || undefined });
 
   return [
-    { id: "waiting", label: "Waiting on you", icon: BotMessageSquare, changesData: false, keywords: "decisions reports approvals unread", ...bound("open-waiting"), run: () => openWaitingWindow() },
     {
       id: "chat", label: "New AI Chat", icon: MessageSquare, keywords: "ai assistant claude", changesData: false,
       ...bound("open-chat"), run: (c) => openProjectTab(c, "chat", "AI Chat"),
     },
+    { id: "waiting", label: "Waiting on you", icon: BotMessageSquare, changesData: false, keywords: "decisions reports approvals unread", ...bound("open-waiting"), run: () => openWaitingWindow() },
     {
       id: "ppm-assistant", label: "PPM Assistant", icon: BotMessageSquare, changesData: false,
       keywords: "assistant agent helper control ppm ai claude codex",

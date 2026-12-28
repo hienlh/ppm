@@ -17,6 +17,7 @@ const { useProjectStore } = await import("../../src/web/stores/project-store");
 const { useGlobalKeybindings } = await import("../../src/web/hooks/use-global-keybindings");
 const { Plus } = await import("../../src/web/lib/icons");
 const { useDbPaletteCommands } = await import("../../src/web/components/layout/command-palette-db-commands");
+const { CommandPalette } = await import("../../src/web/components/layout/command-palette");
 const { useTableEditorCommands } = await import("../../src/web/components/database/table-editor/table-editor-commands");
 const { useDbExplorer } = await import("../../src/web/components/database/explorer/db-explorer-store");
 const { useSettingsStore } = await import("../../src/web/stores/settings-store");
@@ -70,9 +71,19 @@ describe("the command registry", () => {
   it("lists built-ins, then designs, then the database's, then extensions", () => {
     const ctx = contexts()[0]!;
     const ids = composeCommands(ctx, { db: [hookCommand("db-x")], design: [hookCommand("design-x")] }).map((c) => c.id);
-    // This branch opens the list with "Waiting on you" (the Assistant's one entry point since 18/12), then Chat.
-    expect(ids.slice(0, 2)).toEqual(["waiting", "chat"]);
+    // New AI Chat first, then "Waiting on you" (the Assistant's one entry point since 18/12).
+    expect(ids.slice(0, 2)).toEqual(["chat", "waiting"]);
     expect(ids.slice(-4)).toEqual(["design-x", "db-x", "ext:git.pull", "ext:notes.add"]);
+  });
+
+  it("opens the palette, with nothing typed, on New AI Chat and then Waiting on you", async () => {
+    const view = await mount(createElement(CommandPalette, { open: true, onClose: () => {} }));
+    const rows = [...view.container.ownerDocument.querySelectorAll("button")].map((b) => b.textContent ?? "");
+    await view.unmount();
+    const first = rows.findIndex((t) => t.startsWith("New AI Chat"));
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(rows[first + 1]).toStartWith("Waiting on you");
+    expect(rows.slice(0, first).some((t) => t.startsWith("New ") || t.startsWith("PPM Assistant"))).toBe(false);
   });
 
   it("declares the commands that change data or settings, and only those, among its own", () => {
@@ -109,7 +120,7 @@ describe("the command registry", () => {
   it("binds commands only to keybinding actions that exist", () => {
     const known = new Set(KEY_ACTIONS.map((a) => a.id));
     const bound = composeCommands(contexts()[0]!, {}).filter((c) => c.binding);
-    expect(bound.map((c) => c.binding)).toEqual(["open-waiting", "open-chat", "open-assistant", "new-file", "open-terminal", "voice-input", "open-git-status", "toggle-pin-tab", "close-saved-tabs", "close-all-tabs", "open-problems", "compare-files", "open-settings"]);
+    expect(bound.map((c) => c.binding)).toEqual(["open-chat", "open-waiting", "open-assistant", "new-file", "open-terminal", "voice-input", "open-git-status", "toggle-pin-tab", "close-saved-tabs", "close-all-tabs", "open-problems", "compare-files", "open-settings"]);
     for (const cmd of bound) expect(known.has(cmd.binding!)).toBe(true);
   });
 
