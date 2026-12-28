@@ -35,6 +35,11 @@ export interface WebBrowserSettings {
   audio: boolean;
   /** AI chats may drive the browser (each chat is asked once before its first use). */
   aiControl: boolean;
+  /**
+   * AI chats use the browser with no card at all (ppm/541). The user's own preference: off unless they turn it on,
+   * and it works only while `enabled` and `aiControl` are on.
+   */
+  aiWithoutAsking: boolean;
   /** One of the paths `chrome-locate` found; null picks the first one found. */
   browserPath: string | null;
 }
@@ -58,6 +63,7 @@ export const DEFAULT_WEB_BROWSER_SETTINGS: Readonly<WebBrowserSettings> = Object
   allowPublicTunnel: true,
   audio: true,
   aiControl: true,
+  aiWithoutAsking: false,
   browserPath: null,
 });
 
@@ -104,6 +110,7 @@ export function parseWebBrowserSettings(raw: unknown): WebBrowserSettings {
     allowPublicTunnel: bool(value.allowPublicTunnel, d.allowPublicTunnel),
     audio: bool(value.audio, d.audio),
     aiControl: bool(value.aiControl, d.aiControl),
+    aiWithoutAsking: bool(value.aiWithoutAsking, d.aiWithoutAsking),
     browserPath: path,
   };
   if (typeof value.enabled === "boolean") settings.enabled = value.enabled;

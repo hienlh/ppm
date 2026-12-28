@@ -44,6 +44,8 @@ pub struct WebBrowserSettings {
     pub allow_public_tunnel: bool,
     pub audio: bool,
     pub ai_control: bool,
+    /// Chats may use the browser with no card (ppm/541). Off unless the user turns it on: it is theirs, not PPM's default.
+    pub ai_without_asking: bool,
     pub browser_path: Option<String>,
 }
 
@@ -61,6 +63,7 @@ impl Default for WebBrowserSettings {
             allow_public_tunnel: true,
             audio: true,
             ai_control: true,
+            ai_without_asking: false,
             browser_path: None,
         }
     }
@@ -95,6 +98,7 @@ impl WebBrowserSettings {
         obj.insert("allowPublicTunnel".into(), json!(self.allow_public_tunnel));
         obj.insert("audio".into(), json!(self.audio));
         obj.insert("aiControl".into(), json!(self.ai_control));
+        obj.insert("aiWithoutAsking".into(), json!(self.ai_without_asking));
         obj.insert("browserPath".into(), json!(self.browser_path));
         if let Some(enabled) = self.enabled {
             obj.insert("enabled".into(), json!(enabled));
@@ -137,6 +141,7 @@ pub fn parse_settings(raw: &Value) -> WebBrowserSettings {
         allow_public_tunnel: opt_bool(obj.get("allowPublicTunnel"), d.allow_public_tunnel),
         audio: opt_bool(obj.get("audio"), d.audio),
         ai_control: opt_bool(obj.get("aiControl"), d.ai_control),
+        ai_without_asking: opt_bool(obj.get("aiWithoutAsking"), d.ai_without_asking),
         browser_path,
     }
 }

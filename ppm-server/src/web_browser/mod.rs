@@ -38,6 +38,7 @@ pub fn routes() -> Router<Server> {
     let wb = Router::new()
         .route("/capabilities", get(capabilities))
         .route("/settings", put(save_settings))
+        .route("/ai-without-asking", put(save_ai_without_asking))
         .route("/downloads", get(list_downloads))
         .route("/downloads/{id}/ticket", post(mint_download_ticket))
         .route("/download/{ticket}", get(download_by_ticket))
@@ -180,6 +181,7 @@ async fn save_settings(State(s): State<Server>, headers: HeaderMap, body: Bytes)
             || next.allow_lan != cur.allow_lan
             || next.allow_public_tunnel != cur.allow_public_tunnel
             || next.ai_control != cur.ai_control
+            || next.ai_without_asking != cur.ai_without_asking
             || next.browser_path != cur.browser_path
         {
             return (
@@ -204,6 +206,39 @@ async fn save_settings(State(s): State<Server>, headers: HeaderMap, body: Bytes)
         }
     }
 
+    persist_settings(&s, next).await
+}
+
+/// `PUT /api/web-browser/ai-without-asking` `{"enabled": bool}`: only the switch "Chats may use PPM's browser without
+/// asking" (ppm/541), for the PPM Assistant's settings tool, whose catalog row is the only caller. `/settings` replaces
+/// the whole object, so a tool that changes one field goes through here and leaves the others as stored.
+async fn save_ai_without_asking(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Response {
+    let ctx = match load_access_context(&s).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let host = request_host(&headers);
+    if let Some(r) = settings::check_access(&headers, host, ctx.auth_enabled, &ctx.settings, &ctx.public_hosts, false) {
+        return refuse_json(r);
+    }
+    // Same rule as `aiControl`: what lets AI chats in is not changed over a public link.
+    if settings::is_public_tunnel_request(&headers, host, &ctx.public_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "these settings can only be changed from the LAN or Tailscale", "code": "public-access"})),
+        )
+            .into_response();
+    }
+    let Some(enabled) = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["enabled"].as_bool()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "expected {\"enabled\": true or false}"}))).into_response();
+    };
+    let mut next = ctx.settings;
+    next.ai_without_asking = enabled;
+    persist_settings(&s, next).await
+}
+
+/// Stores `next` as the `web_browser` row and applies it to the running browser.
+async fn persist_settings(s: &Server, next: settings::WebBrowserSettings) -> Response {
     let next_json = next.to_json();
     let saved = api::db(s.clone(), {
         let val = next_json.clone();
@@ -222,7 +257,7 @@ async fn save_settings(State(s): State<Server>, headers: HeaderMap, body: Bytes)
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    s.web_browser.apply_settings(&s, &next, &share_host);
+    s.web_browser.apply_settings(s, &next, &share_host);
     if !next.allow_public_tunnel {
         s.web_browser.drop_public_viewers();
     }

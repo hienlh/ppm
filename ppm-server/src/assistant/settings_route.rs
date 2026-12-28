@@ -35,6 +35,8 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/assistant/settings"),
     ("PUT", "/api/assistant/main-session"),
     ("PUT", "/api/memory/settings"),
+    // Only the one switch "Chats may use PPM's browser without asking"; `/api/web-browser/settings` replaces the whole object and stays out.
+    ("PUT", crate::assistant::settings_misc::WEB_BROWSER_NO_ASK_ROUTE),
     ("PUT", "/api/settings/ui-prefs"),
     ("PUT", "/api/accounts/settings"),
     ("PUT", "/api/codex-accounts/strategy"),
@@ -171,6 +173,7 @@ fn app(s: &Server) -> Router {
         .merge(crate::accounts::routes())
         .merge(crate::antigravity::routes())
         .merge(crate::memory::routes())
+        .merge(crate::web_browser::routes())
         .merge(crate::design_crud::routes())
         .merge(crate::learn::routes())
         .merge(crate::overnight::routes())
@@ -277,6 +280,11 @@ mod tests {
         assert!(check("PUT", "/api/settings/ui-prefs", Some(&json!({"tabWrap":true}))).is_ok());
         assert!(check("PUT", "/api/settings/ui-prefs", Some(&json!({"tabWrap":true,"recentOpen":[]}))).is_err(), "only the catalog's keys");
         assert!(check("PUT", "/api/memory/settings", Some(&json!({"enabled":true}))).is_ok());
+        assert!(check("PUT", "/api/web-browser/ai-without-asking", Some(&json!({"enabled":true}))).is_ok(), "the one browser switch");
+        for (method, path) in [("PUT", "/api/web-browser/settings"), ("POST", "/api/web-browser/start"), ("POST", "/api/web-browser/clear-data"), ("GET", "/api/web-browser/ai-without-asking")] {
+            let refused = check(method, path, Some(&json!({}))).unwrap_err();
+            assert_eq!((refused.status, refused.code.as_deref()), (403, Some(ROUTE_NOT_ALLOWED)), "{method} {path}: the rest of the browser is the user's");
+        }
         assert!(check("PUT", "/api/settings/learn", Some(&json!({"reflector":false}))).is_ok());
         assert!(check("PUT", "/api/upgrade/channel", Some(&json!({"channel":"stable"}))).is_ok());
         assert!(check("POST", "/api/upgrade/apply", Some(&json!({}))).is_err(), "upgrading is the user's");
@@ -332,5 +340,52 @@ mod tests {
         assert!(check("PUT", "/api/settings/theme", Some(&json!([1]))).is_err());
         assert!(check("PUT", "/api/settings/theme", Some(&json!({"x":"a".repeat(MAX_BODY_BYTES)}))).is_err());
         assert_eq!(check("PUT", "/api/settings/theme", None).unwrap(), Some("{}".into()));
+    }
+
+    async fn stored_browser_row(s: &Server) -> Value {
+        crate::api::db(s.clone(), |db| crate::bootstrap::choices::read(db, "web_browser")).await.map_err(|e| e.1).unwrap()
+    }
+
+    /// ppm/541: the Assistant's browser route flips one field and leaves the others as stored, refuses a body that is
+    /// not a boolean, and refuses a request that came through a public link (as `aiControl` does).
+    #[tokio::test]
+    async fn the_browser_switch_route_changes_only_its_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let before = json!({"enabled": true, "maxTabs": 3, "allowLan": false, "aiControl": true});
+        let text = before.to_string();
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO settings(key,value) VALUES('web_browser',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [text])?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.1)
+        .unwrap();
+        let put = |enabled: Value| dispatch(&s, "PUT", "/api/web-browser/ai-without-asking", Some(json!({"enabled": enabled}).to_string()));
+
+        let on = put(json!(true)).await;
+        assert!(on.ok, "{on:?}");
+        let row = stored_browser_row(&s).await;
+        assert_eq!((row["aiWithoutAsking"].clone(), row["maxTabs"].clone(), row["allowLan"].clone(), row["enabled"].clone()), (json!(true), json!(3), json!(false), json!(true)));
+        assert_eq!(on.data.unwrap()["aiWithoutAsking"], true);
+
+        let bad = put(json!("yes")).await;
+        assert_eq!(bad.status, 400);
+        assert_eq!(stored_browser_row(&s).await["aiWithoutAsking"], true, "a refused body changes nothing");
+
+        // From a public link the one that lets chats in without asking is not changed, as aiControl is not.
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/api/web-browser/ai-without-asking")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", "203.0.113.9")
+            .body(Body::from(json!({"enabled": false}).to_string()))
+            .unwrap();
+        let refused = answer(app(&s).oneshot(request).await.unwrap()).await;
+        assert_eq!((refused.status, refused.code.as_deref()), (403, Some("public-access")));
+        assert_eq!(stored_browser_row(&s).await["aiWithoutAsking"], true);
+
+        assert!(put(json!(false)).await.ok);
+        assert_eq!(stored_browser_row(&s).await["aiWithoutAsking"], false);
     }
 }

@@ -23,9 +23,9 @@ interface Caps {
   settings: WebBrowserSettings;
 }
 
-function Row(p: { title: string; body?: React.ReactNode; checked: boolean; disabled?: boolean; onChange(v: boolean): void }) {
+function Row(p: { title: string; body?: React.ReactNode; checked: boolean; disabled?: boolean; field?: string; onChange(v: boolean): void }) {
   return (
-    <label className="flex items-start gap-3 py-1.5 cursor-pointer">
+    <label className="flex items-start gap-3 py-1.5 cursor-pointer" data-settings-field={p.field}>
       <div className="flex-1">
         <div className="text-sm">{p.title}</div>
         {p.body && <div className="text-xs text-muted-foreground leading-relaxed">{p.body}</div>}
@@ -129,14 +129,18 @@ export function WebBrowserSettingsSection() {
         <Row title="Use it over a public link" disabled={locked} checked={s.allowPublicTunnel}
           body="When off, the browser opens only from the LAN or Tailscale." onChange={(v) => void save({ allowPublicTunnel: v })} />
         <Row title="Let AI chats drive it" disabled={locked} checked={s.aiControl}
-          body="Each chat asks you once before it first uses the browser; you can take it back at any time." onChange={(v) => void save({ aiControl: v })} />
+          body="Each chat asks you once before it first uses the browser (unless the switch below is on); you can take it back at any time." onChange={(v) => void save({ aiControl: v })} />
+        <Row title="Chats may use PPM's browser without asking" field="web_browser.ai_without_asking" disabled={locked || !s.aiControl} checked={s.aiWithoutAsking}
+          body="Off by default. On: any chat of any project opens, reads, clicks and types in the browser on its own tab with no card, in PPM and on Telegram. A turn PPM started by itself is still refused. Turning it off makes every chat ask again."
+          onChange={(v) => void save({ aiWithoutAsking: v })} />
         {s.allowPublicTunnel && (s.allowLocalhost || s.allowLan) && (
           <p className={warn}><AlertTriangle className="size-4 shrink-0" />
             With a public link on, anyone holding PPM's password over the Internet can use this browser to open
             {s.allowLocalhost && s.allowLan ? " this machine's local services and the devices on your home network" : s.allowLocalhost ? " this machine's local services" : " the devices on your home network"}.
           </p>
         )}
-        {s.aiControl && <p className={warn}><AlertTriangle className="size-4 shrink-0" />A page can try to talk an AI into clicking things on sites this browser is signed in to.</p>}
+        {s.aiControl && s.aiWithoutAsking && <p className={warn}><AlertTriangle className="size-4 shrink-0" />No chat asks before using this browser. A page can try to talk an AI into acting on sites this browser is signed in to, and you will not be asked first.</p>}
+        {s.aiControl && !s.aiWithoutAsking && <p className={warn}><AlertTriangle className="size-4 shrink-0" />A page can try to talk an AI into clicking things on sites this browser is signed in to.</p>}
       </section>
 
       <section className="space-y-2">

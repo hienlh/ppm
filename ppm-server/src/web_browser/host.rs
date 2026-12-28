@@ -900,6 +900,12 @@ impl WebBrowserState {
         }
     }
 
+    /// For tests that must get past `ensure_started` without launching a Chrome: the next call then finds no connection.
+    #[cfg(test)]
+    pub(crate) fn pretend_running_for_test(&self) {
+        self.set_state("running", None);
+    }
+
     fn set_state(&self, state: &'static str, message: Option<&str>) {
         {
             let mut g = self.inner.lock().unwrap();

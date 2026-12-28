@@ -1,14 +1,23 @@
-//! The last Settings rows the PPM Assistant reaches: the PPM memory switch and where its search by meaning runs, and
-//! the interface preferences kept on the server (Appearance's tab and editor options, Keep Screen Awake, opening
-//! designs in a window). Every write is the pane's own route.
+//! The last Settings rows the PPM Assistant reaches: the PPM memory switch and where its search by meaning runs, the
+//! one Web Browser switch that lets chats in without a card, and the interface preferences kept on the server
+//! (Appearance's tab and editor options, Keep Screen Awake, opening designs in a window). Every write is a route of the pane.
 //!
 //! Protection: everything here is direct, except moving memory search to an API, which sends the memory's text off
-//! the machine and so asks with a card. The embedding endpoint, model and key stay refused (`settings_refused.rs`).
+//! the machine, and switching on "Chats may use PPM's browser without asking", which removes the card every chat's
+//! first browser call shows: those ask with a card. Switching that one off is direct. The embedding endpoint, model and key stay refused (`settings_refused.rs`).
 //! Interface preferences go through `PUT /api/settings/ui-prefs` with only the keys listed in `UI_PREF_WRITES`.
 use super::settings_catalog::{Entry, Spec};
+use crate::web_browser::settings::parse_settings;
 use super::settings_entries::{ai, put, Base};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+
+/// The route that stores the one Web Browser switch the Assistant reaches (`web_browser::save_ai_without_asking`).
+pub(crate) const WEB_BROWSER_NO_ASK_ROUTE: &str = "/api/web-browser/ai-without-asking";
+
+fn web_browser_no_ask(db: &Connection) -> bool {
+    crate::bootstrap::choices::read(db, "web_browser").map(|v| parse_settings(&v).ai_without_asking).unwrap_or(false)
+}
 
 /// The interface preferences a settings write may send, as `(catalog key, category, label, ui-pref key, spec)`.
 pub(crate) const UI_PREF_WRITES: [&str; 10] = [
@@ -59,6 +68,18 @@ pub(super) fn misc_rows(_db: &Connection) -> Vec<Entry> {
         )
         .when(|_, after| after == &json!(true), "when it switches it on")
         .reason("It lets whoever holds the proxy key use a subscription account's raw API"),
+        // The user's own preference, off unless they switch it on. Settings → Web Browser still decides whether the browser
+        // runs and whether chats may drive it at all; a turn nobody is in stays refused.
+        Base::direct(
+            "web_browser.ai_without_asking",
+            "web-browser",
+            "Web Browser → Chats may use PPM's browser without asking",
+            Spec::Boolean,
+        )
+        .with(web_browser_no_ask, |_, v| put(WEB_BROWSER_NO_ASK_ROUTE, json!({"enabled": v})))
+        .when(|_, after| after == &json!(true), "when it switches it on")
+        .reason("It removes the card every chat's first browser call shows, for every project")
+        .noted("On: any chat of any project opens, reads, clicks and types in PPM's browser on its own tab with no card, in PPM and on Telegram, including on sites the browser is signed in to. Off: each chat asks once for 4 hours. A turn PPM started by itself is still refused, and Web Browser off or WEB_BROWSER_ENABLED=0 on the host still block everything."),
     ];
     let bool_spec = || Spec::Boolean;
     for (key, category, label, pref) in [
@@ -236,6 +257,23 @@ mod tests {
             assert_eq!(body_refusal("/api/settings/ui-prefs", &body), None, "{body}");
         }
         assert!(body_refusal("/api/settings/ui-prefs", &json!({"sidebarWidth": 300})).is_some());
+    }
+
+    /// ppm/541: the Assistant reads the switch directly and turns it off directly; turning it on is a card.
+    #[test]
+    fn the_browser_without_asking_switch_reads_direct_and_asks_only_to_switch_on() {
+        let db = scratch();
+        let row = entry(&db, "web_browser.ai_without_asking");
+        assert_eq!(row.category, "web-browser");
+        assert_eq!((row.read)(&db), json!(false), "off unless the user turned it on");
+        db.execute("INSERT INTO settings VALUES('web_browser','{\"enabled\":true,\"aiWithoutAsking\":true}')", []).unwrap();
+        assert_eq!((row.read)(&db), json!(true));
+        assert_eq!(change_tier(&row, &json!(false), &json!(true)), Tier::Card, "on asks");
+        assert_eq!(change_tier(&row, &json!(true), &json!(false)), Tier::Direct, "off does not");
+        assert!(row.card_reason.is_some_and(|r| r.contains("card")));
+        let write = (row.write)(&db, &json!(true));
+        assert_eq!((write.method, write.path.as_str(), write.body), ("PUT", "/api/web-browser/ai-without-asking", json!({"enabled": true})));
+        assert_eq!(super::super::settings_catalog::settings_field_link(row.category, &row.key), "/?openSettings=web-browser&settingsField=web_browser.ai_without_asking");
     }
 
     /// Switching tool pass-through on hands raw subscription use to the proxy key's holder: a card. Off is direct.

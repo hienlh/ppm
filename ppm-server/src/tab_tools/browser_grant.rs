@@ -5,6 +5,11 @@
 //!
 //! The card is asked with `allow_session = false`, so the "until the task closes" answer other cards offer stays
 //! out of reach; the grant is made here, not by widening what an answer means in `collab::approvals`.
+//!
+//! With Settings → Web Browser → "Chats may use PPM's browser without asking" on (ppm/541) the card is not asked at
+//! all and no grant is made: the switch itself is the user's standing answer, so switching it off ends it at once.
+//! It only replaces the card. The unattended refusal, the chat's own tab, `enabled`, `aiControl` and `WEB_BROWSER_ENABLED=0`
+//! are all checked before and after, in `browser::call_within`.
 use super::browser::read_wb_setting;
 use crate::{
     api::Failure,
@@ -22,8 +27,15 @@ fn card(url: Option<&str>) -> Value {
     json!({ "kind": "browser", "url": url, "grantHours": AI_GRANT_HOURS })
 }
 
+/// An address as the log shows it: no query or fragment (they can carry tokens), at most 200 characters.
+pub(super) fn page_for_log(url: &str) -> String {
+    let bare = url.split(['?', '#']).next().unwrap_or("");
+    bare.chars().take(200).collect()
+}
+
 /// Makes sure `orig_id` may drive the browser: `Ok(None)` when it may, `Ok(Some(text))` with what the AI reads when
 /// this call must end without acting (refused, unattended, or the browser switched off while the card waited).
+/// `ask_free` is the Settings switch that replaces the card.
 pub(super) async fn ensure(
     s: &Server,
     project: &str,
@@ -31,6 +43,7 @@ pub(super) async fn ensure(
     session: &str,
     tool: &str,
     url: Option<&str>,
+    ask_free: bool,
 ) -> Result<Option<String>, Failure> {
     // A turn PPM started on its own has nobody to ask.
     let unattended = s
@@ -42,6 +55,10 @@ pub(super) async fn ensure(
     // the turns they are in.
     if unattended {
         return Ok(Some(crate::assistant::full_mode::UNATTENDED_REFUSAL.to_owned()));
+    }
+    if ask_free {
+        log_info!("web-browser", "{tool}: runs with no card, Settings → Web Browser lets chats in without asking (session {orig_id})");
+        return Ok(None);
     }
     loop {
         if s.web_browser.ai_is_granted(orig_id) {
@@ -132,7 +149,13 @@ mod tests {
 
     fn call_ensure(s: &Server) -> JoinHandle<Option<String>> {
         let s = s.clone();
-        tokio::spawn(async move { ensure(&s, "proj", CHAT, CHAT, "browser_open", Some("https://example.com")).await.map_err(|e| e.1).unwrap() })
+        tokio::spawn(async move { ensure(&s, "proj", CHAT, CHAT, "browser_open", Some("https://example.com"), false).await.map_err(|e| e.1).unwrap() })
+    }
+
+    /// The same call with Settings → Web Browser → "Chats may use PPM's browser without asking" on.
+    fn call_ensure_ask_free(s: &Server) -> JoinHandle<Option<String>> {
+        let s = s.clone();
+        tokio::spawn(async move { ensure(&s, "proj", CHAT, CHAT, "browser_open", Some("https://example.com"), true).await.map_err(|e| e.1).unwrap() })
     }
 
     async fn card_id(s: &Server) -> String {
@@ -191,6 +214,39 @@ mod tests {
         assert_eq!(call_ensure(&s).await.unwrap().as_deref(), Some(UNATTENDED_REFUSAL), "with a grant");
         s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Ws));
         assert_eq!(call_ensure(&s).await.unwrap(), None, "the user's own turn runs on the grant");
+    }
+
+    /// ppm/541: with the switch on a chat that holds no grant is let in with no card, and no grant is made, so the
+    /// switch going off puts every chat back to asking at once. Switch off, the same call raises the card.
+    #[tokio::test]
+    async fn the_switch_replaces_the_card_and_leaves_no_grant_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _chat) = server_with_chat(&dir);
+        browser_setting(&s, true).await;
+        for _ in 0..3 {
+            assert_eq!(call_ensure_ask_free(&s).await.unwrap(), None, "runs");
+        }
+        assert_eq!(s.collab_approvals.pending_id_for(CHAT), None, "no card");
+        assert!(!s.web_browser.ai_is_granted(CHAT) && s.web_browser.ai_grants().is_empty(), "no grant either");
+
+        let asks = call_ensure(&s);
+        let id = card_id(&s).await;
+        assert!(s.collab_approvals.settle_test(&id, "deny"));
+        assert!(asks.await.unwrap().is_some_and(|m| m.contains("said no")), "switch off: the card is back");
+    }
+
+    /// ppm/541: the switch does not reach a turn nobody is in; that stays a refusal and never a card.
+    #[tokio::test]
+    async fn an_unattended_turn_is_refused_with_the_switch_on() {
+        use crate::assistant::full_mode::{TurnOrigin, UNATTENDED_REFUSAL};
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _chat) = server_with_chat(&dir);
+        browser_setting(&s, true).await;
+        s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Watch));
+        assert_eq!(call_ensure_ask_free(&s).await.unwrap().as_deref(), Some(UNATTENDED_REFUSAL));
+        assert_eq!(s.collab_approvals.pending_id_for(CHAT), None);
+        s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Ws));
+        assert_eq!(call_ensure_ask_free(&s).await.unwrap(), None, "the user's own turn runs");
     }
 
     /// The same one Allow when it is pressed from an Assistant card or in the chat's own card.

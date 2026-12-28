@@ -4,7 +4,8 @@
 //! Governed by Settings → Web Browser (`enabled` + `aiControl`) and `PPM_WEB_BROWSER`, not by
 //! Settings → Tools. A chat's first call asks the user on a `ppm:session_collab` approval card
 //! (`kind: "browser"`); one Allow, wherever it is pressed, lets that whole chat use the browser for a few hours
-//! (`browser_grant.rs`), and calls that arrive while the card waits share it.
+//! (`browser_grant.rs`), and calls that arrive while the card waits share it. With the `aiWithoutAsking` switch on
+//! there is no card (ppm/541).
 use crate::{
     api::{self, Failure},
     mcp_http::text_result,
@@ -137,7 +138,7 @@ fn str_arg(v: Option<&Value>, max_utf16: usize) -> Option<&str> {
     (s.encode_utf16().count() <= max_utf16).then_some(s)
 }
 
-pub(super) async fn read_wb_setting(s: &Server) -> Result<Value, Failure> {
+pub(crate) async fn read_wb_setting(s: &Server) -> Result<Value, Failure> {
     api::db(s.clone(), |db| {
         let raw: Option<String> = db
             .query_row("SELECT value FROM settings WHERE key='web_browser'", [], |r| r.get(0))
@@ -203,8 +204,12 @@ async fn call_within(
     };
 
     let (orig_id, project, title) = session_info(s, session).await?;
-    if let Some(text) = super::browser_grant::ensure(s, &project, &orig_id, session, tool, url).await? {
+    let ask_free = parse_settings(wb_setting).ai_without_asking;
+    if let Some(text) = super::browser_grant::ensure(s, &project, &orig_id, session, tool, url, ask_free).await? {
         return Ok(text_result(&text, true));
+    }
+    if let Some(page) = url.filter(|_| tool == "browser_open") {
+        log_info!("web-browser", "browser_open: {} (session {orig_id})", super::browser_grant::page_for_log(page));
     }
 
     if !s.web_browser.ai_begin(&orig_id, title) {
@@ -385,6 +390,116 @@ mod tests {
         );
         assert_eq!(unavailable(&json!({"enabled": true, "aiControl": true})), None);
         assert_eq!(unavailable(&json!({"enabled": true})), None);
+    }
+
+    const NO_ASK_CHAT: &str = "no-ask-chat";
+
+    async fn store_wb(s: &Server, wb: &Value) {
+        let value = wb.to_string();
+        crate::api::db(s.clone(), move |db| {
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('web_browser',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [value],
+            )?;
+            db.execute("INSERT OR IGNORE INTO projects(name,path,sort_order) VALUES('proj','/tmp/proj',0)", [])?;
+            db.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES('no-ask-chat','proj','New Chat','2026-12-28T00:00:00.000Z')", [])?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.1)
+        .unwrap();
+    }
+
+    /// A server with one chat in a turn the user is in, and a browser that counts as started (no Chrome is launched:
+    /// a call that gets past its permission then finds no connection and says so).
+    async fn no_ask_server(dir: &tempfile::TempDir, wb: &Value) -> (Server, impl Sized) {
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        store_wb(&s, wb).await;
+        let handle = s.chats.insert_test_handle(&s, "proj", proj, NO_ASK_CHAT, "thinking");
+        s.web_browser.pretend_running_for_test();
+        (s, handle)
+    }
+
+    async fn call_text(s: &Server, wb: &Value) -> String {
+        let out = call(s, NO_ASK_CHAT, wb, "browser_wait", &json!({"ms": 1})).await.map_err(|e| e.1).unwrap();
+        out["content"][0]["text"].as_str().unwrap_or("").to_owned()
+    }
+
+    /// ppm/541, switch off (the default): the chat's first browser call raises the card, and nothing runs before it is answered.
+    #[tokio::test]
+    async fn with_the_switch_off_a_first_call_still_shows_the_card() {
+        for wb in [json!({"enabled": true, "aiControl": true}), json!({"enabled": true, "aiControl": true, "aiWithoutAsking": false})] {
+            let dir = tempfile::tempdir().unwrap();
+            let (s, _chat) = no_ask_server(&dir, &wb).await;
+            let call_task = tokio::spawn({
+                let (s, wb) = (s.clone(), wb.clone());
+                async move { call_text(&s, &wb).await }
+            });
+            let mut id = None;
+            for _ in 0..500 {
+                id = s.collab_approvals.pending_id_for(NO_ASK_CHAT);
+                if id.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let id = id.expect("the browser card appeared");
+            assert!(s.collab_approvals.settle_test(&id, "deny"));
+            assert!(call_task.await.unwrap().contains("said no"));
+        }
+    }
+
+    /// ppm/541, switch on: no card, no grant, and the call goes on to the browser.
+    #[tokio::test]
+    async fn with_the_switch_on_the_call_runs_with_no_card() {
+        let wb = json!({"enabled": true, "aiControl": true, "aiWithoutAsking": true});
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _chat) = no_ask_server(&dir, &wb).await;
+        let text = call_text(&s, &wb).await;
+        assert!(text.contains("not running"), "it reached the browser: {text}");
+        assert_eq!(s.collab_approvals.pending_id_for(NO_ASK_CHAT), None);
+        assert!(s.web_browser.ai_grants().is_empty());
+    }
+
+    /// ppm/541: a turn nobody is in is refused with the switch on, with no card.
+    #[tokio::test]
+    async fn with_the_switch_on_an_unattended_turn_is_still_refused() {
+        use crate::assistant::full_mode::{TurnOrigin, UNATTENDED_REFUSAL};
+        let wb = json!({"enabled": true, "aiControl": true, "aiWithoutAsking": true});
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _chat) = no_ask_server(&dir, &wb).await;
+        s.chats.set_test_origin("proj", NO_ASK_CHAT, Some(TurnOrigin::Watch));
+        assert_eq!(call_text(&s, &wb).await, UNATTENDED_REFUSAL);
+        assert_eq!(s.collab_approvals.pending_id_for(NO_ASK_CHAT), None);
+    }
+
+    /// ppm/541: Settings → Web Browser off, or AI control off, blocks the call even with the switch on.
+    #[tokio::test]
+    async fn the_browser_or_ai_control_off_blocks_the_call_even_with_the_switch_on() {
+        for (wb, said) in [
+            (json!({"enabled": false, "aiControl": true, "aiWithoutAsking": true}), "turned off"),
+            (json!({"aiControl": true, "aiWithoutAsking": true}), "turned off"),
+            (json!({"enabled": true, "aiControl": false, "aiWithoutAsking": true}), "does not let AI chats"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (s, _chat) = no_ask_server(&dir, &wb).await;
+            let text = call_text(&s, &wb).await;
+            assert!(text.contains(said), "{wb}: {text}");
+            assert_eq!(s.collab_approvals.pending_id_for(NO_ASK_CHAT), None);
+        }
+    }
+
+    /// ppm/541: the switch is off unless the stored row says true, and is read from `aiWithoutAsking`.
+    #[test]
+    fn the_switch_is_off_unless_the_row_turns_it_on() {
+        assert!(!parse_settings(&json!({})).ai_without_asking);
+        assert!(!parse_settings(&json!({"enabled": true, "aiControl": true})).ai_without_asking);
+        assert!(!parse_settings(&json!({"aiWithoutAsking": "true"})).ai_without_asking);
+        assert!(parse_settings(&json!({"aiWithoutAsking": true})).ai_without_asking);
+        assert_eq!(parse_settings(&json!({"aiWithoutAsking": true})).to_json()["aiWithoutAsking"], true);
+        assert_eq!(crate::web_browser::settings::WebBrowserSettings::default().to_json()["aiWithoutAsking"], false);
     }
 
     /// ppm/271: a budget that runs out while Chrome is starting, or while the AI's tab is being set up, ends only
