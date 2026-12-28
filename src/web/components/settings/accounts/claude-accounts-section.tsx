@@ -13,7 +13,7 @@ import { summarizeAccounts } from "@/lib/accounts-view/accounts-summary";
 import { AccountsPaneMessage } from "./accounts-pane-header";
 import { AccountsSummaryStrip } from "./accounts-summary-strip";
 import { AccountsToolbar } from "./accounts-toolbar";
-import { AccountsTable } from "./accounts-table";
+import { AccountsList } from "./accounts-list";
 import { ClaudeLimitResetsButton } from "./claude-limit-resets-button";
 import { ClaudeAccountExtras } from "./account-provider-extras";
 import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
@@ -98,7 +98,7 @@ export function ClaudeAccountsSection({ focusAccountId, onCount }: {
           <p className="max-w-sm text-xs text-muted-foreground">Add one to start chatting. Add two or more and PPM rotates between them to avoid hitting a limit.</p>
         </div>
       ) : (
-        <AccountsTable provider="claude" rows={rows} openId={openId} onOpenChange={setOpenId} actions={actions} chatsOf={chatsOf} flashIds={flashIds} />
+        <AccountsList provider="claude" rows={rows} openId={openId} onOpenChange={setOpenId} actions={actions} chatsOf={chatsOf} flashIds={flashIds} />
       )}
       <ClaudeAccountsDialogs ui={ui} accounts={accounts} reload={() => void reload()} onRotationClosed={loadStrategy} />
     </div>

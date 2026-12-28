@@ -12,7 +12,7 @@ import type { AccountRow } from "@/lib/accounts-view/account-row-model";
 import { AccountsPaneMessage } from "./accounts-pane-header";
 import { AccountsSummaryStrip } from "./accounts-summary-strip";
 import { AccountsToolbar } from "./accounts-toolbar";
-import { AccountsTable } from "./accounts-table";
+import { AccountsList } from "./accounts-list";
 import { CodexAddAccountDialog } from "./codex-add-account-dialog";
 import { CodexBackupDialog } from "./codex-backup-dialog";
 import { CodexRotationDialog } from "./codex-rotation-dialog";
@@ -102,7 +102,7 @@ export function CodexAccountsSection({ focusAccountId, onCount }: {
           <p className="max-w-sm text-xs text-muted-foreground">Chats use your default <code>~/.codex</code> sign-in until you add one. Add two or more and PPM rotates between them.</p>
         </div>
       ) : (
-        <AccountsTable provider="codex" rows={rows} openId={openId} onOpenChange={setOpenId} actions={actions} chatsOf={chatsOf} />
+        <AccountsList provider="codex" rows={rows} openId={openId} onOpenChange={setOpenId} actions={actions} chatsOf={chatsOf} />
       )}
 
       <CodexAddAccountDialog
