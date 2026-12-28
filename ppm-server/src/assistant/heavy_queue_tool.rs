@@ -1,6 +1,6 @@
 //! `heavy_queue` (ppm/467): the machine's heavy-job queue for the PPM Assistant. Read-only and asks nothing (direct);
 //! it is not listed as free of outside text, because commands come from chats. Changing who may run is not here: the
-//! switch is `ai.heavy_gate_enabled`, the limit `ai.heavy_max_parallel` and the floor `ai.memory_block_free_gb`, all
+//! switch is `ai.heavy_queue_enabled`, the limit `ai.heavy_max_parallel` and the floor `ai.memory_block_free_gb`, all
 //! through `settings_set` and its tiers (switching the queue off, raising the limit or lowering the floor asks on a card).
 //!
 //! It answers: whether the queue is on, free memory and the floor, the limit (0 = none), `running` (each lease: chat,

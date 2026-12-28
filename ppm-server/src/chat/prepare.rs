@@ -454,7 +454,7 @@ fn apply_changes(
                     ));
                 }
             }
-            "share_provider_context" | "tab_tools" | "hide_builtin_cron" | "resume_recovery" | "feature_hints" | "heavy_gate_enabled" => {
+            "share_provider_context" | "tab_tools" | "hide_builtin_cron" | "resume_recovery" | "feature_hints" | "heavy_queue_enabled" => {
                 if !item.is_boolean() {
                     return Err(api::bad(format!("{key} must be a boolean")));
                 }
@@ -866,13 +866,14 @@ mod tests {
         ));
     }
 
-    /// The limit our own version saved (`heavy_jobs_max`) stays in force after an unrelated save: the save writes the
-    /// whole `ai` value back, so a default filled in for `heavy_max_parallel` would take its place.
+    /// Keys an older build wrote for the queue (`heavy_jobs_max`, `heavy_gate_enabled`; any chat could write them then)
+    /// are never read, so a machine that kept them queues one heavy job at a time. A save neither reads nor writes them,
+    /// and fills in no default for the new keys; the new switch and limit are saved and checked.
     #[tokio::test]
-    async fn a_heavy_job_limit_saved_by_our_own_version_survives_an_unrelated_save() {
+    async fn keys_an_older_build_wrote_for_the_heavy_queue_are_not_read_or_written() {
         use axum::{body::Body, http::{Request, StatusCode}};
         use tower::ServiceExt;
-        use crate::memory_guard::heavy_queue::heavy_max_parallel_from_ai;
+        use crate::memory_guard::heavy_queue::{heavy_max_parallel_from_ai, heavy_queue_enabled_from_ai};
 
         let tmp = tempfile::tempdir().unwrap();
         let server = crate::test_server(tmp.path());
@@ -883,7 +884,7 @@ mod tests {
             })
         };
         api::db(server.clone(), |db| {
-            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)", [r#"{"heavy_jobs_max":3,"heavy_gate_enabled":false}"#])?;
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)", [r#"{"heavy_jobs_max":0,"heavy_gate_enabled":false}"#])?;
             Ok(())
         })
         .await
@@ -892,17 +893,18 @@ mod tests {
         assert_eq!(put(r#"{"feature_hints":false}"#).await.unwrap().status(), StatusCode::OK);
         let ai: Value = serde_json::from_str(&stored().await.unwrap()).unwrap();
         assert_eq!(ai["feature_hints"], false);
-        assert_eq!(heavy_max_parallel_from_ai(&ai), 3, "{ai}");
-        assert_eq!(ai["heavy_gate_enabled"], false, "the switch is kept too");
-        assert!(ai.get("heavy_max_parallel").is_none(), "nothing filled in: {ai}");
+        assert!(heavy_queue_enabled_from_ai(&ai), "the old switch key does not turn the queue off: {ai}");
+        assert_eq!(heavy_max_parallel_from_ai(&ai), 1, "the old limit key does not lift the limit: {ai}");
+        assert!(ai.get("heavy_max_parallel").is_none() && ai.get("heavy_queue_enabled").is_none(), "nothing filled in: {ai}");
 
-        // The switch and the new limit are saved and checked; the older name is not written any more.
-        let saved = r#"{"heavy_gate_enabled":true,"heavy_max_parallel":0,"heavy_jobs_max":7}"#;
+        // The new switch and limit are saved and checked; old names in a request are not written.
+        let saved = r#"{"heavy_queue_enabled":true,"heavy_max_parallel":0,"heavy_jobs_max":7,"heavy_gate_enabled":true}"#;
         assert_eq!(put(saved).await.unwrap().status(), StatusCode::OK);
         let ai: Value = serde_json::from_str(&stored().await.unwrap()).unwrap();
-        assert_eq!((&ai["heavy_gate_enabled"], &ai["heavy_max_parallel"], &ai["heavy_jobs_max"]), (&json!(true), &json!(0), &json!(3)));
+        assert_eq!((&ai["heavy_queue_enabled"], &ai["heavy_max_parallel"]), (&json!(true), &json!(0)));
+        assert_eq!((&ai["heavy_jobs_max"], &ai["heavy_gate_enabled"]), (&json!(0), &json!(false)), "old names left as they were: {ai}");
         assert_eq!(heavy_max_parallel_from_ai(&ai), 0);
-        for bad in [r#"{"heavy_gate_enabled":"off"}"#, r#"{"heavy_max_parallel":9}"#, r#"{"heavy_max_parallel":-1}"#] {
+        for bad in [r#"{"heavy_queue_enabled":"off"}"#, r#"{"heavy_max_parallel":9}"#, r#"{"heavy_max_parallel":-1}"#] {
             assert_eq!(put(bad).await.unwrap().status(), StatusCode::BAD_REQUEST, "{bad}");
         }
     }

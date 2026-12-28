@@ -84,11 +84,11 @@ export function MemoryGuardSettingsFields({
         <Switch
           id="ai-heavy-gate"
           aria-describedby="ai-heavy-gate-description"
-          checked={current.heavyGateEnabled}
-          onCheckedChange={(checked) => onSave({ heavy_gate_enabled: checked })}
+          checked={current.heavyQueueEnabled}
+          onCheckedChange={(checked) => onSave({ heavy_queue_enabled: checked })}
         />
       </div>
-      {current.heavyGateEnabled && field(
+      {current.heavyQueueEnabled && field(
         "ai-heavy-jobs-max", "Heavy jobs at once (0 = no limit, 1 = one at a time)", current.heavyMaxParallel, MAX_HEAVY_MAX_PARALLEL, 1,
         "How many may run side by side on this machine, each only when it fits above the number of free GB set above. Heavy jobs started outside PPM count too. A job waits up to 5 minutes for its turn.",
         (n) => onSave({ heavy_max_parallel: n }),

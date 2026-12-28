@@ -15,7 +15,7 @@
 //! Otherwise it waits, first come first served, woken when a lease is let go and every 15 s, for at most
 //! `HEAVY_QUEUE_WAIT_MS` (inside the CLI's 600 s hook timeout), then is refused with `memory_wait` named.
 //!
-//! `ai.heavy_gate_enabled` false (the user's switch, ppm/89) turns the queue off: nothing waits for another job, no
+//! `ai.heavy_queue_enabled` false (the user's switch) turns the queue off: nothing waits for another job, no
 //! estimate is asked for and no lease is kept, while a command under the floor is still refused, git hooks included. A
 //! job already waiting goes at its next look. Jobs that started meanwhile have no lease; once the queue is on again
 //! they count as processes it did not start.
@@ -47,18 +47,16 @@ pub fn valid_heavy_max_parallel(v: &Value) -> Option<u64> {
         .map(|n| n as u64)
 }
 
-/// The limit in force. `heavy_jobs_max` is the same setting as an older version saved it, read only while
-/// `heavy_max_parallel` is missing or invalid.
+/// The limit in force: `ai.heavy_max_parallel` only, 1 when it is missing or invalid. Keys an older build wrote for
+/// the same idea (`heavy_jobs_max`, and `heavy_gate_enabled` for the switch) are never read: any chat could write them
+/// then, so a value they hold cannot loosen the queue.
 pub fn heavy_max_parallel_from_ai(ai: &Value) -> u64 {
-    ["heavy_max_parallel", "heavy_jobs_max"]
-        .iter()
-        .find_map(|key| ai.get(key).and_then(valid_heavy_max_parallel))
-        .unwrap_or(DEFAULT_HEAVY_MAX_PARALLEL)
+    ai.get("heavy_max_parallel").and_then(valid_heavy_max_parallel).unwrap_or(DEFAULT_HEAVY_MAX_PARALLEL)
 }
 
-/// `ai.heavy_gate_enabled`: whether heavy jobs queue behind each other. On unless switched off.
+/// `ai.heavy_queue_enabled`: whether heavy jobs queue behind each other. On unless switched off.
 pub fn heavy_queue_enabled_from_ai(ai: &Value) -> bool {
-    ai.get("heavy_gate_enabled").and_then(Value::as_bool).unwrap_or(true)
+    ai.get("heavy_queue_enabled").and_then(Value::as_bool).unwrap_or(true)
 }
 
 /// The settings one check reads, again at every look while it waits.
@@ -1237,7 +1235,7 @@ mod tests {
         let gate = HeavyCommandGate::with_machine(roomy);
         let (_keep, rx) = watch::channel(false);
         assert_eq!(gate.check(&server, ask("s1", "c1", "npx tsc --noEmit"), rx.clone()).await, None);
-        store_ai(&server, json!({"heavy_gate_enabled": false})).await;
+        store_ai(&server, json!({"heavy_queue_enabled": false})).await;
         let second = tokio::time::timeout(Duration::from_secs(5), gate.check(&server, ask("s2", "c2", "npx jest"), rx.clone()))
             .await
             .expect("not held behind the first");
@@ -1246,7 +1244,7 @@ mod tests {
         assert!(gate.lock().waiting.is_empty());
 
         // On again, a job that started without a lease counts as a process the queue did not start.
-        store_ai(&server, json!({"heavy_gate_enabled": true})).await;
+        store_ai(&server, json!({"heavy_queue_enabled": true})).await;
         gate.release_session("s1", "test");
         let jest = vec![HeavyProc { pid: 9, kind: HeavyKind::TestRunner, cmdline: "node jest.js".into() }];
         let mut l = gate.lock();
@@ -1269,7 +1267,7 @@ mod tests {
         let (_keep, rx) = watch::channel(false);
         let low = HeavyCommandGate::with_machine(|| (Some(4 * GB), Vec::new()));
 
-        store_ai(&server, json!({"heavy_gate_enabled": false})).await;
+        store_ai(&server, json!({"heavy_queue_enabled": false})).await;
         for asked in [ask("s1", "c1", "npx jest"), commit()] {
             let reason = low.check(&server, asked, rx.clone()).await.expect("refused under the floor");
             assert!(reason.contains("only 4.0 GB of memory free (under 10 GB)"), "{reason}");
@@ -1284,7 +1282,7 @@ mod tests {
         let answer = tokio::time::timeout(Duration::from_secs(5), busy.check(&server, commit(), rx.clone())).await.expect("not held");
         assert_eq!(answer, None);
 
-        store_ai(&server, json!({"heavy_gate_enabled": false, "memory_block_free_gb": 0})).await;
+        store_ai(&server, json!({"heavy_queue_enabled": false, "memory_block_free_gb": 0})).await;
         assert_eq!(low.check(&server, ask("s1", "c3", "npx jest"), rx).await, None, "no floor, no queue");
     }
 
@@ -1300,7 +1298,7 @@ mod tests {
         let waiting = tokio::spawn(async move { g2.check(&s2, ask("s2", "c2", "npx jest"), rx).await });
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(gate.lock().waiting.len(), 1);
-        store_ai(&server, json!({"heavy_gate_enabled": false})).await;
+        store_ai(&server, json!({"heavy_queue_enabled": false})).await;
         // Stands for the 15 s poll: the waiter looks again.
         gate.0.changed.notify_waiters();
         let answer = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("let go").unwrap();
@@ -1331,15 +1329,14 @@ mod tests {
         assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_max_parallel": 0})), 0, "no limit");
         assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_max_parallel": 9})), 1);
         assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_max_parallel": 1.5})), 1);
-        // The older name counts only while the new one is missing or invalid.
-        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 3})), 3);
-        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 0})), 0);
-        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 3, "heavy_max_parallel": 2})), 2);
-        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 3, "heavy_max_parallel": 9})), 3);
-        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 12})), 1);
         assert!(heavy_queue_enabled_from_ai(&json!({})), "on when never set");
-        assert!(heavy_queue_enabled_from_ai(&json!({"heavy_gate_enabled": "no"})));
-        assert!(!heavy_queue_enabled_from_ai(&json!({"heavy_gate_enabled": false})));
+        assert!(heavy_queue_enabled_from_ai(&json!({"heavy_queue_enabled": "no"})));
+        assert!(!heavy_queue_enabled_from_ai(&json!({"heavy_queue_enabled": false})));
+        // A machine that still holds what an older build wrote (any chat could write those keys then) queues one at a time.
+        let legacy = json!({"heavy_gate_enabled": false, "heavy_jobs_max": 0});
+        assert!(heavy_queue_enabled_from_ai(&legacy), "the old switch key is not read");
+        assert_eq!(heavy_max_parallel_from_ai(&legacy), 1, "the old limit key is not read");
+        assert_eq!(heavy_max_parallel_from_ai(&json!({"heavy_jobs_max": 3, "heavy_max_parallel": 9})), 1);
         assert_eq!(needs_gb(10.0, 3.0), 13.0);
         assert_eq!(needs_gb(0.0, 4.5), 4.5);
     }

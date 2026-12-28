@@ -47,10 +47,11 @@ has one line per gotcha; the details follow under "Gotchas".
     (`heavy_job_for`): `git commit`/`push`… read the repo's hooks (`heavy_git_hooks.rs`), `python x.py` reads the
     script's imports (`heavy_python_ml.rs`). Anything that hides the job (a script that runs `npm test`, a wrapper the
     words do not show) is seen only once its process runs, through `heavy_process_kind`.
-  - `ai.heavy_gate_enabled` false ("Queue heavy jobs" in Settings → AI Provider) stops the waiting and the limit only:
+  - `ai.heavy_queue_enabled` false ("Queue heavy jobs" in Settings → AI Provider) stops the waiting and the limit only:
     under `ai.memory_block_free_gb` a heavy command, or a git command whose hook runs one, is still refused. Its jobs
-    hold no lease, so `heavy_queue` lists them as outside processes. `ai.heavy_jobs_max` is the limit's older name: read
-    while `heavy_max_parallel` is unset, never written. Never give either key a default in `chat/prepare.rs` `config()`:
+    hold no lease, so `heavy_queue` lists them as outside processes. `ai.heavy_gate_enabled` and `ai.heavy_jobs_max` are
+    what an older build wrote (any chat could write them then): never read or written, so a machine that kept them still
+    queues one job at a time. Never give either new key a default in `chat/prepare.rs` `config()`:
     a save writes that whole value back and would replace what the user had.
   - Codex commands are gated only in Bypass, where the machine guard brings them to PPM (`codex_guard_only`); in other
     modes they are not held (Claude's are, after the card).
@@ -58,7 +59,7 @@ has one line per gotcha; the details follow under "Gotchas".
     (`task_notification`). Every other lease of a chat goes when its turn ends (Claude's `result`, Codex's
     `turn/completed`, interrupted turns included, with or without a result for the call), else with the chat loop
     (`SessionLeases`) or after 2 hours.
-  - An AI chat cannot change `ai.memory_block_free_gb`, `ai.heavy_max_parallel` or `ai.heavy_gate_enabled` at all, raising included: its `ppm`
+  - An AI chat cannot change `ai.memory_block_free_gb`, `ai.heavy_max_parallel` or `ai.heavy_queue_enabled` at all, raising included: its `ppm`
     carries the chat's own token (`PPM_CHAT_TOKEN`), which the settings routes refuse with a 403, and a shell marked
     `PPM_AI_CHAT=1` without that token gets no credential (`cli/ai_chat_shell.rs`). Only the user changes them, in
     Settings → AI Provider ("Hold heavy commands under (GB)", the heavy-job queue switch and "Heavy jobs at once"), or through the Assistant's card. A request with the

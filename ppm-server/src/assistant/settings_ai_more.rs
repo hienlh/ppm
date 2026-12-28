@@ -76,8 +76,8 @@ pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
             .when(lowered, "when it lowers the threshold")
             .reason(GUARD_WEAKER),
         // The machine-wide heavy-job queue (`memory_guard::heavy_queue`): on, one job at a time, unless the user changed it.
-        Base::direct("ai.heavy_gate_enabled", PROVIDER, "AI Provider → Queue heavy jobs (tests, builds)", Spec::Boolean)
-            .with(|db| json!(crate::memory_guard::heavy_queue::heavy_queue_enabled_from_ai(&ai(db))), top("heavy_gate_enabled"))
+        Base::direct("ai.heavy_queue_enabled", PROVIDER, "AI Provider → Queue heavy jobs (tests, builds)", Spec::Boolean)
+            .with(|db| json!(crate::memory_guard::heavy_queue::heavy_queue_enabled_from_ai(&ai(db))), top("heavy_queue_enabled"))
             .when(|_, after| after == &json!(false), "when it switches the queue off")
             .reason(GUARD_WEAKER),
         Base::direct("ai.heavy_max_parallel", PROVIDER, "AI Provider → Heavy jobs at once (0 = no limit)", Spec::Int { min: 0, max: 8, unit: Some("jobs") })
@@ -349,13 +349,15 @@ mod tests {
         let parallel = entry(&db, "ai.heavy_max_parallel");
         assert_eq!(change_tier(&parallel, &json!(1), &json!(0)), Tier::Card, "no limit asks");
         assert_eq!(change_tier(&parallel, &json!(0), &json!(2)), Tier::Direct, "a limit after none does not");
-        let queue = entry(&db, "ai.heavy_gate_enabled");
+        let queue = entry(&db, "ai.heavy_queue_enabled");
         assert_eq!((queue.read)(&db), json!(true), "on when never set");
-        assert_eq!((queue.write)(&db, &json!(false)).body, json!({"heavy_gate_enabled": false}));
+        assert_eq!((queue.write)(&db, &json!(false)).body, json!({"heavy_queue_enabled": false}));
         assert_eq!(change_tier(&queue, &json!(true), &json!(false)), Tier::Card, "off asks");
         assert_eq!(change_tier(&queue, &json!(false), &json!(true)), Tier::Direct);
         assert_eq!((parallel.read)(&scratch(json!({"heavy_max_parallel": 0}))), json!(0));
-        assert_eq!((parallel.read)(&scratch(json!({"heavy_jobs_max": 3}))), json!(3), "what our own version saved");
+        // Keys an older build wrote are not read: the Assistant sees the defaults.
+        let legacy = scratch(json!({"heavy_jobs_max": 3, "heavy_gate_enabled": false}));
+        assert_eq!(((parallel.read)(&legacy), (queue.read)(&legacy)), (json!(1), json!(true)), "older keys are not read");
     }
 
     /// "1M context" is on unless switched off (`claude_spawn::one_m_switch`): the Assistant reads an unsaved switch as on,
