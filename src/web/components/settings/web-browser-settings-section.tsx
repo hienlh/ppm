@@ -56,6 +56,16 @@ export function WebBrowserSettingsSection() {
     }
   };
 
+  // Its own route: the whole-object save above leaves this switch as stored, so a page left open with an old copy never turns it on.
+  const saveAiWithoutAsking = async (enabled: boolean) => {
+    try {
+      const settings = await api.put<WebBrowserSettings>("/api/web-browser/ai-without-asking", { enabled });
+      setCaps((c) => (c ? { ...c, settings } : c));
+    } catch (e) {
+      toast.error("Could not save", { description: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
   if (!caps) return <div className="text-sm text-muted-foreground">Loading…</div>;
   const s = caps.settings;
   const locked = caps.publicRequest; // reach switches cannot be widened from a public link
@@ -131,8 +141,8 @@ export function WebBrowserSettingsSection() {
         <Row title="Let AI chats drive it" disabled={locked} checked={s.aiControl}
           body="Each chat asks you once before it first uses the browser (unless the switch below is on); you can take it back at any time." onChange={(v) => void save({ aiControl: v })} />
         <Row title="Chats may use PPM's browser without asking" field="web_browser.ai_without_asking" disabled={locked || !s.aiControl} checked={s.aiWithoutAsking}
-          body="Off by default. On: any chat of any project opens, reads, clicks and types in the browser on its own tab with no card, in PPM and on Telegram. A turn PPM started by itself is still refused. Turning it off makes every chat ask again."
-          onChange={(v) => void save({ aiWithoutAsking: v })} />
+          body="Off by default. On: any chat of any project opens, reads, clicks and types in the browser with no card, in PPM and on Telegram; all chats share its one AI tab. A turn PPM started by itself (a schedule, a system note) still asks or is refused. Turning it off makes chats ask again, except those that already hold a 4-hour permission."
+          onChange={(v) => void saveAiWithoutAsking(v)} />
         {s.allowPublicTunnel && (s.allowLocalhost || s.allowLan) && (
           <p className={warn}><AlertTriangle className="size-4 shrink-0" />
             With a public link on, anyone holding PPM's password over the Internet can use this browser to open

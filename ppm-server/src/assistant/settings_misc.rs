@@ -79,7 +79,7 @@ pub(super) fn misc_rows(_db: &Connection) -> Vec<Entry> {
         .with(|db| json!(web_browser_no_ask(db)), |_, v| put(WEB_BROWSER_NO_ASK_ROUTE, json!({"enabled": v})))
         .when(|_, after| after == &json!(true), "when it switches it on")
         .reason("It removes the card every chat's first browser call shows, for every project")
-        .noted("On: any chat of any project opens, reads, clicks and types in PPM's browser on its own tab with no card, in PPM and on Telegram, including on sites the browser is signed in to. Off: each chat asks once for 4 hours. A turn PPM started by itself is still refused, and Web Browser off or WEB_BROWSER_ENABLED=0 on the host still block everything."),
+        .noted("On: any chat of any project opens, reads, clicks and types in PPM's browser with no card, in PPM and on Telegram, including on sites the browser is signed in to; all chats share the one AI tab. Off: each chat asks once for 4 hours, and a chat that already holds that permission keeps it until it ends. A turn PPM started by itself still asks or is refused, and Web Browser off or WEB_BROWSER_ENABLED=0 on the host still block everything."),
     ];
     let bool_spec = || Spec::Boolean;
     for (key, category, label, pref) in [

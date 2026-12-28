@@ -8,8 +8,10 @@
 //!
 //! With Settings → Web Browser → "Chats may use PPM's browser without asking" on (ppm/541) the card is not asked at
 //! all and no grant is made: the switch itself is the user's standing answer, so switching it off ends it at once.
-//! It only replaces the card. The unattended refusal, the chat's own tab, `enabled`, `aiControl` and `WEB_BROWSER_ENABLED=0`
-//! are all checked before and after, in `browser::call_within`.
+//! It only replaces the card, and only in a turn someone started (typed in PPM or on Telegram, or another chat's
+//! message): a turn PPM opened itself (a schedule, a group router, an extension, a system note, or no turn at all) still
+//! shows the card. The unattended refusal, `enabled`, `aiControl` and `WEB_BROWSER_ENABLED=0` are checked before and
+//! after, in `browser::call_within`. The AI's tab is one tab for every chat (`newest_ai_tab`), as it was with grants.
 use super::browser::read_wb_setting;
 use crate::{
     api::Failure,
@@ -27,10 +29,26 @@ fn card(url: Option<&str>) -> Value {
     json!({ "kind": "browser", "url": url, "grantHours": AI_GRANT_HOURS })
 }
 
-/// An address as the log shows it: no query or fragment (they can carry tokens), at most 200 characters.
+/// An address as the log shows it: no query or fragment and no `user:password@` (they can carry secrets), no control
+/// characters, at most 200 characters.
 pub(super) fn page_for_log(url: &str) -> String {
     let bare = url.split(['?', '#']).next().unwrap_or("");
-    bare.chars().take(200).collect()
+    let (scheme, rest) = bare.split_once("://").map_or(("", bare), |(s, r)| (s, r));
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    let without_login = match rest[..host_end].rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    let shown = if scheme.is_empty() { without_login.to_owned() } else { format!("{scheme}://{without_login}") };
+    shown.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// Whether a turn with this origin may skip the card under the Settings switch: only one a person started or handed on.
+/// Everything else (no origin, a schedule or group router, an extension, a system note) keeps asking, so the switch
+/// never reaches a turn nobody is in.
+fn may_skip_card(origin: Option<crate::assistant::full_mode::TurnOrigin>) -> bool {
+    use crate::assistant::full_mode::TurnOrigin::{Session, Telegram, Ws};
+    matches!(origin, Some(Ws | Telegram | Session))
 }
 
 /// Makes sure `orig_id` may drive the browser: `Ok(None)` when it may, `Ok(Some(text))` with what the AI reads when
@@ -46,17 +64,14 @@ pub(super) async fn ensure(
     ask_free: bool,
 ) -> Result<Option<String>, Failure> {
     // A turn PPM started on its own has nobody to ask.
-    let unattended = s
-        .chats
-        .turn_origin(project, orig_id)
-        .or_else(|| s.chats.any_turn_origin(session))
-        .is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended);
+    let origin = s.chats.turn_origin(project, orig_id).or_else(|| s.chats.any_turn_origin(session));
+    let unattended = origin.is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended);
     // Refused even for a chat that holds a grant: nobody is in this turn, and a grant is the user's Allow for
     // the turns they are in.
     if unattended {
         return Ok(Some(crate::assistant::full_mode::UNATTENDED_REFUSAL.to_owned()));
     }
-    if ask_free {
+    if ask_free && may_skip_card(origin) {
         log_info!("web-browser", "{tool}: runs with no card, Settings → Web Browser lets chats in without asking (session {orig_id})");
         return Ok(None);
     }
@@ -220,9 +235,11 @@ mod tests {
     /// switch going off puts every chat back to asking at once. Switch off, the same call raises the card.
     #[tokio::test]
     async fn the_switch_replaces_the_card_and_leaves_no_grant_behind() {
+        use crate::assistant::full_mode::TurnOrigin;
         let dir = tempfile::tempdir().unwrap();
         let (s, _chat) = server_with_chat(&dir);
         browser_setting(&s, true).await;
+        s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Ws));
         for _ in 0..3 {
             assert_eq!(call_ensure_ask_free(&s).await.unwrap(), None, "runs");
         }
@@ -235,6 +252,37 @@ mod tests {
         assert!(asks.await.unwrap().is_some_and(|m| m.contains("said no")), "switch off: the card is back");
     }
 
+    /// The switch reaches turns a person started (typed in PPM, on Telegram, or another chat's message) and nothing
+    /// else: a schedule or group router, an extension, a system note and a call with no turn behind it still ask.
+    #[tokio::test]
+    async fn a_turn_nobody_started_keeps_the_card_with_the_switch_on() {
+        use crate::assistant::full_mode::TurnOrigin::{Extension, Internal, PpmUi, Session, Telegram, Ws};
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _chat) = server_with_chat(&dir);
+        browser_setting(&s, true).await;
+        for origin in [Ws, Telegram, Session] {
+            s.chats.set_test_origin("proj", CHAT, Some(origin));
+            assert_eq!(call_ensure_ask_free(&s).await.unwrap(), None, "{origin:?} runs");
+            assert_eq!(s.collab_approvals.pending_id_for(CHAT), None, "{origin:?}: no card");
+        }
+        for origin in [None, Some(Internal), Some(PpmUi), Some(Extension)] {
+            s.chats.set_test_origin("proj", CHAT, origin);
+            let call = call_ensure_ask_free(&s);
+            let id = card_id(&s).await;
+            assert!(s.collab_approvals.settle_test(&id, "deny"), "{origin:?}");
+            assert!(call.await.unwrap().is_some_and(|m| m.contains("said no")), "{origin:?} still asks");
+        }
+    }
+
+    #[test]
+    fn the_log_shows_a_page_without_its_login_query_or_control_characters() {
+        assert_eq!(page_for_log("https://user:secret@example.com/a/b?token=x#frag"), "https://example.com/a/b");
+        assert_eq!(page_for_log("example.com/path?q=1"), "example.com/path");
+        assert_eq!(page_for_log("https://example.com/a\nb"), "https://example.com/ab");
+        assert_eq!(page_for_log("http://a@b@host/x"), "http://host/x");
+        assert_eq!(page_for_log(&format!("https://e.com/{}", "x".repeat(500))).chars().count(), 200);
+    }
+
     /// ppm/541: the switch does not reach a turn nobody is in; that stays a refusal and never a card.
     #[tokio::test]
     async fn an_unattended_turn_is_refused_with_the_switch_on() {
@@ -243,6 +291,8 @@ mod tests {
         let (s, _chat) = server_with_chat(&dir);
         browser_setting(&s, true).await;
         s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Watch));
+        assert_eq!(call_ensure_ask_free(&s).await.unwrap().as_deref(), Some(UNATTENDED_REFUSAL));
+        s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Unattended));
         assert_eq!(call_ensure_ask_free(&s).await.unwrap().as_deref(), Some(UNATTENDED_REFUSAL));
         assert_eq!(s.collab_approvals.pending_id_for(CHAT), None);
         s.chats.set_test_origin("proj", CHAT, Some(TurnOrigin::Ws));

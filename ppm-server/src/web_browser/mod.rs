@@ -181,7 +181,6 @@ async fn save_settings(State(s): State<Server>, headers: HeaderMap, body: Bytes)
             || next.allow_lan != cur.allow_lan
             || next.allow_public_tunnel != cur.allow_public_tunnel
             || next.ai_control != cur.ai_control
-            || next.ai_without_asking != cur.ai_without_asking
             || next.browser_path != cur.browser_path
         {
             return (
@@ -206,12 +205,14 @@ async fn save_settings(State(s): State<Server>, headers: HeaderMap, body: Bytes)
         }
     }
 
-    persist_settings(&s, next).await
+    // `/settings` replaces the whole object, but never changes "Chats may use PPM's browser without asking": a Settings
+    // page left open with an old copy of the row must not switch it back on. That switch has its own route below.
+    persist_settings(&s, move |stored| settings::WebBrowserSettings { ai_without_asking: stored.ai_without_asking, ..next }).await
 }
 
 /// `PUT /api/web-browser/ai-without-asking` `{"enabled": bool}`: only the switch "Chats may use PPM's browser without
-/// asking" (ppm/541), for the PPM Assistant's settings tool, whose catalog row is the only caller. `/settings` replaces
-/// the whole object, so a tool that changes one field goes through here and leaves the others as stored.
+/// asking" (ppm/541). The Settings pane and the PPM Assistant's settings tool both use it; `/settings` leaves the switch
+/// as stored, and this route leaves every other field as stored.
 async fn save_ai_without_asking(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Response {
     let ctx = match load_access_context(&s).await {
         Ok(c) => c,
@@ -232,31 +233,32 @@ async fn save_ai_without_asking(State(s): State<Server>, headers: HeaderMap, bod
     let Some(enabled) = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["enabled"].as_bool()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "expected {\"enabled\": true or false}"}))).into_response();
     };
-    let mut next = ctx.settings;
-    next.ai_without_asking = enabled;
-    persist_settings(&s, next).await
+    persist_settings(&s, move |stored| settings::WebBrowserSettings { ai_without_asking: enabled, ..stored.clone() }).await
 }
 
-/// Stores `next` as the `web_browser` row and applies it to the running browser.
-async fn persist_settings(s: &Server, next: settings::WebBrowserSettings) -> Response {
-    let next_json = next.to_json();
-    let saved = api::db(s.clone(), {
-        let val = next_json.clone();
-        move |db| {
-            db.execute(
-                "INSERT INTO settings(key,value) VALUES('web_browser',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [val.to_string()],
-            )?;
-            let settled = choices::settle_decided_in_settings(db)?;
-            let share_host = choices::read(db, "share_host")?;
-            Ok((settled, share_host))
-        }
+/// Stores what `change` makes of the row as it is stored now and applies it to the running browser. The row is read and
+/// written in one database call, so a switch the user turns off at the same moment is not turned back on.
+async fn persist_settings(
+    s: &Server,
+    change: impl FnOnce(&settings::WebBrowserSettings) -> settings::WebBrowserSettings + Send + 'static,
+) -> Response {
+    let saved = api::db(s.clone(), move |db| {
+        let stored = settings::parse_settings(&choices::read(db, "web_browser")?);
+        let next = change(&stored);
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES('web_browser',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [next.to_json().to_string()],
+        )?;
+        let settled = choices::settle_decided_in_settings(db)?;
+        let share_host = choices::read(db, "share_host")?;
+        Ok((next, settled, share_host))
     })
     .await;
-    let (settled, share_host) = match saved {
+    let (next, settled, share_host) = match saved {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
+    let next_json = next.to_json();
     s.web_browser.apply_settings(s, &next, &share_host);
     if !next.allow_public_tunnel {
         s.web_browser.drop_public_viewers();

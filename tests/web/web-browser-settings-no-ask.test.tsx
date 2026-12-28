@@ -1,6 +1,6 @@
 /**
  * Settings → Web Browser → "Chats may use PPM's browser without asking" (ppm/541): off unless the user turns it on,
- * saved with the rest of the browser settings in one PUT, locked on a public link and while AI chats may not drive the
+ * saved through its own route (the whole-object save leaves it as stored), locked on a public link and while AI chats may not drive the
  * browser at all, and reachable by the deep link the PPM Assistant hands out.
  */
 import { afterAll, describe, expect, it } from "bun:test";
@@ -24,6 +24,7 @@ const settle = (ms = 30) => act(async () => { await new Promise((r) => setTimeou
 function mockServer(opts: { stored?: Record<string, unknown>; publicRequest?: boolean } = {}) {
   let settings: Record<string, unknown> = { ...DEFAULT_WEB_BROWSER_SETTINGS, enabled: true, ...opts.stored };
   const puts: Array<Record<string, unknown>> = [];
+  const switchPuts: Array<Record<string, unknown>> = [];
   installGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
     if (url.pathname === "/api/web-browser/capabilities") {
@@ -39,12 +40,19 @@ function mockServer(opts: { stored?: Record<string, unknown>; publicRequest?: bo
     if (url.pathname === "/api/web-browser/settings" && init?.method === "PUT") {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       puts.push(body);
-      settings = parseWebBrowserSettings(body) as unknown as Record<string, unknown>;
+      // Like the server: the whole-object save keeps the switch as stored.
+      settings = { ...parseWebBrowserSettings(body), aiWithoutAsking: settings.aiWithoutAsking } as unknown as Record<string, unknown>;
+      return envelope(settings);
+    }
+    if (url.pathname === "/api/web-browser/ai-without-asking" && init?.method === "PUT") {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      switchPuts.push(body);
+      settings = { ...settings, aiWithoutAsking: body.enabled === true };
       return envelope(settings);
     }
     return new Response("not found", { status: 404 });
   });
-  return { puts };
+  return { puts, switchPuts };
 }
 
 const switchOf = (container: HTMLElement) =>
@@ -61,7 +69,7 @@ describe("the browser settings value", () => {
 });
 
 describe("Settings → Web Browser: chats may use the browser without asking", () => {
-  it("shows it off, and turning it on saves it with every other setting kept", async () => {
+  it("shows it off, and turning it on or off saves only that switch through its own route", async () => {
     const srv = mockServer();
     const view = await mount(<WebBrowserSettingsSection />);
     try {
@@ -74,14 +82,14 @@ describe("Settings → Web Browser: chats may use the browser without asking", (
 
       await act(async () => { toggle.click(); });
       await settle();
-      expect(srv.puts).toHaveLength(1);
-      expect(srv.puts[0]).toMatchObject({ enabled: true, aiControl: true, aiWithoutAsking: true, maxTabs: 4, allowLan: true });
+      expect(srv.switchPuts).toEqual([{ enabled: true }]);
+      expect(srv.puts).toEqual([]);
       expect(switchOf(view.container)!.getAttribute("aria-checked")).toBe("true");
       expect(view.container.textContent).toContain("No chat asks before using this browser");
 
       await act(async () => { switchOf(view.container)!.click(); });
       await settle();
-      expect(srv.puts[1]).toMatchObject({ aiWithoutAsking: false, aiControl: true });
+      expect(srv.switchPuts[1]).toEqual({ enabled: false });
       expect(switchOf(view.container)!.getAttribute("aria-checked")).toBe("false");
     } finally {
       await view.unmount();

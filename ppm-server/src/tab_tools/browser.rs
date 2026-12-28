@@ -208,15 +208,15 @@ async fn call_within(
     if let Some(text) = super::browser_grant::ensure(s, &project, &orig_id, session, tool, url, ask_free).await? {
         return Ok(text_result(&text, true));
     }
-    if let Some(page) = url.filter(|_| tool == "browser_open") {
-        log_info!("web-browser", "browser_open: {} (session {orig_id})", super::browser_grant::page_for_log(page));
-    }
 
     if !s.web_browser.ai_begin(&orig_id, title) {
         return Ok(text_result(
             "The user took the browser back, so nothing was done. Wait for them to hand it back, or ask them.",
             true,
         ));
+    }
+    if let Some(page) = url.filter(|_| tool == "browser_open") {
+        log_info!("web-browser", "browser_open: {} (session {orig_id})", super::browser_grant::page_for_log(page));
     }
     s.web_browser.touch_ai();
 
@@ -457,6 +457,7 @@ mod tests {
         let wb = json!({"enabled": true, "aiControl": true, "aiWithoutAsking": true});
         let dir = tempfile::tempdir().unwrap();
         let (s, _chat) = no_ask_server(&dir, &wb).await;
+        s.chats.set_test_origin("proj", NO_ASK_CHAT, Some(crate::assistant::full_mode::TurnOrigin::Ws));
         let text = call_text(&s, &wb).await;
         assert!(text.contains("not running"), "it reached the browser: {text}");
         assert_eq!(s.collab_approvals.pending_id_for(NO_ASK_CHAT), None);

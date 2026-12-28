@@ -385,7 +385,18 @@ mod tests {
         assert_eq!((refused.status, refused.code.as_deref()), (403, Some("public-access")));
         assert_eq!(stored_browser_row(&s).await["aiWithoutAsking"], true);
 
+        // The Settings pane's whole-object save leaves the switch as stored, so a page with an old copy cannot turn it back on.
+        let saved = dispatch(&s, "PUT", "/api/web-browser/settings", Some(json!({"enabled": true, "maxTabs": 5, "aiWithoutAsking": false}).to_string())).await;
+        assert!(saved.ok, "{saved:?}");
+        let row = stored_browser_row(&s).await;
+        assert_eq!((row["maxTabs"].clone(), row["aiWithoutAsking"].clone()), (json!(5), json!(true)));
+        assert_eq!(dispatch(&s, "PUT", "/api/web-browser/ai-without-asking", Some(json!({"enabled": true}).to_string())).await.data.unwrap()["maxTabs"], 5);
+
         assert!(put(json!(false)).await.ok);
-        assert_eq!(stored_browser_row(&s).await["aiWithoutAsking"], false);
+        let row = stored_browser_row(&s).await;
+        assert_eq!((row["aiWithoutAsking"].clone(), row["maxTabs"].clone()), (json!(false), json!(5)));
+        let saved = dispatch(&s, "PUT", "/api/web-browser/settings", Some(json!({"enabled": true, "aiWithoutAsking": true}).to_string())).await;
+        assert!(saved.ok);
+        assert_eq!(stored_browser_row(&s).await["aiWithoutAsking"], false, "the whole-object save cannot switch it on");
     }
 }
