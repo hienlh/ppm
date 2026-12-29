@@ -24,6 +24,8 @@ use std::{
 use tokio::sync::Mutex;
 
 const MODEL_FILE: &str = "embed-model.json";
+/// Batches that may fail one after another before a run gives up: the source is down, not one batch bad.
+const FAILED_BATCHES_IN_A_ROW: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EmbedQueueStatus {
@@ -32,6 +34,8 @@ pub(crate) struct EmbedQueueStatus {
     pub total: i64,
     pub running: bool,
     pub reason: Option<String>,
+    /// Notes the last run left without a vector because their file was not the indexed one.
+    pub skipped: i64,
 }
 
 impl EmbedQueueStatus {
@@ -42,6 +46,7 @@ impl EmbedQueueStatus {
             "total": self.total,
             "running": self.running,
             "reason": self.reason,
+            "skipped": self.skipped,
         })
     }
 }
@@ -57,6 +62,7 @@ struct QueueState {
     pending: Option<PendingKeys>,
     draining: bool,
     last_error_logged: Option<String>,
+    skipped: i64,
 }
 
 type EmbedderProvider = Arc<dyn Fn() -> Option<ActiveEmbedder> + Send + Sync>;
@@ -88,6 +94,7 @@ impl EmbedQueue {
                 pending: None,
                 draining: false,
                 last_error_logged: None,
+                skipped: 0,
             })),
         })
     }
@@ -103,14 +110,14 @@ impl EmbedQueue {
     pub(crate) async fn status(&self, project_key: Option<&str>) -> EmbedQueueStatus {
         let embedder = (self.embedder)();
         let model = embedder.as_ref().map(|e| e.model().to_owned());
-        let (running, reason) = {
+        let (running, reason, skipped) = {
             let st = self.state.lock().await;
             let r = if embedder.is_some() {
                 st.reason.clone()
             } else {
                 Some(EMBEDDING_OFF_REASON.to_owned())
             };
-            (st.running, r)
+            (st.running, r, st.skipped)
         };
         let keys = self.keys_for(project_key);
         let root = self.root.clone();
@@ -154,6 +161,7 @@ impl EmbedQueue {
             total,
             running,
             reason,
+            skipped,
         }
     }
 
@@ -281,77 +289,108 @@ impl EmbedQueue {
         .await
         .map_err(|e| e.to_string())??;
 
+        let mut skipped: Vec<String> = Vec::new();
+        let mut failed = None;
+        let mut failed_in_a_row = 0;
         for batch in todo.chunks(EMBED_BATCH_SIZE) {
             let batch_owned = batch.to_vec();
-            let items: Vec<Item> = tokio::task::spawn_blocking(move || {
-                batch_owned.into_iter().filter_map(|(row, head)| read_item(row, head)).collect()
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            let (items, unread) = tokio::task::spawn_blocking(move || read_items(batch_owned))
+                .await
+                .map_err(|e| e.to_string())?;
+            skipped.extend(unread);
             if items.is_empty() {
                 continue;
             }
-            // One list for the batch: each note's whole text (when it needs a vector), then its parts.
-            let texts: Vec<String> = items
-                .iter()
-                .flat_map(|i| {
-                    i.head
-                        .clone()
-                        .into_iter()
-                        .chain(i.parts.iter().map(|(_, part)| format!("{}\n\n{part}", i.name)))
-                })
-                .collect();
-            let timeout_ms = self.timeout_ms;
-            let mut vectors = Vec::with_capacity(texts.len());
-            for some in texts.chunks(EMBED_BATCH_SIZE) {
-                let got = tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    embedder.embed(some, EmbedKind::Passage),
-                )
-                .await
-                .map_err(|_| {
-                    format!(
-                        "embedding batch timed out after {} s",
-                        (timeout_ms as f64) / 1000.0
-                    )
-                })??;
-                if got.len() != some.len() {
-                    return Err(format!(
-                        "embedding source answered {} vectors for {} texts",
-                        got.len(),
-                        some.len()
-                    ));
-                }
-                vectors.extend(got);
-            }
-            let root = self.root.clone();
-            let model_save = model.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let mut vectors = vectors.into_iter();
-                for item in items {
-                    let row = item.row;
-                    if item.head.is_some() {
-                        let vector = vectors.next().unwrap_or_default();
-                        index::put_vector(&root, &row.project_key, &row.id, &row.scope, &model_save, &row.revision, &vector)
-                            .map_err(|e| e.to_string())?;
+            match self.embed_batch(&embedder, items).await {
+                Ok(()) => failed_in_a_row = 0,
+                Err(err) => {
+                    log_warn!("memory-embed-queue", "memory embedding batch failed: {err}");
+                    failed = Some(err);
+                    failed_in_a_row += 1;
+                    if failed_in_a_row == FAILED_BATCHES_IN_A_ROW {
+                        break;
                     }
-                    let parts: Vec<_> = item
-                        .parts
-                        .into_iter()
-                        .zip(vectors.by_ref())
-                        .map(|((offset, text), vector)| (offset, text, vector))
-                        .collect();
-                    index::put_chunks(&root, &row.project_key, &row.id, &model_save, &row.revision, &parts)
-                        .map_err(|e| e.to_string())?;
                 }
-                Ok(())
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+            }
             self.emit().await;
             tokio::task::yield_now().await;
         }
-        self.set_reason(None).await;
+        if !skipped.is_empty() {
+            log_warn!(
+                "memory-embed-queue",
+                "memory embedding skipped {} notes whose file is not the indexed one: {}",
+                skipped.len(),
+                skipped.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        self.state.lock().await.skipped = skipped.len() as i64;
+        match failed {
+            Some(err) => Err(err),
+            None => {
+                self.set_reason(None).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn embed_batch(&self, embedder: &ActiveEmbedder, items: Vec<Item>) -> Result<(), String> {
+        // One list for the batch: each note's whole text (when it needs a vector), then its parts.
+        let texts: Vec<String> = items
+            .iter()
+            .flat_map(|i| {
+                i.head
+                    .clone()
+                    .into_iter()
+                    .chain(i.parts.iter().map(|(_, part)| format!("{}\n\n{part}", i.name)))
+            })
+            .collect();
+        let timeout_ms = self.timeout_ms;
+        let mut vectors = Vec::with_capacity(texts.len());
+        for some in texts.chunks(EMBED_BATCH_SIZE) {
+            let got = tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                embedder.embed(some, EmbedKind::Passage),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "embedding batch timed out after {} s",
+                    (timeout_ms as f64) / 1000.0
+                )
+            })??;
+            if got.len() != some.len() {
+                return Err(format!(
+                    "embedding source answered {} vectors for {} texts",
+                    got.len(),
+                    some.len()
+                ));
+            }
+            vectors.extend(got);
+        }
+        let root = self.root.clone();
+        let model_save = embedder.model().to_owned();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut vectors = vectors.into_iter();
+            for item in items {
+                let row = item.row;
+                if item.head.is_some() {
+                    let vector = vectors.next().unwrap_or_default();
+                    index::put_vector(&root, &row.project_key, &row.id, &row.scope, &model_save, &row.revision, &vector)
+                        .map_err(|e| e.to_string())?;
+                }
+                let parts: Vec<_> = item
+                    .parts
+                    .into_iter()
+                    .zip(vectors.by_ref())
+                    .map(|((offset, text), vector)| (offset, text, vector))
+                    .collect();
+                index::put_chunks(&root, &row.project_key, &row.id, &model_save, &row.revision, &parts)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         Ok(())
     }
 }
@@ -410,6 +449,19 @@ struct Item {
     head: Option<String>,
     name: String,
     parts: Vec<(usize, String)>,
+}
+
+/// The notes of a batch that can be read, and the ids of those that cannot.
+fn read_items(batch: Vec<(IndexRow, bool)>) -> (Vec<Item>, Vec<String>) {
+    let (mut items, mut unread) = (Vec::new(), Vec::new());
+    for (row, head) in batch {
+        let id = row.id.clone();
+        match read_item(row, head) {
+            Some(item) => items.push(item),
+            None => unread.push(id),
+        }
+    }
+    (items, unread)
 }
 
 /// `None` when the file is gone or has changed since it was indexed.

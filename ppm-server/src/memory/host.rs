@@ -298,6 +298,7 @@ impl MemoryHostEngine {
             "vectors": queue_status.vectors,
             "total": queue_status.total,
             "running": queue_status.running,
+            "skipped": queue_status.skipped,
             "install": install,
         })
         .as_object()
@@ -953,6 +954,122 @@ mod tests {
             evidence: None,
         };
         store::write_tool(root, &input, None).unwrap().0.id
+    }
+
+    /// A warm local embedder that runs `before` (with the request `req`) ahead of every answer.
+    async fn stub_engine(home: &std::path::Path, before: &str) -> Arc<MemoryHostEngine> {
+        let embed_dir = home.join("memory-embed");
+        std::fs::create_dir_all(&embed_dir).unwrap();
+        let script = r#"
+import { createInterface } from "node:readline";
+import { appendFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
+const rl = createInterface({ input: process.stdin });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const req = JSON.parse(line);
+  const say = (body) => process.stdout.write(JSON.stringify({ id: req.id, ...body }) + "\n");
+  __BEFORE__
+  say({ vectors: req.texts.map(() => [1.0, 0.0, 0.0, 0.0]) });
+}
+"#;
+        std::fs::write(embed_dir.join("embed-host.mjs"), script.replace("__BEFORE__", before)).unwrap();
+        let engine = MemoryHostEngine::new(home.to_path_buf(), Arc::new(|_| {}));
+        let ai = json!({ "memory": { "enabled": true, "embedding": { "source": "local" } } });
+        engine.handle("configure", json!({ "ai": ai })).await.unwrap();
+        engine
+    }
+
+    async fn vector_status(engine: &Arc<MemoryHostEngine>) -> Value {
+        let args = json!({ "install": { "state": "ready" } });
+        engine.handle("status", args).await.unwrap()["embedding"].take()
+    }
+
+    #[tokio::test]
+    async fn an_index_copied_from_another_folder_still_embeds_the_current_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, home) = (dir.path().join("old"), dir.path().join("home"));
+        let root = home.join("memory");
+        let edited = write_test_memory(&old, "global", None, "Edited later", "one", "First text.");
+        let same = write_test_memory(&old, "global", None, "Left alone", "two", "Second text.");
+        index::reconcile(&old).unwrap();
+        // The import: the notes and the index are copied, then one note changes in the new folder.
+        std::fs::create_dir_all(root.join("global")).unwrap();
+        std::fs::copy(old.join("index.db"), root.join("index.db")).unwrap();
+        for id in [&edited, &same] {
+            let file = format!("global/{id}.md");
+            std::fs::copy(old.join(&file), root.join(&file)).unwrap();
+        }
+        let file = root.join(format!("global/{edited}.md"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("First text.", "A much longer new text.")).unwrap();
+
+        let engine = stub_engine(&home, "").await;
+        engine.handle("kick", json!({ "await": true })).await.unwrap();
+
+        let status = vector_status(&engine).await;
+        assert_eq!((&status["vectors"], &status["total"]), (&json!(2), &json!(2)));
+        let db = rusqlite::Connection::open(root.join("index.db")).unwrap();
+        let elsewhere: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE path NOT LIKE ? || '%'",
+                [root.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(elsewhere, 0, "an unchanged note must not keep pointing at the old folder");
+        engine.shutdown().await;
+    }
+
+    fn write_many(root: &std::path::Path, count: usize) {
+        for i in 0..count {
+            write_test_memory(root, "global", None, &format!("Note {i}"), "d", &format!("Body {i}."));
+        }
+        index::reconcile(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_does_not_block_the_batches_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        write_many(&home.join("memory"), 18);
+        let engine = stub_engine(
+            &home,
+            r#"const mark = new URL("./failed", import.meta.url);
+  if (!existsSync(mark)) { writeFileSync(mark, "x"); say({ error: "bad batch" }); continue; }"#,
+        )
+        .await;
+
+        engine.handle("kick", json!({ "await": true })).await.unwrap();
+
+        let status = vector_status(&engine).await;
+        assert_eq!(status["vectors"], 2, "the second batch (18 - 16) is embedded");
+        assert!(status["reason"].as_str().unwrap().contains("bad batch"), "{status}");
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notes_skipped_because_their_file_changed_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        write_many(&home.join("memory"), 18);
+        // Every file changes while the first batch is being embedded, so the second cannot be read.
+        let notes = serde_json::to_string(&home.join("memory/global")).unwrap();
+        let before = format!(
+            r#"const mark = new URL("./changed", import.meta.url);
+  if (!existsSync(mark)) {{
+    writeFileSync(mark, "x");
+    for (const f of readdirSync({notes})) appendFileSync({notes} + "/" + f, "\nmore\n");
+  }}"#
+        );
+        let engine = stub_engine(&home, &before).await;
+
+        engine.handle("kick", json!({ "await": true })).await.unwrap();
+        assert_eq!(vector_status(&engine).await["skipped"], 2);
+
+        engine.handle("kick", json!({ "await": true })).await.unwrap();
+        let status = vector_status(&engine).await;
+        assert_eq!((&status["vectors"], &status["skipped"]), (&json!(18), &json!(0)));
+        engine.shutdown().await;
     }
 
     #[tokio::test]

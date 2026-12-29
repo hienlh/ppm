@@ -287,7 +287,7 @@ pub(super) fn parse<'a>(text: &'a str, id: &str) -> (Value, &'a str) {
     )
 }
 fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
-    let mut q = tx.prepare("SELECT id,rid,mtime,size FROM memories WHERE project_key=?")?;
+    let mut q = tx.prepare("SELECT id,rid,mtime,size,path FROM memories WHERE project_key=?")?;
     let mut known = q
         .query_map([key], |r| {
             Ok((
@@ -296,6 +296,7 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
                     r.get::<_, i64>(1)?,
                     r.get::<_, f64>(2)?,
                     r.get::<_, i64>(3)? as u64,
+                    r.get::<_, String>(4)?,
                 ),
             ))
         })?
@@ -321,7 +322,8 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
         let Some((file, meta)) = super::bounded::open_regular(&path)? else { continue };
         let mtime = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs_f64() * 1000.;
         let had = known.remove(id);
-        if had.is_some_and(|(_, m, n)| m == mtime && n == meta.len()) {
+        // The path counts too: an index copied from another folder keeps naming the old files.
+        if had.as_ref().is_some_and(|(_, m, n, p)| *m == mtime && *n == meta.len() && Path::new(p) == path) {
             continue;
         }
         let text = match super::bounded::read_bounded(file, &meta) {
@@ -338,7 +340,7 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
         let (record, body) = parse(&text, id);
         let revision = format!("{:x}", Sha256::digest(text.as_bytes()))[..12].to_owned();
         let scope = if key == "global" { "global" } else { "project" };
-        let rid:i64=tx.query_row("INSERT INTO memories(id,scope,project_key,path,name,description,type,source,updated,archived,mtime,size,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_key,id) DO UPDATE SET name=excluded.name, description=excluded.description,type=excluded.type,source=excluded.source,updated=excluded.updated,archived=excluded.archived,mtime=excluded.mtime,size=excluded.size,revision=excluded.revision RETURNING rid",params![id,scope,key,path.to_string_lossy(),record["name"].as_str(),record["description"].as_str(),record["type"].as_str(),record["source"].as_str(),record["updated"].as_str(),record["archived"].as_bool(),mtime,meta.len() as i64,revision],|r|r.get(0))?;
+        let rid:i64=tx.query_row("INSERT INTO memories(id,scope,project_key,path,name,description,type,source,updated,archived,mtime,size,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_key,id) DO UPDATE SET scope=excluded.scope,path=excluded.path,name=excluded.name, description=excluded.description,type=excluded.type,source=excluded.source,updated=excluded.updated,archived=excluded.archived,mtime=excluded.mtime,size=excluded.size,revision=excluded.revision RETURNING rid",params![id,scope,key,path.to_string_lossy(),record["name"].as_str(),record["description"].as_str(),record["type"].as_str(),record["source"].as_str(),record["updated"].as_str(),record["archived"].as_bool(),mtime,meta.len() as i64,revision],|r|r.get(0))?;
         tx.execute("DELETE FROM memories_fts WHERE rowid=?", [rid])?;
         tx.execute(
             "INSERT INTO memories_fts(rowid,name,description,body) VALUES(?,?,?,?)",
@@ -350,7 +352,7 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
             ],
         )?;
     }
-    for (id, (rid, _, _)) in known {
+    for (id, (rid, ..)) in known {
         tx.execute("DELETE FROM memories_fts WHERE rowid=?", [rid])?;
         tx.execute(
             "DELETE FROM vectors WHERE project_key=? AND id=?",
