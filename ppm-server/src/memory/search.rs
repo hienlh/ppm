@@ -29,6 +29,8 @@ fn is_strong(coverage: f64, z: Option<f64>) -> bool {
         None => coverage >= STRONG_COVERAGE,
     }
 }
+/// Characters of a long note's matching part a result shows.
+pub(crate) const PASSAGE_SHOWN: usize = 300;
 /// Below this many vectors a z-score says nothing; meaning alone then never makes a strong match.
 pub(crate) const MIN_VECTORS_FOR_Z: usize = 20;
 
@@ -59,6 +61,15 @@ pub(crate) struct Hit {
     /// What `strong` was judged on: the share of the query's words held, and how far the meaning stands out.
     pub coverage: f64,
     pub z: Option<f64>,
+    /// The part of a long note that is closest to the query.
+    pub passage: Option<Passage>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Passage {
+    /// Where it starts in the body, as `memory_read` counts.
+    pub offset: usize,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +286,23 @@ pub(crate) fn search_hybrid(
                 }
                 sim.insert(k, cosine(q_vec, &v.vector));
             }
+            // A long note is as close as its closest part.
+            let mut best: HashMap<(String, String), (f64, Passage)> = HashMap::new();
+            for c in super::index::get_chunks(&db, keys, model)? {
+                let k = (c.project_key, c.id);
+                if row_rev.get(&k).copied() != Some(c.revision.as_str()) || c.vector.len() != q_vec.len() {
+                    continue;
+                }
+                let near = cosine(q_vec, &c.vector);
+                if best.get(&k).is_none_or(|(had, _)| near > *had) {
+                    let text = c.text.chars().take(PASSAGE_SHOWN).collect();
+                    best.insert(k, (near, Passage { offset: c.offset, text }));
+                }
+            }
+            for (k, (near, _)) in &best {
+                let had = sim.entry(k.clone()).or_insert(*near);
+                *had = had.max(*near);
+            }
             let stands_out = z_scores(&sim);
             for row in rows {
                 let k = (row.project_key, row.id.clone());
@@ -290,6 +318,7 @@ pub(crate) fn search_hybrid(
                 let z = stands_out.get(&k).copied();
                 let strong = is_strong(coverage, z);
                 scored.push(Hit {
+                    passage: best.remove(&k).map(|(_, p)| p),
                     id: row.id,
                     scope: row.scope,
                     name: row.name,
@@ -323,6 +352,7 @@ pub(crate) fn search_hybrid(
                     strong: is_strong(coverage_of(&k), None),
                     coverage: coverage_of(&k),
                     z: None,
+                    passage: None,
                 });
             }
         }
@@ -580,5 +610,37 @@ mod tests {
             stale.results.iter().all(|h| h.id != target_id),
             "stale-revision vector must be ignored"
         );
+    }
+
+    /// A long note is found through the one part that answers, and says where that part is.
+    #[test]
+    fn a_long_note_answers_with_its_matching_part() {
+        let root = tempfile::tempdir().unwrap();
+        let (long, long_rev) = save(root.path(), "Release log", "history", "Old line.");
+        let (short, short_rev) = save(root.path(), "Lunch", "food", "Rice.");
+        index::reconcile(root.path()).unwrap();
+        let model = "m";
+        index::put_vector(root.path(), "global", &long, "global", model, &long_rev, &[0.0, 1.0]).unwrap();
+        index::put_vector(root.path(), "global", &short, "global", model, &short_rev, &[0.6, 0.8]).unwrap();
+        let parts = vec![(0, "intro".to_owned(), vec![0.0, 1.0]), (900, "x".repeat(400), vec![1.0, 0.0])];
+        index::put_chunks(root.path(), "global", &long, model, &long_rev, &parts).unwrap();
+        let keys = vec!["global".to_owned()];
+        let found = search_hybrid(root.path(), &keys, "zzz", 5, Ok((model.to_owned(), vec![1.0, 0.0]))).unwrap().results;
+        assert_eq!(found[0].id, long);
+        let part = found[0].passage.as_ref().expect("passage");
+        assert_eq!((part.offset, part.text.chars().count()), (900, PASSAGE_SHOWN));
+        assert!(found[1].passage.is_none(), "a short note has no part to point at");
+
+        // Parts of an older revision are not read.
+        index::put_chunks(root.path(), "global", &long, model, "stale0000000", &parts).unwrap();
+        let stale = search_hybrid(root.path(), &keys, "zzz", 5, Ok((model.to_owned(), vec![1.0, 0.0]))).unwrap().results;
+        assert_eq!(stale[0].id, short);
+
+        // A removed note leaves no parts behind.
+        std::fs::remove_file(root.path().join("global").join(format!("{long}.md"))).unwrap();
+        index::reconcile(root.path()).unwrap();
+        let db = Connection::open(root.path().join("index.db")).unwrap();
+        let left: i64 = db.query_row("SELECT (SELECT count(*) FROM chunks)+(SELECT count(*) FROM chunk_sets)", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 }

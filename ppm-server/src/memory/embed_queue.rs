@@ -135,11 +135,12 @@ impl EmbedQueue {
                 .into_iter()
                 .map(|v| ((v.project_key, v.id), v.revision))
                 .collect();
+            let cut = index::chunked(&db, &keys, m).unwrap_or_default();
             let count = rows
                 .iter()
                 .filter(|r| {
-                    have.get(&(r.project_key.clone(), r.id.clone()))
-                        .is_some_and(|rev| rev == &r.revision)
+                    let k = (r.project_key.clone(), r.id.clone());
+                    have.get(&k) == Some(&r.revision) && cut.get(&k) == Some(&r.revision)
                 })
                 .count() as i64;
             (total, count)
@@ -252,7 +253,7 @@ impl EmbedQueue {
         let model = embedder.model().to_owned();
         let root = self.root.clone();
         let model_for_prep = model.clone();
-        let todo: Vec<IndexRow> = tokio::task::spawn_blocking(move || -> Result<Vec<IndexRow>, String> {
+        let todo: Vec<(IndexRow, bool)> = tokio::task::spawn_blocking(move || -> Result<Vec<(IndexRow, bool)>, String> {
             index::reconcile(&root).map_err(|e| e.to_string())?;
             adopt_model(&root, &model_for_prep)?;
             let db = Connection::open_with_flags(
@@ -267,11 +268,13 @@ impl EmbedQueue {
                 .into_iter()
                 .map(|v| ((v.project_key, v.id), v.revision))
                 .collect();
+            let cut = index::chunked(&db, &keys, &model_for_prep).map_err(|e| e.to_string())?;
             Ok(rows
                 .into_iter()
-                .filter(|r| {
-                    have.get(&(r.project_key.clone(), r.id.clone()))
-                        .is_none_or(|rev| rev != &r.revision)
+                .filter_map(|r| {
+                    let k = (r.project_key.clone(), r.id.clone());
+                    let head = have.get(&k) != Some(&r.revision);
+                    (head || cut.get(&k) != Some(&r.revision)).then_some((r, head))
                 })
                 .collect())
         })
@@ -280,59 +283,66 @@ impl EmbedQueue {
 
         for batch in todo.chunks(EMBED_BATCH_SIZE) {
             let batch_owned = batch.to_vec();
-            let items: Vec<(IndexRow, String)> = tokio::task::spawn_blocking(move || {
-                let mut out = Vec::with_capacity(batch_owned.len());
-                for row in batch_owned {
-                    if let Some(text) = read_passage(&row) {
-                        out.push((row, text));
-                    }
-                }
-                out
+            let items: Vec<Item> = tokio::task::spawn_blocking(move || {
+                batch_owned.into_iter().filter_map(|(row, head)| read_item(row, head)).collect()
             })
             .await
             .map_err(|e| e.to_string())?;
             if items.is_empty() {
                 continue;
             }
-            let texts: Vec<String> = items.iter().map(|(_, t)| t.clone()).collect();
+            // One list for the batch: each note's whole text (when it needs a vector), then its parts.
+            let texts: Vec<String> = items
+                .iter()
+                .flat_map(|i| {
+                    i.head
+                        .clone()
+                        .into_iter()
+                        .chain(i.parts.iter().map(|(_, part)| format!("{}\n\n{part}", i.name)))
+                })
+                .collect();
             let timeout_ms = self.timeout_ms;
-            let vectors = tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
-                embedder.embed(&texts, EmbedKind::Passage),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "embedding batch timed out after {} s",
-                    (timeout_ms as f64) / 1000.0
+            let mut vectors = Vec::with_capacity(texts.len());
+            for some in texts.chunks(EMBED_BATCH_SIZE) {
+                let got = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    embedder.embed(some, EmbedKind::Passage),
                 )
-            })??;
-            if vectors.len() != items.len() {
-                return Err(format!(
-                    "embedding source answered {} vectors for {} texts",
-                    vectors.len(),
-                    items.len()
-                ));
+                .await
+                .map_err(|_| {
+                    format!(
+                        "embedding batch timed out after {} s",
+                        (timeout_ms as f64) / 1000.0
+                    )
+                })??;
+                if got.len() != some.len() {
+                    return Err(format!(
+                        "embedding source answered {} vectors for {} texts",
+                        got.len(),
+                        some.len()
+                    ));
+                }
+                vectors.extend(got);
             }
             let root = self.root.clone();
             let model_save = model.clone();
-            let rows_to_save: Vec<(IndexRow, Vec<f32>)> = items
-                .into_iter()
-                .map(|(row, _)| row)
-                .zip(vectors.into_iter())
-                .collect();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
-                for (row, vec) in rows_to_save {
-                    index::put_vector(
-                        &root,
-                        &row.project_key,
-                        &row.id,
-                        &row.scope,
-                        &model_save,
-                        &row.revision,
-                        &vec,
-                    )
-                    .map_err(|e| e.to_string())?;
+                let mut vectors = vectors.into_iter();
+                for item in items {
+                    let row = item.row;
+                    if item.head.is_some() {
+                        let vector = vectors.next().unwrap_or_default();
+                        index::put_vector(&root, &row.project_key, &row.id, &row.scope, &model_save, &row.revision, &vector)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let parts: Vec<_> = item
+                        .parts
+                        .into_iter()
+                        .zip(vectors.by_ref())
+                        .map(|((offset, text), vector)| (offset, text, vector))
+                        .collect();
+                    index::put_chunks(&root, &row.project_key, &row.id, &model_save, &row.revision, &parts)
+                        .map_err(|e| e.to_string())?;
                 }
                 Ok(())
             })
@@ -369,7 +379,41 @@ pub(crate) fn adopt_model(root: &Path, model: &str) -> Result<usize, String> {
     Ok(removed)
 }
 
-fn read_passage(row: &IndexRow) -> Option<String> {
+/// Characters of one part of a long note: about 400 tokens of mixed Vietnamese and English, under the model's 512.
+const CHUNK_CHARS: usize = 1_200;
+
+/// Cuts a body that one vector cannot hold into parts that end at a line (or a space) where possible,
+/// each with its start in UTF-16 units. A body that fits gives none.
+fn chunks(body: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let (mut rest, mut offset) = (body, 0);
+    while let Some((end, _)) = rest.char_indices().nth(CHUNK_CHARS) {
+        let window = &rest[..end];
+        let cut = window
+            .rfind('\n')
+            .filter(|&i| i >= end / 2)
+            .or_else(|| window.rfind(' ').filter(|&i| i >= end / 2))
+            .map_or(end, |i| i + 1);
+        out.push((offset, &rest[..cut]));
+        offset += rest[..cut].encode_utf16().count();
+        rest = &rest[cut..];
+    }
+    if !out.is_empty() && !rest.is_empty() {
+        out.push((offset, rest));
+    }
+    out
+}
+
+/// One note to embed: its whole text (when its vector is missing) and its parts.
+struct Item {
+    row: IndexRow,
+    head: Option<String>,
+    name: String,
+    parts: Vec<(usize, String)>,
+}
+
+/// `None` when the file is gone or has changed since it was indexed.
+fn read_item(row: IndexRow, head: bool) -> Option<Item> {
     let path = Path::new(&row.path);
     let (file, meta) = bounded::open_regular(path).ok().flatten()?;
     let text = bounded::read_bounded(file, &meta).ok()?;
@@ -378,9 +422,27 @@ fn read_passage(row: &IndexRow) -> Option<String> {
     if record.revision != row.revision {
         return None;
     }
-    Some(
-        format!("{}\n{}\n\n{}", record.name, record.description, record.body)
-            .trim()
-            .to_owned(),
-    )
+    let head = head.then(|| format!("{}\n{}\n\n{}", record.name, record.description, record.body).trim().to_owned());
+    let parts = chunks(&record.body).into_iter().map(|(at, part)| (at, part.to_owned())).collect();
+    Some(Item { row, head, name: record.name, parts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_body_is_cut_at_line_ends_with_positions_memory_read_understands() {
+        assert!(chunks("short").is_empty());
+        let body = (0..200).map(|i| format!("dòng {i:03} 😀 ghi chú dài.")).collect::<Vec<_>>().join("\n");
+        let parts = chunks(&body);
+        assert!(parts.len() > 2);
+        assert_eq!(parts.iter().map(|p| p.1).collect::<String>(), body);
+        let units: Vec<u16> = body.encode_utf16().collect();
+        for (offset, text) in &parts {
+            assert!(text.chars().count() <= CHUNK_CHARS);
+            assert!(String::from_utf16(&units[*offset..]).unwrap().starts_with(text));
+        }
+        assert!(parts[..parts.len() - 1].iter().all(|p| p.1.ends_with('\n')));
+    }
 }

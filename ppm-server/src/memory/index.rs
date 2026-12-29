@@ -147,6 +147,84 @@ pub(crate) fn put_vector(
     Ok(())
 }
 
+/// One part of a long note, with the vector of its text.
+pub(crate) struct StoredChunk {
+    pub project_key: String,
+    pub id: String,
+    pub revision: String,
+    /// Where it starts in the body, in the UTF-16 units `memory_read` counts.
+    pub offset: usize,
+    pub text: String,
+    pub vector: Vec<f32>,
+}
+
+/// Replaces a note's parts in one transaction, so a revision is either cut whole or not at all.
+pub(crate) fn put_chunks(
+    root: &Path,
+    project_key: &str,
+    id: &str,
+    model: &str,
+    revision: &str,
+    parts: &[(usize, String, Vec<f32>)],
+) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let mut db = Connection::open(root.join("index.db"))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(include_str!("index.sql"))?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM chunks WHERE project_key=? AND id=? AND model=?", params![project_key, id, model])?;
+    for (offset, text, vector) in parts {
+        tx.execute(
+            "INSERT INTO chunks(project_key,id,model,start,text,data) VALUES(?,?,?,?,?,?)",
+            params![project_key, id, model, *offset as i64, text, encode_vector(vector)],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO chunk_sets(project_key,id,model,revision) VALUES(?,?,?,?)",
+        params![project_key, id, model, revision],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The revision each note was last cut at.
+pub(crate) fn chunked(db: &Connection, keys: &[String], model: &str) -> rusqlite::Result<HashMap<(String, String), String>> {
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let marks = vec!["?"; keys.len()].join(",");
+    let mut q = db.prepare(&format!(
+        "SELECT project_key,id,revision FROM chunk_sets WHERE model=? AND project_key IN ({marks})"
+    ))?;
+    let args = std::iter::once(model).chain(keys.iter().map(String::as_str));
+    let rows = q.query_map(params_from_iter(args), |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+    rows.collect()
+}
+
+pub(crate) fn get_chunks(db: &Connection, keys: &[String], model: &str) -> rusqlite::Result<Vec<StoredChunk>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = vec!["?"; keys.len()].join(",");
+    let mut q = db.prepare(&format!(
+        "SELECT c.project_key,c.id,s.revision,c.start,c.text,c.data FROM chunks c \
+         JOIN chunk_sets s ON s.project_key=c.project_key AND s.id=c.id AND s.model=c.model \
+         WHERE c.model=? AND c.project_key IN ({marks}) ORDER BY c.start"
+    ))?;
+    let args = std::iter::once(model).chain(keys.iter().map(String::as_str));
+    let rows = q.query_map(params_from_iter(args), |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?, r.get(4)?, r.get::<_, Vec<u8>>(5)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (project_key, id, revision, start, text, data) = row?;
+        if let Some(vector) = decode_vector(&data) {
+            out.push(StoredChunk { project_key, id, revision, offset: start.max(0) as usize, text, vector });
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn delete_vectors_by_model(root: &Path, model: &str) -> Result<usize> {
     let path = root.join("index.db");
     if !path.is_file() {
@@ -155,6 +233,8 @@ pub(crate) fn delete_vectors_by_model(root: &Path, model: &str) -> Result<usize>
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(include_str!("index.sql"))?;
+    db.execute("DELETE FROM chunks WHERE model=?", [model])?;
+    db.execute("DELETE FROM chunk_sets WHERE model=?", [model])?;
     Ok(db.execute("DELETE FROM vectors WHERE model=?", [model])?)
 }
 
@@ -276,6 +356,8 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
             "DELETE FROM vectors WHERE project_key=? AND id=?",
             params![key, id],
         )?;
+        tx.execute("DELETE FROM chunks WHERE project_key=? AND id=?", params![key, id])?;
+        tx.execute("DELETE FROM chunk_sets WHERE project_key=? AND id=?", params![key, id])?;
         tx.execute("DELETE FROM memories WHERE rid=?", [rid])?;
     }
     Ok(())

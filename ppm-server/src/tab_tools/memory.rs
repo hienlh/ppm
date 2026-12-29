@@ -160,7 +160,7 @@ fn format_search_response(query: &str, response: &search::SearchResponse) -> Val
         return text_result(&lines.join("\n"), false);
     }
     let row = |h: &search::Hit| {
-        format!(
+        let mut line = format!(
             "- {} · {} · {} · {} · {} — {}",
             h.id,
             h.scope,
@@ -168,7 +168,11 @@ fn format_search_response(query: &str, response: &search::SearchResponse) -> Val
             fixed2(h.score),
             one_line(&h.name),
             one_line(&h.description)
-        )
+        );
+        if let Some(part) = &h.passage {
+            line += &format!("\n  matching part at offset {}: {}", part.offset, one_line(&part.text));
+        }
+        line
     };
     // Only results that hold the query's words or stand out by meaning are answers; the rest are whatever ranked next.
     let strong: Vec<_> = response.results.iter().filter(|h| h.strong).collect();
@@ -205,6 +209,7 @@ fn parse_host_search_response(v: &Value) -> Result<search::SearchResponse, Refus
             strong: h["strong"].as_bool().unwrap_or(false),
             coverage: h["coverage"].as_f64().unwrap_or(0.0),
             z: h["z"].as_f64(),
+            passage: h["offset"].as_u64().zip(h["passage"].as_str()).map(|(at, text)| search::Passage { offset: at as usize, text: text.to_owned() }),
         })
         .collect();
     Ok(search::SearchResponse {
@@ -501,6 +506,7 @@ mod tests {
                     strong: true,
                     coverage: 0.0,
                     z: None,
+                    passage: None,
                 }],
             },
         );
@@ -532,6 +538,7 @@ mod tests {
             strong: false,
             coverage: 0.0,
             z: None,
+            passage: None,
         };
         let response = search::SearchResponse { mode: search::SearchMode::Hybrid, reason: None, results: (1..=8).map(weak).collect() };
         let out = text(&format_search_response("ocean", &response));

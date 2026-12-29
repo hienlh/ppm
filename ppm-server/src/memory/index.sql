@@ -29,3 +29,20 @@ CREATE TABLE IF NOT EXISTS vectors (
   data BLOB NOT NULL,
   PRIMARY KEY (project_key, id, model)
 );
+-- Parts of notes too long for one vector. `chunk_sets` says a note's revision has been cut, even into none.
+CREATE TABLE IF NOT EXISTS chunk_sets (
+  project_key TEXT NOT NULL,
+  id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  PRIMARY KEY (project_key, id, model)
+);
+CREATE TABLE IF NOT EXISTS chunks (
+  project_key TEXT NOT NULL,
+  id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  start INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  data BLOB NOT NULL,
+  PRIMARY KEY (project_key, id, model, start)
+);

@@ -371,6 +371,8 @@ impl MemoryHostEngine {
                 "strong": h.strong,
                 "coverage": h.coverage,
                 "z": h.z,
+                "offset": h.passage.as_ref().map(|p| p.offset),
+                "passage": h.passage.map(|p| p.text),
             })).collect::<Vec<_>>(),
         }))
     }
@@ -1212,6 +1214,17 @@ for await (const line of rl) {
             assert_eq!(last_input, "query: magma");
         }
 
+        // A long note is cut: every part is embedded once, and it counts as done only then.
+        let body = "A line of the long release log.\n".repeat(100);
+        write_test_memory(&root, "global", None, "Release log", "history", &body);
+        engine.handle("kick", json!({ "await": true })).await.unwrap();
+        let sent = seen_requests.lock().unwrap().len();
+        assert_eq!(seen_requests.lock().unwrap()[sent - 1].1["input"].as_array().unwrap().len(), 4, "whole note + 3 parts");
+        let status = engine.handle("status", json!({})).await.unwrap();
+        assert_eq!(status["vectors"], status["total"], "{status}");
+        engine.handle("kick", json!({ "await": true })).await.unwrap();
+        assert_eq!(seen_requests.lock().unwrap().len(), sent, "nothing is embedded twice");
+
         // Timeout fallback: slow query > timeoutMs falls back to keywords-only with exact reason.
         delay_ms.store(400, Ordering::Relaxed);
         let search_to = engine
@@ -1268,7 +1281,12 @@ for await (const line of rl) {
             index::get_vectors(&db, &["global".to_owned()], &next_model)
                 .unwrap()
                 .len(),
-            18
+            19
+        );
+        assert_eq!(
+            index::get_chunks(&db, &["global".to_owned()], &next_model).unwrap().len(),
+            3,
+            "the long note is cut again for the new model"
         );
         let model_file = std::fs::read_to_string(root.join("embed-model.json")).unwrap();
         assert!(model_file.contains(&next_model));
