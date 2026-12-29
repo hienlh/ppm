@@ -88,6 +88,19 @@ export function selfCommitNote(dbType: DbType, sql: string): string | null {
   return null;
 }
 
+/**
+ * `GET /api/db/ai-approvals/:requestId` — a `db_execute` approval still waiting, as the PPM Assistant's
+ * Waiting-on-you card shows it. Read live, so the SQL is never copied into the card store. 404 once
+ * nothing waits on it.
+ */
+export interface DbApprovalLive {
+  requestId: string;
+  sessionId: string;
+  /** Epoch ms the change stops waiting and is refused. */
+  expiresAt: number;
+  input: DbExecuteApprovalInput;
+}
+
 /** `POST /api/db/ai-approvals/:requestId` — the user's answer to a `db_execute` approval. */
 export interface DbApprovalAnswer {
   approved: boolean;

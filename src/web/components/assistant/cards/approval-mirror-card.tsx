@@ -21,7 +21,7 @@ import { RememberApprovalControl } from "@/components/chat/remember-approval-con
 import { QuestionCard } from "@/components/chat/question-card";
 import { questionsFromWire } from "../../../../shared/approval-questions";
 import { openCardManagerChat, useCardAction } from "./use-card-action";
-import { useContext, useMemo } from "react";
+import { useContext, useMemo, type ReactNode } from "react";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
 import { CardVoiceCapture } from "./card-voice-reply-parts";
 import { useCardWindow } from "./card-window-context";
@@ -30,6 +30,7 @@ import { sendQuestionAnswer } from "../waiting/waiting-answer-send";
 import { ApprovalActionsStickyContext, CappedBlock } from "@/components/chat/approval-card-long-content";
 import { ApprovalFactList } from "@/components/chat/approval-fact-list";
 import { actCap } from "../waiting/waiting-inbox-model";
+import { DbApprovalWaitingCard } from "./db-approval-waiting-card";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 type Question = NonNullable<AssistantCard["payload"]["questions"]>[number];
@@ -109,18 +110,32 @@ export function ApprovalMirrorCard({ card, onCard }: Props) {
   const windowCard = useCardWindow();
   const d = card.payload.deciding;
   const complete = d?.complete === true;
-  // A database change or a vault unlock takes a password typed into PPM: there is nothing to press here.
+  // A vault unlock takes a password typed in the chat, and a design's chat is answered beside its canvas: nothing to press here.
   if (card.payload.answerInPpm) {
-    return (
-      <CardShell card={card} look={{ label: IN_PPM_LABELS[card.payload.answerInPpm], Icon: ShieldAlert, tone: "need" }} error={error} actions={<OpenChat card={card} primary />}>
+    const pointer = (extra?: ReactNode) => (
+      <CardShell card={card} look={{ label: IN_PPM_LABELS[card.payload.answerInPpm!], Icon: ShieldAlert, tone: "need" }} error={error} actions={<OpenChat card={card} primary />}>
         <p className="text-[13px] text-text-secondary"><Asker card={card} /> waits: <b className="font-semibold text-text-primary">{card.title}</b>.</p>
         {card.payload.answerInPpm === "design"
           ? <p className="text-xs text-text-subtle">Answer it in the design: a Design chat is answered beside its canvas.</p>
           : d?.incompleteReason && <p className="text-xs text-text-subtle">{d.incompleteReason}</p>}
+        {extra}
         <WaitingSince card={card} />
         <OutboundNote card={card} />
       </CardShell>
     );
+    // A database change is answered right here, wherever it is shown, when its chat is not a design's.
+    if (card.payload.answerInPpm === "db_execute" && !card.payload.design && card.status === "open" && card.payload.requestId) {
+      return (
+        <DbApprovalWaitingCard
+          card={card}
+          asker={<Asker card={card} />}
+          notes={<><WaitingSince card={card} /><OutboundNote card={card} /></>}
+          open={<OpenChat card={card} />}
+          pointer={pointer}
+        />
+      );
+    }
+    return pointer();
   }
   const queued = card.payload.queued === true;
   return (
