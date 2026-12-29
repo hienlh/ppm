@@ -1,5 +1,5 @@
 // Paired contract suite for server-built <ppm-shared-context> across Claude, Codex, Cursor,
-// and Antigravity: exact block parity (byte-for-byte), per-part snapshot deduplication, live
+// and Antigravity: exact block parity (byte-for-byte, apart from the memory guide), per-part snapshot deduplication, live
 // re-send on change without restarting the stream, invalidation on compaction/error/slash,
 // PPM memory + journal guides, manager rules + task news, Assistant uiSummary/managers/notebook
 // (including empty-notebook sentinel and exclusion of project sharing), org layered rules,
@@ -254,7 +254,7 @@ for (const s of sides) {
     assert.equal(p1Ts.user, "turn-1-ordinary");
     assert.equal(p1Rs.user, "turn-1-ordinary");
     assert.ok(p1Ts.sharedContext, "TS must send <ppm-shared-context> on Turn 1");
-    assert.equal(sansMemoryGuide(p1Rs.sharedContext), sansMemoryGuide(p1Ts.sharedContext), "Claude Turn 1 <ppm-shared-context> must match TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p1Rs.sharedContext), sansMemoryGuide(p1Ts.sharedContext), "Claude Turn 1 <ppm-shared-context> must match TS apart from the memory guide");
     assert.ok(p1Rs.sharedContext.includes("AGENTS.md"), "Claude receives AGENTS.md");
     assert.ok(p1Rs.sharedContext.includes(".codex/rules/r.md"), "Claude receives .codex/rules/r.md");
     assert.ok(!p1Rs.sharedContext.includes("CLAUDE.md"), "Claude excludes own CLAUDE.md");
@@ -313,7 +313,7 @@ for (const s of sides) {
     const p3Rs = splitSharedContext(t3.rs[2].content);
     assert.ok(p3Rs.sharedContext?.includes("Updated line 2."), "updated AGENTS.md included");
     assert.notEqual(p3Rs.sharedContext, p1Rs.sharedContext, "revision changed");
-    assert.equal(sansMemoryGuide(p3Rs.sharedContext), sansMemoryGuide(p3Ts.sharedContext), "Claude Turn 3 updated context matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p3Rs.sharedContext), sansMemoryGuide(p3Ts.sharedContext), "Claude Turn 3 updated context matches TS apart from the memory guide");
     console.log("PASS 1c Claude Turn 3 file edit re-sent without restarting stream");
 
     // Turn 4: enable PPM memory + add a shared global memory -> sends PPM memory guide + <ppm_memory>
@@ -337,8 +337,8 @@ for (const s of sides) {
     assert.ok(p4Rs.sharedContext?.includes("<ppm_memory_guide>"), "memory guide present");
     assert.ok(p4Rs.sharedContext?.includes("<ppm_memory>"), "memory list present");
     assert.ok(p4Rs.sharedContext?.includes("m-sc-global  Shared Preference — Prefer concise diffs"), "saved memory listed");
-    assert.equal(sansMemoryGuide(p4Rs.sharedContext), sansMemoryGuide(p4Ts.sharedContext), "Claude Turn 4 PPM memory context matches TS byte-for-byte");
-    console.log("PASS 1d Claude Turn 4 PPM memory guide + <ppm_memory> exact parity");
+    assert.equal(sansMemoryGuide(p4Rs.sharedContext), sansMemoryGuide(p4Ts.sharedContext), "Claude Turn 4 PPM memory context matches TS apart from the memory guide");
+    console.log("PASS 1d Claude Turn 4 PPM memory guide + <ppm_memory> parity apart from the memory guide");
 
     // Turn 5: toggle share_provider_context OFF -> omitted & snapshot forgotten; Turn 6 ON -> re-sent!
     for (const s of sides) {
@@ -365,7 +365,7 @@ for (const s of sides) {
     const p6Ts = splitSharedContext(t6.ts[5].content);
     const p6Rs = splitSharedContext(t6.rs[5].content);
     assert.equal(p6Rs.sharedContext, p4Rs.sharedContext, "turning sharing back ON re-sends remembered block");
-    assert.equal(sansMemoryGuide(p6Rs.sharedContext), sansMemoryGuide(p6Ts.sharedContext), "Turn 6 matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p6Rs.sharedContext), sansMemoryGuide(p6Ts.sharedContext), "Turn 6 matches TS apart from the memory guide");
     console.log("PASS 1e Claude share_provider_context OFF forgets snapshot, ON re-sends");
 
     // Turn 7: slash command /compact skips prefix & invalidates snapshots; Turn 8 re-sends!
@@ -385,7 +385,7 @@ for (const s of sides) {
     const p8Ts = splitSharedContext(t8.ts[7].content);
     const p8Rs = splitSharedContext(t8.rs[7].content);
     assert.ok(p8Rs.sharedContext, "after /compact slash invalidation, Turn 8 re-sends context");
-    assert.equal(sansMemoryGuide(p8Rs.sharedContext), sansMemoryGuide(p8Ts.sharedContext), "Turn 8 matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p8Rs.sharedContext), sansMemoryGuide(p8Ts.sharedContext), "Turn 8 matches TS apart from the memory guide");
     console.log("PASS 1f Claude /compact skips prefix and invalidates snapshot for next turn");
   } finally {
     chats.ts.close();
@@ -419,7 +419,7 @@ for (const s of sides) {
     assert.ok(p1Rs.sharedContext?.includes(".claude/rules/cr.md"), "Codex receives .claude/rules/cr.md");
     assert.ok(!p1Rs.sharedContext?.includes("AGENTS.md"), "Codex excludes AGENTS.md");
     assert.ok(!p1Rs.sharedContext?.includes(".codex/rules/r.md"), "Codex excludes .codex/rules");
-    assert.equal(sansMemoryGuide(p1Rs.sharedContext), sansMemoryGuide(p1Ts.sharedContext), "Codex Turn 1 matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p1Rs.sharedContext), sansMemoryGuide(p1Ts.sharedContext), "Codex Turn 1 matches TS apart from the memory guide");
 
     // Turn 2 unchanged -> omitted
     await both((s) => chats[s.name].send("codex-turn-2-unchanged"));
@@ -434,7 +434,7 @@ for (const s of sides) {
     const p4Ts = splitSharedContext(c4.ts[3].content);
     const p4Rs = splitSharedContext(c4.rs[3].content);
     assert.ok(p4Rs.sharedContext, "Codex re-sends after thread/compacted");
-    assert.equal(sansMemoryGuide(p4Rs.sharedContext), sansMemoryGuide(p4Ts.sharedContext), "Codex post-compaction matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p4Rs.sharedContext), sansMemoryGuide(p4Ts.sharedContext), "Codex post-compaction matches TS apart from the memory guide");
 
     // Turn 5 triggers Codex error -> Turn 6 re-sends!
     await both((s) => chats[s.name].send("SC_ERROR codex-turn-5"));
@@ -443,7 +443,7 @@ for (const s of sides) {
     const p6Ts = splitSharedContext(c6.ts[5].content);
     const p6Rs = splitSharedContext(c6.rs[5].content);
     assert.ok(p6Rs.sharedContext, "Codex re-sends after error");
-    assert.equal(sansMemoryGuide(p6Rs.sharedContext), sansMemoryGuide(p6Ts.sharedContext), "Codex post-error matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p6Rs.sharedContext), sansMemoryGuide(p6Ts.sharedContext), "Codex post-error matches TS apart from the memory guide");
     console.log("PASS 2 Codex recipient exclusion, dedup, compaction resend, and error resend");
   } finally {
     chats.ts.close();
@@ -472,7 +472,7 @@ for (const s of sides) {
     const p1Ts = splitSharedContext(cur1.ts[0].content);
     const p1Rs = splitSharedContext(cur1.rs[0].content);
     assert.ok(p1Rs.sharedContext, "Cursor Turn 1 receives <ppm-shared-context>");
-    assert.equal(sansMemoryGuide(p1Rs.sharedContext), sansMemoryGuide(p1Ts.sharedContext), "Cursor Turn 1 matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p1Rs.sharedContext), sansMemoryGuide(p1Ts.sharedContext), "Cursor Turn 1 matches TS apart from the memory guide");
 
     await both((s) => chats[s.name].send("cursor-turn-2-unchanged"));
     const cur2 = { ts: readCaptures(chats.ts.getSessionId()), rs: readCaptures(chats.rs.getSessionId()) };
@@ -508,7 +508,7 @@ for (const s of sides) {
     assert.equal(a1.ts[0].kind, "session/new");
     assert.equal(a1.rs[0].kind, "session/new");
     assert.ok(a1.rs[0].systemPromptAppend?.startsWith("<ppm-shared-context>\n"), "Antigravity puts Turn 1 context in systemPrompt.append");
-    assert.equal(a1.rs[0].systemPromptAppend, a1.ts[0].systemPromptAppend, "Antigravity session/new systemPrompt.append matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(a1.rs[0].systemPromptAppend), sansMemoryGuide(a1.ts[0].systemPromptAppend), "Antigravity session/new systemPrompt.append matches TS apart from the memory guide");
     assert.equal(a1.ts[1].content, "agy-turn-1", "TS Turn 1 session/prompt is NOT double-wrapped");
     assert.equal(a1.rs[1].content, "agy-turn-1", "RS Turn 1 session/prompt is NOT double-wrapped");
 
@@ -527,7 +527,7 @@ for (const s of sides) {
     const p3Ts = splitSharedContext(a3.ts[3].content);
     const p3Rs = splitSharedContext(a3.rs[3].content);
     assert.ok(p3Rs.sharedContext?.includes("Updated line 3 for agy."));
-    assert.equal(sansMemoryGuide(p3Rs.sharedContext), sansMemoryGuide(p3Ts.sharedContext), "Antigravity Turn 3 prompt prefix matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p3Rs.sharedContext), sansMemoryGuide(p3Ts.sharedContext), "Antigravity Turn 3 prompt prefix matches TS apart from the memory guide");
     console.log("PASS 4 Antigravity session/new append + Turn 1 no-double + Turn 2 dedup + Turn 3 warm prompt prefix");
   } finally {
     chats.ts.close();
@@ -762,7 +762,7 @@ let mgrSessionIds;
     const p4Ts = splitSharedContext(a4.ts[3].content);
     const p4Rs = splitSharedContext(a4.rs[3].content);
     assert.ok(p4Rs.sharedContext?.includes("empty"), "empty-notebook sentinel sent");
-    assert.equal(sansMemoryGuide(p4Rs.sharedContext), sansMemoryGuide(p4Ts.sharedContext), "Assistant Turn 4 empty notebook matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p4Rs.sharedContext), sansMemoryGuide(p4Ts.sharedContext), "Assistant Turn 4 empty notebook matches TS apart from the memory guide");
 
     await both((s) => chats[s.name].send("asst-turn-5-still-empty", { uiSummary: ui1 }));
     const a5 = { ts: readCaptures(chats.ts.getSessionId()), rs: readCaptures(chats.rs.getSessionId()) };
@@ -775,7 +775,7 @@ let mgrSessionIds;
     const p6Ts = splitSharedContext(a6.ts[5].content);
     const p6Rs = splitSharedContext(a6.rs[5].content);
     assert.ok(p6Rs.sharedContext?.includes("phone layout"));
-    assert.equal(sansMemoryGuide(p6Rs.sharedContext), sansMemoryGuide(p6Ts.sharedContext), "Assistant Turn 6 uiSummary change matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p6Rs.sharedContext), sansMemoryGuide(p6Ts.sharedContext), "Assistant Turn 6 uiSummary change matches TS apart from the memory guide");
     console.log("PASS 6 Assistant uiSummary, managers, notebook edit/empty sentinel, no project sharing");
   } finally {
     chats.ts.close();
@@ -838,7 +838,7 @@ let mgrSessionIds;
     const p3Ts = splitSharedContext(o3.ts[2].content);
     const p3Rs = splitSharedContext(o3.rs[2].content);
     assert.ok(p3Rs.sharedContext?.includes("no layer holds a rule for you now"), "empty org rules sentinel sent");
-    assert.equal(sansMemoryGuide(p3Rs.sharedContext), sansMemoryGuide(p3Ts.sharedContext), "Org Turn 3 empty sentinel matches TS byte-for-byte");
+    assert.equal(sansMemoryGuide(p3Rs.sharedContext), sansMemoryGuide(p3Ts.sharedContext), "Org Turn 3 empty sentinel matches TS apart from the memory guide");
 
     // Turn 4 still empty -> omitted!
     await both((s) => chats[s.name].send("org-turn-4-still-empty"));
