@@ -1,7 +1,8 @@
-//! Hybrid memory search (`src/services/memory/memory-search.ts` in TS `b22b8718`):
-//! full-text BM25 (weights 4, 2, 1, normalized relative to the top hit) fused with cosine
-//! similarity of current-model, current-revision vectors as `max(v, f) + 0.3 * min(v, f)`
-//! (missing side = 0).
+//! Hybrid memory search. The score is how far a note's meaning stands out in the store (the z score of
+//! the cosine of its closest current-model, current-revision vector) plus the rarity-weighted share of
+//! the query's words it holds; a note without a vector counts as average in meaning. Without an embedding
+//! source the score is full-text BM25 (weights 4, 2, 1, normalized to the top hit). `FILLER_WORDS` are
+//! left out of the query in both cases.
 //!
 //! Strength (`strong` vs `weak`), see `is_strong`: a result is a clear match when it holds
 //! `STRONG_COVERAGE` of the rarity-weighted query words and also stands `SUPPORT_Z` above the store's
@@ -13,7 +14,11 @@
 
 use regex::Regex;
 use rusqlite::{params_from_iter, Connection, OpenFlags};
-use std::{collections::HashMap, path::Path, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::LazyLock,
+};
 
 /// Share of the query's (rarity-weighted) words a memory must hold to match on words.
 pub(crate) const STRONG_COVERAGE: f64 = 0.7;
@@ -122,6 +127,28 @@ pub(crate) struct SearchResponse {
     pub results: Vec<Hit>,
 }
 
+/// Vietnamese and English words that carry no subject: a question is full of them and every note holds some.
+static FILLER_WORDS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    "the a an is are was to of in on for and or how do does i my we our it its this that with by be can will what \
+     where when who why which if from at as about into \
+     là gì nào sao làm thế của cho và hay thì ở đâu khi nếu có không được bị một các những này kia đó ra vào lên \
+     xuống cái con về với đã sẽ đang rồi nhỉ vậy bao nhiêu mấy bằng phải cách nằm"
+        .split_whitespace()
+        .map(super::index::fold)
+        .collect()
+});
+
+/// The query's words without the filler ones; all of them when it has no other.
+fn subject_words(query: &str) -> Vec<String> {
+    let all = terms(query);
+    let kept: Vec<String> = all.iter().filter(|t| !FILLER_WORDS.contains(&t.to_lowercase())).cloned().collect();
+    if kept.is_empty() {
+        all
+    } else {
+        kept
+    }
+}
+
 /// The query's words, folded, as FTS sees them.
 fn terms(query: &str) -> Vec<String> {
     static SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\p{M}]+").unwrap());
@@ -156,9 +183,9 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-pub(crate) fn z_scores(sim: &HashMap<(String, String), f64>) -> HashMap<(String, String), f64> {
+fn z_scores(sim: &HashMap<(String, String), f64>, min_vectors: usize) -> HashMap<(String, String), f64> {
     let mut out = HashMap::new();
-    if sim.len() < MIN_VECTORS_FOR_Z {
+    if sim.len() < min_vectors {
         return out;
     }
     let n = sim.len() as f64;
@@ -233,7 +260,7 @@ pub(crate) fn search_hybrid(
         });
     }
 
-    let all = terms(query);
+    let all = subject_words(query);
     let marks = marks(keys.len());
     let mut text: HashMap<(String, String), f64> = HashMap::new();
     // The FTS hits in the order SQLite ranked them: TS's `text` Map is iterated in this order when
@@ -344,23 +371,21 @@ pub(crate) fn search_hybrid(
             }
             // Judged on the notes' own vectors: the closest of many parts is high by chance, so it counts toward
             // strength only when it clears `STRONG_Z`.
-            let of_whole_notes = z_scores(&sim);
+            let of_whole_notes = z_scores(&sim, MIN_VECTORS_FOR_Z);
             for (k, (near, _)) in &best {
                 let had = sim.entry(k.clone()).or_insert(*near);
                 *had = had.max(*near);
             }
-            let stands_out = z_scores(&sim);
+            let stands_out = z_scores(&sim, MIN_VECTORS_FOR_Z);
+            // Ranking has no floor: in a small store the z score still orders the notes.
+            let rank = z_scores(&sim, 2);
             for row in rows {
                 let k = (row.project_key, row.id.clone());
-                let v_opt = sim.get(&k).copied();
-                let f_opt = text.get(&k).copied();
-                if v_opt.is_none() && f_opt.is_none() {
+                if !sim.contains_key(&k) && !text.contains_key(&k) {
                     continue;
                 }
-                let v = v_opt.unwrap_or(0.0);
-                let f = f_opt.unwrap_or(0.0);
-                let score = v.max(f) + 0.3 * v.min(f);
                 let coverage = coverage_of(&k);
+                let score = rank.get(&k).copied().unwrap_or(0.0) + coverage;
                 let z = stands_out.get(&k).copied();
                 let strong = is_strong(coverage, of_whole_notes.get(&k).copied()) || z.is_some_and(|z| z >= STRONG_Z);
                 scored.push(Hit {
@@ -645,9 +670,10 @@ mod tests {
         assert_eq!(full.mode, SearchMode::Hybrid);
         assert_eq!(full.results[0].id, target_id);
         assert!(full.results[0].strong, "z >= 5.5 must make a meaning-only hit strong");
-        assert!((full.results[0].score - 1.0).abs() < 1e-6);
+        let alone = 31f64.sqrt();
+        assert!((full.results[0].score - alone).abs() < 1e-6, "got {}", full.results[0].score);
 
-        // Both text (f = 1.0) and vector (v = 1.0) fuse to max(1,1) + 0.3 * min(1,1) = 1.3.
+        // Meaning (z) plus the share of the words held, here all of them.
         let both = search_hybrid(
             root.path(),
             &keys,
@@ -657,7 +683,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(both.results[0].id, target_id);
-        assert!((both.results[0].score - 1.3).abs() < 1e-6, "got {}", both.results[0].score);
+        assert!((both.results[0].score - alone - 1.0).abs() < 1e-6, "got {}", both.results[0].score);
 
         // Stale-revision vector is excluded from cosine scoring.
         index::put_vector(
@@ -682,6 +708,38 @@ mod tests {
             stale.results.iter().all(|h| h.id != target_id),
             "stale-revision vector must be ignored"
         );
+    }
+
+    #[test]
+    fn filler_words_neither_find_nor_cover_a_note() {
+        let root = tempfile::tempdir().unwrap();
+        let (deploy, _) = save(root.path(), "Deploy", "d", "restart the server");
+        save(root.path(), "Lunch", "d", "Cái này là gì, ở đâu, the of and");
+        let keys = vec!["global".to_owned()];
+        // `đâu` and `là` are folded like the query, so `đ` words of the list are dropped too.
+        let hits = search(root.path(), &keys, "restart ở đâu là gì the", 10).unwrap();
+        assert_eq!(hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), [deploy.as_str()]);
+        assert!((hits[0].coverage - 1.0).abs() < 1e-9, "{}", hits[0].coverage);
+        // A query of filler words only still searches with them.
+        assert!(!search(root.path(), &keys, "là gì", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_note_without_a_vector_counts_as_average_in_meaning() {
+        let root = tempfile::tempdir().unwrap();
+        let (near, near_rev) = save(root.path(), "One", "d", "x");
+        let (far, far_rev) = save(root.path(), "Two", "d", "y");
+        let (bare, _) = save(root.path(), "Three", "d", "harbor");
+        index::reconcile(root.path()).unwrap();
+        for (id, rev, v) in [(&near, &near_rev, [1.0f32, 0.0]), (&far, &far_rev, [0.0, 1.0])] {
+            index::put_vector(root.path(), "global", id, "global", "m", rev, &v).unwrap();
+        }
+        let keys = vec!["global".to_owned()];
+        let found = search_hybrid(root.path(), &keys, "harbor zzzz", 5, Ok(("m".to_owned(), vec![1.0, 0.0]))).unwrap().results;
+        let score = |id: &str| found.iter().find(|h| h.id == id).expect("found").score;
+        assert!((score(&near) - 1.0).abs() < 1e-6 && (score(&far) + 1.0).abs() < 1e-6);
+        let bare = found.iter().find(|h| h.id == bare).expect("found by its word");
+        assert!((bare.score - bare.coverage).abs() < 1e-9 && bare.coverage > 0.0);
     }
 
     /// A long note holds every word somewhere and has many parts to be close with: neither makes it an answer.

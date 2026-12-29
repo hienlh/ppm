@@ -22,7 +22,7 @@ const READ_CHARS: usize = 8_000;
 const MAX_QUERY_CHARS: usize = 500;
 /// Past this many characters a saved body gets a hint to split it.
 const LONG_BODY_CHARS: usize = 4_000;
-/// Weak results listed when nothing matches clearly.
+/// How many results are listed at least, clear matches or not.
 const WEAK_SHOWN: usize = 5;
 const MAX_NAME_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 1_000;
@@ -181,7 +181,13 @@ fn format_search_response(query: &str, response: &search::SearchResponse, histor
     let strong: Vec<_> = response.results.iter().filter(|h| h.strong).collect();
     if !strong.is_empty() {
         lines.push("Memories (id · scope · source · score · name — description):".into());
+        let room = WEAK_SHOWN.saturating_sub(strong.len());
         lines.extend(strong.into_iter().map(row));
+        let mut others = response.results.iter().filter(|h| !h.strong).take(room).peekable();
+        if others.peek().is_some() {
+            lines.push("Less clear, but close (they may or may not answer it):".into());
+            lines.extend(others.map(row));
+        }
     } else {
         lines.push(format!("No memory clearly matches \"{shown_query}\". The closest ones, which may or may not answer it; read one if its name fits (id · scope · source · score · name — description):"));
         lines.extend(response.results.iter().take(WEAK_SHOWN).map(row));
@@ -741,6 +747,33 @@ mod tests {
             text(&fallback)
                 .starts_with("Search mode: keywords only (embedding the query timed out after 3 s).\n")
         );
+    }
+
+    /// One clear match does not hide the closest others: the list is filled to five and says which is which.
+    #[test]
+    fn a_clear_match_is_followed_by_the_closest_others_up_to_five() {
+        let hit = |n: usize, strong: bool| search::Hit {
+            id: format!("m-{n}"),
+            scope: "global".into(),
+            name: "Voyage".into(),
+            description: "crossing".into(),
+            source: "ppm".into(),
+            score: 1.0,
+            strong,
+            coverage: 0.0,
+            z: None,
+            passage: None,
+        };
+        let list = |strong: usize| {
+            let results = (1..=8).map(|n| hit(n, n <= strong)).collect();
+            text(&format_search_response("ocean", &search::SearchResponse { mode: search::SearchMode::Hybrid, reason: None, results }, true))
+        };
+        let one = list(1);
+        assert!(one.find("m-1 ").unwrap() < one.find("Less clear").unwrap(), "{one}");
+        assert!(one.find("Less clear").unwrap() < one.find("m-2 ").unwrap(), "{one}");
+        assert!(one.contains("m-5 ") && !one.contains("m-6 "), "{one}");
+        let many = list(6);
+        assert!(many.contains("m-6 ") && !many.contains("m-7 ") && !many.contains("Less clear"), "{many}");
     }
 
     /// A question without an answer says so, keeps the closest five and points at the chat history.
