@@ -884,12 +884,17 @@ impl Chats {
         }
         false
     }
-    pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
+    /// Puts a database change's card in front of chat `id`. False when nobody can be asked: the chat is not live or is
+    /// closed, or no screen shows it and `unwatched_ok` is false. With `unwatched_ok` the card is kept as the chat's
+    /// pending approval even with no screen on it: the PPM Assistant's Waiting-on-you card (a lifecycle event, sent
+    /// whether or not a screen listens) is answered through the same broker, and a screen that opens later gets this
+    /// same card in the chat's `session_state`, not another one.
+    pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value,unwatched_ok:bool)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return false};
         let ticket = h.reserve_unread();
         let shown = {
             let mut state=h.state.lock().unwrap();
-            if h.events.receiver_count()==0{return false;}
+            if h.events.receiver_count()==0 && !unwatched_ok {return false;}
             let mut cards=h.cards.lock().unwrap();
             if cards.is_closed(){return false;}
             cards.offer(&mut state,&h.events,e)
@@ -15551,7 +15556,7 @@ async fn a_closed_chat_admits_no_card_and_its_cleanup_leaves_owned_cards_to_thei
         let card = json!({"type":"approval_request","requestId":late,"tool":"Bash","input":{"command":"ls"}});
         assert!(!chats.offer_card("proj", &sid, card.clone()), "{what}: offer_card refuses");
         assert!(matches!(chats.try_offer_card("proj", &sid, card.clone()), Offer::NoChat), "{what}: try_offer_card refuses");
-        assert!(!chats.show_db_card("proj", &sid, json!({"requestId":late,"tool":"ppm:db_execute"})), "{what}: show_db_card refuses");
+        assert!(!chats.show_db_card("proj", &sid, json!({"requestId":late,"tool":"ppm:db_execute"}), true), "{what}: show_db_card refuses");
         assert_eq!((state.lock().unwrap().clone(), cards.lock().unwrap().queued_count()), before, "{what}: nothing set or queued");
         assert!(seen.try_recv().is_err(), "{what}: nothing published to the chat");
         assert_eq!(log(&late), vec![], "{what}: no lifecycle for a refused card");

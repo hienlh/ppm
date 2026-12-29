@@ -82,6 +82,12 @@ pub(crate) enum TurnOrigin {
     Internal,
 }
 impl TurnOrigin {
+    /// Whether a card of this turn reaches the PPM Assistant's Waiting-on-you list (and Telegram) when no screen shows
+    /// the chat. An extension's or a headless turn is left out of the list, and an internal turn's cards are quiet (no
+    /// lifecycle listener hears them), so nobody would be told that such a turn waits.
+    pub(crate) fn tells_assistant(self) -> bool {
+        !matches!(self, Self::Extension | Self::Internal)
+    }
     /// The origin a queued message carries into its turn. Flags are the server's: the socket reader strips
     /// the ones a client could send and adds `_fromUserSocket` itself.
     pub(crate) fn of_message(msg: &Value) -> Self {

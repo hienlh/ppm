@@ -53,6 +53,8 @@ pub(crate) enum Decision {
 struct Write {
     session: String,
     input: Value,
+    /// Epoch ms the change stops waiting; the Waiting-on-you card says when.
+    expires_at: i64,
     reply: oneshot::Sender<Decision>,
 }
 #[derive(Default)]
@@ -99,7 +101,7 @@ impl Broker {
     #[cfg(test)]
     pub(crate) fn register_for_test(&self, id: &str, session: &str, input: Value) -> oneshot::Receiver<Decision> {
         let (reply, rx) = oneshot::channel();
-        self.pending.lock().unwrap().writes.insert(id.to_owned(), Write { session: session.to_owned(), input, reply });
+        self.pending.lock().unwrap().writes.insert(id.to_owned(), Write { session: session.to_owned(), input, expires_at: 0, reply });
         rx
     }
     pub(crate) fn subscribe_attention(&self) -> broadcast::Receiver<DbAttentionEvent> {
@@ -183,6 +185,8 @@ pub(super) async fn ask(
     }
     let id = uuid::Uuid::new_v4().to_string();
     let (send, recv) = oneshot::channel();
+    let wait = wait_ms(session);
+    let expires_at = crate::notifications::now_ms() + wait as i64;
     let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is_empty()});
     if let Some(database)=params.get("database") {input["database"]=database.clone();}
     if let Some(n) = expected {
@@ -193,7 +197,7 @@ pub(super) async fn ask(
         if store.writes.values().any(|w| w.session == session) {
             return Err(bad("Another change is already waiting for the user's approval in this chat; wait for its answer, then call again."));
         }
-        store.writes.insert(id.clone(), Write { session: session.to_owned(), input: input.clone(), reply: send });
+        store.writes.insert(id.clone(), Write { session: session.to_owned(), input: input.clone(), expires_at, reply: send });
     }
     let mut guard = Slot {
         end: crate::chat::card_withdrawal::CardEnd::Ended,
@@ -203,16 +207,19 @@ pub(super) async fn ask(
         id: id.clone(),
         reminder: None,
     };
+    // No screen on the chat is no reason to refuse: the change waits as a Waiting-on-you card in the PPM Assistant, which
+    // is answered through this same broker. Only a turn whose cards nobody is told of (an extension's, an internal one)
+    // is still refused when no screen shows the chat.
+    let tells_assistant = s.chats.turn_origin(project, session).is_none_or(crate::assistant::full_mode::TurnOrigin::tells_assistant);
     if !s.chats.show_db_card(
         project,
         session,
         // PPM's own card says so (TS `ppmApprovalEvent`); a provider's card carries no origin.
         json!({"type":"approval_request","requestId":id,"tool":"ppm:db_execute","input":input,"origin":"ppm"}),
+        tells_assistant,
     ) {
-        return Err(bad("This chat is not open in PPM's web UI, so the user cannot be asked to approve the change. Nothing ran; give the user the SQL to run themselves."));
+        return Err(bad("This chat is not open in PPM's web UI and nobody else can be asked, so the user cannot be asked to approve the change. Nothing ran; give the user the SQL to run themselves."));
     }
-    let wait = wait_ms(session);
-    let expires_at = crate::notifications::now_ms() + wait as i64;
     s.db_approvals.emit_attention(DbAttentionEvent::ApprovalShown {
         session_id: session.to_owned(),
         request_id: id.clone(),
@@ -328,6 +335,16 @@ async fn answer_write(s: &Server, id: &str, raw: &[u8]) -> Reply {
     let w = store.writes.remove(&id).ok_or_else(gone)?;
     w.reply.send(if approved { Decision::Approved } else { Decision::Declined }).map_err(|_| gone())?;
     Ok(api::ok(json!({"approved":approved})))
+}
+/// What a waiting change shows on the PPM Assistant's Waiting-on-you card, read live from the broker: the SQL is never
+/// copied into the card store, so it is not kept after the change ends and Telegram and the Assistant's own tools
+/// never read it. Answered through `answer`, the same route the chat's card uses.
+pub(crate) async fn details(State(s): State<Server>, axum::extract::Path(id): axum::extract::Path<String>) -> Reply {
+    let store = s.db_approvals.pending.lock().unwrap();
+    let w = store.writes.get(&id).ok_or_else(|| {
+        Failure(StatusCode::NOT_FOUND, "This approval is no longer waiting: it was answered, cancelled or timed out.".into())
+    })?;
+    Ok(api::ok(json!({"requestId": id, "sessionId": w.session, "expiresAt": w.expires_at, "input": w.input})))
 }
 pub(super) async fn open_tab(
     s: &Server,
@@ -492,6 +509,146 @@ mod unattended_tests {
             assert_eq!(card["tool"], "ppm:db_execute", "{origin:?}");
             assert!(!task.is_finished(), "{origin:?}: the call waits for the user's answer");
             task.abort();
+        }
+    }
+}
+
+/// A change asked in a chat that no screen shows: it waits as a Waiting-on-you card in the PPM Assistant and is answered
+/// through the broker's one route, so the chat's own card and the Assistant's card can never both take an answer.
+#[cfg(test)]
+mod no_screen_tests {
+    use super::*;
+    use crate::assistant::full_mode::{TurnOrigin, UNATTENDED_REFUSAL};
+    use crate::database::ppm_password::{reset_for_tests, TEST_LOCK};
+
+    const CONN: &str = r#"{"id":1,"name":"main","type":"sqlite","readonly":0,"group_name":"Staging"}"#;
+    const SESSION: &str = "chat-1";
+
+    /// A server whose chat `chat-1` runs a turn `origin` opened, with no screen on it.
+    fn rig(origin: TurnOrigin) -> (Server, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        s.chats.set_test_origin("demo", SESSION, Some(origin));
+        (s, tmp)
+    }
+
+    fn ask_sql(s: &Server, sql: &'static str) -> tokio::task::JoinHandle<Result<(), Failure>> {
+        let (s, conn) = (s.clone(), serde_json::from_str::<Value>(CONN).unwrap());
+        tokio::spawn(async move { ask(&s, "demo", SESSION, &conn, sql, "tidy up", Some(2), &json!({})).await })
+    }
+
+    async fn waiting(s: &Server) -> String {
+        for _ in 0..500 {
+            if let Some((id, _)) = s.db_approvals.pending_cards(SESSION).into_iter().next() {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no database card was filed");
+    }
+
+    async fn answered(task: tokio::task::JoinHandle<Result<(), Failure>>) -> Result<(), Failure> {
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("the call ended").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_change_waits_with_no_screen_and_runs_only_with_the_right_password() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_tests();
+        let (s, _tmp) = rig(TurnOrigin::Ws);
+        let task = ask_sql(&s, "UPDATE t SET a = 1");
+        let id = waiting(&s).await;
+        assert!(!task.is_finished(), "the call waits for the user instead of being refused");
+
+        // The chat holds the card as its pending approval, so a screen that opens later shows this one.
+        let (_, card) = s.chats.find_pending_card(SESSION, &id).expect("the chat is live");
+        let card = card.expect("the card is the chat's pending approval");
+        assert_eq!(card["tool"], "ppm:db_execute");
+        assert_eq!(card["input"]["sql"], "UPDATE t SET a = 1");
+
+        // What the Waiting-on-you card reads: the whole change, live from the broker.
+        let live = details(State(s.clone()), axum::extract::Path(id.clone())).await.unwrap().0["data"].clone();
+        assert_eq!(live["input"]["sql"], "UPDATE t SET a = 1");
+        assert_eq!(live["input"]["group"], "Staging");
+        assert_eq!(live["input"]["expectedRows"], 2);
+        assert_eq!(live["input"]["passwordRequired"], true);
+        assert!(live["expiresAt"].as_i64().unwrap() > crate::notifications::now_ms());
+        assert_eq!(live["sessionId"], SESSION);
+
+        // A missing or wrong password is refused on the server and the change keeps waiting.
+        for body in [&br#"{"approved":true}"#[..], br#"{"approved":true,"password":"nope"}"#] {
+            assert_eq!(answer_write(&s, &id, body).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        }
+        assert!(s.db_approvals.has(&id) && !task.is_finished());
+
+        assert!(answer_write(&s, &id, br#"{"approved":true,"password":"test-token"}"#).await.is_ok());
+        assert!(answered(task).await.is_ok(), "approved with the right password: the change may run");
+        // One request, one answer.
+        assert_eq!(answer_write(&s, &id, br#"{"approved":false}"#).await.unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(details(State(s.clone()), axum::extract::Path(id)).await.unwrap_err().0, StatusCode::NOT_FOUND);
+        reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn declining_or_nobody_answering_refuses_the_change() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_tests();
+        let (s, _tmp) = rig(TurnOrigin::Telegram);
+        let task = ask_sql(&s, "DELETE FROM t");
+        let id = waiting(&s).await;
+        assert!(answer_write(&s, &id, br#"{"approved":false}"#).await.is_ok(), "a decline needs no password");
+        assert!(answered(task).await.unwrap_err().1.contains("declined"));
+
+        TEST_WAIT_MS.lock().unwrap().insert(SESSION.to_owned(), 300);
+        let task = ask_sql(&s, "DELETE FROM u");
+        let id = waiting(&s).await;
+        let why = answered(task).await.unwrap_err().1;
+        TEST_WAIT_MS.lock().unwrap().remove(SESSION);
+        assert!(why.contains("did not answer"), "{why}");
+        assert!(!s.db_approvals.has(&id), "an expired change takes no answer");
+    }
+
+    #[tokio::test]
+    async fn a_screen_opening_later_gets_the_same_card_and_no_second_answer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_tests();
+        let (s, _tmp) = rig(TurnOrigin::Ws);
+        let task = ask_sql(&s, "DELETE FROM t");
+        let id = waiting(&s).await;
+        // Only one change may wait per chat, with or without a screen.
+        let second = answered(ask_sql(&s, "DELETE FROM other")).await.unwrap_err().1;
+        assert!(second.contains("Another change is already waiting"), "{second}");
+
+        let mut screen = s.chats.test_watch("demo", SESSION);
+        let (_, card) = s.chats.find_pending_card(SESSION, &id).unwrap();
+        assert_eq!(card.expect("the screen reads the pending card")["requestId"], id.as_str());
+        assert!(screen.try_recv().is_err(), "no second card was sent to the screen");
+        assert_eq!(s.db_approvals.pending_cards(SESSION).len(), 1, "still one request");
+
+        // The first answer, from either card, settles it; the other card's press finds nothing waiting.
+        assert!(answer_write(&s, &id, br#"{"approved":false}"#).await.is_ok());
+        assert_eq!(answer_write(&s, &id, br#"{"approved":true,"password":"test-token"}"#).await.unwrap_err().0, StatusCode::NOT_FOUND);
+        assert!(answered(task).await.unwrap_err().1.contains("declined"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_nobody_is_in_is_still_refused_with_no_screen() {
+        for origin in [TurnOrigin::Unattended, TurnOrigin::Watch] {
+            let (s, _tmp) = rig(origin);
+            let why = answered(ask_sql(&s, "DELETE FROM t")).await.unwrap_err().1;
+            assert_eq!(why, UNATTENDED_REFUSAL, "{origin:?}");
+            assert!(s.db_approvals.pending_cards(SESSION).is_empty(), "{origin:?}: nothing was filed");
+        }
+    }
+
+    /// Nobody is told of an extension's or an internal turn's card, so with no screen it is refused as before.
+    #[tokio::test]
+    async fn a_turn_whose_cards_nobody_is_told_of_is_refused_with_no_screen() {
+        for origin in [TurnOrigin::Extension, TurnOrigin::Internal] {
+            let (s, _tmp) = rig(origin);
+            let why = answered(ask_sql(&s, "DELETE FROM t")).await.unwrap_err().1;
+            assert!(why.contains("not open in PPM's web UI"), "{origin:?}: {why}");
+            assert!(s.db_approvals.pending_cards(SESSION).is_empty(), "{origin:?}: nothing was filed");
         }
     }
 }

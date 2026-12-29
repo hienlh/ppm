@@ -266,7 +266,7 @@ mod server_write;
 mod approval;
 mod run;
 mod sql;
-pub(crate) use approval::{answer, Broker, DbAttentionEvent};
+pub(crate) use approval::{answer, details, Broker, DbAttentionEvent};
 
 async fn call(
     s: Server,

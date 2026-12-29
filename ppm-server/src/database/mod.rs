@@ -81,7 +81,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/impexp/uploads", axum::routing::put(uploads::save))
         .route("/api/db/impexp/uploads/{id}", axum::routing::delete(uploads::remove))
         .merge(audit_retention::routes())
-        .route("/api/db/ai-approvals/{id}",axum::routing::post(mcp::answer))
+        .route("/api/db/ai-approvals/{id}",get(mcp::details).post(mcp::answer))
         .route("/api/db/connections", get(saved::list).post(saved::create))
         .route("/api/db/connections/{id}", get(saved::get).delete(saved::remove).put(saved::update))
         .route("/api/db/connections/{id}/config", get(saved::config))
