@@ -19,6 +19,7 @@ import {
   withLiveStatus, type SessionCollabToolCall,
 } from "@/lib/session-collab-tool-call";
 import { useLinkedSessionStatus } from "@/hooks/use-linked-sessions";
+import { useChatLookup } from "@/hooks/use-chat-lookup";
 import { tabToolResultText } from "@/lib/tab-tool-call";
 import type { SessionStatus } from "../../../shared/session-collab";
 import { isAssistantProject } from "../../../shared/assistant-project";
@@ -41,6 +42,14 @@ export function useKnownSession(sessionId: string | undefined): { title?: string
   });
 }
 const EMPTY: { title?: string; providerId?: string } = {};
+
+/** Why Open session is off, by where the chat lookup stands. */
+const OPEN_BLOCKED = {
+  idle: "PPM does not know which project this chat is in, so it cannot be opened.",
+  loading: "Looking up which project this chat is in…",
+  unknown: "PPM does not list this chat (no recent activity, or its project is not registered), so it cannot be opened.",
+  failed: "Could not look this chat up, so it cannot be opened. Reloading the page tries again.",
+} as const;
 
 export function SessionCollabToolCard({ call, toolUseId, output, isError, done, status, below, projectName }: {
   call: SessionCollabToolCall;
@@ -65,8 +74,13 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const routedProject = routedTo?.project ?? (call.tool === "send_to_session" && !call.sessionId ? call.forProject : undefined);
   const targetId = call.tool === "create_session" ? result?.sessionId : call.tool === "send_to_session" && !routedProject ? call.sessionId : undefined;
   const known = useKnownSession(targetId);
-  const title = routedProject ? `${routedProject}'s manager` : result?.title ?? known.title ?? (call.tool === "create_session" ? call.title : undefined);
-  const providerId = result?.providerId ?? known.providerId ?? (call.tool === "create_session" ? call.provider : undefined) ?? chat?.providerId;
+  // The Assistant has no project to look a chat up in, and a call still waiting has answered nothing that names one:
+  // ask PPM which project, provider and title the id belongs to. In a project's own chat the list above already knows.
+  const inAssistant = isAssistantProject(project);
+  const lookup = useChatLookup(targetId, !!targetId && !result?.project && (inAssistant || !known.title));
+  const found = lookup.state === "found" ? lookup.chat : undefined;
+  const title = routedProject ? `${routedProject}'s manager` : result?.title ?? known.title ?? found?.title ?? (call.tool === "create_session" ? call.title : undefined);
+  const providerId = result?.providerId ?? known.providerId ?? found?.providerId ?? (call.tool === "create_session" ? call.provider : undefined) ?? chat?.providerId;
   // A create shows the model and effort the new chat was given, so a pick made at creation is seen without a separate card.
   // The model goes by its short name ("Opus 5.5", not "claude-opus-5-5"): the raw id is what got cut to "cla…" on the line.
   const pickModel = call.tool === "create_session" ? result?.model ?? call.model : undefined;
@@ -87,12 +101,14 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const Icon = call.tool === "create_session" ? UserPlus : call.tool === "send_to_session" ? MessageSquare : Search;
   // The PPM Assistant's calls reach other projects: the server names the target's project, and a
   // target with none named is never opened in the Assistant's own.
-  const targetProject = result?.project ?? (isAssistantProject(project) ? null : project);
+  const targetProject = result?.project ?? found?.projectName ?? (inAssistant ? null : project || null);
   const open = (sessionId: string, provider: string | undefined, name?: string, turnId?: string) => {
     if (targetProject) void openLinkedSession({ projectName: targetProject, providerId: provider ?? "", sessionId, title: name, turnId });
   };
+  // Open is offered only once the chat's project is known; until then (or when it never is) the button says why, never nothing.
+  const openBlocked = targetId && !targetProject ? OPEN_BLOCKED[lookup.state === "found" ? "unknown" : lookup.state] : undefined;
   // A target the session list has not loaded yet has no title to show: ask the store for its project's list.
-  const targetRef = useProjectRef(targetId && !title ? targetProject ?? undefined : undefined);
+  const targetRef = useProjectRef(targetId && !title && !inAssistant ? targetProject ?? undefined : undefined);
   useEffect(() => { if (targetRef) void useSessionListStore.getState().ensure(targetRef); }, [targetRef]);
   // A message still out (waiting for the reply, or handed to the tool): who it went to and what it said.
   const targetLine = call.tool === "send_to_session" && (waiting || state === "running") && !!call.message;
@@ -107,19 +123,20 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   // "Sent · awaiting reply" sits beside the title from md up and only under it on a phone: counting it on a wide screen
   // drew an empty block under the line that pushed the row off its centre.
   const sentUnder = sent && isMobile;
-  const hasUnder = targetLine || waiting || sentUnder || !!result?.routed || (isError && !!rawText) || (!!reply && !reply.replied) || stopped || !!reply?.replied;
+  const hasUnder = targetLine || !!openBlocked || waiting || sentUnder || !!result?.routed || (isError && !!rawText) || (!!reply && !reply.replied) || stopped || !!reply?.replied;
 
   // What stays in sight under the header whether or not the card is open.
   const under = hasUnder && (
     <div className={classic ? "space-y-2 px-2.5 pb-2" : "tl-below"}>
       {targetLine && call.tool === "send_to_session" && (
         <SendTarget
-          title={title ?? (targetId ? `Chat ${targetId.slice(0, 8)}` : "Chat")}
+          title={title ?? (lookup.state === "loading" ? "Looking up this chat…" : targetId ? `Chat ${targetId.slice(0, 8)}` : "Chat")}
           project={routedProject ? null : targetProject}
           message={call.message}
-          onOpen={targetId ? () => open(targetId, providerId, title) : undefined}
+          onOpen={targetId && targetProject ? () => open(targetId, providerId, title) : undefined}
         />
       )}
+      {openBlocked && <p className="text-text-subtle" data-collab-open-blocked={lookup.state}>{openBlocked}</p>}
       {waiting && (
         <WaitingLine
           // A create's new session is not known until it answers: Stop waiting then ends every wait of this chat.
@@ -144,7 +161,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
       )}
       {reply?.replied && (
         <ReplyBlock text={reply.text} projectName={project}
-          onOpen={targetId ? () => open(targetId, providerId, title, reply.turnId) : undefined} />
+          onOpen={targetId && targetProject ? () => open(targetId, providerId, title, reply.turnId) : undefined} />
       )}
     </div>
   );
@@ -162,7 +179,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
       {call.tool === "send_to_session" && call.message && <Excerpt label="Message" text={call.message} />}
       {result?.status && call.tool !== "session_status" && <StatusLine status={result.status} />}
       {result?.sessions?.map((s) => (
-        <StatusLine key={s.sessionId} status={s} onOpen={() => open(s.sessionId, s.providerId, s.title)} />
+        <StatusLine key={s.sessionId} status={s} onOpen={targetProject ? () => open(s.sessionId, s.providerId, s.title) : undefined} />
       ))}
       {!result && !isError && rawText && <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-text-subtle">{rawText}</pre>}
     </>
@@ -213,8 +230,9 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
             <button
               type="button"
               onClick={() => open(targetId, providerId, title)}
-              title={`Open ${title ?? "the session"}`}
-              className={cn("shrink-0 mr-1 px-2.5 rounded-md text-primary font-medium can-hover:hover:bg-accent-wash transition-colors", TEXT_CONTROL_HEIGHT)}
+              disabled={!!openBlocked}
+              title={openBlocked ?? `Open ${title ?? "the session"}`}
+              className={cn("shrink-0 mr-1 px-2.5 rounded-md text-primary font-medium can-hover:hover:bg-accent-wash transition-colors disabled:opacity-50 disabled:cursor-default disabled:hover:bg-transparent", TEXT_CONTROL_HEIGHT)}
             >
               Open session
             </button>
@@ -251,7 +269,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
       toolUseId={toolUseId}
       attrs={{ "data-session-collab-card": call.tool }}
       actions={targetId ? (
-        <button type="button" onClick={() => open(targetId, providerId, title)} title={`Open ${title ?? "the session"}`} className="tl-act">
+        <button type="button" onClick={() => open(targetId, providerId, title)} disabled={!!openBlocked} title={openBlocked ?? `Open ${title ?? "the session"}`} className="tl-act">
           Open session
         </button>
       ) : undefined}

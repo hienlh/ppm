@@ -847,10 +847,12 @@ export function MessageList({
             <IdleCacheNotice promptCache={promptCache ?? null} />
           )}
           </div>
-          {/* pb-3: as tall as the scroll fade, so the last message at rest is never faded. A waiting card at the foot
-              gets room under it from md up: the scroll puck (hidden on a phone then) sat on its Submit button. */}
+          {/* The scroll puck sits in the bottom-right corner of this scroller, over whatever is last: 48px of room under
+              the last row (56px on a phone, where its hit area is 44px) lets that row scroll clear of it, so it never
+              covers a button at the end of a tool card (Stop waiting) or the right end of a waiting card's answers.
+              A pinned waiting card hides the puck on a phone, so there the room is the scroll fade's own 12px. */}
           {hasTrailing && (
-            <div className={cn("px-4 pt-4 pb-3 flex flex-col gap-4 select-none", dockApproval && "max-md:mt-auto md:pb-12")} data-chat-trailing="">
+            <div className={cn("px-4 pt-4 flex flex-col gap-4 select-none", dockApproval ? "max-md:mt-auto max-md:pb-3 md:pb-12" : "pb-12 max-md:pb-14")} data-chat-trailing="">
               {liveApproval && (
                 <div className="max-md:order-last" data-live-approval="">
                   <PendingApprovalCard approval={liveApproval} onRespond={onApprovalResponse} projectName={projectName} />
@@ -859,8 +861,8 @@ export function MessageList({
               {isStreaming && <ThinkingIndicator lastMessage={messages[messages.length - 1]} phase={phase} elapsed={connectingElapsed} statusMessage={compactStatus === "compacting" ? "Compacting messages..." : statusMessage} />}
             </div>
           )}
-          {/* With nothing trailing, the same room under the last message for the fade to sit in. */}
-          {!hasTrailing && <div aria-hidden className="h-3" />}
+          {/* With nothing trailing, the same room under the last message for the puck and the fade. */}
+          {!hasTrailing && <div aria-hidden className="h-12 max-md:h-14" />}
         </div>
       </div>
       {windowView && (

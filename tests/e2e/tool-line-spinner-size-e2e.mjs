@@ -11,30 +11,10 @@
 //
 // It starts Vite on a scratch port with `tool-line-harness/vite.config.mjs`; no PPM server, no database.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolve } from "node:path";
+import { startHarness } from "./fixtures/tool-line-harness/serve.mjs";
 
-const need = (k) => process.env[k] || assert.fail(k + " is not set");
-const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const harness = resolve(repo, "tests/e2e/fixtures/tool-line-harness");
-const port = Number(process.env.PORT ?? 5199);
-const pw = need("PLAYWRIGHT_MODULE");
-const { chromium } = await import(/^[a-z]:/i.test(pw) ? pathToFileURL(pw).href : pw);
-
-const vite = spawn(process.execPath, [resolve(repo, "node_modules/vite/bin/vite.js"), "--config", resolve(harness, "vite.config.mjs"), "--port", String(port), "--strictPort"], {
-  cwd: repo, stdio: ["ignore", "inherit", "inherit"],
-});
-const stop = () => { try { process.kill(vite.pid); } catch { /* gone */ } };
-process.on("exit", stop);
-const url = `http://127.0.0.1:${port}/`;
-for (let i = 0; ; i++) {
-  if (await fetch(url).then((r) => r.ok, () => false)) break;
-  if (i > 300) assert.fail("vite did not start");
-  await new Promise((r) => setTimeout(r, 100));
-}
-
-const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}) });
+const { url, browser, stop } = await startHarness();
 const near = (got, want, what) => assert.ok(Math.abs(got - want) <= 0.5, `${what}: ${got}px, want ${want}px`);
 let failed = 0;
 const report = [];
@@ -43,6 +23,8 @@ for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]
   try {
     const page = await browser.newPage({ viewport: { width, height } });
     page.on("pageerror", (e) => { throw e; });
+    // The card asks PPM which chat the id is; here PPM lists none, so the block falls back to the id.
+    await page.route("**/api/**", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, data: { sessions: [] } }) }));
     await page.goto(url);
     await page.waitForSelector("#line-running .tl-st svg");
     await page.waitForSelector("#card-waiting [data-collab-target]");
