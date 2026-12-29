@@ -3,6 +3,9 @@ import type { AnswersById, NormalizedQuestion, QuestionOption } from "../../../s
 import { QuestionOptionPreview, hasOptionPreviews, previewOptionIndex } from "./question-option-preview";
 import { QuestionOptionTile, QuestionOtherRow, QuestionTabStrip, questionFrameClass, questionInputClass } from "./question-form-parts";
 import { ApprovalActions } from "./approval-card-long-content";
+import { useIsTouchOnly } from "@/hooks/use-is-touch-only";
+import { PHONE_TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
+import { cn } from "@/lib/utils";
 
 /* ── Types ── */
 // One shape for Claude's and Codex's questions; the answer goes back by question id and the
@@ -170,6 +173,9 @@ function useQuestionKeyboard(config: {
 }
 
 /* ── Component ── */
+/** An answer button on a phone: the app's button height, its label kept on one line. */
+const PHONE_BUTTON = cn("whitespace-nowrap max-md:py-0", PHONE_TEXT_CONTROL_HEIGHT);
+
 export function QuestionCard({ questions, onSubmit, onSkip, autoFocus = true, otherField }: QuestionCardProps) {
   const customInputRef = useRef<HTMLInputElement>(null);
   const form = useQuestionForm(questions);
@@ -180,6 +186,8 @@ export function QuestionCard({ questions, onSubmit, onSkip, autoFocus = true, ot
   const totalOptions = optionCount + (hasCustom ? 1 : 0);
   const hasMultiple = questions.length > 1;
   const hasPreview = !!currentQ && hasOptionPreviews(currentQ.options);
+  // A finger has no O key to press.
+  const otherHint = useIsTouchOnly() ? "Other..." : "Other (press O to type)...";
 
   const handleSubmit = useCallback(() => {
     if (!form.allAnswered) return;
@@ -292,7 +300,7 @@ export function QuestionCard({ questions, onSubmit, onSkip, autoFocus = true, ot
                   type={currentQ.secret ? "password" : "text"}
                   autoComplete="off"
                   className={questionInputClass("question")}
-                  placeholder={optionCount > 0 ? "Other (press O to type)..." : "Type your answer..."}
+                  placeholder={optionCount > 0 ? otherHint : "Type your answer..."}
                   value={form.customInputs[form.activeTab] || ""}
                   onChange={(e) => form.handleCustomInput(form.activeTab, e.target.value)}
                   onFocus={() => kb.setFocusedOption(totalOptions - 1)}
@@ -321,11 +329,12 @@ export function QuestionCard({ questions, onSubmit, onSkip, autoFocus = true, ot
 
       {/* Buttons, kept in view however long the questions and their previews are */}
       <ApprovalActions tone="primary">
-        <div className="flex gap-2 justify-end">
+        {/* Two columns on a phone, Prev and Next over Skip and Submit, set apart so a tap cannot take the neighbour. */}
+        <div className="grid grid-cols-2 gap-4 md:flex md:gap-2 md:justify-end">
           {hasMultiple && (
             <>
               <button
-                className="px-3 py-1.5 text-xs rounded border border-border bg-background text-text-primary hover:bg-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                className={cn(PHONE_BUTTON, "px-3 py-1.5 text-xs rounded border border-border bg-background text-text-primary hover:bg-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors")}
                 onClick={form.goToPrevTab}
                 disabled={form.activeTab === 0}
                 tabIndex={-1}
@@ -333,7 +342,7 @@ export function QuestionCard({ questions, onSubmit, onSkip, autoFocus = true, ot
                 ← Prev
               </button>
               <button
-                className="px-3 py-1.5 text-xs rounded border border-border bg-background text-text-primary hover:bg-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                className={cn(PHONE_BUTTON, "px-3 py-1.5 text-xs rounded border border-border bg-background text-text-primary hover:bg-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors")}
                 onClick={form.goToNextTab}
                 disabled={form.activeTab === questions.length - 1}
                 tabIndex={-1}
@@ -344,7 +353,7 @@ export function QuestionCard({ questions, onSubmit, onSkip, autoFocus = true, ot
           )}
           <button
             onClick={onSkip}
-            className="px-4 py-1.5 rounded border border-border bg-background text-text-secondary text-xs hover:bg-surface-elevated transition-colors"
+            className={cn(PHONE_BUTTON, "px-4 py-1.5 rounded border border-border bg-background text-text-secondary text-xs hover:bg-surface-elevated transition-colors")}
             tabIndex={-1}
           >
             Skip
@@ -352,7 +361,7 @@ export function QuestionCard({ questions, onSubmit, onSkip, autoFocus = true, ot
           <button
             onClick={handleSubmit}
             disabled={!form.allAnswered}
-            className="px-4 py-1.5 rounded bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className={cn(PHONE_BUTTON, "px-4 py-1.5 rounded bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed")}
             tabIndex={-1}
           >
             Submit {form.allAnswered ? "✓" : `(${questions.filter((_, i) => form.hasAnswer(i)).length}/${questions.length})`}
