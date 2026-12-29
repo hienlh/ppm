@@ -1,6 +1,6 @@
-//! Hybrid memory search. The score is how far a note's meaning stands out in the store (the z score of
-//! the cosine of its closest current-model, current-revision vector) plus the rarity-weighted share of
-//! the query's words it holds; a note without a vector counts as average in meaning. Without an embedding
+//! Hybrid memory search. The score merges two rankings by place (reciprocal rank fusion): meaning (the
+//! cosine of the note's closest current-model, current-revision vector) and words (BM25), each giving
+//! `1 / (RANK_OFFSET + place)`; a note missing from a ranking gets nothing from it. Without an embedding
 //! source the score is full-text BM25 (weights 4, 2, 1, normalized to the top hit). `FILLER_WORDS` are
 //! left out of the query in both cases.
 //!
@@ -20,6 +20,8 @@ use std::{
     sync::LazyLock,
 };
 
+/// How flat the merged ranking is: the first place gives 1/10, the second 1/11.
+const RANK_OFFSET: f64 = 10.0;
 /// Share of the query's (rarity-weighted) words a memory must hold to match on words.
 pub(crate) const STRONG_COVERAGE: f64 = 0.7;
 /// How far above the store's similarity such a memory must also stand, when it has a vector.
@@ -183,9 +185,9 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-fn z_scores(sim: &HashMap<(String, String), f64>, min_vectors: usize) -> HashMap<(String, String), f64> {
+pub(crate) fn z_scores(sim: &HashMap<(String, String), f64>) -> HashMap<(String, String), f64> {
     let mut out = HashMap::new();
-    if sim.len() < min_vectors {
+    if sim.len() < MIN_VECTORS_FOR_Z {
         return out;
     }
     let n = sim.len() as f64;
@@ -371,21 +373,30 @@ pub(crate) fn search_hybrid(
             }
             // Judged on the notes' own vectors: the closest of many parts is high by chance, so it counts toward
             // strength only when it clears `STRONG_Z`.
-            let of_whole_notes = z_scores(&sim, MIN_VECTORS_FOR_Z);
+            let of_whole_notes = z_scores(&sim);
             for (k, (near, _)) in &best {
                 let had = sim.entry(k.clone()).or_insert(*near);
                 *had = had.max(*near);
             }
-            let stands_out = z_scores(&sim, MIN_VECTORS_FOR_Z);
-            // Ranking has no floor: in a small store the z score still orders the notes.
-            let rank = z_scores(&sim, 2);
+            let stands_out = z_scores(&sim);
+            // Places in each ranking; a stable sort leaves a tie to the newest, and to FTS order for words.
+            let mut by_meaning: Vec<(String, String)> = rows
+                .iter()
+                .map(|r| (r.project_key.clone(), r.id.clone()))
+                .filter(|k| sim.contains_key(k))
+                .collect();
+            by_meaning.sort_by(|a, b| sim[b].total_cmp(&sim[a]));
+            let places = |ranked: Vec<(String, String)>| -> HashMap<(String, String), f64> {
+                ranked.into_iter().enumerate().map(|(at, k)| (k, 1.0 / (RANK_OFFSET + at as f64))).collect()
+            };
+            let (meaning, words) = (places(by_meaning), places(text_order));
             for row in rows {
                 let k = (row.project_key, row.id.clone());
                 if !sim.contains_key(&k) && !text.contains_key(&k) {
                     continue;
                 }
                 let coverage = coverage_of(&k);
-                let score = rank.get(&k).copied().unwrap_or(0.0) + coverage;
+                let score = meaning.get(&k).copied().unwrap_or(0.0) + words.get(&k).copied().unwrap_or(0.0);
                 let z = stands_out.get(&k).copied();
                 let strong = is_strong(coverage, of_whole_notes.get(&k).copied()) || z.is_some_and(|z| z >= STRONG_Z);
                 scored.push(Hit {
@@ -546,7 +557,15 @@ mod tests {
         let all = search(root.path(), &keys, "identical", 10).unwrap();
         assert_eq!(all[0].id, fts_first);
 
-        // Hybrid walks `rows` (newest first): with equal fused scores the newest memory wins.
+        // Hybrid walks `rows` (newest first): equally close notes take meaning places by recency, so each is
+        // first in one ranking and second in the other, and the newest memory wins that tie.
+        for id in [&a, &b] {
+            let rev: String = Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT revision FROM memories WHERE id=?", [id], |r| r.get(0))
+                .unwrap();
+            index::put_vector(root.path(), "global", id, "global", "api:http://test#m", &rev, &[1.0, 0.0]).unwrap();
+        }
         let hybrid = search_hybrid(
             root.path(),
             &keys,
@@ -670,10 +689,9 @@ mod tests {
         assert_eq!(full.mode, SearchMode::Hybrid);
         assert_eq!(full.results[0].id, target_id);
         assert!(full.results[0].strong, "z >= 5.5 must make a meaning-only hit strong");
-        let alone = 31f64.sqrt();
-        assert!((full.results[0].score - alone).abs() < 1e-6, "got {}", full.results[0].score);
+        assert!((full.results[0].score - 0.1).abs() < 1e-9, "got {}", full.results[0].score);
 
-        // Meaning (z) plus the share of the words held, here all of them.
+        // First in meaning and first in words.
         let both = search_hybrid(
             root.path(),
             &keys,
@@ -683,7 +701,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(both.results[0].id, target_id);
-        assert!((both.results[0].score - alone - 1.0).abs() < 1e-6, "got {}", both.results[0].score);
+        assert!((both.results[0].score - 0.2).abs() < 1e-9, "got {}", both.results[0].score);
 
         // Stale-revision vector is excluded from cosine scoring.
         index::put_vector(
@@ -725,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_note_without_a_vector_counts_as_average_in_meaning() {
+    fn a_note_without_a_vector_is_still_found_by_its_words() {
         let root = tempfile::tempdir().unwrap();
         let (near, near_rev) = save(root.path(), "One", "d", "x");
         let (far, far_rev) = save(root.path(), "Two", "d", "y");
@@ -737,9 +755,9 @@ mod tests {
         let keys = vec!["global".to_owned()];
         let found = search_hybrid(root.path(), &keys, "harbor zzzz", 5, Ok(("m".to_owned(), vec![1.0, 0.0]))).unwrap().results;
         let score = |id: &str| found.iter().find(|h| h.id == id).expect("found").score;
-        assert!((score(&near) - 1.0).abs() < 1e-6 && (score(&far) + 1.0).abs() < 1e-6);
-        let bare = found.iter().find(|h| h.id == bare).expect("found by its word");
-        assert!((bare.score - bare.coverage).abs() < 1e-9 && bare.coverage > 0.0);
+        // Places count, not the cosines: 1/10 and 1/11 for meaning, 1/10 for the only word hit.
+        assert!((score(&near) - 0.1).abs() < 1e-9 && (score(&far) - 1.0 / 11.0).abs() < 1e-9);
+        assert!((score(&bare) - 0.1).abs() < 1e-9);
     }
 
     /// A long note holds every word somewhere and has many parts to be close with: neither makes it an answer.
