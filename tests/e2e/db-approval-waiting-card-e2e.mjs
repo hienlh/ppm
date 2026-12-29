@@ -135,7 +135,7 @@ try {
   const gone = async (win) => waitFor("the card leaves Waiting on you", async () => (await win.locator("[data-waiting-item]").count()) === 0);
 
   const runs = [
-    { name: "A-desktop-light", w: 1440, h: 900, scheme: "light", answer: "approve", chatScreen: true },
+    { name: "A-desktop-light", w: 1440, h: 900, scheme: "light", answer: "approve" },
     { name: "B-desktop-dark", w: 1440, h: 900, scheme: "dark", answer: "decline" },
     { name: "C-phone-light", w: 390, h: 844, scheme: "light", answer: "approve" },
     { name: "D-phone-dark", w: 390, h: 844, scheme: "dark", answer: "decline" },
@@ -148,9 +148,11 @@ try {
     await checkCard(pg, detail, run.name);
     await shoot(pg, `${run.name}-waiting-card`);
 
-    if (run.chatScreen) {
+    {
       // A chat screen opens meanwhile: the same request, once, in the chat; answering on either settles both.
-      const chatPage = await ctx.newPage();
+      // Its own browser context: this one has the Waiting window floating over the page.
+      const chatCtx = await newCtx(run.w, run.h, run.scheme);
+      const chatPage = await chatCtx.newPage();
       chatPage.on("pageerror", (e) => errors.push(`${run.name} chat: ${e}`));
       await chatPage.goto(`${base}/project/alpha/chat/claude/${chat}`);
       const inChat = chatPage.locator("[data-db-execute-approval]");
@@ -159,9 +161,11 @@ try {
       assert.equal(await inChat.locator("[data-sql-code]").evaluate((el) => el.textContent), SQL, "the chat's SQL is the same exact text");
       assert.equal((await inChat.locator("[data-db-environment]").textContent()).trim(), "PROD", "the chat's card says the environment too");
       assert.ok(await inChat.locator("[data-sql-code] span").evaluateAll((els) => new Set(els.map((e) => e.style.color).filter(Boolean)).size > 1), "the chat's SQL is highlighted");
-      await shoot(chatPage, `${run.name}-chat-card`);
+      assert.ok(await chatPage.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), `${run.name}: no sideways scroll in the chat`);
+      await inChat.first().scrollIntoViewIfNeeded();
+      await inChat.first().screenshot({ path: join(out, `${run.name}-chat-card.png`) });
       assert.equal(await win.locator("[data-waiting-item]").count(), 1, "still one card in Waiting on you");
-      await chatPage.close();
+      await chatCtx.close();
     }
 
     if (run.answer === "approve") {
