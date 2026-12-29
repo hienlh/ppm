@@ -892,11 +892,15 @@ impl Chats {
     pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value,unwatched_ok:bool)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return false};
         let ticket = h.reserve_unread();
+        // As for a provider's card: the cards of a turn TS runs outside the chat socket are shown in the chat only, so a
+        // quiet flag left by an earlier internal turn must not silence this turn's card.
+        let internal = h.preview.lock().unwrap().origin == Some(crate::assistant::full_mode::TurnOrigin::Internal);
         let shown = {
             let mut state=h.state.lock().unwrap();
             if h.events.receiver_count()==0 && !unwatched_ok {return false;}
             let mut cards=h.cards.lock().unwrap();
             if cards.is_closed(){return false;}
+            cards.quiet = internal;
             cards.offer(&mut state,&h.events,e)
         };
         if let Some(card) = shown {
@@ -5918,6 +5922,15 @@ impl Turn {
             self.finish_provider_card(&id,Some(ResolvedCard::ended(false,"superseded_by_message",true)));
         }
     }
+    /// A stopped turn kills the call that asked for a database change, so the change stops waiting: a card still on a
+    /// screen must not take an approval for a call that is gone.
+    fn cancel_db_changes(&self) {
+        let canonical = self.preview.lock().unwrap().canonical.clone();
+        self.server.db_approvals.cancel_session(&self.id);
+        if let Some(c) = canonical.filter(|c| c != &self.id) {
+            self.server.db_approvals.cancel_session(&c);
+        }
+    }
     /// Settles every pending PPM/broker approval for this session before a superseding user message runs.
     fn cancel_ppm_approvals(&self, reason: &str) {
         let canonical = self.preview.lock().unwrap().canonical.clone();
@@ -7921,6 +7934,7 @@ impl Turn {
                         conn.cancel().await?;
                         {let mut trace=self.trace.lock().unwrap();trace.server(json!({"type":"turn_aborted","reason":"ws_cancel"}));trace.claude_stopped(&self.id);}
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
+                        self.cancel_db_changes();
                         let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                         self.cancel_origin=Some(by.to_owned());
                         // "Chat stopped" and the turn's end go out below (`stopped_idle`, `stopped_done`).
@@ -10519,6 +10533,7 @@ impl Turn {
                         self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));
                         self.pause_queue();
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
+                        self.cancel_db_changes();
                         let by = cmd["_cancelBy"].as_str().unwrap_or_else(|| if cmd["_fromUserSocket"] == true { "ws" } else { "user" });
                         self.cancel_origin=Some(by.to_owned());
                         {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}

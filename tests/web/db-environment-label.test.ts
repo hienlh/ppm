@@ -27,6 +27,9 @@ describe("dbEnvironment", () => {
 
   it("does not mistake words that only contain an environment for one", () => {
     expect(dbEnvironment(null, "product catalog")).toBeNull();
+    expect(dbEnvironment(null, "demographics")).toBeNull();
+    expect(dbEnvironment("Live data", "x")).toBe("prod");
+    expect(dbEnvironment("Test", "prd_main")).toBe("prod");
     expect(dbEnvironment(null, "device log")).toBeNull();
     expect(dbEnvironment(null, "main")).toBeNull();
     expect(dbEnvironment(null, null)).toBeNull();

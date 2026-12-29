@@ -452,6 +452,24 @@ fn installed() -> Option<Arc<ManagerSignals>> {
     SIGNALS.read().unwrap().clone()
 }
 
+/// Chats a test says have no card owner (an unregistered project), so a card of theirs is mirrored nowhere.
+#[cfg(test)]
+pub(crate) static TEST_OWNERLESS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether a card of this chat, waiting with no screen on it, is mirrored as a Waiting-on-you card: the chat belongs to a
+/// registered project and is not one the Assistant leaves out. False while the Assistant's cards are not started.
+#[cfg(not(test))]
+pub fn has_card_owner(session_id: &str) -> bool {
+    installed().is_some_and(|signals| signals.owner_of(session_id).is_some())
+}
+
+/// Under test the tracker other tests install and uninstall is not asked (it would make this answer depend on which test
+/// ran last): a chat has an owner unless a test says otherwise.
+#[cfg(test)]
+pub fn has_card_owner(session_id: &str) -> bool {
+    !TEST_OWNERLESS.lock().unwrap().contains(session_id)
+}
+
 /// `noteManagerAsked`: a no-op while the Assistant's cards are not started.
 pub fn note_manager_asked(assistant_session_id: &str, manager_session_id: &str, queued: bool) {
     if let Some(s) = installed() {

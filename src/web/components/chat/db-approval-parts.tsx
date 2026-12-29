@@ -4,7 +4,9 @@ import { cn } from "@/lib/utils";
 import { DB_TYPE_LABELS } from "../../../shared/db-types";
 import { DB_ENVIRONMENT_LABELS, dbEnvironment, type DbEnvironment } from "../../../shared/db-environment-label";
 import { selfCommitNote, type DbApprovalAnswer, type DbExecuteApprovalInput } from "../../../shared/db-ai-tools";
+import { hasHiddenCharacters } from "../../../shared/reveal-hidden-characters";
 import { CappedBlock } from "./approval-card-long-content";
+import { HIDDEN_CHARACTERS_WARNING } from "./approval-card";
 import { SqlCode } from "./sql-code";
 
 /** How loudly each environment is said: live data is red, the rest are quiet. */
@@ -35,6 +37,8 @@ export function DbEnvironmentBadge({ input }: { input: Pick<DbExecuteApprovalInp
  */
 export function DbChangeSummary({ input }: { input: DbExecuteApprovalInput }) {
   const selfCommit = selfCommitNote(input.dbType, input.sql);
+  // The "\r" of a Windows line end is not a hidden character here.
+  const hidden = hasHiddenCharacters(input.sql.replace(/\r\n/g, "\n"));
   return (
     <div className="space-y-2" data-db-change="">
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -55,6 +59,7 @@ export function DbChangeSummary({ input }: { input: DbExecuteApprovalInput }) {
       >
         <SqlCode sql={input.sql} />
       </CappedBlock>
+      {hidden && <p className="rounded border border-warning/50 bg-warning/15 px-2 py-1.5 text-xs font-medium text-warning" data-db-hidden-characters="">{HIDDEN_CHARACTERS_WARNING}</p>}
       <p className="text-[11px] text-text-subtle">
         Runs once, in one transaction.
         {input.expectedRows != null && ` Rolled back unless exactly ${input.expectedRows} row${input.expectedRows === 1 ? "" : "s"} change.`}

@@ -14,6 +14,13 @@ export interface SqlPiece {
 }
 
 /**
+ * Text a highlighter would colour differently from how the database reads it, so it is drawn plain: MySQL and MariaDB run
+ * a comment that opens with `/*!` or `/*M!` as code though it looks like a comment, and a lone "\r" ends a line comment
+ * for Postgres while the highlighter keeps colouring the rest of the line as that comment.
+ */
+const MISLEADING_COLOURS = /\/\*M?!|\r(?!\n)/;
+
+/**
  * `sql` as lines of pieces. Joining every piece's text, with "\n" between lines, gives `sql` back
  * exactly. `tokenLines` is the highlighter's tokens line by line (null while it has none);
  * `mapColor` adjusts a token's colour for the card it is drawn on.
@@ -24,9 +31,8 @@ export function sqlPieces(
   mapColor: (color: string | undefined) => string | undefined = (c) => c,
 ): SqlPiece[][] {
   const lines = sql.split("\n");
-  // The highlighter cuts lines at "\r\n" and "\r" too, so its line count only matches ours when
-  // the text has none of those; otherwise every line is drawn plain.
-  const usable = tokenLines !== null && tokenLines.length === lines.length;
+  // A line whose tokens do not add up to it is drawn plain below; so is all of a text whose colours could mislead.
+  const usable = tokenLines !== null && tokenLines.length === lines.length && !MISLEADING_COLOURS.test(sql);
   return lines.map((line, i) => {
     const tokens = usable ? tokenLines[i] : undefined;
     if (!tokens || tokens.map((t) => t.content).join("") !== line) {

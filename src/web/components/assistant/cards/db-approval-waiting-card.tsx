@@ -11,6 +11,7 @@ import { Check, ShieldAlert, X } from "@/lib/icons";
 import { Input } from "@/components/ui/input";
 import { api, ApiError } from "@/lib/api-client";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
+import { clockTime } from "@/lib/clock-time";
 import { cn } from "@/lib/utils";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import type { DbApprovalLive } from "../../../../shared/db-ai-tools";
@@ -20,11 +21,13 @@ import { useCardWindow } from "./card-window-context";
 
 type Live = { state: "loading" } | { state: "waiting"; live: DbApprovalLive } | { state: "gone" } | { state: "failed"; message: string };
 
-/** The change this card names, read once from the broker; "gone" once nothing waits on it. */
-function useLiveDbApproval(requestId: string): Live {
+/** The change this card names, read from the broker (again on `retry`); "gone" once nothing waits on it. */
+function useLiveDbApproval(requestId: string): { live: Live; retry: () => void } {
   const [live, setLive] = useState<Live>({ state: "loading" });
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let cancelled = false;
+    setLive({ state: "loading" });
     api.get<DbApprovalLive>(`/api/db/ai-approvals/${encodeURIComponent(requestId)}`)
       .then((value) => { if (!cancelled) setLive({ state: "waiting", live: value }); })
       .catch((e) => {
@@ -32,12 +35,9 @@ function useLiveDbApproval(requestId: string): Live {
         setLive(e instanceof ApiError && e.status === 404 ? { state: "gone" } : { state: "failed", message: e instanceof Error ? e.message : String(e) });
       });
     return () => { cancelled = true; };
-  }, [requestId]);
-  return live;
+  }, [requestId, attempt]);
+  return { live, retry: () => setAttempt((n) => n + 1) };
 }
-
-/** "21:09": a deadline as the person reads a clock. */
-const clockTime = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 type Props = {
   card: AssistantCard;
@@ -53,13 +53,13 @@ type Props = {
 
 export function DbApprovalWaitingCard({ card, asker, notes, open, pointer }: Props) {
   const requestId = card.payload.requestId ?? "";
-  const loaded = useLiveDbApproval(requestId);
+  const { live: loaded, retry } = useLiveDbApproval(requestId);
   if (loaded.state === "gone" || loaded.state === "failed") {
     return <>{pointer(
       <p className="text-xs text-text-subtle" data-db-approval-state={loaded.state}>
         {loaded.state === "gone"
           ? "This change is no longer waiting: it was answered, cancelled or timed out."
-          : `Could not read the change: ${loaded.message}. Open it in PPM to answer.`}
+          : <>Could not read the change: {loaded.message}. <button type="button" className="font-medium text-primary underline" onClick={retry} data-db-approval-retry="">Try again</button> or open it in PPM to answer.</>}
       </p>,
     )}</>;
   }
@@ -79,6 +79,7 @@ function Form({ card, loaded, requestId, asker, notes, open }: Omit<Props, "poin
       aria-label="PPM password"
       value={password}
       onChange={(e) => setPassword(e.target.value)}
+      onKeyDown={(e) => { if (e.key === "Enter" && canApprove && ready) { e.preventDefault(); void answer(true); } }}
       aria-invalid={!!error}
       disabled={busy}
       data-db-approval-password=""

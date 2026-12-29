@@ -9,9 +9,9 @@ export type DbEnvironment = "prod" | "staging" | "demo" | "dev";
 
 /** Most dangerous first: the first that matches wins. */
 const RULES: ReadonlyArray<readonly [DbEnvironment, RegExp]> = [
-  ["prod", /(^|[^a-z])(prod|production|live)([^a-z]|$)/],
+  ["prod", /(^|[^a-z])(prod|prd|production|live)([^a-z]|$)/],
   ["staging", /(staging|(^|[^a-z])(stage|uat|preprod|pre-prod)([^a-z]|$))/],
-  ["demo", /demo/],
+  ["demo", /(^|[^a-z])demo([^a-z]|$)/],
   ["dev", /(^|[^a-z])(dev|develop|development|test|testing|local|sandbox)([^a-z]|$)/],
 ];
 

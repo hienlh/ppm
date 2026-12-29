@@ -22,6 +22,7 @@ import { QuestionCard } from "@/components/chat/question-card";
 import { questionsFromWire } from "../../../../shared/approval-questions";
 import { openCardManagerChat, useCardAction } from "./use-card-action";
 import { useContext, useMemo, type ReactNode } from "react";
+import { clockTime } from "@/lib/clock-time";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
 import { CardVoiceCapture } from "./card-voice-reply-parts";
 import { useCardWindow } from "./card-window-context";
@@ -55,9 +56,6 @@ const IN_PPM_LABELS: Record<NonNullable<AssistantCard["payload"]["answerInPpm"]>
   mcp_sign_in: "Needs a sign-in",
   review_in_ppm: "Allow it in the chat in PPM",
 };
-
-/** "21:09": a deadline as the person reads a clock. */
-const clockTime = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 /** Who is asking: a manager chat, or another chat of the project, named as PPM shows it. */
 function Asker({ card }: { card: AssistantCard }) {
@@ -127,6 +125,7 @@ export function ApprovalMirrorCard({ card, onCard }: Props) {
     if (card.payload.answerInPpm === "db_execute" && !card.payload.design && card.status === "open" && card.payload.requestId) {
       return (
         <DbApprovalWaitingCard
+          key={card.payload.requestId}
           card={card}
           asker={<Asker card={card} />}
           notes={<><WaitingSince card={card} /><OutboundNote card={card} /></>}

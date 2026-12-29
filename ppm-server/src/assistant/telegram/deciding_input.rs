@@ -391,6 +391,21 @@ pub fn deciding_input(card: &Value) -> Deciding {
         return summary_deciding(summary);
     }
 
+    // A database change or a vault unlock is answered with a password typed into PPM, and what it asks (the SQL, the
+    // item) is read only on PPM's own card: never by whatever lists a chat's waiting cards (the Assistant's chat
+    // attention tool, Telegram's status).
+    let password_card = match tool {
+        "ppm:db_execute" => Some(("db_execute", "A database change waits for your approval")),
+        "ppm:vault" => Some(("vault", "A vault item waits to be unlocked")),
+        _ => None,
+    };
+    if let Some((kind, title)) = password_card {
+        let mut d = parts(kind, title, "", None);
+        d.complete = false;
+        d.reason = Some(crate::assistant::waiting_cards::PPM_ONLY_REASON.to_owned());
+        return finish(d, &Value::Null);
+    }
+
     // A session tool's card: built by the server from input it checked, never capped on the way.
     if let Some(collab) = collab_input(tool, input) {
         let kind = collab["kind"].as_str().unwrap_or("");
@@ -566,5 +581,22 @@ mod tests {
     fn a_plain_claude_create_has_no_work_line() {
         let d = read(json!({"kind":"create","title":"Fix it","providerId":"claude","model":null,"task":"fix","depth":1}));
         assert_eq!((fact_of(&d, "Kind of work"), fact_of(&d, "Provider")), (None, None));
+    }
+
+    /// What a database change asks (the SQL) is read only on PPM's own card: whoever lists a chat's waiting cards (the
+    /// Assistant's chat attention tool, Telegram's status) gets the title and where to answer, never the script.
+    #[test]
+    fn a_password_card_reads_as_a_title_and_where_to_answer_never_its_content() {
+        for (tool, kind) in [("ppm:db_execute", "db_execute"), ("ppm:vault", "vault")] {
+            let d = deciding_input(&json!({"tool": tool, "input": {"sql": "DELETE FROM payroll WHERE id = 7", "reason": "tidy up", "itemName": "prod root"}}));
+            assert_eq!(d.kind, kind);
+            assert!(!d.complete, "{tool}: nothing to allow from here");
+            assert!(d.text.is_empty() && d.facts.is_empty(), "{tool}: no content");
+            let all = format!("{:?}", d.to_value());
+            for secret in ["DELETE FROM", "payroll", "tidy up", "prod root"] {
+                assert!(!all.contains(secret), "{tool}: {secret} stays on PPM's own card: {all}");
+            }
+            assert_eq!(d.incomplete_reason.as_deref(), Some(crate::assistant::waiting_cards::PPM_ONLY_REASON));
+        }
     }
 }

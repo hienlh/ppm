@@ -142,6 +142,37 @@ describe("the Waiting-on-you card of a database change", () => {
     expect(button("Run once")).toBeUndefined();
   });
 
+  it("sends the answer when Enter is pressed in the password field", async () => {
+    view = await mount(<AssistantCard card={card()} />);
+    const input = password()!;
+    await type(input, "hunter2");
+    const { act } = await import("react");
+    await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: true, password: "hunter2" } }]);
+  });
+
+  it("offers to read the change again when the first read failed", async () => {
+    getResult = async () => { throw new Error("network down"); };
+    view = await mount(<AssistantCard card={card()} />);
+    expect(root().querySelector("[data-db-approval-state=failed]")?.textContent).toContain("network down");
+    getResult = async () => live();
+    await click(root().querySelector("[data-db-approval-retry]"));
+    expect(gets.length).toBe(2);
+    expect(root().querySelector("[data-sql-code]")?.textContent).toBe(SQL);
+  });
+
+  it("warns when the SQL holds a character that is invisible or reorders text, and not for Windows line ends", async () => {
+    getResult = async () => live({ sql: "SELECT 'a\u202Eb';" });
+    view = await mount(<AssistantCard card={card()} />);
+    expect(root().querySelector("[data-db-hidden-characters]")?.textContent).toContain("invisible or text-direction");
+    expect(root().querySelector("[data-sql-code]")?.textContent).toBe("SELECT 'a⟨U+202E⟩b';");
+    await view.unmount();
+    getResult = async () => live({ sql: "SELECT 1;\r\nSELECT 2;" });
+    view = await mount(<AssistantCard card={card()} />);
+    expect(root().querySelector("[data-db-hidden-characters]")).toBeNull();
+    expect(root().querySelector("[data-sql-code]")?.textContent).toBe("SELECT 1;\r\nSELECT 2;");
+  });
+
   it("labels an unlabelled connection as such instead of guessing", async () => {
     getResult = async () => live({ group: null, connectionName: "main" });
     view = await mount(<AssistantCard card={card()} />);

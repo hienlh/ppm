@@ -208,9 +208,13 @@ pub(super) async fn ask(
         reminder: None,
     };
     // No screen on the chat is no reason to refuse: the change waits as a Waiting-on-you card in the PPM Assistant, which
-    // is answered through this same broker. Only a turn whose cards nobody is told of (an extension's, an internal one)
-    // is still refused when no screen shows the chat.
-    let tells_assistant = s.chats.turn_origin(project, session).is_none_or(crate::assistant::full_mode::TurnOrigin::tells_assistant);
+    // is answered through this same broker. Still refused when no screen shows the chat and nobody would be told: a turn
+    // whose cards the Assistant does not hear (an extension's, an internal one), or a chat with no card owner (a project
+    // that is not registered, the Assistant's cards not started).
+    let tells_assistant = s.chats.turn_origin(project, session).is_none_or(crate::assistant::full_mode::TurnOrigin::tells_assistant) && {
+        let session = session.to_owned();
+        tokio::task::spawn_blocking(move || crate::assistant::manager_signals::has_card_owner(&session)).await.unwrap_or(false)
+    };
     if !s.chats.show_db_card(
         project,
         session,
@@ -639,6 +643,36 @@ mod no_screen_tests {
             assert_eq!(why, UNATTENDED_REFUSAL, "{origin:?}");
             assert!(s.db_approvals.pending_cards(SESSION).is_empty(), "{origin:?}: nothing was filed");
         }
+    }
+
+    /// A chat of no registered project has nobody to show a Waiting-on-you card: with no screen it is refused, and with a
+    /// screen the chat's own card is shown as ever. (Its own session id: the owner list is shared by parallel tests.)
+    #[tokio::test]
+    async fn a_chat_with_no_card_owner_is_refused_with_no_screen_and_asked_with_one() {
+        const LONER: &str = "chat-ownerless";
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        s.chats.set_test_origin("demo", LONER, Some(TurnOrigin::Ws));
+        crate::assistant::manager_signals::TEST_OWNERLESS.lock().unwrap().insert(LONER.to_owned());
+        let ask_loner = || {
+            let (s, conn) = (s.clone(), serde_json::from_str::<Value>(CONN).unwrap());
+            tokio::spawn(async move { ask(&s, "demo", LONER, &conn, "DELETE FROM t", "tidy up", None, &json!({})).await })
+        };
+        let why = answered(ask_loner()).await.unwrap_err().1;
+        assert!(why.contains("not open in PPM's web UI"), "{why}");
+        assert!(s.db_approvals.pending_cards(LONER).is_empty(), "nothing was filed");
+
+        let _screen = s.chats.test_watch("demo", LONER);
+        let task = ask_loner();
+        for _ in 0..500 {
+            if !s.db_approvals.pending_cards(LONER).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(s.db_approvals.pending_cards(LONER).len(), 1, "a screen on the chat is asked as ever");
+        task.abort();
+        crate::assistant::manager_signals::TEST_OWNERLESS.lock().unwrap().remove(LONER);
     }
 
     /// Nobody is told of an extension's or an internal turn's card, so with no screen it is refused as before.
