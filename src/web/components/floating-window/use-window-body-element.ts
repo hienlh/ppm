@@ -39,7 +39,6 @@ export function useWindowBodyElement(
    * window has none — so it went in after the body and drew at the bottom of the window.
    */
   hostRef: RefObject<HTMLElement | null>,
-  minimized: boolean,
 ): WindowBodyElement {
   const pip = useWindowPip(windowId);
   const [body] = useState(() => {
@@ -68,13 +67,6 @@ export function useWindowBodyElement(
       body.remove();
     };
   }, [body, hostRef, windowId]);
-
-  // Minimising hides the body via CSS rather than unmounting it — content owns per-window
-  // state (explorer history, selection, filter) that a remount would wipe. Never while PiP
-  // is active: the body is in the PiP document then, and `hidden` would blank it there.
-  useLayoutEffect(() => {
-    body.classList.toggle("hidden", minimized && !pip);
-  }, [body, minimized, pip]);
 
   return { body, pip };
 }

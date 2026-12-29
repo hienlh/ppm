@@ -7,7 +7,8 @@ import {
   type ColumnDef,
   type SortingState,
 } from "@tanstack/react-table";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import { getView, setView } from "@/lib/tab-view-memory";
 import { parseCsv, serializeCsv } from "@/lib/csv-parser";
 import { ArrowUp, ArrowDown } from "@/lib/icons";
 import { csvColumnWidths, estimateTextWidth, numericColumns, type MeasureText } from "@/lib/csv-preview-model";
@@ -27,9 +28,11 @@ interface CsvPreviewProps {
   content: string;
   onContentChange: (csv: string) => void;
   wordWrap?: boolean;
+  /** Where to keep the measured row heights: without them a kept scroll offset lands rows away. */
+  view?: { tabId: string; key: string };
 }
 
-export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewProps) {
+export function CsvPreview({ content, onContentChange, wordWrap, view }: CsvPreviewProps) {
   const parsed = useMemo(() => parseCsv(content), [content]);
   const [rows, setRows] = useState<string[][]>(() => parsed.rows);
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -96,12 +99,18 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
 
   const { rows: tableRows } = table.getRowModel();
 
+  const [keptSizes] = useState(() => view && getView<VirtualItem[]>(view.tabId, view.key));
   const virtualizer = useVirtualizer({
+    initialMeasurementsCache: keptSizes ?? [],
     count: tableRows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 32,
     overscan: 20,
   });
+  useEffect(() => {
+    if (!view) return;
+    return () => setView(view.tabId, view.key, virtualizer.takeSnapshot());
+  }, [view?.tabId, view?.key, virtualizer]);
 
   if (headers.length === 0) {
     return (
@@ -112,7 +121,7 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
   }
 
   return (
-    <div ref={scrollRef} className="flex-1 overflow-auto">
+    <div ref={scrollRef} className="flex-1 overflow-auto" data-kept-scroller>
       <table className="w-full text-xs font-sans border-collapse">
         <thead className="sticky top-0 bg-background z-10 border-b border-border block">
           {table.getHeaderGroups().map((hg) => (

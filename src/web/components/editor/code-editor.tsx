@@ -1,4 +1,6 @@
 import { useEffect, useState, useCallback, useRef, useMemo, memo, lazy, Suspense, useId } from "react";
+import { useKeptScroll } from "@/hooks/use-kept-scroll";
+import { firstReveal, getView, setView } from "@/lib/tab-view-memory";
 import Editor, { type Monaco, type OnMount } from "@monaco-editor/react";
 import type * as MonacoType from "monaco-editor";
 import { api, projectUrl } from "@/lib/api-client";
@@ -174,6 +176,13 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
   const isSql = !minimalMode && effectiveLanguage === "sql";
   const [mdMode, setMdMode] = useState<"edit" | "preview">(aiView === "code" ? "edit" : "preview");
   const [csvMode, setCsvMode] = useState<"table" | "raw">("table");
+  // Markdown and CSV drop one side on Code⇄Preview, so each side remembers where it was.
+  const keptFile = `${projectName}:${filePath}`;
+  const mdScrollRef = useKeptScroll(tabId, `md\n${keptFile}`, ".markdown-content");
+  const csvScrollRef = useKeptScroll(tabId, `csv\n${keptFile}`, "[data-kept-scroller]");
+  const keptCode = tabId && filePath && (isMarkdown || isCsv) ? { tabId, file: keptFile } : null;
+  const keptCodeRef = useRef(keptCode);
+  keptCodeRef.current = keptCode;
 
   // Every open_file / open_preview call on a tab that is already open switches it to the view
   // the tool asked for, and a preview loads the page again (`open-ai-tab.ts`). The stamp the
@@ -642,6 +651,10 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
     }
     editor.focus();
   }, [lineNumber, endLine, selLine, selColumn, selEndColumn]);
+  // What the tab was last asked to jump to: a remounted editor must not jump there again.
+  const revealStamp = [revealAt, lineNumber, endLine, selLine, selColumn, selEndColumn].join("|");
+  const revealStampRef = useRef(revealStamp);
+  revealStampRef.current = revealStamp;
   // The mount handler below is memoised on `isSql` alone, so it reads the target through this.
   const revealTargetRef = useRef(revealTarget);
   revealTargetRef.current = revealTarget;
@@ -649,6 +662,8 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
   useEffect(() => {
     if (revealAt == null) return;
     revealTarget();
+    const kept = keptCodeRef.current;
+    if (kept && editorRef.current) firstReveal(kept.tabId, kept.file, revealStampRef.current);
   }, [revealAt, revealTarget]);
 
   /**
@@ -677,7 +692,23 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
     reserveLightbulbGutter(editor, monaco);
     // The target as it is now: a tab can be asked for a line before its editor first mounts,
     // as when the AI's open_file switches a page in preview to its code.
-    setTimeout(() => revealTargetRef.current(), 100);
+    const kept = keptCodeRef.current;
+    if (kept) {
+      const key = `code\n${kept.file}`;
+      const at = getView<MonacoType.editor.ICodeEditorViewState>(kept.tabId, key);
+      if (at) editor.restoreViewState(at);
+      // Saved as the reader moves: by the time of a dispose the model may be gone, and Code is
+      // left from the toolbar and from the AI's open_file alike.
+      const save = () => {
+        if (editor.getLayoutInfo().height > 0) setView(kept.tabId, key, editor.saveViewState());
+      };
+      editor.onDidScrollChange(save);
+      editor.onDidChangeCursorPosition(save);
+    }
+    editor.onDidDispose(() => { if (editorRef.current === editor) editorRef.current = null; });
+    setTimeout(() => {
+      if (!kept || firstReveal(kept.tabId, kept.file, revealStampRef.current)) revealTargetRef.current();
+    }, 100);
     // Ctrl+S → Save As for untitled tabs
     if (isUntitled) {
       editor.addCommand(
@@ -989,15 +1020,19 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
         </>
       )}
       {htmlPreviewVisible && filePath && (
-        <HtmlPreview filePath={filePath} projectName={projectName} revision={htmlRevision} />
+        <HtmlPreview filePath={filePath} projectName={projectName} revision={htmlRevision} tabId={tabId} />
       )}
       {htmlPreviewVisible && !htmlCodeOpened ? null : isCsv && csvMode === "table" ? (
         <Suspense fallback={<div className="flex items-center justify-center h-full"><Loader2 className="size-5 animate-spin text-text-subtle" /></div>}>
-          <CsvPreview content={content ?? ""} onContentChange={handleChange} wordWrap={wrapOn} />
+          <div ref={csvScrollRef} className="contents">
+            <CsvPreview content={content ?? ""} onContentChange={handleChange} wordWrap={wrapOn} view={tabId ? { tabId, key: `csv-rows\n${keptFile}` } : undefined} />
+          </div>
         </Suspense>
       ) : isMarkdown && mdMode === "preview" ? (
-        <MarkdownPreview content={content ?? ""} projectName={projectName} filePath={filePath} tabId={tabId} held={metadata?.fromCard === true}
-          ready={!loading && !error && loadedFile === `${projectName}:${filePath}` && inlineContent == null && !isUntitled} />
+        <div ref={mdScrollRef} className="contents">
+          <MarkdownPreview content={content ?? ""} projectName={projectName} filePath={filePath} tabId={tabId} held={metadata?.fromCard === true}
+            ready={!loading && !error && loadedFile === `${projectName}:${filePath}` && inlineContent == null && !isUntitled} />
+        </div>
       ) : (
         <div className={htmlPreviewVisible ? "hidden" : "flex-1 overflow-hidden min-h-0"}>
           <Editor

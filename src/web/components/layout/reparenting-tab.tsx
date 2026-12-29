@@ -20,6 +20,8 @@ import { DOCK_PANEL_ID, isWindowPanelId } from "@/stores/panel-utils";
 import { PortalContainerProvider } from "@/components/ui/portal-container-context";
 import { usePipPortalContainer } from "@/components/floating-window/window-pip-registry";
 import { slotRegistry } from "./tab-pool-registry";
+import { holdsPlace, parkElement } from "./park-element";
+import { forgetTab } from "@/lib/tab-view-memory";
 
 export interface ReparentingTabProps {
   tabId: string;
@@ -112,11 +114,12 @@ export function ReparentingTab({
       wrapper.removeEventListener("focusin", onMouseDown, true);
       wrapper.removeEventListener("scroll", onScroll, true);
       wrapper.remove();
+      forgetTab(tabId);
     };
-  }, [wrapper, hiddenContainer]);
+  }, [wrapper, hiddenContainer, tabId]);
 
   useLayoutEffect(() => {
-    wrapper.style.display = isActive ? "" : "none";
+    parkElement(wrapper, !isActive, holdsPlace(wrapper));
     // Only for a tab moved while hidden: a plain tab switch keeps its offsets, and writing them
     // back forces a layout of the whole tab in the middle of the commit.
     if (isActive && restorePendingRef.current) {

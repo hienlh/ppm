@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useRef, lazy, Suspense } from "react"
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PanelLayout } from "@/components/layout/panel-layout";
+import { ProjectSlot } from "@/components/layout/project-slot";
 import { TabPool } from "@/components/layout/tab-pool";
 import { Sidebar } from "@/components/layout/sidebar";
 import { StatusBar } from "@/components/layout/status-bar";
@@ -451,15 +452,9 @@ export function App() {
                   old `overflow-hidden` gave. */}
               <div className="relative flex-1 min-w-0 flex flex-col overflow-x-visible overflow-y-clip">
                 {[...mountedProjects].map((projectName) => (
-                  <div
-                    key={projectName}
-                    className={cn(
-                      "flex-1 overflow-hidden pb-12 md:pb-0",
-                      activeProjectName !== projectName && "hidden",
-                    )}
-                  >
+                  <ProjectSlot key={projectName} active={activeProjectName === projectName}>
                     <PanelLayout projectName={projectName} />
-                  </div>
+                  </ProjectSlot>
                 ))}
                 {/* TabPool renders all tab components persistently and portals them into panel slots.
                     Placed after PanelLayout so slot refs are registered before portals render. */}
