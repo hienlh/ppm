@@ -276,6 +276,24 @@ async fn a_turn_the_scan_flags_is_dropped_and_blocks_are_cut_before_the_model_se
 }
 
 #[tokio::test]
+async fn the_card_says_how_many_turns_are_still_unread() {
+    let h = Home::new();
+    for i in 0..6 {
+        h.turn("chat-0001", &format!("t{i}"), "ws", SAID, 2000 + i * 10);
+    }
+    // Three entries a turn, so the fourth turn fills the day and two are left.
+    for i in 0..4 {
+        let entries: Vec<Value> = (0..3)
+            .map(|j| json!({"name": format!("Fact {i}{j}"), "description": "d", "type": "project", "body": format!("Fact number {i}{j}.")}))
+            .collect();
+        h.answer(Ok(json!({"entries": entries}).to_string()));
+    }
+    assert!(h.go(3000).await.stopped.is_some());
+    let body: String = h.db().query_row("SELECT body FROM assistant_cards", [], |r| r.get(0)).unwrap();
+    assert!(body.contains("\nFinished turns not read yet: 2."), "{body}");
+}
+
+#[tokio::test]
 async fn a_call_that_would_pass_the_days_cap_is_not_made() {
     let h = Home::new();
     h.turn("chat-0001", "t1", "ws", SAID, 2000);

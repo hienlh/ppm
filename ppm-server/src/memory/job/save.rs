@@ -196,7 +196,7 @@ pub(crate) async fn undo(s: &Server, state: &State, id: i64, now: i64) -> Result
 }
 
 /// One card for the day's new proposals.
-pub(crate) async fn card(s: &Server, state: &State, day: &str, ids: &[i64], now: i64) -> Result<(), String> {
+pub(crate) async fn card(s: &Server, state: &State, day: &str, ids: &[i64], left: u64, now: i64) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -208,6 +208,9 @@ pub(crate) async fn card(s: &Server, state: &State, day: &str, ids: &[i64], now:
     }
     let waiting = state.proposals(Some("proposed"), 1000)?.len();
     let mut body = format!("{}\n\n{waiting} waiting for you in Settings → Memory.", names.join("\n"));
+    if left > 0 {
+        body.push_str(&format!("\nFinished turns not read yet: {left}."));
+    }
     if let Some(ts) = state.get("lost_before")?.and_then(|t| t.parse::<i64>().ok()) {
         let date = chrono::DateTime::from_timestamp_millis(ts).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
         body.push_str(&format!("\nSome turns before {date} may have been missed."));

@@ -89,6 +89,8 @@ pub(crate) struct Report {
     /// Turns not sent because the secret scan found something or failed.
     pub dropped: u64,
     pub skipped: u64,
+    /// Finished turns the run stopped before; the next one reads them.
+    pub left: u64,
 }
 
 fn stopped(why: impl Into<String>) -> Report {
@@ -119,10 +121,12 @@ pub(crate) async fn run(s: &Server, deps: &Deps) -> Result<Report, String> {
     let model = crate::api::db(s.clone(), |db| Ok(crate::learn::settings::read(db).model)).await.map_err(|e| e.1)?;
     let mut report = Report::default();
     let mut new_ids = Vec::new();
-    for turn in found.turns {
+    let total = found.turns.len();
+    for (at, turn) in found.turns.into_iter().enumerate() {
         let room = ENTRIES_PER_DAY - state.entries_on(&deps.day)?;
         if room <= 0 {
             report.stopped = Some("Today's limit of new entries is reached.".into());
+            report.left = (total - at) as u64;
             break;
         }
         let Some(input) = review::input(s, &turn)? else {
@@ -145,6 +149,7 @@ pub(crate) async fn run(s: &Server, deps: &Deps) -> Result<Report, String> {
         let reserve = one_shot::estimate_usd(&model, (prompt.len() + review::SYSTEM.len()) as f64 / 3.0, OUTPUT_TOKENS);
         if state.spent_on(&deps.day)? + reserve > USD_PER_DAY {
             report.stopped = Some("Today's spending limit is reached.".into());
+            report.left = (total - at) as u64;
             break;
         }
         state.spend(&deps.day, reserve)?;
@@ -165,6 +170,7 @@ pub(crate) async fn run(s: &Server, deps: &Deps) -> Result<Report, String> {
                 let cost = e.usage.map_or(0.0, |(i, o)| one_shot::estimate_usd(&model, i as f64, o as f64));
                 state.spend(&deps.day, cost - reserve)?;
                 report.stopped = Some(format!("The model could not be reached ({}).", e.code));
+                report.left = (total - at) as u64;
                 break;
             }
         };
@@ -186,7 +192,7 @@ pub(crate) async fn run(s: &Server, deps: &Deps) -> Result<Report, String> {
             new_ids.push(id);
         }
     }
-    save::card(s, &state, &deps.day, &new_ids, deps.now).await?;
+    save::card(s, &state, &deps.day, &new_ids, report.left, deps.now).await?;
     state.set("status", &serde_json::to_string(&report).unwrap_or_default())?;
     Ok(report)
 }
