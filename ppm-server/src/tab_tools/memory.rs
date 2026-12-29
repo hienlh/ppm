@@ -145,7 +145,8 @@ fn parse_search_args(
     Ok((query.to_owned(), scope, limit as usize))
 }
 
-fn format_search_response(query: &str, response: &search::SearchResponse) -> Value {
+/// `history`: whether `search_sessions` is on, so a search with no clear match can point there.
+fn format_search_response(query: &str, response: &search::SearchResponse, history: bool) -> Value {
     let header = match response.mode {
         search::SearchMode::Hybrid => "Search mode: keywords and meaning.".to_owned(),
         search::SearchMode::Text => match response.reason.as_deref().filter(|r| !r.is_empty()) {
@@ -180,9 +181,11 @@ fn format_search_response(query: &str, response: &search::SearchResponse) -> Val
         lines.push("Memories (id · scope · source · score · name — description):".into());
         lines.extend(strong.into_iter().map(row));
     } else {
-        lines.push(format!("No memory clearly matches \"{shown_query}\". The closest, probably unrelated (id · scope · source · score · name — description):"));
+        lines.push(format!("No memory clearly matches \"{shown_query}\". The closest ones, which may or may not answer it; read one if its name fits (id · scope · source · score · name — description):"));
         lines.extend(response.results.iter().take(WEAK_SHOWN).map(row));
-        lines.push("If none of these answers it, try search_sessions for what an earlier chat said.".into());
+        if history {
+            lines.push("If none of these answers it, try search_sessions for what an earlier chat said.".into());
+        }
     }
     lines.push("Read one with memory_read(id, scope).".into());
     text_result(&lines.join("\n"), false)
@@ -231,7 +234,7 @@ fn search_tool(root: &std::path::Path, _ai: &Value, project: Option<&str>, args:
         Err("no embedding source is configured".to_owned()),
     )
     .map_err(|e| format!("memory_search failed: {e}"))?;
-    Ok(format_search_response(&query, &resp))
+    Ok(format_search_response(&query, &resp, super::tool_on(_ai, "search_sessions")))
 }
 
 fn read_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Result<Value, Refusal> {
@@ -360,7 +363,7 @@ pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args
             Err(e) => return Ok(text_result(&format!("memory_search failed: {e}"), true)),
         };
         return Ok(match parse_host_search_response(&raw) {
-            Ok(resp) => format_search_response(&query, &resp),
+            Ok(resp) => format_search_response(&query, &resp, super::tool_on(ai, "search_sessions")),
             Err(msg) => text_result(&msg, true),
         });
     }
@@ -509,6 +512,7 @@ mod tests {
                     passage: None,
                 }],
             },
+            true,
         );
         assert!(text(&hybrid).starts_with("Search mode: keywords and meaning.\n"));
         let fallback = format_search_response(
@@ -518,6 +522,7 @@ mod tests {
                 reason: Some("embedding the query timed out after 3 s".into()),
                 results: vec![],
             },
+            true,
         );
         assert!(
             text(&fallback)
@@ -541,9 +546,13 @@ mod tests {
             passage: None,
         };
         let response = search::SearchResponse { mode: search::SearchMode::Hybrid, reason: None, results: (1..=8).map(weak).collect() };
-        let out = text(&format_search_response("ocean", &response));
+        let out = text(&format_search_response("ocean", &response, true));
         assert!(out.contains("No memory clearly matches"), "{out}");
+        assert!(out.contains("The closest ones, which may or may not answer it; read one if its name fits"), "{out}");
+        assert!(!out.contains("probably unrelated"), "{out}");
         assert!(out.contains("m-5") && !out.contains("m-6"), "{out}");
         assert!(out.contains("search_sessions"), "{out}");
+        let off = text(&format_search_response("ocean", &response, false));
+        assert!(!off.contains("search_sessions"), "{off}");
     }
 }
