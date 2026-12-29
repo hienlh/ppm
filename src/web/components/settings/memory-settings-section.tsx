@@ -16,6 +16,7 @@ import { formatRelativeDate } from "@/lib/format-date";
 import { cn } from "@/lib/utils";
 import { useProjectStore } from "@/stores/project-store";
 import { MemoryEmbeddingSource } from "./memory-embedding-source";
+import { MemoryJobSection } from "./memory-job-section";
 import {
   MEMORY_CHANGED_EVENT, getMemoryStatus, syncMemoryNow, updateMemorySettings,
   type MemoryProviderId, type MemoryProviderStatus, type MemoryStatus,
@@ -202,6 +203,9 @@ export function MemorySettingsSection() {
 
       <Separator />
       <MemoryEmbeddingSource embedding={status.embedding} onChanged={load} />
+
+      <Separator />
+      <MemoryJobSection />
     </div>
   );
 }

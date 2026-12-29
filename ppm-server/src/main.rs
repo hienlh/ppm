@@ -706,6 +706,7 @@ async fn run() -> storage::Result<()> {
     }
     spawn_usage_pollers(&root);
     tokio::spawn(journal::schedule((*root).clone()));
+    tokio::spawn(memory::job::schedule((*root).clone()));
     tokio::spawn(overnight::night::serve((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
     basic::settings_ai::bootstrap_codex_probe((*root).clone());

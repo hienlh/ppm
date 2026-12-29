@@ -487,6 +487,8 @@ export interface AssistantCardPayload {
   retire?: RetireCardData;
   /** The day's "Lessons today" card (phase D3). */
   daily?: DailyLessonsData;
+  /** The daily memory job's card (ppm-rs only): the proposals it lists, by id. */
+  memoryJob?: { day: string; items: number[] };
 }
 
 /** How long a card back from a snooze stays on top ("Reminders"); after that it takes its usual place (server: `card_snooze.rs`). */

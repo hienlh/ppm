@@ -645,7 +645,9 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
             buttons.push(Button { text: "Revert".into(), op: Op::Revert, option_id: None });
         }
     }
-    if kind == "lesson" && full && s(card, "status") == "open" && payload["daily"].is_object() {
+    if kind == "lesson" && payload["memoryJob"].is_object() {
+        // The memory job's card (ppm/336): its proposals are read and answered in PPM.
+    } else if kind == "lesson" && full && s(card, "status") == "open" && payload["daily"].is_object() {
         // The day's card: Save all and Review each when lessons wait; Undo and Archive are PPM's.
         let daily = &payload["daily"];
         if daily["waitingCount"].as_u64().unwrap_or(0) > 0 && hidden == 0 {
@@ -855,6 +857,12 @@ mod tests {
         assert_eq!(ops(&card(2, 2)), vec![Op::LessonsSaveAll, Op::LessonsReviewEach]);
         assert_eq!(ops(&card(1, 0)), vec![Op::LessonsReviewEach], "a blocked lesson is never saved by Save all");
         assert!(ops(&card(0, 0)).is_empty());
+    }
+
+    #[test]
+    fn the_memory_job_card_has_no_lesson_buttons() {
+        let card = json!({"kind":"lesson","status":"open","title":"Memory","body":"• A fact.","payload":{"memoryJob":{"day":"2026-12-15","items":[1]}}});
+        assert!(format_manager_card(view(&card, true), Detail::Full).buttons.is_empty());
     }
 
     #[test]
