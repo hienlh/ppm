@@ -46,6 +46,9 @@ pub(crate) struct Hit {
     pub source: String,
     pub score: f64,
     pub strong: bool,
+    /// What `strong` was judged on: the share of the query's words held, and how far the meaning stands out.
+    pub coverage: f64,
+    pub z: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,11 +239,11 @@ pub(crate) fn search_hybrid(
         }
     }
 
-    let strong_by_words = |k: &(String, String)| -> bool {
+    let coverage_of = |k: &(String, String)| -> f64 {
         if weight_of_all > 0.0 {
-            held.get(k).copied().unwrap_or(0.0) / weight_of_all >= STRONG_COVERAGE
+            held.get(k).copied().unwrap_or(0.0) / weight_of_all
         } else {
-            false
+            0.0
         }
     };
 
@@ -273,8 +276,9 @@ pub(crate) fn search_hybrid(
                 let v = v_opt.unwrap_or(0.0);
                 let f = f_opt.unwrap_or(0.0);
                 let score = v.max(f) + 0.3 * v.min(f);
-                let strong = strong_by_words(&k)
-                    || stands_out.get(&k).is_some_and(|&z| z >= STRONG_Z);
+                let coverage = coverage_of(&k);
+                let z = stands_out.get(&k).copied();
+                let strong = coverage >= STRONG_COVERAGE || z.is_some_and(|z| z >= STRONG_Z);
                 scored.push(Hit {
                     id: row.id,
                     scope: row.scope,
@@ -283,6 +287,8 @@ pub(crate) fn search_hybrid(
                     source: row.source,
                     score,
                     strong,
+                    coverage,
+                    z,
                 });
             }
         }
@@ -304,7 +310,9 @@ pub(crate) fn search_hybrid(
                     description: row.description,
                     source: row.source,
                     score: f,
-                    strong: strong_by_words(&k),
+                    strong: coverage_of(&k) >= STRONG_COVERAGE,
+                    coverage: coverage_of(&k),
+                    z: None,
                 });
             }
         }
@@ -434,6 +442,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hybrid.results[0].id, newest, "hybrid mode must keep recency order");
+    }
+
+    /// The numbers behind `strong`, for measuring the thresholds.
+    #[test]
+    fn a_hit_says_what_its_strength_was_judged_on() {
+        let root = tempfile::tempdir().unwrap();
+        save(root.path(), "Deploy restart", "how to restart the live PPM", "x");
+        save(root.path(), "Android emulator", "pixel image", "y");
+        let hits = search(root.path(), &["global".to_owned()], "restart zzzz", 10).unwrap();
+        assert!(hits[0].coverage > 0.0 && hits[0].coverage < 1.0, "{}", hits[0].coverage);
+        assert_eq!(hits[0].z, None, "no vectors, no z");
     }
 
     #[test]

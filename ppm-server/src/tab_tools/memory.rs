@@ -202,6 +202,8 @@ fn parse_host_search_response(v: &Value) -> Result<search::SearchResponse, Refus
             source: h["source"].as_str().unwrap_or("").to_owned(),
             score: h["score"].as_f64().unwrap_or(0.0),
             strong: h["strong"].as_bool().unwrap_or(false),
+            coverage: h["coverage"].as_f64().unwrap_or(0.0),
+            z: h["z"].as_f64(),
         })
         .collect();
     Ok(search::SearchResponse {
@@ -496,6 +498,8 @@ mod tests {
                     source: "ppm".into(),
                     score: 1.0,
                     strong: true,
+                    coverage: 0.0,
+                    z: None,
                 }],
             },
         );

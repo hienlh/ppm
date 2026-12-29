@@ -369,6 +369,8 @@ impl MemoryHostEngine {
                 "source": h.source,
                 "score": h.score,
                 "strong": h.strong,
+                "coverage": h.coverage,
+                "z": h.z,
             })).collect::<Vec<_>>(),
         }))
     }
