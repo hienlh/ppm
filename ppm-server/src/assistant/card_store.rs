@@ -472,6 +472,8 @@ pub fn resolve_open_request_card_in_db(
     };
     let where_str = if by == Some("telegram") {
         Some("on Telegram")
+    } else if answered && by == Some("waiting") {
+        Some("in Waiting on you")
     } else if answered {
         Some(chat)
     } else {
@@ -812,6 +814,11 @@ pub(crate) mod tests {
         let card_b_after = read(&db, "card-b").unwrap().unwrap();
         assert_eq!(card_b_after["status"], "resolved");
         assert_eq!(card_b_after["answer"]["approved"], true);
+
+        // A database change answered on the Waiting-on-you card says where, never "in the chat".
+        db.execute(insert, params!["card-c", "sess-c", json!({"requestId":"db-req-7"}).to_string(), 700]).unwrap();
+        resolve_open_request_card_in_db(&mut db, &["sess-c"], "db-req-7", true, "answered", Some("waiting"), 800).unwrap().expect("card-c resolves");
+        assert_eq!(read(&db, "card-c").unwrap().unwrap()["answer"]["note"], "Answered in Waiting on you");
     }
 
     #[test]

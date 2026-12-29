@@ -75,7 +75,7 @@ export function DbChangeSummary({ input }: { input: DbExecuteApprovalInput }) {
  * the one route that checks it. A request already answered on another screen answers 404, which
  * is said in words.
  */
-export function useDbApprovalAnswer(requestId: string, input: Pick<DbExecuteApprovalInput, "passwordRequired">) {
+export function useDbApprovalAnswer(requestId: string, input: Pick<DbExecuteApprovalInput, "passwordRequired">, from?: "waiting") {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -85,7 +85,7 @@ export function useDbApprovalAnswer(requestId: string, input: Pick<DbExecuteAppr
   const answer = async (approved: boolean) => {
     setBusy(true);
     setError(null);
-    const body: DbApprovalAnswer = approved && input.passwordRequired ? { approved, password } : { approved };
+    const body: DbApprovalAnswer = { approved, ...(approved && input.passwordRequired ? { password } : {}), ...(from ? { from } : {}) };
     try {
       await api.post(`/api/db/ai-approvals/${encodeURIComponent(requestId)}`, body);
       // The card leaves when the server says the request ended; until then it only waits.

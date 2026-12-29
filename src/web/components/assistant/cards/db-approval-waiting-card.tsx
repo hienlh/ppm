@@ -69,7 +69,7 @@ export function DbApprovalWaitingCard({ card, asker, notes, open, pointer }: Pro
 function Form({ card, loaded, requestId, asker, notes, open }: Omit<Props, "pointer"> & { loaded: Live; requestId: string }) {
   const windowCard = useCardWindow();
   const live = loaded.state === "waiting" ? loaded.live : null;
-  const { password, setPassword, busy, sent, error, canApprove, answer } = useDbApprovalAnswer(requestId, { passwordRequired: live?.input.passwordRequired ?? true });
+  const { password, setPassword, busy, sent, error, canApprove, answer } = useDbApprovalAnswer(requestId, { passwordRequired: live?.input.passwordRequired ?? true }, "waiting");
   const ready = live !== null && !busy;
   const passwordField = live?.input.passwordRequired ? (
     <Input

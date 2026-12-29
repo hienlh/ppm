@@ -910,11 +910,11 @@ impl Chats {
     }
     /// Ends a password card (a database change, a vault unlock) as it really ended: only the user's answer is recorded as
     /// one, so a card withdrawn, timed out or dropped with its chat is never shown as the user's Deny.
-    pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,end:super::card_withdrawal::CardEnd){
+    pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,end:super::card_withdrawal::CardEnd,in_waiting:bool){
         let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return};
         let ticket = h.reserve_unread();
         let resolved = match end {
-            super::card_withdrawal::CardEnd::Answered { approved } => ResolvedCard::answered(approved,Some("ws".into()),None),
+            super::card_withdrawal::CardEnd::Answered { approved } => ResolvedCard::answered(approved,Some(if in_waiting {"waiting"} else {"ws"}.into()),None),
             other => ResolvedCard::ended(false,other.reason(),true),
         };
         let promoted = {

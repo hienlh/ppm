@@ -60,6 +60,8 @@ struct Write {
 #[derive(Default)]
 struct Pending {
     writes: HashMap<String, Write>,
+    /// Requests whose answer came from the Waiting-on-you card, so the card's record says where it was answered.
+    answered_in_waiting: std::collections::HashSet<String>,
     login_told: HashMap<String, i64>,
 }
 #[derive(Clone)]
@@ -151,16 +153,14 @@ impl Drop for Slot<'_> {
         if let Some(h) = self.reminder.take() {
             h.abort();
         }
-        self.s
-            .db_approvals
-            .pending
-            .lock()
-            .unwrap()
-            .writes
-            .remove(&self.id);
+        let in_waiting = {
+            let mut store = self.s.db_approvals.pending.lock().unwrap();
+            store.writes.remove(&self.id);
+            store.answered_in_waiting.remove(&self.id)
+        };
         self.s
             .chats
-            .finish_db_card(self.project, self.session, &self.id, self.end);
+            .finish_db_card(self.project, self.session, &self.id, self.end, in_waiting);
     }
 }
 pub(super) async fn ask(
@@ -337,6 +337,9 @@ async fn answer_write(s: &Server, id: &str, raw: &[u8]) -> Reply {
         }
     }
     let w = store.writes.remove(&id).ok_or_else(gone)?;
+    if body["from"] == "waiting" {
+        store.answered_in_waiting.insert(id.clone());
+    }
     w.reply.send(if approved { Decision::Approved } else { Decision::Declined }).map_err(|_| gone())?;
     Ok(api::ok(json!({"approved":approved})))
 }

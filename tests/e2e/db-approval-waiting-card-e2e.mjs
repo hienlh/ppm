@@ -192,6 +192,15 @@ try {
       assert.ok(result.isError && /declined/.test(JSON.stringify(result)), "the call was refused: " + JSON.stringify(result).slice(0, 300));
       assert.equal(readRows(), "1:draft,2:draft,3:draft", "a decline changes nothing");
     }
+    // The card's record says where it was answered.
+    {
+      const page = (await call("GET", "/api/assistant/cards?limit=50"))[1];
+      const cards = page?.data?.cards ?? page?.cards ?? [];
+      const mine = cards.find((c) => c.payload?.requestId === requestId);
+      assert.ok(mine, `${run.name}: the card is in the card list`);
+      assert.equal(mine.answer?.note, "Answered in Waiting on you", `${run.name}: where it was answered`);
+      assert.equal(mine.answer?.approved, run.answer === "approve", `${run.name}: what was answered`);
+    }
     // One request, one answer: a second press finds nothing waiting.
     const [again] = await call("POST", `/api/db/ai-approvals/${requestId}`, { approved: true, password: token });
     assert.equal(again, 404, "the request takes no second answer");

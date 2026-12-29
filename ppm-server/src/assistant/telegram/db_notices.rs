@@ -6,7 +6,9 @@
 //! - a vault unlock/propose card waiting in a chat.
 //!
 //! Notices only, with no Allow/Deny buttons: approving takes PPM's password and vault/database
-//! passwords are never asked for or taken on Telegram.
+//! passwords are never asked for or taken on Telegram. A database approval's notice names only the project, the
+//! connection, its environment (PROD, STAGING, DEMO, DEV) and the rows expected, with a link to Waiting on you: never the
+//! SQL or the AI's reason, which can carry a client's data.
 use super::{
     card_format::js_space,
     card_reminders::{CardReminders, ReminderRequest},
@@ -26,9 +28,6 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::sync::{Arc, LazyLock, Mutex};
 
-/// How much of the SQL a notice repeats; the whole script is on the card in PPM.
-pub const DB_NOTICE_SQL_MAX: usize = 600;
-const REASON_MAX: usize = 300;
 const NAME_MAX: usize = 80;
 const MIN_TIMER_MS: i64 = 1000;
 const MAX_HELD: usize = 100;
@@ -37,15 +36,31 @@ pub const ANSWER_IN_PPM: &str = "Answer in PPM: approving needs PPM's password, 
 pub const LOGIN_IN_PPM: &str = "Log in from PPM's Database panel, then ask the chat to try again. The password is never asked for here.";
 pub const VAULT_ANSWER_IN_PPM: &str = "Open PPM to answer it. The password is typed there, never here.";
 pub const OPEN_VAULT: &str = "Open Vault";
-pub const PASSWORD_WITHHELD: &str = "(Not shown here: it sets or uses a password. Open the chat in PPM to read it.)";
+pub const OPEN_WAITING: &str = "Open Waiting on you";
+/// Where a database approval is answered: PPM's Waiting on you window.
+pub const WAITING_PATH: &str = "/waiting";
 
-static MENTIONS_PASSWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)pass(?:word|wd)|identified").unwrap());
+/// Environment words, most dangerous first (the same reading as `src/shared/db-environment-label.ts`): the first rule that
+/// matches the connection's folder and name wins.
+static ENVIRONMENT_RULES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    [
+        ("PROD", r"(^|[^a-z])(prod|prd|production|live)([^a-z]|$)"),
+        ("STAGING", r"staging|(^|[^a-z])(stage|uat|preprod|pre-prod)([^a-z]|$)"),
+        ("DEMO", r"(^|[^a-z])demo([^a-z]|$)"),
+        ("DEV", r"(^|[^a-z])(dev|develop|development|test|testing|local|sandbox)([^a-z]|$)"),
+    ]
+    .into_iter()
+    .map(|(word, pattern)| (word, Regex::new(pattern).unwrap()))
+    .collect()
+});
+
+/// PROD, STAGING, DEMO or DEV for a connection, from the folder it sits in and its name; None when neither says.
+pub fn db_environment(group: Option<&str>, connection_name: &str) -> Option<&'static str> {
+    let text = format!("{}\n{connection_name}", group.unwrap_or("")).to_lowercase();
+    ENVIRONMENT_RULES.iter().find(|(_, rule)| rule.is_match(&text)).map(|(word, _)| *word)
+}
 static VAULT_ITEM_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").unwrap());
-
-pub fn mentions_password(text: &str) -> bool {
-    MENTIONS_PASSWORD.is_match(text)
-}
 
 /// The address inside PPM that opens Settings → Vault, on one item when given: `/?openVault=<id>` (`all` otherwise).
 pub fn vault_settings_path(item_id: Option<&str>) -> String {
@@ -88,38 +103,33 @@ fn where_conn(connection_name: &str, database: Option<&str>) -> String {
     }
 }
 
-/// Redacted first, so a cut cannot leave half a secret the redaction no longer recognises.
-fn excerpt(text: &str, max: usize) -> String {
-    escape_html(&truncate_text(&redact_for_telegram(text), max))
-}
-
 fn minutes_left(expires_at: i64, now: i64) -> i64 {
     (((expires_at - now) as f64 / 60_000.0) + 0.5).floor().max(1.0) as i64
+}
+
+/// "A chat in <b>api</b>": which project asks. The chat's title and the SQL stay in PPM.
+fn which_project(chat: &DescribedChat) -> String {
+    if chat.project.is_empty() {
+        "A chat".to_owned()
+    } else {
+        format!("A chat in <b>{}</b>", clean_name(&chat.project, ""))
+    }
 }
 
 pub fn approval_notice_html(chat: &DescribedChat, input: &Value, expires_at: i64, now: i64) -> String {
     let conn_name = input["connectionName"].as_str().unwrap_or("");
     let database = input["database"].as_str();
-    let sql = input["sql"].as_str().unwrap_or("");
-    let sql_line = if mentions_password(sql) {
-        format!("<i>{}</i>", escape_html(PASSWORD_WITHHELD))
-    } else {
-        format!("<pre>{}</pre>", excerpt(sql, DB_NOTICE_SQL_MAX))
+    let environment = match db_environment(input["group"].as_str(), conn_name) {
+        Some(word) => format!("<b>{word}</b>"),
+        None => "no environment label".to_owned(),
     };
     let mut lines = vec![
         "🔐 <b>A database change is waiting for your approval</b>".to_owned(),
         String::new(),
-        format!("{} wants to run this on {}:", which_chat(chat), where_conn(conn_name, database)),
-        sql_line,
+        format!("{} wants to change {} ({environment}).", which_project(chat), where_conn(conn_name, database)),
     ];
-    let reason = input["reason"].as_str().unwrap_or("").trim();
-    if !reason.is_empty() {
-        let r_text = if mentions_password(reason) {
-            format!("<i>{}</i>", escape_html(PASSWORD_WITHHELD))
-        } else {
-            excerpt(reason, REASON_MAX)
-        };
-        lines.push(format!("Why: {r_text}"));
+    if let Some(rows) = input["expectedRows"].as_u64() {
+        lines.push(format!("It expects {rows} row{} to change.", if rows == 1 { "" } else { "s" }));
     }
     lines.push(String::new());
     lines.push(format!(
@@ -224,6 +234,14 @@ pub fn vault_notice_item(input: &Value) -> Option<String> {
             .map(str::to_owned),
         _ => None,
     }
+}
+
+/// A second link on a notice: a place in PPM (Settings → Vault, Waiting on you), with the label of its button.
+struct ExtraLink {
+    path: String,
+    label: &'static str,
+    /// It is where the notice is answered, so it stands in for the link to the chat.
+    instead_of_chat: bool,
 }
 
 pub struct DbNoticesDeps {
@@ -334,7 +352,7 @@ impl DbNotices {
             "vault card",
             Arc::new(move |chat| vault_notice_html(chat, &input)),
             None,
-            Some(vault_settings_path(item_id.as_deref())),
+            Some(ExtraLink { path: vault_settings_path(item_id.as_deref()), label: OPEN_VAULT, instead_of_chat: false }),
         );
     }
 
@@ -438,7 +456,7 @@ impl DbNotices {
             "db approval",
             Arc::new(move |chat| approval_notice_html(chat, &input, expires_at, now)),
             Some((sess_id, req_id)),
-            None,
+            Some(ExtraLink { path: WAITING_PATH.to_owned(), label: OPEN_WAITING, instead_of_chat: true }),
         );
     }
 
@@ -448,7 +466,7 @@ impl DbNotices {
         label: &'static str,
         render: Arc<dyn Fn(&DescribedChat) -> String + Send + Sync>,
         approval_meta: Option<(String, String)>,
-        vault_path: Option<String>,
+        extra: Option<ExtraLink>,
     ) {
         let chats: Vec<String> = (self.deps.connected_chats)()
             .into_iter()
@@ -459,7 +477,7 @@ impl DbNotices {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            me.deliver(chats, asked, label, render, approval_meta, vault_path).await;
+            me.deliver(chats, asked, label, render, approval_meta, extra).await;
         });
     }
 
@@ -470,20 +488,24 @@ impl DbNotices {
         label: &str,
         render: Arc<dyn Fn(&DescribedChat) -> String + Send + Sync>,
         approval_meta: Option<(String, String)>,
-        vault_path: Option<String>,
+        extra: Option<ExtraLink>,
     ) {
         let session_id = (self.deps.canonical)(&asked);
         let chat = (self.deps.describe)(&session_id);
         let mut html = render(&chat);
         let chat_url = (self.deps.chat_link)(&chat.project, chat.provider_id.as_deref(), &session_id).await;
         let mut placed = Vec::new();
-        if let Some(ref url) = chat_url.as_deref().filter(|u| !u.is_empty()) {
+        let extra_url = match &extra {
+            Some(link) => (self.deps.path_link)(&link.path).await.filter(|u| !u.is_empty()),
+            None => None,
+        };
+        // A link to where the notice is answered replaces the chat's own link; without it the chat's stays.
+        let replaces_chat = extra.as_ref().is_some_and(|l| l.instead_of_chat) && extra_url.is_some();
+        if let Some(ref url) = chat_url.as_deref().filter(|u| !u.is_empty() && !replaces_chat) {
             placed.push(place_link(url, OPEN_IN_PPM));
         }
-        if let Some(ref vpath) = vault_path {
-            if let Some(vurl) = (self.deps.path_link)(vpath).await.filter(|u| !u.is_empty()) {
-                placed.push(place_link(&vurl, OPEN_VAULT));
-            }
+        if let (Some(link), Some(url)) = (&extra, &extra_url) {
+            placed.push(place_link(url, link.label));
         }
         let mut buttons: Vec<(String, String)> = Vec::new();
         for link in placed {
@@ -653,25 +675,24 @@ mod tests {
         let chat = DescribedChat { project: "api".into(), provider_id: Some("claude".into()), title: "Fix jobs".into() };
         let html = approval_notice_html(
             &chat,
-            &json!({"connectionName":"prod","database":"billing","sql":"UPDATE jobs SET state='done'","reason":"Clear stuck job"}),
+            &json!({"connectionName":"prod_main","group":"Prod","database":"billing","sql":"UPDATE clients SET iban='GB00ACME' WHERE name='Acme Ltd'","reason":"Fix Acme Ltd's bank details","expectedRows":1}),
             1_000_000 + 30 * 60_000,
             1_000_000,
         );
-        assert!(html.contains("Chat “Fix jobs” in <b>api</b> wants to run this on <b>prod</b> (database billing):"));
-        assert!(html.contains("<pre>UPDATE jobs SET state='done'</pre>"));
-        assert!(html.contains("Why: Clear stuck job"));
+        assert!(html.contains("A chat in <b>api</b> wants to change <b>prod_main</b> (database billing) (<b>PROD</b>)."), "{html}");
+        assert!(html.contains("It expects 1 row to change."));
         assert!(html.contains("within 30 minutes"));
         assert!(html.contains(ANSWER_IN_PPM));
+        // Nothing of what it asks: no SQL, no reason, no chat title (a client's data can sit in any of them).
+        for secret in ["UPDATE", "clients", "GB00ACME", "Acme", "bank details", "Fix jobs", "<pre>", "Why:"] {
+            assert!(!html.contains(secret), "{secret} must stay in PPM: {html}");
+        }
 
-        let withheld = approval_notice_html(
-            &chat,
-            &json!({"connectionName":"prod","sql":"ALTER USER app IDENTIFIED BY 'secret'","reason":"Rotate password"}),
-            1_000_000 + 60_000,
-            1_000_000,
-        );
-        assert!(!withheld.contains("secret"));
-        assert!(withheld.contains(PASSWORD_WITHHELD));
-        assert!(!withheld.contains("Rotate password"));
+        let unlabelled = approval_notice_html(&chat, &json!({"connectionName":"main","sql":"DELETE FROM t","expectedRows":3}), 1_000_000 + 60_000, 1_000_000);
+        assert!(unlabelled.contains("(no environment label)"), "{unlabelled}");
+        assert!(unlabelled.contains("It expects 3 rows to change."));
+        assert!(!approval_notice_html(&chat, &json!({"connectionName":"main"}), 1_000_000 + 60_000, 1_000_000).contains("expects"));
+        assert!(approval_notice_html(&DescribedChat::default(), &json!({"connectionName":"main"}), 1_000_000 + 60_000, 1_000_000).contains("A chat wants to change"));
 
         let login = login_notice_html(&chat, "prod");
         assert!(login.contains("A database needs you to log in"));
@@ -695,6 +716,20 @@ mod tests {
         assert!(prop.contains("Save to the vault?"));
         assert!(prop.contains("suggested tier: <b>Sealed</b>"));
         assert!(!prop.contains("AI Proposed Name"));
+    }
+
+    #[test]
+    fn the_environment_is_read_from_the_folder_and_the_name_the_way_the_card_reads_it() {
+        assert_eq!(db_environment(Some("Prod"), "payroll"), Some("PROD"));
+        assert_eq!(db_environment(None, "staging_payroll"), Some("STAGING"));
+        assert_eq!(db_environment(Some("Demo"), "umbrella"), Some("DEMO"));
+        assert_eq!(db_environment(Some("Nxsys"), "dev_payroll"), Some("DEV"));
+        assert_eq!(db_environment(None, "preprod"), Some("STAGING"));
+        assert_eq!(db_environment(Some("Test"), "prd_main"), Some("PROD"));
+        assert_eq!(db_environment(Some("Demo"), "prod_payroll"), Some("PROD"), "the more dangerous wins");
+        assert_eq!(db_environment(None, "demographics"), None);
+        assert_eq!(db_environment(None, "product catalog"), None);
+        assert_eq!(db_environment(None, "main"), None);
     }
 
     #[tokio::test]
@@ -765,7 +800,13 @@ mod tests {
         let calls = fake.sent("sendMessage");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["disable_notification"], true);
-        assert_eq!(calls[0]["reply_markup"]["inline_keyboard"][0][0]["text"], OPEN_IN_PPM);
+        // One link, to Waiting on you, where the change is answered; no SQL and no reason in the text.
+        let kb = calls[0]["reply_markup"]["inline_keyboard"].as_array().unwrap();
+        assert_eq!(kb.len(), 1);
+        assert_eq!(kb[0][0]["text"], OPEN_WAITING);
+        assert_eq!(kb[0][0]["url"], "https://ppm.example.com/waiting");
+        let text = calls[0]["text"].as_str().unwrap();
+        assert!(!text.contains("UPDATE") && !text.contains("fix"), "{text}");
 
         // Reminder fires 5s later while still waiting.
         clock.advance(5_000);

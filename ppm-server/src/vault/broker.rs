@@ -193,6 +193,7 @@ impl Drop for CardCleanup<'_> {
                 self.session_id,
                 &self.request_id,
                 self.end,
+                false,
             );
         }
     }

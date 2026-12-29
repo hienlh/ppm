@@ -106,6 +106,8 @@ export interface DbApprovalAnswer {
   approved: boolean;
   /** PPM's password, typed by the user; needed to approve. */
   password?: string;
+  /** Set by the Waiting-on-you card, so the card's record says where it was answered. */
+  from?: "waiting";
 }
 
 /** What `open_query` asks the user's device to open: a Query tab on a saved connection. */

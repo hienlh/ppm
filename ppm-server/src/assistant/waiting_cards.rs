@@ -240,6 +240,8 @@ pub fn resolved(session_id: &str, request_id: &str, approved: bool, reason: &str
     let telegram = by == Some("telegram");
     let note = if telegram {
         "Answered on Telegram".to_owned()
+    } else if answered && by == Some("waiting") {
+        "Answered in Waiting on you".to_owned()
     } else if answered {
         format!("Answered {chat}")
     } else if reason == EXPIRED_REASON {
@@ -421,11 +423,15 @@ pub(crate) mod tests {
         resolved("s1", "r4", false, "answered", Some("telegram"), 9, &store);
         assert_eq!(store.cards.lock().unwrap()[3]["answer"]["note"], "Answered on Telegram");
         assert_eq!(store.cards.lock().unwrap()[3]["answer"]["channel"], "telegram");
+        // A database change answered on the Waiting-on-you card says so, not "in the chat".
+        store.create(mirror_card_input(&owner(false), &bash("r6"), "s1", &store, Map::new()));
+        resolved("s1", "r6", true, "answered", Some("waiting"), 9, &store);
+        assert_eq!(store.cards.lock().unwrap()[4]["answer"]["note"], "Answered in Waiting on you");
         // A database change withdrawn when the user wrote to the chat: PPM ended it, nobody denied it.
         store.create(mirror_card_input(&owner(false), &bash("r5"), "s1", &store, Map::new()));
         resolved("s1", "r5", false, "withdrawn", None, 10, &store);
         assert_eq!(
-            store.cards.lock().unwrap()[4]["answer"],
+            store.cards.lock().unwrap()[5]["answer"],
             json!({"by": "ppm", "channel": "chat", "at": 10, "note": "Withdrawn: the user wrote to the chat while it waited, so nothing was done"})
         );
     }

@@ -93,7 +93,7 @@ describe("the Waiting-on-you card of a database change", () => {
     await type(password()!, "hunter2");
     expect(button("Run once")!.disabled).toBe(false);
     await click(button("Run once")!);
-    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: true, password: "hunter2" } }]);
+    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: true, password: "hunter2", from: "waiting" } }]);
     expect(root().textContent).toContain("Sent. Waiting for PPM to confirm.");
     // Only the password field holds it: never drawn as text.
     expect(root().textContent).not.toContain("hunter2");
@@ -103,7 +103,7 @@ describe("the Waiting-on-you card of a database change", () => {
     view = await mount(<AssistantCard card={card()} />);
     await type(password()!, "hunter2");
     await click(button("Decline")!);
-    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: false } }]);
+    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: false, from: "waiting" } }]);
   });
 
   it("asks for no password when PPM runs without one", async () => {
@@ -111,7 +111,7 @@ describe("the Waiting-on-you card of a database change", () => {
     view = await mount(<AssistantCard card={card()} />);
     expect(password()).toBeNull();
     await click(button("Run once")!);
-    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: true } }]);
+    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: true, from: "waiting" } }]);
   });
 
   it("says a wrong password in words and lets the user try again", async () => {
@@ -148,7 +148,7 @@ describe("the Waiting-on-you card of a database change", () => {
     await type(input, "hunter2");
     const { act } = await import("react");
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
-    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: true, password: "hunter2" } }]);
+    expect(posts).toEqual([{ url: `/api/db/ai-approvals/${REQUEST}`, body: { approved: true, password: "hunter2", from: "waiting" } }]);
   });
 
   it("offers to read the change again when the first read failed", async () => {
