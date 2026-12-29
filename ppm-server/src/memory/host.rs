@@ -175,6 +175,7 @@ impl MemoryHostEngine {
             "status" => self.op_status(args).await,
             "syncAll" => self.op_sync_all(args).await,
             "search" => self.op_search(args).await,
+            "similar" => self.op_similar(args).await,
             "kick" => {
                 let key = args["key"].as_str().map(str::to_owned);
                 let await_done = args["await"].as_bool().unwrap_or(false);
@@ -339,6 +340,34 @@ impl MemoryHostEngine {
             q.kick(None).await;
         });
         Ok(out)
+    }
+
+    /// The memories a new one would repeat. Its text is embedded the way a stored note is, after redaction.
+    async fn op_similar(&self, args: Value) -> Result<Value, String> {
+        let project_path = args["projectPath"].as_str().map(str::to_owned);
+        let clean = |key: &str| super::redact::clean(args[key].as_str().unwrap_or("")).0;
+        let name = clean("name");
+        let text = format!("{name}\n{}\n\n{}", clean("description"), clean("body")).trim().to_owned();
+        let scope = if args["scope"] == "global" { "global" } else { "all" };
+        let embedder = self.current_embedder.read().ok().and_then(|g| g.clone());
+        let vector = match embedder {
+            Some(e) => {
+                let model = e.model().to_owned();
+                let wait = Duration::from_millis(args["timeoutMs"].as_u64().unwrap_or(QUERY_EMBED_TIMEOUT_MS));
+                let got = tokio::time::timeout(wait, e.embed(&[text], EmbedKind::Passage)).await;
+                got.ok().and_then(Result::ok).and_then(|mut v| v.pop()).map(|v| (model, v))
+            }
+            None => None,
+        };
+        let root = self.root.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let keys = search::keys_for_scope(project_path.as_deref(), scope);
+            search::similar(&root, &keys, &name, vector)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        Ok(json!(found.into_iter().map(|m| json!({"id": m.id, "scope": m.scope, "name": m.name})).collect::<Vec<_>>()))
     }
 
     async fn op_search(&self, args: Value) -> Result<Value, String> {
@@ -787,6 +816,10 @@ impl MemoryHostClient {
         .await
     }
 
+    pub(crate) async fn similar(&self, s: &Server, ai: &Value, args: Value) -> Result<Value, String> {
+        self.request_with_ai(s, ai, "similar", args, Duration::from_millis(DEFAULT_DEADLINE_MS)).await
+    }
+
     pub(crate) async fn kick(&self, s: &Server, key: Option<String>) -> Result<(), String> {
         let ai = api::db(s.clone(), |db| Ok(prepare::config(db)?))
             .await
@@ -906,6 +939,9 @@ mod tests {
             description: desc,
             ty: "project",
             body,
+            chat: None,
+            by_person: false,
+            evidence: None,
         };
         store::write_tool(root, &input, None).unwrap().0.id
     }

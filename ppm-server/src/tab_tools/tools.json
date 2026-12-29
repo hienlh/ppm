@@ -564,6 +564,14 @@
         "body": {
           "type": "string",
           "description": "The memory itself, in Markdown."
+        },
+        "evidence": {
+          "type": "string",
+          "description": "What in this project shows it is true: commit:<hash>, tag:<name> or file:<relative path>. PPM checks that it exists and marks the memory checked."
+        },
+        "new_anyway": {
+          "type": "boolean",
+          "description": "Create it although PPM said a memory very like it exists. Only after reading that one and finding it a different fact."
         }
       },
       "required": [

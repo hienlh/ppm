@@ -248,10 +248,11 @@ async fn write_saved(
             let name: String = lesson.cue.chars().take(60).collect();
             let description = format!("Lesson PPM learned: when {}", lesson.cue.chars().take(140).collect::<String>());
             let (path, root2) = (place.clone(), root.clone());
+            let by_person = by == "person";
             let record = tokio::task::spawn_blocking(move || {
                 crate::memory::store::write_tool(
                     &root2,
-                    &crate::memory::store::Input { id: None, scope: "project", project_path: Some(&path), name: &name, description: &description, ty: "feedback", body: &body },
+                    &crate::memory::store::Input { id: None, scope: "project", project_path: Some(&path), name: &name, description: &description, ty: "feedback", body: &body, chat: None, by_person, evidence: None },
                     None,
                 )
             })

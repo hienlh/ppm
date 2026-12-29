@@ -273,6 +273,17 @@ fn read_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Res
     if let Some(origin) = record.origin.as_deref().filter(|o| !o.is_empty()) {
         head.push(format!("origin: {origin}"));
     }
+    if let Some(trust) = &record.trust {
+        let meaning = match trust.as_str() {
+            store::TRUST_PERSON => "saved in a turn the user sent; the wording may be the AI's".to_owned(),
+            store::TRUST_CHECKED => format!("cites {}, which PPM found", record.evidence.as_deref().unwrap_or("something")),
+            _ => "the AI's own statement: check it before relying on it".to_owned(),
+        };
+        head.push(format!("trust: {trust} ({meaning})"));
+    }
+    if let Some(chat) = &record.chat {
+        head.push(format!("chat: {chat}"));
+    }
     let mut parts = vec!["---".to_owned()];
     parts.extend(head);
     parts.push("---".into());
@@ -287,7 +298,24 @@ fn read_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Res
     Ok(text_result(&parts.join("\n"), false))
 }
 
-fn write_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Result<(Value, Option<&'static str>), Refusal> {
+/// What the server knows about who is writing; no tool argument can say it.
+#[derive(Default)]
+struct Writer {
+    chat: Option<String>,
+    /// The chat's running turn was sent by the user, from the web or Telegram.
+    by_person: bool,
+}
+
+/// The citation, once found in the project; a refusal when it is not there.
+fn evidence(project: Option<&str>, args: &Value) -> Result<Option<String>, Refusal> {
+    let Some(cited) = args["evidence"].as_str().map(str::trim).filter(|c| !c.is_empty()) else { return Ok(None) };
+    if project.is_some_and(|p| crate::memory::provenance::found(std::path::Path::new(p), cited)) {
+        return Ok(Some(cited.to_owned()));
+    }
+    Err(format!("`evidence` \"{cited}\" was not found in this project. Give commit:<hash>, tag:<name> or file:<relative path> that exists, or leave it out."))
+}
+
+fn write_tool(root: &std::path::Path, project: Option<&str>, args: &Value, writer: &Writer) -> Result<(Value, Option<&'static str>), Refusal> {
     let id = id_arg(args, false)?;
     let asked = scope_arg(args)?;
     let name = args["name"].as_str().map(str::trim).unwrap_or("");
@@ -318,7 +346,19 @@ fn write_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Re
             None => return Ok((text_result(&format!("No memory \"{id}\" in {}. Omit the id to create one.", where_(asked, project)), true), None)),
         },
     };
-    let input = store::Input { id: id.as_deref(), scope, project_path: project, name, description: &one_line(description), ty, body };
+    let cited = evidence(project, args)?;
+    let input = store::Input {
+        id: id.as_deref(),
+        scope,
+        project_path: project,
+        name,
+        description: &one_line(description),
+        ty,
+        body,
+        chat: writer.chat.as_deref(),
+        by_person: writer.by_person,
+        evidence: cited.as_deref(),
+    };
     let (record, redacted, created) = store::write_tool(root, &input, args["revision"].as_str()).map_err(|e| store_refusal("memory_write", e))?;
     Ok((
         text_result(
@@ -353,6 +393,36 @@ fn forget_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> R
     ))
 }
 
+/// Why a new memory is not saved yet: one like it exists. A check that cannot run never blocks the save.
+async fn repeats(s: &Server, ai: &Value, project: Option<&str>, args: &Value) -> Option<String> {
+    if !args["id"].is_null() || args["new_anyway"] == true || !args["name"].is_string() || !args["body"].is_string() {
+        return None;
+    }
+    let scope = args["scope"].as_str().unwrap_or(if project.is_some() { "project" } else { "global" });
+    let asked = json!({"projectPath": project, "scope": scope, "name": args["name"], "description": args["description"], "body": args["body"]});
+    match s.memory_host.similar(s, ai, asked).await {
+        Ok(found) => repeat_message(&found),
+        Err(e) => {
+            log_warn!("memory-tools", "duplicate check: {e}");
+            None
+        }
+    }
+}
+
+fn repeat_message(found: &Value) -> Option<String> {
+    let lines: Vec<String> = found
+        .as_array()?
+        .iter()
+        .map(|m| format!("- {} ({}) \"{}\"", m["id"].as_str().unwrap_or(""), m["scope"].as_str().unwrap_or(""), m["name"].as_str().unwrap_or("")))
+        .collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "Not saved: a memory very like this one exists.\n{}\nRead it with memory_read and update it with its id and revision. If yours is a different fact, call memory_write again with new_anyway: true.",
+            lines.join("\n")
+        )
+    })
+}
+
 /// One memory tool call. A refusal is an error result with the reference's wording.
 pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -> Result<Value, Failure> {
     let project = project_of(s, session).await?.map(|p| p.path);
@@ -377,12 +447,24 @@ pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args
     let root = crate::storage::data_home()
         .map_err(|e| Failure(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("PPM memory is unavailable right now: {e}")))?
         .join("memory");
+    if tool == "memory_write" {
+        if let Some(refusal) = repeats(s, ai, project.as_deref(), args).await {
+            return Ok(text_result(&refusal, true));
+        }
+    }
+    let writer = Writer {
+        chat: Some(session.to_owned()),
+        by_person: {
+            use crate::assistant::full_mode::TurnOrigin;
+            matches!(s.chats.any_turn_origin(session), Some(TurnOrigin::Ws | TurnOrigin::Telegram))
+        },
+    };
     let (tool_name, args_owned, project_path) = (tool.to_owned(), args.clone(), project.clone());
     let done = tokio::task::spawn_blocking(move || -> Result<(Value, Option<&'static str>), Refusal> {
         let project = project_path.as_deref();
         match tool_name.as_str() {
             "memory_read" => read_tool(&root, project, &args_owned).map(|v| (v, None)),
-            "memory_write" => write_tool(&root, project, &args_owned),
+            "memory_write" => write_tool(&root, project, &args_owned, &writer),
             "memory_forget" => forget_tool(&root, project, &args_owned),
             other => Ok((text_result(&format!("Unknown tool: {other}"), true), None)),
         }
@@ -442,7 +524,7 @@ mod tests {
     #[test]
     fn a_long_body_is_saved_with_a_hint_to_split_it() {
         let r = root();
-        let write = |body: String| text(&write_tool(r.path(), None, &json!({"name":"N","description":"d","type":"user","body":body})).unwrap().0);
+        let write = |body: String| text(&write_tool(r.path(), None, &json!({"name":"N","description":"d","type":"user","body":body}), &Writer::default()).unwrap().0);
         assert!(!write("x".repeat(LONG_BODY_CHARS)).contains("split"));
         let long = write("x".repeat(LONG_BODY_CHARS + 1));
         assert!(long.contains("Created memory") && long.contains("split it into one fact per memory"), "{long}");
@@ -467,8 +549,7 @@ mod tests {
             let wrote = write_tool(
                 store.path(),
                 project.as_deref(),
-                &json!({"name": named, "description": "d", "type": store::TYPES[0], "body": body, "scope": "project"}),
-            )
+                &json!({"name": named, "description": "d", "type": store::TYPES[0], "body": body, "scope": "project"}), &Writer::default())
             .unwrap();
             let said = text(&wrote.0);
             assert!(said.starts_with("Created memory") && said.contains("(project)"), "{named}: {said}");
@@ -483,6 +564,42 @@ mod tests {
         assert!(refused.contains("has no project"), "{refused}");
     }
 
+    /// ppm/336: the server's facts and the citation decide trust; no argument can claim it.
+    #[test]
+    fn a_saved_memory_says_how_far_to_believe_it() {
+        let r = root();
+        let project = root();
+        std::fs::write(project.path().join("a.txt"), "x").unwrap();
+        let path = project.path().to_str().unwrap();
+        let save = |args: Value, writer: &Writer| {
+            let said = text(&write_tool(r.path(), Some(path), &args, writer)?.0);
+            let id = said.split_whitespace().nth(2).unwrap().to_owned();
+            Ok::<_, String>(text(&read_tool(r.path(), Some(path), &json!({"id": id})).unwrap()))
+        };
+        let args = |name: &str| json!({"name": name, "description": "d", "type": "project", "body": "b"});
+        let mut claimed = args("claimed");
+        claimed["trust"] = json!("person");
+        claimed["chat"] = json!("another");
+        let read = save(claimed, &Writer { chat: Some("s-1".into()), by_person: false }).unwrap();
+        assert!(read.contains("trust: ai (") && read.contains("chat: s-1"), "{read}");
+        let read = save(args("typed"), &Writer { chat: Some("s-2".into()), by_person: true }).unwrap();
+        assert!(read.contains("trust: person ("), "{read}");
+        let mut cited = args("cited");
+        cited["evidence"] = json!("file:a.txt");
+        let read = save(cited, &Writer::default()).unwrap();
+        assert!(read.contains("trust: checked (cites file:a.txt"), "{read}");
+        let mut missing = args("missing");
+        missing["evidence"] = json!("file:gone.txt");
+        assert!(save(missing, &Writer::default()).unwrap_err().contains("was not found"));
+    }
+
+    #[test]
+    fn a_repeated_memory_is_answered_with_the_one_to_update() {
+        assert_eq!(repeat_message(&json!([])), None);
+        let said = repeat_message(&json!([{"id": "m-1", "scope": "project", "name": "Deploy"}])).unwrap();
+        assert!(said.starts_with("Not saved") && said.contains("m-1 (project) \"Deploy\"") && said.contains("new_anyway"), "{said}");
+    }
+
     #[test]
     fn tofixed_rounds_a_tie_up_like_javascript() {
         assert_eq!((fixed2(0.125), fixed2(1.0), fixed2(0.5), fixed2(0.3333)), ("0.13".into(), "1.00".into(), "0.50".into(), "0.33".into()));
@@ -491,9 +608,9 @@ mod tests {
     #[test]
     fn a_chat_without_a_project_reaches_only_the_global_store() {
         let r = root();
-        let w = write_tool(r.path(), None, &json!({"name":"Pref","description":"d","type":"user","body":"b"})).unwrap();
+        let w = write_tool(r.path(), None, &json!({"name":"Pref","description":"d","type":"user","body":"b"}), &Writer::default()).unwrap();
         assert!(text(&w.0).contains("(global)") && w.1 == Some("global"));
-        assert_eq!(write_tool(r.path(), None, &json!({"scope":"project","name":"x","description":"d","type":"user","body":"b"})).unwrap_err(), NO_PROJECT);
+        assert_eq!(write_tool(r.path(), None, &json!({"scope":"project","name":"x","description":"d","type":"user","body":"b"}), &Writer::default()).unwrap_err(), NO_PROJECT);
         assert_eq!(search_tool(r.path(), &json!({}), None, &json!({"query":"x","scope":"project"})).unwrap_err(), NO_PROJECT);
         assert_eq!(read_tool(r.path(), None, &json!({"id":"m-x","scope":"project"})).unwrap_err(), NO_PROJECT);
     }
@@ -502,7 +619,7 @@ mod tests {
     fn a_read_is_cut_at_the_limit_with_the_offset_of_the_rest_and_an_update_needs_the_revision() {
         let r = root();
         let body = "é".repeat(READ_CHARS + 5);
-        let created = write_tool(r.path(), Some("/work/app"), &json!({"name":"Long","description":"a\nb","type":"project","body":body})).unwrap().0;
+        let created = write_tool(r.path(), Some("/work/app"), &json!({"name":"Long","description":"a\nb","type":"project","body":body}), &Writer::default()).unwrap().0;
         let id = text(&created).split_whitespace().nth(2).unwrap().to_owned();
         let first = text(&read_tool(r.path(), Some("/work/app"), &json!({"id":id})).unwrap());
         assert!(first.contains("description: a b") && first.contains(&format!("[Characters 0–{READ_CHARS} of {}.]", READ_CHARS + 5)), "{first}");
@@ -510,14 +627,14 @@ mod tests {
         let rest = text(&read_tool(r.path(), Some("/work/app"), &json!({"id":id,"offset":READ_CHARS})).unwrap());
         assert!(rest.contains("é\n\n[Characters") || rest.contains("ééééé"), "{rest}");
         assert_eq!(text(&read_tool(r.path(), Some("/work/app"), &json!({"id":id,"offset":READ_CHARS + 9})).unwrap()), format!("`offset` {} is past the end: the body has {} characters.", READ_CHARS + 9, READ_CHARS + 5));
-        let stale = write_tool(r.path(), Some("/work/app"), &json!({"id":id,"revision":"aaaaaaaaaaaa","name":"L","description":"d","type":"project","body":"new"})).unwrap_err();
+        let stale = write_tool(r.path(), Some("/work/app"), &json!({"id":id,"revision":"aaaaaaaaaaaa","name":"L","description":"d","type":"project","body":"new"}), &Writer::default()).unwrap_err();
         assert!(stale.contains("not aaaaaaaaaaaa") && stale.contains("Current revision: "), "{stale}");
     }
 
     #[test]
     fn a_forgotten_memory_is_archived_and_a_missing_one_says_where_it_looked() {
         let r = root();
-        let created = write_tool(r.path(), None, &json!({"name":"N","description":"d","type":"user","body":"b"})).unwrap().0;
+        let created = write_tool(r.path(), None, &json!({"name":"N","description":"d","type":"user","body":"b"}), &Writer::default()).unwrap().0;
         let id = text(&created).split_whitespace().nth(2).unwrap().to_owned();
         let gone = forget_tool(r.path(), None, &json!({"id":id})).unwrap();
         assert!(text(&gone.0).starts_with(&format!("Archived memory {id} (global)")) && gone.1 == Some("global"));

@@ -30,6 +30,47 @@ fn is_strong(coverage: f64, z: Option<f64>) -> bool {
     }
 }
 /// Characters of a long note's matching part a result shows.
+/// A new memory this close to a stored one is taken for the same fact. Measured on 553 PPM memories: 8 pairs reach it,
+/// some true copies and some neighbours on one subject, so the writer may insist (ppm/336).
+pub(crate) const DUPLICATE_COSINE: f64 = 0.96;
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Similar {
+    pub id: String,
+    pub scope: String,
+    pub name: String,
+}
+
+/// PPM memories a new one named `name` would repeat: the same name, or a whole-note vector at [`DUPLICATE_COSINE`].
+/// Copies from another AI are left out: they cannot be updated.
+pub(crate) fn similar(root: &Path, keys: &[String], name: &str, vector: Option<(String, Vec<f32>)>) -> Result<Vec<Similar>> {
+    super::index::reconcile(root)?;
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(root.join("index.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mut close: HashMap<(String, String), f64> = HashMap::new();
+    if let Some((model, query)) = vector {
+        for v in super::index::get_vectors(&db, keys, &model)? {
+            close.insert((v.project_key, v.id), cosine(&query, &v.vector));
+        }
+    }
+    let wanted = super::index::fold(name.trim()).to_lowercase();
+    let mut found: Vec<(f64, Similar)> = super::index::list_active(&db, keys)?
+        .into_iter()
+        .filter(|r| r.source == "ppm")
+        .filter_map(|r| {
+            let same = super::index::fold(r.name.trim()).to_lowercase() == wanted;
+            let near = close.get(&(r.project_key.clone(), r.id.clone())).copied().unwrap_or(0.0);
+            let score = if same { 2.0 } else { near };
+            (score >= DUPLICATE_COSINE).then(|| (score, Similar { id: r.id, scope: r.scope, name: r.name }))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Ok(found.into_iter().take(3).map(|f| f.1).collect())
+}
+
 pub(crate) const PASSAGE_SHOWN: usize = 300;
 /// Below this many vectors a z-score says nothing; meaning alone then never makes a strong match.
 pub(crate) const MIN_VECTORS_FOR_Z: usize = 20;
@@ -408,6 +449,9 @@ mod tests {
                 description,
                 ty: "user",
                 body,
+                chat: None,
+                by_person: false,
+                evidence: None,
             },
             None,
         )
@@ -510,6 +554,29 @@ mod tests {
         let hits = search(root.path(), &["global".to_owned()], "restart zzzz", 10).unwrap();
         assert!(hits[0].coverage > 0.0 && hits[0].coverage < 1.0, "{}", hits[0].coverage);
         assert_eq!(hits[0].z, None, "no vectors, no z");
+    }
+
+    /// ppm/336: the same name, or a vector close enough, is the same memory; an archived one is not.
+    #[test]
+    fn a_new_memory_is_compared_with_the_stored_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (deploy, rev) = save(root, "Deploy restart", "d", "b");
+        let (other, other_rev) = save(root, "Android keys", "d", "c");
+        crate::memory::index::reconcile(root).unwrap();
+        for (id, rev, v) in [(&deploy, &rev, [1.0f32, 0.0]), (&other, &other_rev, [0.0, 1.0])] {
+            crate::memory::index::put_vector(root, "global", id, "global", "m", rev, &v).unwrap();
+        }
+        let keys = ["global".to_owned()];
+        let ids = |name: &str, v: Option<[f32; 2]>| {
+            similar(root, &keys, name, v.map(|v| ("m".to_owned(), v.to_vec()))).unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids("  deploy RESTART ", None), [deploy.clone()]);
+        assert_eq!(ids("New", Some([1.0, 0.2])), [deploy.clone()]);
+        assert!(ids("New", Some([1.0, 0.4])).is_empty());
+        assert!(ids("New", None).is_empty());
+        crate::memory::store::archive_tool(root, &deploy, "global", None).unwrap();
+        assert!(ids("Deploy restart", Some([1.0, 0.0])).is_empty());
     }
 
     #[test]

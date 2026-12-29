@@ -10,6 +10,7 @@ pub(crate) mod store;
 pub(crate) mod search;
 pub(crate) mod sync;
 pub(crate) mod redact;
+pub(crate) mod provenance;
 pub mod install;
 use crate::{api, chat::prepare, Server};
 use axum::{body::Bytes, extract::State, routing::put, Router};

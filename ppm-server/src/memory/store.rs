@@ -12,6 +12,11 @@ use std::{
 };
 
 pub(crate) const TYPES: [&str; 4] = ["user", "feedback", "project", "reference"];
+/// Saved in a turn the user sent, or on a card the user pressed: the words may still be the AI's.
+pub(crate) const TRUST_PERSON: &str = "person";
+/// It cites a commit, tag or file that PPM found.
+pub(crate) const TRUST_CHECKED: &str = "checked";
+pub(crate) const TRUST_AI: &str = "ai";
 const SOURCES: [&str; 4] = ["claude", "codex", "antigravity", "ppm"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +32,12 @@ pub(crate) struct Record {
     pub archived: bool,
     pub origin: Option<String>,
     pub origin_hash: Option<String>,
+    /// How far to believe it, decided by PPM's code (ppm/336): `person`, `checked` or `ai`. `None` on an older memory.
+    pub trust: Option<String>,
+    /// The chat that last wrote it, filled by the server.
+    pub chat: Option<String>,
+    /// The commit, tag or file the writer cited and PPM found.
+    pub evidence: Option<String>,
     pub body: String,
     pub revision: String,
 }
@@ -163,6 +174,9 @@ pub(crate) fn parse(text: &str, id: &str, scope: &'static str) -> Record {
         archived: get(&root, "archived").as_deref() == Some("true"),
         origin: get(&root, "origin"),
         origin_hash: get(&root, "origin_hash"),
+        trust: get(&root, "trust").filter(|t| [TRUST_PERSON, TRUST_CHECKED, TRUST_AI].contains(&t.as_str())),
+        chat: get(&root, "chat"),
+        evidence: get(&root, "evidence"),
         body,
         revision: revision_of(text),
     }
@@ -208,8 +222,10 @@ fn serialize(r: &Record) -> String {
     if let Some(o) = &r.origin {
         lines.push(format!("origin: {}", yaml_value(o)));
     }
-    if let Some(h) = &r.origin_hash {
-        lines.push(format!("origin_hash: {}", yaml_value(h)));
+    for (key, value) in [("origin_hash", &r.origin_hash), ("trust", &r.trust), ("chat", &r.chat), ("evidence", &r.evidence)] {
+        if let Some(value) = value {
+            lines.push(format!("{key}: {}", yaml_value(value)));
+        }
     }
     lines.push("---".into());
     format!("{}\n{}", lines.join("\n"), if r.body.is_empty() { String::new() } else { format!("{}\n", r.body) })
@@ -285,6 +301,11 @@ pub(crate) struct Input<'a> {
     pub description: &'a str,
     pub ty: &'a str,
     pub body: &'a str,
+    /// Server facts about this write, never tool arguments.
+    pub chat: Option<&'a str>,
+    pub by_person: bool,
+    /// A citation [`super::provenance::found`] confirmed.
+    pub evidence: Option<&'a str>,
 }
 
 /// A tool's write: always source `ppm`, and an update must name the revision it read.
@@ -319,8 +340,12 @@ pub(crate) fn write_tool(root: &Path, input: &Input, expected_revision: Option<&
         created: existing.as_ref().map(|e| e.created.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| now.clone()),
         updated: now,
         archived: false,
-        origin: None,
-        origin_hash: None,
+        // An update keeps where the memory came from; trust is judged again, on this write.
+        origin: existing.as_ref().and_then(|e| e.origin.clone()),
+        origin_hash: existing.as_ref().and_then(|e| e.origin_hash.clone()),
+        trust: Some(if input.by_person { TRUST_PERSON } else if input.evidence.is_some() { TRUST_CHECKED } else { TRUST_AI }.into()),
+        chat: input.chat.map(str::to_owned),
+        evidence: input.evidence.map(str::to_owned),
         body: clean(input.body),
         revision: String::new(),
     };
@@ -353,7 +378,39 @@ mod tests {
     use super::*;
 
     fn input<'a>(id: Option<&'a str>, name: &'a str, body: &'a str) -> Input<'a> {
-        Input { id, scope: "global", project_path: None, name, description: "when it matters", ty: "user", body }
+        Input { id, scope: "global", project_path: None, name, description: "when it matters", ty: "user", body, chat: None, by_person: false, evidence: None }
+    }
+
+    /// ppm/336: trust comes from facts the server knows about this write, and archiving keeps it.
+    #[test]
+    fn trust_is_judged_on_each_write_and_survives_archiving() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let first = Input { chat: Some("s-1"), by_person: true, ..input(None, "N", "b") };
+        let (made, ..) = write_tool(root, &first, None).unwrap();
+        assert_eq!((made.trust.as_deref(), made.chat.as_deref()), (Some("person"), Some("s-1")));
+        let gone = archive_tool(root, &made.id, "global", None).unwrap();
+        let back = unarchive_tool(root, &made.id, "global", None).unwrap();
+        for r in [&gone, &back] {
+            assert_eq!((r.trust.as_deref(), r.chat.as_deref()), (Some("person"), Some("s-1")));
+        }
+        let cited = Input { chat: Some("s-2"), evidence: Some("commit:abc1234"), ..input(Some(&made.id), "N", "new") };
+        let (next, ..) = write_tool(root, &cited, Some(&back.revision)).unwrap();
+        assert_eq!((next.trust.as_deref(), next.chat.as_deref(), next.evidence.as_deref()), (Some("checked"), Some("s-2"), Some("commit:abc1234")));
+        let plain = input(Some(&made.id), "N", "newer");
+        let (last, ..) = write_tool(root, &plain, Some(&next.revision)).unwrap();
+        assert_eq!((last.trust.as_deref(), last.chat, last.evidence), (Some("ai"), None, None));
+    }
+
+    #[test]
+    fn an_update_keeps_the_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let dir = ensure_dir(root, "global", None).unwrap();
+        fs::write(dir.join("m-1.md"), "---\nname: N\nsource: ppm\norigin: codex:t\norigin_hash: h1\n---\nb\n").unwrap();
+        let old = read(root, "m-1", "global", None).unwrap().unwrap();
+        let (new, ..) = write_tool(root, &input(Some("m-1"), "N", "c"), Some(&old.revision)).unwrap();
+        assert_eq!((new.origin.as_deref(), new.origin_hash.as_deref()), (Some("codex:t"), Some("h1")));
     }
 
     #[test]
@@ -361,7 +418,7 @@ mod tests {
         let r = Record {
             id: "m-1".into(), scope: "global", name: "true".into(), description: "a: b".into(), ty: "user".into(), source: "ppm".into(),
             created: "2026-12-01T00:00:00Z".into(), updated: "2026-12-01T00:00:00Z".into(), archived: true, origin: Some("codex:t".into()),
-            origin_hash: None, body: "line one\n\nline two".into(), revision: String::new(),
+            origin_hash: None, trust: Some("ai".into()), chat: Some("s-1".into()), evidence: None, body: "line one\n\nline two".into(), revision: String::new(),
         };
         let text = serialize(&r);
         assert!(text.starts_with("---\nname: \"true\"\ndescription: \"a: b\"\ntype: user\nsource: ppm\ncreated: 2026-12-01T00:00:00Z"), "{text}");
