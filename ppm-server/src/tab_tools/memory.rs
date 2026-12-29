@@ -453,12 +453,16 @@ pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args
             return Ok(text_result(&refusal, true));
         }
     }
+    // A Codex, Antigravity or Cursor chat keeps the token of the id it started under.
+    let started = session.to_owned();
+    let chat = crate::api::db(s.clone(), move |db| Ok(super::turn_grants::canonical(db, &started))).await?;
     let writer = Writer {
-        chat: Some(session.to_owned()),
         by_person: {
             use crate::assistant::full_mode::TurnOrigin;
-            matches!(s.chats.any_turn_origin(session), Some(TurnOrigin::Ws | TurnOrigin::Telegram))
+            let origin = s.chats.any_turn_origin(&chat).or_else(|| s.chats.any_turn_origin(session));
+            matches!(origin, Some(TurnOrigin::Ws | TurnOrigin::Telegram))
         },
+        chat: Some(chat),
     };
     let (tool_name, args_owned, project_path) = (tool.to_owned(), args.clone(), project.clone());
     let done = tokio::task::spawn_blocking(move || -> Result<(Value, Option<&'static str>), Refusal> {
@@ -547,6 +551,16 @@ mod tests {
         let updated = write("by-ws", update).await;
         assert!(!updated.starts_with("Not saved"), "an update is never stopped: {updated}");
         assert_eq!(files(), before + 1);
+
+        // A Codex chat keeps the token of the id it started under; the memory names the chat by the id it has now.
+        *s.memory_host.similar_answer.lock().unwrap() = Some(json!([]));
+        crate::api::db(s.clone(), |db| Ok(db.execute_batch("INSERT INTO chat_sessions (id, title, created) VALUES ('old-id','t',0); INSERT INTO codex_sessions (id, thread_id) VALUES ('old-id','thread-id')")?))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.1));
+        s.chats.set_test_origin("__assistant__", "thread-id", Some(TurnOrigin::Ws));
+        let id = id_in(&write("old-id", args.clone()).await);
+        let read = text(&call(&s, "old-id", &json!({}), "memory_read", &json!({"id":id,"scope":"global"})).await.unwrap_or_else(|e| panic!("{}", e.1)));
+        assert!(read.contains("\nchat: thread-id\n") && read.contains("\ntrust: person ("), "{read}");
     }
 
     /// ppm/336: chats look before they assert, and say so when nothing is known.
