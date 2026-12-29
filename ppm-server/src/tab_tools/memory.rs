@@ -21,7 +21,7 @@ const MAX_SEARCH_LIMIT: i64 = 25;
 const READ_CHARS: usize = 8_000;
 const MAX_QUERY_CHARS: usize = 500;
 /// Weak results listed when nothing matches clearly.
-const WEAK_SHOWN: usize = 3;
+const WEAK_SHOWN: usize = 5;
 const MAX_NAME_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 1_000;
 const NO_PROJECT: &str = "This chat has no project, so only the global memory store (scope \"global\") is available.";
@@ -178,6 +178,7 @@ fn format_search_response(query: &str, response: &search::SearchResponse) -> Val
     } else {
         lines.push(format!("No memory clearly matches \"{shown_query}\". The closest, probably unrelated (id · scope · source · score · name — description):"));
         lines.extend(response.results.iter().take(WEAK_SHOWN).map(row));
+        lines.push("If none of these answers it, try search_sessions for what an earlier chat said.".into());
     }
     lines.push("Read one with memory_read(id, scope).".into());
     text_result(&lines.join("\n"), false)
@@ -516,5 +517,26 @@ mod tests {
             text(&fallback)
                 .starts_with("Search mode: keywords only (embedding the query timed out after 3 s).\n")
         );
+    }
+
+    /// A question without an answer says so, keeps the closest five and points at the chat history.
+    #[test]
+    fn no_clear_match_points_to_the_chat_history() {
+        let weak = |n: usize| search::Hit {
+            id: format!("m-{n}"),
+            scope: "global".into(),
+            name: "Voyage".into(),
+            description: "crossing".into(),
+            source: "ppm".into(),
+            score: 1.0,
+            strong: false,
+            coverage: 0.0,
+            z: None,
+        };
+        let response = search::SearchResponse { mode: search::SearchMode::Hybrid, reason: None, results: (1..=8).map(weak).collect() };
+        let out = text(&format_search_response("ocean", &response));
+        assert!(out.contains("No memory clearly matches"), "{out}");
+        assert!(out.contains("m-5") && !out.contains("m-6"), "{out}");
+        assert!(out.contains("search_sessions"), "{out}");
     }
 }

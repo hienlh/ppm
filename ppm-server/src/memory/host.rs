@@ -1008,8 +1008,8 @@ for await (const line of rl) {
         assert_eq!(hits_small[0]["id"], bike_id);
         assert_eq!(hits_small[0]["strong"], false, "below 20 vectors meaning alone is weak");
 
-        // 2. Add 20 more unrelated memories (>= 20 vectors total) and kick again: now z-score >= 4.0 -> strong!
-        for i in 0..20 {
+        // 2. Add 32 more unrelated memories and kick again: now z-score >= 5.5 -> strong!
+        for i in 0..32 {
             write_test_memory(
                 &root,
                 "global",
@@ -1032,7 +1032,7 @@ for await (const line of rl) {
         assert_eq!(res_large["mode"], "hybrid");
         let hits_large = res_large["results"].as_array().unwrap();
         assert_eq!(hits_large[0]["id"], bike_id);
-        assert_eq!(hits_large[0]["strong"], true, "at >=20 vectors z-score >= 4 marks strong");
+        assert_eq!(hits_large[0]["strong"], true, "a z-score >= 5.5 marks a meaning-only hit strong");
 
         // 3. testLocal reuses the same warm child PID; closeLocal tears it down cleanly.
         let pid_before = std::fs::read_to_string(embed_dir.join("last-pid.txt")).unwrap();

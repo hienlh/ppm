@@ -5,9 +5,10 @@
 //
 // `--home` holds a COPY of the notes (`memory/`) and of the local model (`memory-embed/`), never the live data home:
 // the run writes an index and vectors into it. Questions: [{ "n": 1, "queries": { "en": "..." },
-// "expect": [{ "id": "m-1", "marker": "text that answers it" }] | null }]; `null` = no note answers it.
+// "expect": [{ "id": "m-1", "marker": "text that answers it" }] | [] | null }]; `null` = the question has no answer,
+// `[]` = it has one that no note in reach holds (counted, can never hit: see the printed ceiling).
 import { spawn } from "node:child_process";
-import { readFileSync, existsSync, readdirSync, mkdtempSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createInterface } from "node:readline";
@@ -25,19 +26,29 @@ const binary = resolve(need("binary"));
 const home = resolve(need("home"));
 const project = need("project");
 const questions = JSON.parse(readFileSync(need("questions"), "utf8"));
-if ([".ppm", ".ppm-rs"].some((d) => home === join(homedir(), d))) throw new Error("--home must be a scratch copy");
+const real = (p: string) => (existsSync(p) ? realpathSync(p) : p);
+for (const live of [".ppm", ".ppm-rs"].map((d) => real(join(homedir(), d)))) {
+  if (real(home) === live || real(home).startsWith(live + "/")) throw new Error("--home must be a scratch copy");
+}
 
 const LIMIT = 5;
-const WEAK_SHOWN = Number(arg("weak-shown") ?? 3);
+const WEAK_SHOWN = Number(arg("weak-shown") ?? 5);
 const PAGE = 8000;
 
+const childHome = mkdtempSync(join(tmpdir(), "memory-eval-"));
+process.on("exit", () => rmSync(childHome, { recursive: true, force: true }));
 const child = spawn(binary, ["__memory__"], {
   // The server refuses a data home that is also HOME.
-  env: { PATH: process.env.PATH, HOME: mkdtempSync(join(tmpdir(), "memory-eval-")), PPM_RS_HOME: home },
+  env: { PATH: process.env.PATH, HOME: childHome, PPM_RS_HOME: home },
   stdio: ["pipe", "pipe", "inherit"],
 });
-child.on("exit", (code) => {
-  if (code) process.exit(code);
+// Any exit before the table is printed is a failed run, a signal or an early clean exit included.
+let finished = false;
+child.on("exit", (code, signal) => {
+  if (!finished) {
+    console.error(`memory child ended early: code=${code} signal=${signal}`);
+    process.exit(1);
+  }
 });
 const waiting = new Map<number, (v: any) => void>();
 let ready: () => void;
@@ -73,12 +84,13 @@ const bodyOf = (id: string) => {
 const readable = (row: any, marker: string) => {
   const body = bodyOf(row.id);
   if (body === undefined) return false;
-  const at = body.indexOf(marker);
-  if (at < 0) return false;
-  if (at + marker.length <= PAGE) return true;
-  // With matching passages, the answer also counts when it is in the passage or on the page read from its position.
-  if (row.passage?.includes(marker)) return true;
-  return row.offset !== undefined && at >= row.offset && at + marker.length <= row.offset + PAGE;
+  // Every occurrence: a later page or passage may be the one returned.
+  for (let at = body.indexOf(marker); at >= 0; at = body.indexOf(marker, at + 1)) {
+    if (at + marker.length <= PAGE) return true;
+    // With matching passages, the answer also counts when it is in the passage or on the page read from its position.
+    if (row.offset !== undefined && at >= row.offset && at + marker.length <= row.offset + PAGE) return true;
+  }
+  return row.passage?.includes(marker) === true;
 };
 
 const totals: Record<string, { hit: number; of: number; quiet: number; none: number }> = {};
@@ -111,4 +123,8 @@ for (const q of questions) {
 }
 console.log("\ncolumn      answered  quiet-when-no-answer");
 for (const [column, t] of Object.entries(totals)) console.log(`${column.padEnd(12)}${t.hit}/${t.of}      ${t.quiet}/${t.none}`);
+const reachable = questions.filter((q: any) => q.expect?.length).length;
+const answerable = questions.filter((q: any) => q.expect).length;
+console.log(`ceiling: ${reachable}/${answerable} questions have a note that answers them`);
+finished = true;
 child.stdin!.end();

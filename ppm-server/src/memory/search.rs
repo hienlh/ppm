@@ -3,10 +3,10 @@
 //! similarity of current-model, current-revision vectors as `max(v, f) + 0.3 * min(v, f)`
 //! (missing side = 0).
 //!
-//! Strength (`strong` vs `weak`) is computed from two signals:
-//! - rarity-weighted query word coverage (`>= STRONG_COVERAGE = 0.3`), OR
-//! - similarity standing out above the store's distribution (`z >= STRONG_Z = 4.0`, when at least
-//!   `MIN_VECTORS_FOR_Z = 20` current vectors exist and `sd > 0`).
+//! Strength (`strong` vs `weak`), see `is_strong`: a result is a clear match when it holds
+//! `STRONG_COVERAGE` of the rarity-weighted query words and also stands `SUPPORT_Z` above the store's
+//! similarity, or stands `STRONG_Z` above it on meaning alone. A z score needs `MIN_VECTORS_FOR_Z = 20`
+//! current vectors and `sd > 0`; without one the words decide.
 //!
 //! Strong results sort first, then score descending, with stable ties keeping newest-first
 //! (`updated DESC, id`). Archived memories and stale-revision vectors are excluded.
@@ -16,9 +16,19 @@ use rusqlite::{params_from_iter, Connection, OpenFlags};
 use std::{collections::HashMap, path::Path, sync::LazyLock};
 
 /// Share of the query's (rarity-weighted) words a memory must hold to match on words.
-pub(crate) const STRONG_COVERAGE: f64 = 0.3;
-/// How many standard deviations above the store's similarity a memory must stand to match on meaning.
-pub(crate) const STRONG_Z: f64 = 4.0;
+pub(crate) const STRONG_COVERAGE: f64 = 0.7;
+/// How far above the store's similarity such a memory must also stand, when it has a vector.
+pub(crate) const SUPPORT_Z: f64 = 1.5;
+/// Standing this far above the store is a match on meaning alone.
+pub(crate) const STRONG_Z: f64 = 5.5;
+
+/// Whether a result answers the query clearly, or is only the closest the store has.
+fn is_strong(coverage: f64, z: Option<f64>) -> bool {
+    match z {
+        Some(z) => z >= STRONG_Z || (coverage >= STRONG_COVERAGE && z >= SUPPORT_Z),
+        None => coverage >= STRONG_COVERAGE,
+    }
+}
 /// Below this many vectors a z-score says nothing; meaning alone then never makes a strong match.
 pub(crate) const MIN_VECTORS_FOR_Z: usize = 20;
 
@@ -278,7 +288,7 @@ pub(crate) fn search_hybrid(
                 let score = v.max(f) + 0.3 * v.min(f);
                 let coverage = coverage_of(&k);
                 let z = stands_out.get(&k).copied();
-                let strong = coverage >= STRONG_COVERAGE || z.is_some_and(|z| z >= STRONG_Z);
+                let strong = is_strong(coverage, z);
                 scored.push(Hit {
                     id: row.id,
                     scope: row.scope,
@@ -310,7 +320,7 @@ pub(crate) fn search_hybrid(
                     description: row.description,
                     source: row.source,
                     score: f,
-                    strong: coverage_of(&k) >= STRONG_COVERAGE,
+                    strong: is_strong(coverage_of(&k), None),
                     coverage: coverage_of(&k),
                     z: None,
                 });
@@ -444,6 +454,18 @@ mod tests {
         assert_eq!(hybrid.results[0].id, newest, "hybrid mode must keep recency order");
     }
 
+    /// Words shared by topic alone, or a meaning that only stands out a little, are not a clear match.
+    #[test]
+    fn only_a_clear_match_is_called_strong() {
+        assert!(!is_strong(0.45, Some(1.8)), "under half of the words");
+        assert!(!is_strong(1.0, Some(1.38)), "every word, but nothing close in meaning");
+        assert!(!is_strong(0.35, Some(4.33)), "close in meaning, hardly any word");
+        assert!(is_strong(0.83, Some(4.55)));
+        assert!(is_strong(0.7, Some(1.5)));
+        assert!(is_strong(0.0, Some(5.5)), "meaning alone, far above the store");
+        assert!(is_strong(0.7, None) && !is_strong(0.69, None), "no vectors: words decide");
+    }
+
     /// The numbers behind `strong`, for measuring the thresholds.
     #[test]
     fn a_hit_says_what_its_strength_was_judged_on() {
@@ -478,7 +500,7 @@ mod tests {
             "Sailing across deep blue seas.",
         );
         let mut bg = Vec::new();
-        for i in 0..19 {
+        for i in 0..31 {
             bg.push(save(
                 root.path(),
                 &format!("Note {i}"),
@@ -506,18 +528,10 @@ mod tests {
         assert_eq!(small.results[0].id, target_id);
         assert!(!small.results[0].strong, "below 20 vectors, meaning alone must stay weak");
 
-        // Adding the 19th background vector brings total to 20 (>= MIN_VECTORS_FOR_Z):
-        // target has cosine 1.0 vs 19 memories at 0.0 => z = sqrt(19) ≈ 4.36 >= STRONG_Z (4.0)!
-        index::put_vector(
-            root.path(),
-            "global",
-            &bg[18].0,
-            "global",
-            model,
-            &bg[18].1,
-            &[0.0, 1.0],
-        )
-        .unwrap();
+        // With 32 vectors the target has cosine 1.0 vs 31 memories at 0.0 => z = sqrt(31) ≈ 5.57 >= STRONG_Z.
+        for (id, rev) in &bg[18..] {
+            index::put_vector(root.path(), "global", id, "global", model, rev, &[0.0, 1.0]).unwrap();
+        }
         let full = search_hybrid(
             root.path(),
             &keys,
@@ -528,7 +542,7 @@ mod tests {
         .unwrap();
         assert_eq!(full.mode, SearchMode::Hybrid);
         assert_eq!(full.results[0].id, target_id);
-        assert!(full.results[0].strong, "z >= 4.0 over 20 vectors must make semantic hit strong");
+        assert!(full.results[0].strong, "z >= 5.5 must make a meaning-only hit strong");
         assert!((full.results[0].score - 1.0).abs() < 1e-6);
 
         // Both text (f = 1.0) and vector (v = 1.0) fuse to max(1,1) + 0.3 * min(1,1) = 1.3.
