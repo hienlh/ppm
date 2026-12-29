@@ -220,6 +220,12 @@ export function sessionCollabToolResult(output: string): SessionCollabToolResult
   return Object.keys(result).length > 0 ? result : null;
 }
 
+/** The first line of a message, as one short line: what a card shows of what was said. */
+export function messageExcerpt(message: string, max = 140): string {
+  const first = message.split(/\r?\n/).map((l) => l.replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
+  return first.length > max ? `${first.slice(0, max - 1).trimEnd()}…` : first;
+}
+
 /** Why a wait ended without a reply, in words. */
 export function waitEndedText(reply: Extract<SessionWaitOutcome, { replied: false }>): string {
   if (reply.reason === "waiting_for_user") {

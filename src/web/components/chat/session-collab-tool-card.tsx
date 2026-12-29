@@ -4,7 +4,7 @@
  * came or why none did, a hand-off nobody waits on as "sent · awaiting reply", and an Open button
  * that takes the user to that session. `session_status` lists each session it asked about.
  */
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { CheckCircle2, MessageSquare, Search, UserPlus } from "@/lib/icons";
 import type { ToolStatus } from "@/lib/tool-status";
 import { ToolLine, statusWord } from "./tool-line";
@@ -12,6 +12,7 @@ import { CardChevron, CardStatusIcon, useClaudeCodeLook } from "./classic/status
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { useSessionListStore } from "@/stores/session-list-store";
+import { useProjectRef } from "@/stores/session-list-sync-triggers";
 import { openLinkedSession, providerLabel, stopWaiting } from "@/lib/session-collab-client";
 import {
   routedToText, sentAwaitingReply, sessionCollabCardState, sessionCollabToolResult, sessionStatusText, stoppedCallText, waitEndedText,
@@ -23,6 +24,7 @@ import type { SessionStatus } from "../../../shared/session-collab";
 import { isAssistantProject } from "../../../shared/assistant-project";
 import { MarkdownContent } from "./message-markdown";
 import { ProviderBadge } from "./provider-selector";
+import { SendTarget } from "./session-collab-send-target";
 import { useAgentSessionContext } from "./agent-session-context";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { modelDisplayName } from "@/lib/model-display-name";
@@ -89,6 +91,11 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const open = (sessionId: string, provider: string | undefined, name?: string, turnId?: string) => {
     if (targetProject) void openLinkedSession({ projectName: targetProject, providerId: provider ?? "", sessionId, title: name, turnId });
   };
+  // A target the session list has not loaded yet has no title to show: ask the store for its project's list.
+  const targetRef = useProjectRef(targetId && !title ? targetProject ?? undefined : undefined);
+  useEffect(() => { if (targetRef) void useSessionListStore.getState().ensure(targetRef); }, [targetRef]);
+  // A message still out (waiting for the reply, or handed to the tool): who it went to and what it said.
+  const targetLine = call.tool === "send_to_session" && (waiting || state === "running") && !!call.message;
 
   const lineMeta = [
     sent ? <span key="sent" className="max-md:hidden" data-collab-sent="">sent · awaiting reply</span> : null,
@@ -100,11 +107,19 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   // "Sent · awaiting reply" sits beside the title from md up and only under it on a phone: counting it on a wide screen
   // drew an empty block under the line that pushed the row off its centre.
   const sentUnder = sent && isMobile;
-  const hasUnder = waiting || sentUnder || !!result?.routed || (isError && !!rawText) || (!!reply && !reply.replied) || stopped || !!reply?.replied;
+  const hasUnder = targetLine || waiting || sentUnder || !!result?.routed || (isError && !!rawText) || (!!reply && !reply.replied) || stopped || !!reply?.replied;
 
   // What stays in sight under the header whether or not the card is open.
   const under = hasUnder && (
     <div className={classic ? "space-y-2 px-2.5 pb-2" : "tl-below"}>
+      {targetLine && call.tool === "send_to_session" && (
+        <SendTarget
+          title={title ?? (targetId ? `Chat ${targetId.slice(0, 8)}` : "Chat")}
+          project={routedProject ? null : targetProject}
+          message={call.message}
+          onOpen={targetId ? () => open(targetId, providerId, title) : undefined}
+        />
+      )}
       {waiting && (
         <WaitingLine
           // A create's new session is not known until it answers: Stop waiting then ends every wait of this chat.

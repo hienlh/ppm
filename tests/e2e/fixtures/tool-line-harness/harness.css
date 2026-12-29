@@ -1,0 +1,3 @@
+/* The app's stylesheet, plus the source folder to scan for Tailwind classes (the harness's own root is this folder). */
+@import "../../../../src/web/styles/globals.css";
+@source "../../../../src/web";
