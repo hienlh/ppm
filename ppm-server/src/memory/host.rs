@@ -517,12 +517,17 @@ struct ClientInner {
 pub(crate) struct MemoryHostClient {
     seq: Arc<AtomicU64>,
     inner: Arc<Mutex<ClientInner>>,
+    /// Stands for the memory child, which a test binary cannot start.
+    #[cfg(test)]
+    pub(crate) similar_answer: Arc<std::sync::Mutex<Option<Value>>>,
 }
 
 impl Default for MemoryHostClient {
     fn default() -> Self {
         Self {
             seq: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            similar_answer: Default::default(),
             inner: Arc::new(Mutex::new(ClientInner {
                 running: None,
                 generation: 0,
@@ -817,6 +822,10 @@ impl MemoryHostClient {
     }
 
     pub(crate) async fn similar(&self, s: &Server, ai: &Value, args: Value) -> Result<Value, String> {
+        #[cfg(test)]
+        if let Some(answer) = self.similar_answer.lock().unwrap().clone() {
+            return Ok(answer);
+        }
         self.request_with_ai(s, ai, "similar", args, Duration::from_millis(DEFAULT_DEADLINE_MS)).await
     }
 

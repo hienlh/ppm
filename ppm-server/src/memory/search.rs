@@ -29,7 +29,6 @@ fn is_strong(coverage: f64, z: Option<f64>) -> bool {
         None => coverage >= STRONG_COVERAGE,
     }
 }
-/// Characters of a long note's matching part a result shows.
 /// A new memory this close to a stored one is taken for the same fact. Measured on 553 PPM memories: 8 pairs reach it,
 /// some true copies and some neighbours on one subject, so the writer may insist (ppm/336).
 pub(crate) const DUPLICATE_COSINE: f64 = 0.96;
@@ -71,6 +70,7 @@ pub(crate) fn similar(root: &Path, keys: &[String], name: &str, vector: Option<(
     Ok(found.into_iter().take(3).map(|f| f.1).collect())
 }
 
+/// Characters of a long note's matching part a result shows.
 pub(crate) const PASSAGE_SHOWN: usize = 300;
 /// Below this many vectors a z-score says nothing; meaning alone then never makes a strong match.
 pub(crate) const MIN_VECTORS_FOR_Z: usize = 20;

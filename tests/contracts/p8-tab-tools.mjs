@@ -172,7 +172,26 @@ await runPaired("AI tab tools",async kit=>{
     return {status,error:body.error,isError:body.result?.isError===true,text:body.result?.content?.map(b=>b.text).join("\n")};
   };
   const shown=r=>({...r,text:r.text?.replace(/\bm-[0-9a-f]{8}\b/g,"MID").replace(/\b[0-9a-f]{12}\b/g,"REV")});
-  const memory=async(label,name,args)=>{const r=await tool(name,args);rec("memory: "+label,shown(r));return r;};
+  // ppm-rs alone tells a reader how far to trust a memory a chat wrote and which chat that was (deviation): both lines are
+  // checked here and left out of the comparison.
+  const TRUST_LINES=/^(?:trust|chat): .*\n/gm;
+  const written=new Set();
+  const untrusted=(args,r)=>{
+    if(label!=="rust"||r.isError)return r;
+    const head=r.text.split("\n---\n")[0];
+    if(written.has(args.id)){
+      assert.ok(head.includes("\ntrust: ai (the AI's own statement: check it before relying on it)"),r.text);
+      assert.ok(head.includes("\nchat: "+first.migrated),r.text);
+    }else assert.ok(!/^(trust|chat): /m.test(head),r.text);
+    return {...r,text:r.text.replace(TRUST_LINES,"")};
+  };
+  const memory=async(step,name,args)=>{
+    const r=await tool(name,args);
+    const made=name==="memory_write"&&!r.isError&&r.text.match(/Created memory (m-[0-9a-f]{8})/);
+    if(made)written.add(made[1]);
+    rec("memory: "+step,shown(name==="memory_read"?untrusted(args,r):r));
+    return r;
+  };
   const idOf=r=>r.text.match(/memory (m-[0-9a-f]{8})/)[1];
   const revOf=r=>r.text.match(/revision: ([0-9a-f]{12})/)?.[1]??r.text.match(/at revision ([0-9a-f]{12})/)[1];
   const listed=(await mcp(secret,list))[1];

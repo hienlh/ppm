@@ -276,10 +276,13 @@ fn read_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Res
     if let Some(trust) = &record.trust {
         let meaning = match trust.as_str() {
             store::TRUST_PERSON => "saved in a turn the user sent; the wording may be the AI's".to_owned(),
-            store::TRUST_CHECKED => format!("cites {}, which PPM found", record.evidence.as_deref().unwrap_or("something")),
+            store::TRUST_CHECKED => "cites evidence PPM found".to_owned(),
             _ => "the AI's own statement: check it before relying on it".to_owned(),
         };
         head.push(format!("trust: {trust} ({meaning})"));
+    }
+    if let Some(evidence) = &record.evidence {
+        head.push(format!("evidence: {evidence}"));
     }
     if let Some(chat) = &record.chat {
         head.push(format!("chat: {chat}"));
@@ -444,9 +447,7 @@ pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args
             Err(msg) => text_result(&msg, true),
         });
     }
-    let root = crate::storage::data_home()
-        .map_err(|e| Failure(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("PPM memory is unavailable right now: {e}")))?
-        .join("memory");
+    let root = s.home.join("memory");
     if tool == "memory_write" {
         if let Some(refusal) = repeats(s, ai, project.as_deref(), args).await {
             return Ok(text_result(&refusal, true));
@@ -502,6 +503,50 @@ mod tests {
     }
     fn text(v: &Value) -> String {
         v["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    /// The real tool path: who sent the running turn decides the trust, and a memory like the new one stops the save.
+    #[tokio::test]
+    async fn a_call_takes_trust_from_the_turn_and_refuses_a_repeat() {
+        use crate::assistant::full_mode::TurnOrigin;
+        let home = root();
+        let s = crate::test_server(home.path());
+        let args = json!({"scope":"global","name":"N","description":"d","type":"user","body":"b"});
+        let write = |session: &'static str, args: Value| {
+            let s = s.clone();
+            async move { text(&call(&s, session, &json!({}), "memory_write", &args).await.unwrap_or_else(|e| panic!("{}", e.1))) }
+        };
+        let files = || std::fs::read_dir(home.path().join("memory/global")).map_or(0, |d| d.filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "md"))).count());
+        let id_in = |said: &str| said.split_whitespace().find(|w| w.starts_with("m-")).unwrap().to_owned();
+        *s.memory_host.similar_answer.lock().unwrap() = Some(json!([]));
+        for (session, origin, trust) in [
+            ("by-ws", Some(TurnOrigin::Ws), "person"),
+            ("by-telegram", Some(TurnOrigin::Telegram), "person"),
+            ("by-chat", Some(TurnOrigin::Session), "ai"),
+            ("by-nobody", None, "ai"),
+        ] {
+            s.chats.set_test_origin("__assistant__", session, origin);
+            let id = id_in(&write(session, args.clone()).await);
+            let read = text(&call(&s, session, &json!({}), "memory_read", &json!({"id":id,"scope":"global"})).await.unwrap_or_else(|e| panic!("{}", e.1)));
+            assert!(read.contains(&format!("\ntrust: {trust} (")) && read.contains(&format!("\nchat: {session}\n")), "{session}: {read}");
+        }
+        let before = files();
+        *s.memory_host.similar_answer.lock().unwrap() = Some(json!([{"id":"m-0000abcd","scope":"global","name":"Old"}]));
+        let refused = write("by-ws", args.clone()).await;
+        assert!(refused.starts_with("Not saved") && refused.contains("m-0000abcd"), "{refused}");
+        assert_eq!(files(), before, "a repeat writes no file");
+        let mut again = args.clone();
+        again["new_anyway"] = json!(true);
+        let id = id_in(&write("by-ws", again).await);
+        assert_eq!(files(), before + 1);
+        let read = text(&call(&s, "by-ws", &json!({}), "memory_read", &json!({"id":id,"scope":"global"})).await.unwrap_or_else(|e| panic!("{}", e.1)));
+        let revision = read.lines().find_map(|l| l.strip_prefix("revision: ")).unwrap();
+        let mut update = args.clone();
+        update["id"] = json!(id);
+        update["revision"] = json!(revision);
+        let updated = write("by-ws", update).await;
+        assert!(!updated.starts_with("Not saved"), "an update is never stopped: {updated}");
+        assert_eq!(files(), before + 1);
     }
 
     /// ppm/336: chats look before they assert, and say so when nothing is known.
@@ -587,7 +632,11 @@ mod tests {
         let mut cited = args("cited");
         cited["evidence"] = json!("file:a.txt");
         let read = save(cited, &Writer::default()).unwrap();
-        assert!(read.contains("trust: checked (cites file:a.txt"), "{read}");
+        assert!(read.contains("trust: checked (cites evidence PPM found") && read.contains("evidence: file:a.txt"), "{read}");
+        let mut both = args("cited by a person");
+        both["evidence"] = json!("file:a.txt");
+        let read = save(both, &Writer { chat: None, by_person: true }).unwrap();
+        assert!(read.contains("trust: person (") && read.contains("evidence: file:a.txt"), "{read}");
         let mut missing = args("missing");
         missing["evidence"] = json!("file:gone.txt");
         assert!(save(missing, &Writer::default()).unwrap_err().contains("was not found"));
