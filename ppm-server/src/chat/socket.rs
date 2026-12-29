@@ -17491,3 +17491,21 @@ fn account_status_wait_preserves_reason_and_reset() {
     assert_eq!(event["phase"], "waiting");
     assert_eq!(event["message"], "Waiting for an account: all held until 14:00");
 }
+
+/// A database change's card follows the origin of the turn that asks it, not a quiet flag an earlier turn left on the
+/// chat: an internal turn's cards are shown in the chat only, any other turn's are heard by the Assistant and Telegram.
+#[cfg(test)]
+#[tokio::test]
+async fn a_database_card_follows_the_asking_turns_origin_not_a_flag_an_earlier_turn_left() {
+    use crate::assistant::full_mode::TurnOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = crate::test_server(tmp.path());
+    for (origin, quiet) in [(TurnOrigin::Internal, true), (TurnOrigin::Ws, false), (TurnOrigin::Telegram, false)] {
+        let sid = format!("quiet-flag-{origin:?}");
+        s.chats.set_test_origin("demo", &sid, Some(origin));
+        let handle = s.chats.handle(&format!("demo/{sid}")).expect("a registered chat");
+        handle.cards.lock().unwrap().quiet = !quiet;
+        assert!(s.chats.show_db_card("demo", &sid, json!({"requestId": "r1", "tool": "ppm:db_execute"}), true), "{origin:?}");
+        assert_eq!(handle.cards.lock().unwrap().quiet, quiet, "{origin:?}");
+    }
+}
