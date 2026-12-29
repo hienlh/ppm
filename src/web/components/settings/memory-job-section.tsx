@@ -117,11 +117,12 @@ export function MemoryJobSection() {
             if (ids.join() !== config.excludedSessions.join()) save({ excludedSessions: ids });
           }}
         />
+        <span className="block text-xs text-muted-foreground">A fork of a chat listed here is not skipped by itself: add the fork's id too.</span>
       </label>
 
       <p className="text-xs text-muted-foreground">
         {job.lastDay ? `Last run ${job.lastDay}` : "Not run yet"}
-        {last ? ` · ${last.calls} model calls, ${last.proposed} proposed, ${last.saved} saved, ${last.dropped} dropped by the secret scan` : ""}
+        {last ? ` · ${last.calls} model calls, ${last.proposed} proposed, ${last.saved} saved, ${last.dropped} dropped by the secret scan,  skipped after failing` : ""}
         {` · $${job.spentUsd.toFixed(2)} spent today`}
         {last?.stopped ? ` · ${last.stopped}` : ""}
       </p>

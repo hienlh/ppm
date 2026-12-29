@@ -111,6 +111,9 @@ pub(crate) async fn run(s: &Server, deps: &Deps) -> Result<Report, String> {
     let state = state::open(&s.home)?;
     save::reconcile(s, &state).await?;
     state.forget_old(deps.now)?;
+    // Written before anything is sent, so a run that dies is not repeated every ten minutes; not written when the job
+    // could not start, so it runs the same day once the scanner is installed.
+    state.set("last_day", &deps.day)?;
     let found = collect::turns(s, &config, &state).await?;
     for (turn, why) in &found.marked {
         state.mark(&turn.0, &turn.1, why, deps.now)?;
@@ -121,6 +124,8 @@ pub(crate) async fn run(s: &Server, deps: &Deps) -> Result<Report, String> {
     let model = crate::api::db(s.clone(), |db| Ok(crate::learn::settings::read(db).model)).await.map_err(|e| e.1)?;
     let mut report = Report::default();
     let mut new_ids = Vec::new();
+    // Failed calls since the last one that answered.
+    let mut failures = 0;
     let total = found.turns.len();
     for (at, turn) in found.turns.into_iter().enumerate() {
         let room = ENTRIES_PER_DAY - state.entries_on(&deps.day)?;
@@ -160,24 +165,35 @@ pub(crate) async fn run(s: &Server, deps: &Deps) -> Result<Report, String> {
             .await;
         let entries = match answer {
             Ok(done) => {
-                let cost = done.cost_usd.unwrap_or_else(|| one_shot::estimate_usd(&model, done.input_tokens as f64, done.output_tokens as f64));
+                failures = 0;
+                // A CLI that gives no price answers zero.
+                let cost = done.cost_usd.filter(|c| *c > 0.0).unwrap_or_else(|| one_shot::estimate_usd(&model, done.input_tokens as f64, done.output_tokens as f64));
                 state.spend(&deps.day, cost - reserve)?;
                 review::parse(&done.text)
             }
-            Err(e) if turn_is_the_problem(&e) => None,
-            Err(e) => {
-                // The call may never have reached the model: give the money back unless tokens are known.
-                let cost = e.usage.map_or(0.0, |(i, o)| one_shot::estimate_usd(&model, i as f64, o as f64));
-                state.spend(&deps.day, cost - reserve)?;
+            Err(e) if never_sent(&e) => {
+                state.spend(&deps.day, -reserve)?;
                 report.stopped = Some(format!("The model could not be reached ({}).", e.code));
                 report.left = (total - at) as u64;
                 break;
+            }
+            // The model may have run, so the money held for the call stays spent.
+            Err(e) => {
+                log_warn!("memory-job", "model call: {}", e.code);
+                failures += 1;
+                None
             }
         };
         let Some(mut entries) = entries else {
             if state.failed(&turn.session, &turn.turn, &deps.day)? >= TURN_TRIES {
                 state.mark(&turn.session, &turn.turn, "skipped", deps.now)?;
                 report.skipped += 1;
+            }
+            // Two in a row is more likely a broken CLI or network than two bad turns.
+            if failures >= 2 {
+                report.stopped = Some("Two model calls in a row failed.".into());
+                report.left = (total - at - 1) as u64;
+                break;
             }
             continue;
         };
@@ -192,14 +208,14 @@ pub(crate) async fn run(s: &Server, deps: &Deps) -> Result<Report, String> {
             new_ids.push(id);
         }
     }
-    save::card(s, &state, &deps.day, &new_ids, report.left, deps.now).await?;
+    save::card(s, &state, &deps.day, &new_ids, &report, deps.now).await?;
     state.set("status", &serde_json::to_string(&report).unwrap_or_default())?;
     Ok(report)
 }
 
-/// An answer about this one turn, not about reaching the model at all.
-fn turn_is_the_problem(e: &OneShotError) -> bool {
-    e.code == "PROVIDER_ERROR" && e.message.to_lowercase().contains("too long")
+/// Refused before any model ran, whatever the turn was.
+fn never_sent(e: &OneShotError) -> bool {
+    matches!(e.code, "NO_ACCOUNT" | "RATE_LIMITED" | "PROVIDER_UNAVAILABLE")
 }
 
 /// Whether to run now: after nine, not yet today, and either nothing is running or it is past noon.
@@ -228,8 +244,6 @@ async fn tick(s: &Server) -> Result<(), String> {
     if !due(now.hour(), state.get("last_day")?.as_deref() == Some(day.as_str()), running) {
         return Ok(());
     }
-    // Written before the run, so a run that dies is not repeated every ten minutes.
-    state.set("last_day", &day)?;
     drop(state);
     let ai: Value = crate::api::db(s.clone(), |db| Ok(crate::chat::prepare::config(db)?)).await.map_err(|e| e.1).unwrap_or_else(|_| json!({}));
     let deps = Deps {

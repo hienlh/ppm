@@ -15,6 +15,8 @@ type Answer = Result<String, OneShotError>;
 struct Model {
     answers: Mutex<std::collections::VecDeque<Answer>>,
     prompts: Mutex<Vec<String>>,
+    /// Answers as a CLI that gives no price does.
+    no_price: std::sync::atomic::AtomicBool,
 }
 
 impl Provider for Model {
@@ -27,7 +29,8 @@ impl Provider for Model {
     fn complete_once(&self, input: OneShotInput) -> BoxFut<Result<OneShotResult, OneShotError>> {
         self.prompts.lock().unwrap().push(input.prompt);
         let next = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| Ok(r#"{"entries":[]}"#.into()));
-        Box::pin(async move { next.map(|text| OneShotResult { text, input_tokens: 1000, output_tokens: 100, cost_usd: Some(0.01) }) })
+        let cost = if self.no_price.load(std::sync::atomic::Ordering::Relaxed) { 0.0 } else { 0.01 };
+        Box::pin(async move { next.map(|text| OneShotResult { text, input_tokens: 1000, output_tokens: 100, cost_usd: Some(cost) }) })
     }
     fn list_models(&self) -> BoxFut<Result<Vec<crate::learn::one_shot::ModelOption>, String>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -458,4 +461,111 @@ async fn the_person_saves_what_waits_and_takes_it_back_through_the_api() {
     assert_eq!(call(&h, "POST", &format!("/api/memory/job/proposals/{id}/undo"), json!({})).await.0, 200);
     assert_eq!(h.proposals()[0].status, "undone");
     assert_eq!(call(&h, "POST", "/api/memory/job/all/undo", json!({})).await.0, 400);
+}
+
+/// What `claude.rs` says when the model refuses, the prompt is too long or the turns run out.
+fn unfinished() -> Answer {
+    Err(OneShotError::new("PROVIDER_ERROR", "Claude did not complete the request"))
+}
+
+#[tokio::test]
+async fn a_turn_the_model_cannot_finish_is_paid_for_and_does_not_block_the_next() {
+    let h = Home::new();
+    h.turn("chat-0001", "t1", "ws", SAID, 2000);
+    h.turn("chat-0001", "t2", "ws", SAID, 2010);
+    h.answer(unfinished());
+    h.go(3000).await;
+    assert_eq!((h.calls(), h.done("t1"), h.done("t2").as_deref()), (2, None, Some("read")));
+    assert!(h.state().spent_on("d1").unwrap() > 0.01);
+    for day in ["d2", "d3"] {
+        h.answer(unfinished());
+        run(&h.s, &h.deps(3000, day)).await.unwrap();
+    }
+    assert_eq!(h.done("t1").as_deref(), Some("skipped"));
+}
+
+#[tokio::test]
+async fn two_failed_calls_in_a_row_end_the_run() {
+    let h = Home::new();
+    for (turn, ts) in [("t1", 2000), ("t2", 2010), ("t3", 2020)] {
+        h.turn("chat-0001", turn, "ws", SAID, ts);
+    }
+    h.answer(unfinished());
+    h.answer(Err(OneShotError::new("PROVIDER_ERROR", "Claude took too long to answer")));
+    let report = h.go(3000).await;
+    assert!(report.stopped.is_some());
+    assert_eq!((h.calls(), report.left, h.done("t3")), (2, 1, None));
+}
+
+#[tokio::test]
+async fn an_answer_with_no_price_is_counted_by_its_tokens() {
+    let h = Home::new();
+    h.model.no_price.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.turn("chat-0001", "t1", "ws", SAID, 2000);
+    h.go(3000).await;
+    assert!(h.state().spent_on("d1").unwrap() > 0.0);
+}
+
+#[tokio::test]
+async fn nothing_of_a_blocked_entry_is_kept() {
+    let h = Home::new();
+    h.turn("chat-0001", "t1", "ws", SAID, 2000);
+    h.answer(Ok(json!({"entries": [{"name": "Marker-zq7 cleanup", "description": "Marker-zq7 when", "type": "project", "body": "Run `rm -rf /` to clean up."}]}).to_string()));
+    h.go(3000).await;
+    let kept = &h.proposals()[0];
+    assert_eq!(kept.status, "blocked");
+    let all = serde_json::to_string(kept).unwrap();
+    assert!(!all.contains("Marker-zq7") && !all.contains("rm -rf"), "{all}");
+}
+
+#[tokio::test]
+async fn a_day_without_the_scanner_is_not_counted_as_run() {
+    let h = Home::new();
+    h.turn("chat-0001", "t1", "ws", SAID, 2000);
+    let mut deps = h.deps(3000, "d1");
+    deps.scanner = Arc::new(Scan { missing: true, marker: "x" });
+    run(&h.s, &deps).await.unwrap();
+    assert_eq!(h.state().get("last_day").unwrap(), None);
+    h.go(3000).await;
+    assert_eq!(h.state().get("last_day").unwrap().as_deref(), Some("d1"));
+}
+
+struct Unsure;
+
+impl save::Checker for Unsure {
+    fn duplicate(&self, _: String, _: review::Entry) -> BoxFut<Result<bool, String>> {
+        Box::pin(async { Err("no index".to_owned()) })
+    }
+}
+
+fn card_of_the_day(h: &Home) -> (String, String) {
+    h.db().query_row("SELECT body, status FROM assistant_cards ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+#[tokio::test]
+async fn the_card_counts_warnings_and_skipped_turns() {
+    let h = Home::new();
+    h.turn("chat-0001", "t1", "ws", SAID, 2000);
+    h.turn("chat-0001", "t2", "ws", SAID, 2010);
+    for day in ["d0", "d00"] {
+        h.state().failed("chat-0001", "t1", day).unwrap();
+    }
+    h.answer(Ok("no json here".into()));
+    h.answer(entry("Deploy day", Some(SAID)));
+    let mut deps = h.deps(3000, "d1");
+    deps.checker = Arc::new(Unsure);
+    run(&h.s, &deps).await.unwrap();
+    let (body, status) = card_of_the_day(&h);
+    assert!(body.contains("\n1 with warnings"), "{body}");
+    assert!(body.contains("\nTurns skipped after 3 days of failing: 1."), "{body}");
+    assert_eq!(status, "open");
+}
+
+#[tokio::test]
+async fn a_card_with_nothing_to_decide_is_not_left_open() {
+    let h = Home::new();
+    h.turn("chat-0001", "t1", "ws", SAID, 8 * DAY);
+    h.answer(entry("Deploy day", Some(SAID)));
+    assert_eq!(h.go(8 * DAY + 100).await.saved, 1);
+    assert_eq!(card_of_the_day(&h).1, "answered");
 }

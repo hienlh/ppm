@@ -1,6 +1,6 @@
 //! Proposals: kept, saved into memory, taken back, and shown on one card a day.
 
-use super::{clean, collect::Turn, review, state::State, Deps};
+use super::{clean, collect::Turn, review, state::State, Deps, Report, TURN_TRIES};
 use crate::assistant::card_store::{self, NewCardRow};
 use crate::assistant::telegram::ports::BoxFut;
 use crate::memory::store;
@@ -36,15 +36,6 @@ pub(crate) async fn propose(s: &Server, state: &State, deps: &Deps, turn: &Turn,
         for field in [&mut entry.name, &mut entry.description, &mut entry.body] {
             *field = clean::clean(s, &turn.session, field);
         }
-        let mut warnings = Vec::new();
-        match deps.checker.duplicate(turn.project_path.clone(), entry.clone()).await {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(e) => {
-                log_warn!("memory-job", "duplicate check: {e}");
-                warnings.push("Not checked against what memory already holds.".to_owned());
-            }
-        }
         let quote = input.confirmed(entry.quote.as_deref());
         let project = turn.project_path.clone();
         let evidence = match entry.evidence.clone() {
@@ -62,7 +53,19 @@ pub(crate) async fn propose(s: &Server, state: &State, deps: &Deps, turn: &Turn,
         };
         let hits = crate::learn::lint::lint(&lesson, &[]);
         let blocked = hits.iter().any(|h| h.code == "secret" || h.code == "hard_limit");
-        warnings.extend(hits.into_iter().map(|h| h.reason));
+        // A reason can quote the text it refused, so a blocked entry keeps the codes only.
+        let mut warnings: Vec<String> = hits.into_iter().map(|h| if blocked { h.code.to_owned() } else { h.reason }).collect();
+        // A blocked entry goes nowhere, the duplicate check's embedding call included.
+        if !blocked {
+            match deps.checker.duplicate(turn.project_path.clone(), entry.clone()).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    log_warn!("memory-job", "duplicate check: {e}");
+                    warnings.insert(0, "Not checked against what memory already holds.".to_owned());
+                }
+            }
+        }
         ready.push((entry, quote, evidence, warnings, blocked));
     }
     let db = state.db();
@@ -70,7 +73,8 @@ pub(crate) async fn propose(s: &Server, state: &State, deps: &Deps, turn: &Turn,
     let mut ids = Vec::new();
     for (entry, quote, evidence, warnings, blocked) in ready {
         // A blocked entry's text is not kept.
-        let body = if blocked { String::new() } else { entry.body };
+        let kept = |text: String| if blocked { String::new() } else { text };
+        let (name, description, body) = (kept(entry.name), kept(entry.description), kept(entry.body));
         let n = tx
             .execute(
                 "INSERT OR IGNORE INTO proposals(session,turn,project,project_path,name,description,ty,body,quote,evidence,warnings,status,created,day,decided)
@@ -80,12 +84,12 @@ pub(crate) async fn propose(s: &Server, state: &State, deps: &Deps, turn: &Turn,
                     turn.turn,
                     turn.project,
                     turn.project_path,
-                    entry.name,
-                    entry.description,
+                    name,
+                    description,
                     entry.ty,
                     body,
                     quote.filter(|_| !blocked),
-                    evidence,
+                    evidence.filter(|_| !blocked),
                     serde_json::to_string(&warnings).unwrap_or_default(),
                     if blocked { "blocked" } else { "proposed" },
                     deps.now,
@@ -196,20 +200,28 @@ pub(crate) async fn undo(s: &Server, state: &State, id: i64, now: i64) -> Result
 }
 
 /// One card for the day's new proposals.
-pub(crate) async fn card(s: &Server, state: &State, day: &str, ids: &[i64], left: u64, now: i64) -> Result<(), String> {
+pub(crate) async fn card(s: &Server, state: &State, day: &str, ids: &[i64], report: &Report, now: i64) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
     }
     let mut names = Vec::new();
+    let mut warned = 0;
     for id in ids {
         if let Some(p) = state.proposal(*id)? {
+            warned += usize::from(p.status == "proposed" && !p.warnings.is_empty());
             names.push(format!("- {}{}", p.name, if p.status == "saved" { " (saved)" } else { "" }));
         }
     }
     let waiting = state.proposals(Some("proposed"), 1000)?.len();
     let mut body = format!("{}\n\n{waiting} waiting for you in Settings → Memory.", names.join("\n"));
-    if left > 0 {
-        body.push_str(&format!("\nFinished turns not read yet: {left}."));
+    if warned > 0 {
+        body.push_str(&format!("\n{warned} with warnings: read them there before saving."));
+    }
+    if report.skipped > 0 {
+        body.push_str(&format!("\nTurns skipped after {TURN_TRIES} days of failing: {}.", report.skipped));
+    }
+    if report.left > 0 {
+        body.push_str(&format!("\nFinished turns not read yet: {}.", report.left));
     }
     if let Some(ts) = state.get("lost_before")?.and_then(|t| t.parse::<i64>().ok()) {
         let date = chrono::DateTime::from_timestamp_millis(ts).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
@@ -228,6 +240,10 @@ pub(crate) async fn card(s: &Server, state: &State, day: &str, ids: &[i64], left
     if let Some(card) = card {
         state.set("card", card["id"].as_str().unwrap_or(""))?;
         card_store::announce(s, &card, true, "created").await;
+    }
+    // A card whose entries were all saved asks for nothing.
+    if waiting == 0 {
+        close_card(s, state, now).await?;
     }
     Ok(())
 }
