@@ -451,13 +451,13 @@
   {
     "name": "memory_search",
     "title": "Search PPM memory",
-    "description": "Search the memories PPM keeps for this project and for every project, shared by Claude, Codex and Antigravity. Call it before you start work that may repeat something learned earlier (a preference of the user, a convention, a trap of this codebase), and when the chat's memory list says more were not listed. Answers one compact row per memory (id, scope, source, score, name, description); read the body with memory_read.",
+    "description": "Search the memories PPM keeps for this project and for every project, shared by Claude, Codex and Antigravity. Call it before you start work that may repeat something learned earlier (a preference of the user, a convention, a trap of this codebase), and when the chat's memory list says more were not listed. Search with a few English keywords naming the subject, not a whole sentence; if that does not find it, call once more with keywords in the user's language. Answers one compact row per memory (id, scope, source, score, name, description); read the body with memory_read.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "query": {
           "type": "string",
-          "description": "What you are looking for, in words or by meaning."
+          "description": "A few English keywords naming the subject, not a sentence (e.g. \"deploy rollback\")."
         },
         "scope": {
           "type": "string",
