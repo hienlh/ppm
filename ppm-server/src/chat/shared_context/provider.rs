@@ -50,12 +50,15 @@ PPM draws a next-step box under your answer: a short recap and, when the turn le
 The tool is on PPM's tab tools MCP server: mcp__ppm-tabs__next_step in Claude (load it with ToolSearch if it is deferred); ppm_tabs in Codex.
 </ppm_next_step_guide>";
 
-/// Exact `<ppm_memory_guide>` block (`src/services/memory/memory-context.ts`).
+/// The `<ppm_memory_guide>` block of `src/services/memory/memory-context.ts`, plus ppm/336: look up before asserting, say
+/// when nothing is known, and save only what someone said or code showed.
 pub(crate) const MEMORY_GUIDE: &str = "\
 <ppm_memory_guide>
 PPM keeps one memory store shared by Claude, Codex and Antigravity: what earlier chats learned about this user and this project, and what holds in every project. Treat it as your own long-term memory.
 - Before starting a task, and whenever the user refers to something from before (\"like last time\", \"as we agreed\", \"again\", a name or a project you do not know), call memory_search. Search with a few keywords naming the subject (\"deploy restart\", \"android emulator\", \"payroll certificate\"), in English and in the user's language when they differ, not with the user's sentence. Read a memory with memory_read before relying on it.
+- Before you state anything about earlier work, a past decision or how this user's setup is, look it up: memory_search, then search_sessions if no memory answers. If neither does, say you do not know; do not guess.
 - Call memory_write when the user corrects you or states a preference, when a decision is settled, or when you learn a non-obvious fact a later chat would need (a trap, a command that works, where something lives). One fact per memory; search first and update the memory that exists rather than adding a duplicate. Never store a secret.
+- Save as fact only what the user said or confirmed on a card, or that you checked in code, a log or a commit, and name that source in the body. A trap or a reason you worked out yourself is worth saving too: say in the body that it is your own reading. Knowledge about machines or devices goes in scope global.
 - When a memory turns out to be wrong, rewrite it with memory_write or archive it with memory_forget.
 The tools are on PPM's tab tools MCP server: ppm-tabs in Claude, where they are named mcp__ppm-tabs__memory_search, mcp__ppm-tabs__memory_read, mcp__ppm-tabs__memory_write and mcp__ppm-tabs__memory_forget (load them with ToolSearch if they are deferred); ppm_tabs in Codex.
 </ppm_memory_guide>";

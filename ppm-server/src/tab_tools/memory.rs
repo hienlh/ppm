@@ -20,6 +20,8 @@ const MAX_SEARCH_LIMIT: i64 = 25;
 /// Characters of a memory's body one `memory_read` returns.
 const READ_CHARS: usize = 8_000;
 const MAX_QUERY_CHARS: usize = 500;
+/// Past this many characters a saved body gets a hint to split it.
+const LONG_BODY_CHARS: usize = 4_000;
 /// Weak results listed when nothing matches clearly.
 const WEAK_SHOWN: usize = 5;
 const MAX_NAME_CHARS: usize = 200;
@@ -321,11 +323,16 @@ fn write_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Re
     Ok((
         text_result(
             &format!(
-                "{} memory {} ({scope}) at revision {}; {redacted} secret{} redacted.",
+                "{} memory {} ({scope}) at revision {}; {redacted} secret{} redacted.{}",
                 if created { "Created" } else { "Updated" },
                 record.id,
                 record.revision,
-                if redacted == 1 { "" } else { "s" }
+                if redacted == 1 { "" } else { "s" },
+                if js_len(body) > LONG_BODY_CHARS {
+                    " The body is long and rarely read whole: split it into one fact per memory, and keep the main points in the description."
+                } else {
+                    ""
+                }
             ),
             false,
         ),
@@ -413,6 +420,32 @@ mod tests {
     }
     fn text(v: &Value) -> String {
         v["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    /// ppm/336: chats look before they assert, and say so when nothing is known.
+    #[test]
+    fn the_memory_guide_asks_to_look_up_before_asserting() {
+        let guide = crate::chat::shared_context::provider::MEMORY_GUIDE;
+        for part in [
+            "Before you state anything about earlier work",
+            "search_sessions",
+            "say you do not know",
+            "the user said or confirmed on a card, or that you checked in code, a log or a commit",
+            "your own reading",
+            "scope global",
+        ] {
+            assert!(guide.contains(part), "{part}");
+        }
+    }
+
+    /// A very long body is rarely read whole, so the answer asks for a split.
+    #[test]
+    fn a_long_body_is_saved_with_a_hint_to_split_it() {
+        let r = root();
+        let write = |body: String| text(&write_tool(r.path(), None, &json!({"name":"N","description":"d","type":"user","body":body})).unwrap().0);
+        assert!(!write("x".repeat(LONG_BODY_CHARS)).contains("split"));
+        let long = write("x".repeat(LONG_BODY_CHARS + 1));
+        assert!(long.contains("Created memory") && long.contains("split it into one fact per memory"), "{long}");
     }
 
     /// ppm/186: a memory call from an Antigravity chat names its ACP id; the chat's project store is the one it writes and
