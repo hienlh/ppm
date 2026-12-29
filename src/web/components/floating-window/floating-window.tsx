@@ -21,6 +21,7 @@ import { closesItsTabs, closeWindow } from "./close-window";
 import { useWindowBodyElement } from "./use-window-body-element";
 import { WindowPipPlaceholder } from "./window-pip-placeholder";
 import { isPipOnlyWindow } from "./window-pip-registry";
+import { parkElement, windowHoldsPlace } from "@/components/layout/park-element";
 import { WindowSkinChrome } from "./window-skin-chrome";
 import { displayedRect, windowZIndex, type Bounds, type Rect, type ResizeHandle } from "./window-geometry";
 import { expandToEdge } from "./window-edge-expand";
@@ -73,7 +74,7 @@ export function FloatingWindow({
   const floating = win.state === "normal";
   const rect: Rect = displayedRect(win.state, win.rect, bounds);
 
-  const { body, pip } = useWindowBodyElement(win.id, bodyHostRef, minimized);
+  const { body, pip } = useWindowBodyElement(win.id, bodyHostRef);
 
   // Latest committed geometry, read at the first frame of a gesture (never mid-gesture,
   // where it would compound the cumulative movement).
@@ -162,6 +163,15 @@ export function FloatingWindow({
   });
 
   const hiddenHost = Boolean(pip) && isPipOnlyWindow(win.id);
+  // A window opened only to carry a tab into PiP is never shown: the user asked for a PiP, not
+  // a window. A minimized one waits in the status bar's dock. Hidden and not unmounted either
+  // way: the body must stay connected (the PiP host puts the tab back into it) and the content
+  // keeps its state (a canvas, a terminal's scrollback).
+  const parked = hiddenHost || minimized;
+  useLayoutEffect(() => {
+    const el = rootRef.current;
+    if (el) parkElement(el, parked, !hiddenHost && windowHoldsPlace(el));
+  }, [parked, hiddenHost]);
 
   return (
     <div
@@ -181,11 +191,6 @@ export function FloatingWindow({
         focused ? "shadow-2xl shadow-black/40" : "shadow-lg shadow-black/20",
         // Transitions are for maximize/restore only; during a gesture they would lag the pointer.
         gesturing ? "transition-none" : "transition-[transform,width,height] duration-150 motion-reduce:transition-none",
-        // A window opened only to carry a tab into PiP is never shown: the user asked for a
-        // PiP, not a window. A minimized one waits in the status bar's dock. `hidden` and not
-        // an unmount either way: the body must stay connected (the PiP host puts the tab back
-        // into it) and the content keeps its state (a canvas, a terminal's scrollback).
-        (hiddenHost || minimized) && "hidden",
       )}
     >
       <WindowSkinChrome
