@@ -2235,6 +2235,10 @@ struct Preview {
     final_units: usize,
     /// Client message ids that belonged to the running turn (initial + steered).
     turn_client_ids: Vec<String>,
+    /// Client ids of every message the actor took since a run last settled its senders' waits (`settle_collab_waits`):
+    /// the ones pushed into the running CLI and read by it, in this turn or in the turns it rolled on to, never begin a
+    /// run of their own, so the run's first message cannot name them.
+    taken_since_settled: Vec<String>,
     /// Internal messages their sender gave up on before their turn (`DeliveryChat::withdraw`): dropped when the actor
     /// would take them.
     withdrawn: std::collections::HashSet<String>,
@@ -6339,7 +6343,15 @@ impl Turn {
             self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":entry["imageCount"],"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
         }
         // After the event: a reader that finds its id here knows that event is in the channel or was dropped.
-        self.preview.lock().unwrap().taken=msg["clientMessageId"].as_str().map(str::to_owned);
+        {
+            let mut preview=self.preview.lock().unwrap();
+            preview.taken=msg["clientMessageId"].as_str().map(str::to_owned);
+            if let Some(id)=preview.taken.clone().filter(|id|!id.is_empty()){
+                // Part of the turn it is read in, so a Design sender's wait finds its answer under this id.
+                if !preview.turn_client_ids.contains(&id){preview.turn_client_ids.push(id.clone());}
+                preview.taken_since_settled.push(id);
+            }
+        }
         #[cfg(test)]
         if TEST_FLOOD_ON_TAKE.lock().unwrap().iter().any(|f| *f == self.cwd) {
             for _ in 0..600 {
@@ -9255,6 +9267,7 @@ impl Turn {
                             self.last_error=Some(hint.clone());self.emit(json!({"type":"error","message":hint}));
                             turn_ended_in_error=true;
                         }
+                        let notification_done=notification_turn;
                         notification_turn=false;
                         grace=None;background_request=None;progressed=false;
                         if let Some((error,stop))=before_own_turn.take() {
@@ -9330,6 +9343,10 @@ impl Turn {
                         cli_turn_done=true;
                         turn_budget=None;
                         drop(first_slot.take());
+                        // The messages taken so far were answered by turns that are over, so their senders hear it now and not
+                        // when a background task lets the whole run go: the next message is taken only below. A turn the CLI
+                        // opened for a task's end answers none of them, and the one that opened this run may still be ahead.
+                        if !notification_done {self.settle_collab_waits(None,&[]);}
                         if let Some(begun)=steered.pop_front(){
                             last_client=begun.client();
                             let super::steered::Steered{id:next_id,msg:next,frame,..}=begun;
@@ -9591,6 +9608,7 @@ async fn run(
                 turn.cards.lock().unwrap().clear_all(&mut state, &turn.events, "superseded_by_message", true);
             }
             let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
+            let merged_ids:Vec<String>=msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
             let own_turn=turn.claude_warm.as_ref().filter(|p|p.own_turn).map(own_turn_origin);
             turn.turn_begins(&msg,&delivery,own_turn);
             // Every turn runs on the chat's picks (TS `entry.model`, `getSessionEffort`), whoever sent the message.
@@ -9635,7 +9653,7 @@ async fn run(
             // The turn is over however it ended (TS empties `turnEvents` when its consumer ends too).
             turn.cards.lock().unwrap().replay.clear();
             turn.server.spawn_slots.finish(&turn.project,&turn.id);
-            if own_turn.is_none() {turn.server.collab_waits.turn_ended(&turn.id,&delivery);}
+            turn.settle_collab_waits(own_turn.is_none().then_some(delivery.as_str()),&merged_ids);
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
             turn.server.full_mode.turn_ended(&turn.id);
             // A paper presented in this turn (`paper_use`) never carries into the next one.
@@ -9746,6 +9764,20 @@ fn own_turn_origin(parked: &super::claude_warm::Parked) -> crate::assistant::ful
 }
 
 impl Turn {
+    /// A run of the CLI is over: every sender waiting (`send_to_session` with `wait`) on a message this run took is told its
+    /// turn ended. That is the message that opened the run (`delivery`, none for a turn the CLI opened itself), the ones
+    /// queued together with it (`merged`) and each one pushed into the CLI while it ran, which it read into the running
+    /// turn or in a turn it rolled on to without the run ever starting again. Matching `delivery` alone left those
+    /// senders waiting for a turn end that was never recorded for their message.
+    fn settle_collab_waits(&self, delivery: Option<&str>, merged: &[String]) {
+        let taken = std::mem::take(&mut self.preview.lock().unwrap().taken_since_settled);
+        let mut seen = std::collections::HashSet::new();
+        for id in delivery.into_iter().chain(merged.iter().map(String::as_str)).chain(taken.iter().map(String::as_str)) {
+            if !id.is_empty() && seen.insert(id) {
+                self.server.collab_waits.turn_ended(&self.id, id);
+            }
+        }
+    }
     /// The chat's state as `msg`'s turn starts. `own` is whose turn it is when no message opens it but the parked CLI did
     /// (`Idle::OwnTurn`): the failure before it stays the chat's last until it shows it is a turn, and there is no
     /// message for a tab that reconnects to draw.
@@ -9762,6 +9794,8 @@ impl Turn {
             preview.notify_on_done=msg["_notifyOnDone"]==true;
             preview.next_origin=None;
             preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.to_owned()] };
+            // The message that opens a turn is one of those its end settles the senders' waits for.
+            if own.is_none() && !delivery.is_empty() { preview.taken_since_settled.push(delivery.to_owned()); }
             // A Send now that carried several queued messages: each is part of this turn.
             for id in msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 if !preview.turn_client_ids.iter().any(|c| c == id) { preview.turn_client_ids.push(id.to_owned()); }
@@ -17508,4 +17542,74 @@ async fn a_database_card_follows_the_asking_turns_origin_not_a_flag_an_earlier_t
         assert!(s.chats.show_db_card("demo", &sid, json!({"requestId": "r1", "tool": "ppm:db_execute"}), true), "{origin:?}");
         assert_eq!(handle.cards.lock().unwrap().quiet, quiet, "{origin:?}");
     }
+}
+
+/// 29/12/2026 (twice): the PPM Assistant sent a message with `wait: true` to a chat that was mid-turn. The message was
+/// pushed into the running CLI, which read it and answered it in a turn of the same run, so the run's first message was
+/// the only id its end told the waits about, and the sender waited for a turn end that never came until the user wrote.
+#[cfg(test)]
+#[tokio::test]
+async fn a_sender_waiting_on_a_message_read_into_a_running_run_hears_the_run_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let sid = "sess-wait-steered";
+    let (events, _rx) = broadcast::channel(64);
+    let mut turn = Turn {
+        provider: Provider::Claude,
+        acp: None,
+        claude_warm: None,
+        cancel_origin: None,
+        last_error: None,
+        cards: Default::default(),
+        acks: Default::default(),
+        preview: Default::default(),
+        project: "proj".into(),
+        server: server.clone(),
+        id: sid.into(),
+        cwd: tmp.path().to_path_buf(),
+        events,
+        state: Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"streaming","pendingApproval":null}))),
+        deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        delete_scope: server.chats.begin_scope(),
+        started: true,
+        queue: Default::default(),
+        held_cards: Vec::new(),
+        trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+            (*server.home).clone(),
+            sid.into(),
+            "claude",
+            server.vault.scrubber.clone(),
+            Box::new(Vec::new),
+        ))),
+        bash_spy_tasks: Default::default(),
+    };
+    let waits = &server.collab_waits;
+    turn.turn_begins(&json!({"type":"message","clientMessageId":"session-first","content":"first"}), "session-first", None);
+    let first = waits.start("sender-first", sid, "session-first").unwrap();
+    let read_in_turn = waits.start("sender-steered", sid, "session-steered").unwrap();
+    let rolled_on = waits.start("sender-rolled", sid, "session-rolled").unwrap();
+    let merged = waits.start("sender-merged", sid, "session-merged").unwrap();
+    let still_queued = waits.start("sender-queued", sid, "session-queued").unwrap();
+    // The CLI takes the two pushed messages while the run goes on, one after the other, as `begin` does at each turn.
+    for (entry, client) in [("q1", "session-steered"), ("q2", "session-rolled")] {
+        turn.queue.push_back((json!({"type":"message","clientMessageId":client,"content":"hi","priority":"next"}), json!({"id":entry})));
+        assert!(turn.take_queued_id(entry).is_some());
+    }
+    // A message still in the queue when the run ends was not taken: its turn is still to come.
+    turn.queue.push_back((json!({"type":"message","clientMessageId":"session-queued","content":"later"}), json!({"id":"q3"})));
+
+    assert!(turn.preview.lock().unwrap().turn_client_ids.contains(&"session-steered".to_owned()), "a Design sender's answer is found under it");
+    // A turn of the run ends while a background task keeps the run going: the senders of what it took hear it then.
+    turn.settle_collab_waits(None, &["session-merged".to_owned()]);
+
+    let short = std::time::Duration::from_secs(1);
+    for (name, wait) in [("opened the run", first), ("read into the running turn", read_in_turn), ("read in a turn it rolled on to", rolled_on), ("queued together with the first", merged)] {
+        assert_eq!(wait.outcome(short).await["reason"], "turn_ended_without_reply", "{name}");
+    }
+    assert_eq!(still_queued.outcome(std::time::Duration::from_millis(100)).await["reason"], "timeout", "a message the run never took");
+
+    // What the run took is told once: the next run does not settle a sender that waits for the same id again.
+    let again = waits.start("sender-again", sid, "session-steered").unwrap();
+    turn.settle_collab_waits(None, &[]);
+    assert_eq!(again.outcome(std::time::Duration::from_millis(100)).await["reason"], "timeout");
 }
