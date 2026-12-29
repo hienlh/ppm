@@ -299,6 +299,9 @@ pub(crate) fn search_hybrid(
                     best.insert(k, (near, Passage { offset: c.offset, text }));
                 }
             }
+            // Judged on the notes' own vectors: the closest of many parts is high by chance, so it counts toward
+            // strength only when it clears `STRONG_Z`.
+            let of_whole_notes = z_scores(&sim);
             for (k, (near, _)) in &best {
                 let had = sim.entry(k.clone()).or_insert(*near);
                 *had = had.max(*near);
@@ -316,7 +319,7 @@ pub(crate) fn search_hybrid(
                 let score = v.max(f) + 0.3 * v.min(f);
                 let coverage = coverage_of(&k);
                 let z = stands_out.get(&k).copied();
-                let strong = is_strong(coverage, z);
+                let strong = is_strong(coverage, of_whole_notes.get(&k).copied()) || z.is_some_and(|z| z >= STRONG_Z);
                 scored.push(Hit {
                     passage: best.remove(&k).map(|(_, p)| p),
                     id: row.id,
@@ -610,6 +613,32 @@ mod tests {
             stale.results.iter().all(|h| h.id != target_id),
             "stale-revision vector must be ignored"
         );
+    }
+
+    /// A long note holds every word somewhere and has many parts to be close with: neither makes it an answer.
+    #[test]
+    fn a_long_unrelated_note_is_not_strong_beside_the_short_right_one() {
+        let root = tempfile::tempdir().unwrap();
+        let model = "m";
+        let mut notes = Vec::new();
+        for i in 0..30 {
+            notes.push((save(root.path(), &format!("Lunch {i}"), "food", "Rice."), [0.0, 1.0]));
+        }
+        let long = save(root.path(), "Release log", "history", "quay harbor tide, and much else");
+        let right = save(root.path(), "Ferry", "crossing", "The ferry leaves at noon.");
+        notes.push((long.clone(), [0.0, 1.0]));
+        notes.push((right.clone(), [1.0, 0.0]));
+        index::reconcile(root.path()).unwrap();
+        for ((id, rev), vector) in &notes {
+            index::put_vector(root.path(), "global", id, "global", model, rev, vector).unwrap();
+        }
+        let parts = vec![(0, "intro".to_owned(), vec![0.0, 1.0]), (900, "part".to_owned(), vec![1.0, 0.0])];
+        index::put_chunks(root.path(), "global", &long.0, model, &long.1, &parts).unwrap();
+        let keys = vec!["global".to_owned()];
+        let found = search_hybrid(root.path(), &keys, "quay harbor tide", 5, Ok((model.to_owned(), vec![1.0, 0.0]))).unwrap().results;
+        let of = |id: &str| found.iter().find(|h| h.id == id).expect("found");
+        assert!(of(&right.0).strong, "{:?}", of(&right.0).z);
+        assert!(!of(&long.0).strong, "coverage {} z {:?}", of(&long.0).coverage, of(&long.0).z);
     }
 
     /// A long note is found through the one part that answers, and says where that part is.
