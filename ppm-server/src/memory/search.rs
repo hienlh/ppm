@@ -58,8 +58,10 @@ pub(crate) struct Hit {
     pub source: String,
     pub score: f64,
     pub strong: bool,
-    /// What `strong` was judged on: the share of the query's words held, and how far the meaning stands out.
+    /// The share of the query's words held.
     pub coverage: f64,
+    /// How far the meaning stands out, over each note's closest vector. Support for `strong` is judged on the whole
+    /// note's vector instead; this value counts there only from `STRONG_Z`.
     pub z: Option<f64>,
     /// The part of a long note that is closest to the query.
     pub passage: Option<Passage>,
