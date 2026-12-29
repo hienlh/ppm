@@ -6328,7 +6328,11 @@ impl Turn {
         {
             let mut preview=self.preview.lock().unwrap();
             preview.taken=msg["clientMessageId"].as_str().map(str::to_owned);
-            if let Some(id)=preview.taken.clone().filter(|id|!id.is_empty()){preview.taken_since_settled.push(id);}
+            if let Some(id)=preview.taken.clone().filter(|id|!id.is_empty()){
+                // Part of the turn it is read in, so a Design sender's wait finds its answer under this id.
+                if !preview.turn_client_ids.contains(&id){preview.turn_client_ids.push(id.clone());}
+                preview.taken_since_settled.push(id);
+            }
         }
         #[cfg(test)]
         if TEST_FLOOD_ON_TAKE.lock().unwrap().iter().any(|f| *f == self.cwd) {
@@ -9244,6 +9248,7 @@ impl Turn {
                             self.last_error=Some(hint.clone());self.emit(json!({"type":"error","message":hint}));
                             turn_ended_in_error=true;
                         }
+                        let notification_done=notification_turn;
                         notification_turn=false;
                         grace=None;background_request=None;progressed=false;
                         if let Some((error,stop))=before_own_turn.take() {
@@ -9319,6 +9324,10 @@ impl Turn {
                         cli_turn_done=true;
                         turn_budget=None;
                         drop(first_slot.take());
+                        // The messages taken so far were answered by turns that are over, so their senders hear it now and not
+                        // when a background task lets the whole run go: the next message is taken only below. A turn the CLI
+                        // opened for a task's end answers none of them, and the one that opened this run may still be ahead.
+                        if !notification_done {self.settle_collab_waits(None,&[]);}
                         if let Some(begun)=steered.pop_front(){
                             last_client=begun.client();
                             let super::steered::Steered{id:next_id,msg:next,frame,..}=begun;
@@ -9766,6 +9775,8 @@ impl Turn {
             preview.notify_on_done=msg["_notifyOnDone"]==true;
             preview.next_origin=None;
             preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.to_owned()] };
+            // The message that opens a turn is one of those its end settles the senders' waits for.
+            if own.is_none() && !delivery.is_empty() { preview.taken_since_settled.push(delivery.to_owned()); }
             // A Send now that carried several queued messages: each is part of this turn.
             for id in msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 if !preview.turn_client_ids.iter().any(|c| c == id) { preview.turn_client_ids.push(id.to_owned()); }
@@ -17535,6 +17546,7 @@ async fn a_sender_waiting_on_a_message_read_into_a_running_run_hears_the_run_end
         bash_spy_tasks: Default::default(),
     };
     let waits = &server.collab_waits;
+    turn.turn_begins(&json!({"type":"message","clientMessageId":"session-first","content":"first"}), "session-first", None);
     let first = waits.start("sender-first", sid, "session-first").unwrap();
     let read_in_turn = waits.start("sender-steered", sid, "session-steered").unwrap();
     let rolled_on = waits.start("sender-rolled", sid, "session-rolled").unwrap();
@@ -17548,7 +17560,9 @@ async fn a_sender_waiting_on_a_message_read_into_a_running_run_hears_the_run_end
     // A message still in the queue when the run ends was not taken: its turn is still to come.
     turn.queue.push_back((json!({"type":"message","clientMessageId":"session-queued","content":"later"}), json!({"id":"q3"})));
 
-    turn.settle_collab_waits(Some("session-first"), &["session-merged".to_owned()]);
+    assert!(turn.preview.lock().unwrap().turn_client_ids.contains(&"session-steered".to_owned()), "a Design sender's answer is found under it");
+    // A turn of the run ends while a background task keeps the run going: the senders of what it took hear it then.
+    turn.settle_collab_waits(None, &["session-merged".to_owned()]);
 
     let short = std::time::Duration::from_secs(1);
     for (name, wait) in [("opened the run", first), ("read into the running turn", read_in_turn), ("read in a turn it rolled on to", rolled_on), ("queued together with the first", merged)] {
