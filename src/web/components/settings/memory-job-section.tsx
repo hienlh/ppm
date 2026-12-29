@@ -122,7 +122,7 @@ export function MemoryJobSection() {
 
       <p className="text-xs text-muted-foreground">
         {job.lastDay ? `Last run ${job.lastDay}` : "Not run yet"}
-        {last ? ` · ${last.calls} model calls, ${last.proposed} proposed, ${last.saved} saved, ${last.dropped} dropped by the secret scan,  skipped after failing` : ""}
+        {last ? ` · ${last.calls} model calls, ${last.proposed} proposed, ${last.saved} saved, ${last.dropped} dropped by the secret scan, ${last.skipped} skipped after failing` : ""}
         {` · $${job.spentUsd.toFixed(2)} spent today`}
         {last?.stopped ? ` · ${last.stopped}` : ""}
       </p>
