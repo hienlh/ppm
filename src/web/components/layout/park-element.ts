@@ -22,7 +22,10 @@ export function parkElement(el: HTMLElement, parked: boolean, keepLayout: boolea
  * it would still take its share of the column.
  */
 export function parkProject(el: HTMLElement, parked: boolean): void {
-  const keep = parked && windowHoldsPlace(el);
+  // Only with a single tab on screen: a second one (a chat beside the preview) reads its size
+  // to know it is hidden.
+  const alone = el.querySelectorAll("[data-tab-pool-id]:not([data-parked])").length === 1;
+  const keep = parked && alone && windowHoldsPlace(el);
   parkElement(el, parked, keep);
   el.style.position = keep ? "absolute" : "";
   el.style.inset = keep ? "0" : "";

@@ -1,9 +1,11 @@
 /** A tab, window or view that is hidden and shown again keeps the reader's place. */
+import { useLayoutEffect } from "react";
+import { CsvPreview } from "../../src/web/components/editor/csv-preview";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { installDom, installGlobal, mount, uninstallDom } from "./helpers/react-dom.tsx";
 import { holdsPlace, parkElement, parkProject, windowHoldsPlace } from "../../src/web/components/layout/park-element";
 import { previewScroll } from "../../src/web/lib/preview-scroll";
-import { firstReveal, forgetTab, getView } from "../../src/web/lib/tab-view-memory";
+import { firstReveal, forgetTab, getView, keepTab, setView } from "../../src/web/lib/tab-view-memory";
 import { useKeptScroll } from "../../src/web/hooks/use-kept-scroll";
 
 beforeAll(() => {
@@ -55,6 +57,12 @@ describe("parking a hidden tab", () => {
     expect(plain.style.position).toBe("");
   });
 
+  test("a hidden project with a second tab on screen goes out of layout altogether", () => {
+    const project = el('<div data-tab-pool-id="a"><iframe data-keep-place></iframe></div><div data-tab-pool-id="chat"></div>');
+    parkProject(project, true);
+    expect(project.style.display).toBe("none");
+  });
+
   test("a window counts only the tab in front", () => {
     const hiddenHtml = '<div data-tab-pool-id="a" data-parked><iframe data-keep-place></iframe></div>';
     expect(windowHoldsPlace(el(`<div data-tab-pool-id="chat"></div>${hiddenHtml}`))).toBe(false);
@@ -92,6 +100,35 @@ describe("HTML preview position across reloads", () => {
     expect(previewScroll("t5", "a.html").restore()).toBeNull();
     forgetTab("t4");
     expect(previewScroll("t4", "a.html").restore()).toBeNull();
+  });
+});
+
+describe("what a tab kept goes with it", () => {
+  test("a write that arrives after the close is dropped, and a reopened tab keeps again", () => {
+    keepTab("closed");
+    forgetTab("closed");
+    setView("closed", "k", 1);
+    expect(getView("closed", "k")).toBeUndefined();
+    keepTab("closed");
+    setView("closed", "k", 2);
+    expect(getView("closed", "k")).toBe(2);
+    forgetTab("closed");
+  });
+
+  test("the CSV row heights: kept across Table/Raw, not after the tab is closed", async () => {
+    function Tab({ table }: { table: boolean }) {
+      useLayoutEffect(() => {
+        keepTab("csv");
+        return () => forgetTab("csv");
+      }, []);
+      return table ? <CsvPreview content={"a,b\n1,2"} onContentChange={() => {}} view={{ tabId: "csv", key: "rows" }} /> : null;
+    }
+    const view = await mount(<Tab table />);
+    await view.rerender(<Tab table={false} />);
+    expect(getView("csv", "rows")).toBeDefined();
+    await view.rerender(<Tab table />);
+    await view.unmount();
+    expect(getView("csv", "rows")).toBeUndefined();
   });
 });
 

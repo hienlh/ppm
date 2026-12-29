@@ -21,7 +21,7 @@ import { PortalContainerProvider } from "@/components/ui/portal-container-contex
 import { usePipPortalContainer } from "@/components/floating-window/window-pip-registry";
 import { slotRegistry } from "./tab-pool-registry";
 import { holdsPlace, parkElement } from "./park-element";
-import { forgetTab } from "@/lib/tab-view-memory";
+import { forgetTab, keepTab } from "@/lib/tab-view-memory";
 
 export interface ReparentingTabProps {
   tabId: string;
@@ -47,6 +47,7 @@ export function ReparentingTab({
     el.className = "absolute inset-0";
     el.dataset.tabPoolId = tabId;
     wrapperRef.current = el;
+    keepTab(tabId);
   }
   const wrapper = wrapperRef.current;
 
@@ -93,6 +94,7 @@ export function ReparentingTab({
       if (pid === DOCK_PANEL_ID || isWindowPanelId(pid)) return;
       usePanelStore.getState().setFocusedPanel(pid);
     };
+    keepTab(tabId);
     const scrolled = scrolledRef.current;
     const scrollers = scrollersRef.current;
     const onScroll = (e: Event) => {

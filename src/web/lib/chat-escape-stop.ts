@@ -51,10 +51,10 @@ export function focusIsFree(root: HTMLElement, active: Element | null): boolean 
 
 function overlayOpen(doc: Document): boolean {
   for (const el of doc.querySelectorAll<HTMLElement>(OVERLAY_SELECTOR)) {
-    // A closed Radix dialog stays in the DOM, and so does a listbox in a tab parked with
-    // `display: none` (every tab stays mounted).
+    // A closed Radix dialog stays in the DOM, and so does a listbox in a parked tab (every
+    // tab stays mounted), hidden by `display: none` or by `visibility`.
     if (el.getAttribute("data-state") === "closed") continue;
-    if (typeof el.checkVisibility === "function" && !el.checkVisibility()) continue;
+    if (typeof el.checkVisibility === "function" && !el.checkVisibility({ visibilityProperty: true })) continue;
     return true;
   }
   return false;
