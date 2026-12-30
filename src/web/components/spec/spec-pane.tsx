@@ -99,7 +99,7 @@ export function SpecPane({ projectName, slug, onClose, state }: {
         )}
       />
       <WorkNotesSection key={spec.slug} projectName={projectName} workKind="spec" workRef={spec.slug} version={JSON.stringify(spec.tasks ?? null)}
-        className="shrink-0 border-b border-border-soft px-4" />
+        className="max-h-[66%] shrink-0 overflow-y-auto border-b border-border-soft px-4" />
       {taskList
         ? <SpecTasks spec={spec} projectName={projectName} onUpdate={setSpec} />
         : <SpecDocument spec={spec} phase={shown as SpecPhase} projectName={projectName} onUpdate={setSpec} />}
