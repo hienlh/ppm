@@ -2,7 +2,7 @@
  * "Work notes" on a spec page and a parent task: what the batch's chats told each other. Announcements stay on top and
  * visible; the rest opens on demand. Off per project until the user turns it on here.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight } from "@/lib/icons";
 import { cn } from "@/lib/utils";
@@ -26,13 +26,18 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
 
+  // Only the newest read may be shown: an older one can answer after it.
+  const reads = useRef(0);
   const load = useCallback(async () => {
+    const read = ++reads.current;
     try {
-      setData(await workNotesApi.list(projectName, workKind, workRef));
+      const answer = await workNotesApi.list(projectName, workKind, workRef);
+      if (read !== reads.current) return;
+      setData(answer);
       setFailed(false);
     } catch {
       // What is already shown, and what is being typed, stays.
-      setFailed(true);
+      if (read === reads.current) setFailed(true);
     }
   }, [projectName, workKind, workRef]);
   useEffect(() => { void load(); }, [load, version, open]);
