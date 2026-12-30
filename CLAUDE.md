@@ -3,7 +3,7 @@
 ## Project
 
 PPM (Project & Process Manager): a web IDE and project manager with AI chat (Claude, Codex, Antigravity). This folder
-holds the **Rust version**, branch `rust-rewrite`, tracking `fork/rust-rewrite`. The React web UI in `src/web` is part of it.
+holds the **Rust version**, branch `rust-rewrite`, tracking `origin/thangho98/rust-rewrite`. The React web UI in `src/web` is part of it.
 
 The old TypeScript version is no longer checked out here. Its code stays in this repo's history: `git show main:<path>`,
 `git grep <text> main`. A file missing from the tree may still exist there, such as `docs/design-guidelines.md`.
@@ -85,7 +85,7 @@ Contract tests (`tests/contracts/`) and the drift scripts compare with the old c
 
 ## Git
 
-- `rust-rewrite` on the fork (`git@github.com:thangho98/ppm.git`) is the user's own branch: it carries everything run live.
+- `thangho98/rust-rewrite` on `git@github.com:hienlh/ppm.git` is the user's own branch: it carries everything run live.
 - A fix meant for the shared line (`hienlh/ppm`, branch `merge/ppm396-rust-rewrite`) is its own branch cut from that
   branch's tip, and its own PR. Never push our commits straight onto it.
 - Every push, PR text and merge needs the user's OK, each time. Push fast-forward only, over SSH, after a gitleaks and
