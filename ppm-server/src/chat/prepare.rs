@@ -673,7 +673,6 @@ mod tests {
             assert_eq!(value, json!({"codex_media_frame_cap":20}));
         }
     }
-    /// The pair-limit maps are stored whole: a number is added or changed, `null` drops it, a bad one refuses the save.
     /// Settings' "default" reaches the server as `null`: the stored choice is gone, in the row and in what is read back.
     #[tokio::test]
     async fn put_settings_ai_saves_the_default_codex_cli_as_no_choice() {
@@ -692,6 +691,7 @@ mod tests {
             }
         }
     }
+    /// The pair-limit maps are stored whole: a number is added or changed, `null` drops it, a bad one refuses the save.
     #[test]
     fn session_collab_pair_limits_are_checked_and_stored_whole() {
         let mut value = json!({"session_collab":{"maxAutoMessagesPerPair":20,"projectPairLimits":{"web":5,"api":7}}});
