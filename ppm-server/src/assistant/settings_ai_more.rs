@@ -52,8 +52,8 @@ fn top(key: &'static str) -> impl Fn(&Connection, &Value) -> super::settings_cat
 
 pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
     let mut out = vec![
-        Base::card("ai.codex_cli_version", PROVIDER, "Codex CLI version (path rolls back to PATH)", Spec::Text { max_length: 32, multiline: false })
-            .with(|db| ai(db)["codex_cli_version"].as_str().map(|v| json!(v)).unwrap_or(json!(crate::codex::managed::DEFAULT_VERSION)), top("codex_cli_version"))
+        Base::card("ai.codex_cli_version", PROVIDER, "Codex CLI: default, path (the codex on PATH) or a version", Spec::Text { max_length: 32, multiline: false })
+            .with(|db| ai(db)["codex_cli_version"].as_str().map(|v| json!(v)).unwrap_or(json!("default")), top("codex_cli_version"))
             .reason("It installs and changes the executable used by new Codex chats"),
         Base::card("ai.codex_media_enabled", PROVIDER, "Codex audio and video attachments", Spec::Boolean)
             .with(|db| json!(ai(db)["codex_media_enabled"] != false), top("codex_media_enabled"))

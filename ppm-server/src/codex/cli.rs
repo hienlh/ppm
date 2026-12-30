@@ -27,7 +27,7 @@ pub(crate) struct Resolved {
 /// The order: `$PPM_RS_CODEX_CLI` when set, else `codex` looked up on `path_env`. Anything relative (an override like
 /// `./bin/codex`, a `PATH` entry like `bin`) is taken from `cwd`, the server's own directory, never the project the
 /// app-server is started in; with no `cwd` (it could not be read) a relative one is an error. Empty `PATH` entries are
-/// skipped. Nothing found is an error: the caller refuses to start Codex rather than spawn a bare name, which the OS
+/// skipped. On Windows a `.cmd`, as npm installs, is never run: the `codex.exe` behind it is. Nothing found is an error: the caller refuses to start Codex rather than spawn a bare name, which the OS
 /// would look up again from the project's directory.
 pub(crate) fn resolve(override_cli: Option<OsString>, path_env: Option<&OsStr>, cwd: Option<&Path>) -> Result<Resolved, String> {
     resolve_for(override_cli, path_env, cwd, cfg!(windows))
@@ -51,19 +51,75 @@ fn resolve_for(override_cli: Option<OsString>, path_env: Option<&OsStr>, cwd: Op
     if let Some(given) = override_cli {
         let named = Path::new(&given);
         let found = if given.is_empty() {
-            None
+            Found::Nothing
         } else if named.components().count() > 1 {
-            Some(os_file(&absolute(named)?, windows)).filter(|file| runnable(file))
+            look(&absolute(named)?, windows)
         } else {
             on_path(&given, path_env, &absolute, windows)?
         };
-        return found.map(|path| Resolved { path, source: "PPM_RS_CODEX_CLI" }).ok_or_else(|| {
-            format!("Codex CLI not found: PPM_RS_CODEX_CLI names {}, which is not a file this server may run", named.display())
-        });
+        let why = |what: String| format!("Codex CLI not found: PPM_RS_CODEX_CLI names {}, {what}", named.display());
+        return match found {
+            Found::Exe(path) => Ok(Resolved { path, source: "PPM_RS_CODEX_CLI" }),
+            Found::Shim(shim) => Err(why(format!("and {}", empty_shim(&shim)))),
+            Found::Nothing => Err(why("which is not a file this server may run".to_owned())),
+        };
     }
-    on_path(OsStr::new("codex"), path_env, &absolute, windows)?
-        .map(|path| Resolved { path, source: "PATH" })
-        .ok_or_else(|| "Codex CLI not found: no `codex` on this server's PATH that it may run".to_owned())
+    match on_path(OsStr::new("codex"), path_env, &absolute, windows)? {
+        Found::Exe(path) => Ok(Resolved { path, source: "PATH" }),
+        Found::Shim(shim) => Err(format!("Codex CLI not found: {}", empty_shim(&shim))),
+        Found::Nothing => Err("Codex CLI not found: no `codex` on this server's PATH that it may run".to_owned()),
+    }
+}
+
+/// What a name stands for.
+enum Found {
+    /// A file to run.
+    Exe(PathBuf),
+    /// Only a Windows script with no `codex.exe` behind it.
+    Shim(PathBuf),
+    Nothing,
+}
+
+fn empty_shim(shim: &Path) -> String {
+    format!(
+        "{} is a script with no codex.exe behind it. Reinstall Codex (`npm install -g @openai/codex`) or set PPM_RS_CODEX_CLI to a codex.exe",
+        shim.display()
+    )
+}
+
+/// What `path` stands for: the file the OS runs for it, or on Windows the `codex.exe` behind the script it names.
+fn look(path: &Path, windows: bool) -> Found {
+    let script = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let shim = if windows && script(path) {
+        path.to_path_buf()
+    } else {
+        let file = os_file(path, windows);
+        if runnable(&file) {
+            return Found::Exe(file);
+        }
+        if !windows || path.extension().is_some() {
+            return Found::Nothing;
+        }
+        path.with_extension("cmd")
+    };
+    if !shim.is_file() {
+        return Found::Nothing;
+    }
+    match behind_shim(&shim) {
+        Some(exe) => Found::Exe(exe),
+        None => Found::Shim(shim),
+    }
+}
+
+/// The `codex.exe` of the npm package a shim belongs to: a global install keeps the shim beside `node_modules`, a local
+/// one in `node_modules/.bin`. This machine's architecture first; Windows on ARM also runs x64 programs, and its Node may
+/// be either.
+fn behind_shim(shim: &Path) -> Option<PathBuf> {
+    let dir = shim.parent()?;
+    let modules = if dir.file_name().is_some_and(|n| n == ".bin") { dir.parent()?.to_path_buf() } else { dir.join("node_modules") };
+    let package = modules.join("@openai/codex");
+    let arches = if cfg!(target_arch = "aarch64") { ["arm64", "x64"] } else { ["x64", "arm64"] };
+    arches.into_iter().find_map(|arch| super::managed::vendor_binary(&package, "win32", arch)).filter(|exe| runnable(exe))
 }
 
 /// The file the OS runs for `path`: on Windows a name with no extension is its `.exe`, which is what `Command` appends,
@@ -78,21 +134,23 @@ fn os_file(path: &Path, windows: bool) -> PathBuf {
     }
 }
 
-/// The first `PATH` entry holding `name` (by [`os_file`]'s rule) as a file this process may execute, as an absolute path.
+/// The first `PATH` entry where `name` stands for a file to run (by [`look`]'s rule), as an absolute path. A script with
+/// nothing behind it does not stop the search: it is the answer only when no later entry has a file.
 fn on_path(
     name: &OsStr,
     path_env: Option<&OsStr>,
     absolute: &dyn Fn(&Path) -> Result<PathBuf, String>,
     windows: bool,
-) -> Result<Option<PathBuf>, String> {
-    let name = os_file(Path::new(name), windows);
+) -> Result<Found, String> {
+    let mut empty = Found::Nothing;
     for dir in std::env::split_paths(path_env.unwrap_or_default()).filter(|dir| !dir.as_os_str().is_empty()) {
-        let candidate = absolute(&dir)?.join(&name);
-        if runnable(&candidate) {
-            return Ok(Some(candidate));
+        match look(&absolute(&dir)?.join(name), windows) {
+            Found::Exe(file) => return Ok(Found::Exe(file)),
+            Found::Shim(shim) if matches!(empty, Found::Nothing) => empty = Found::Shim(shim),
+            _ => {}
         }
     }
-    Ok(None)
+    Ok(empty)
 }
 
 /// A regular file this process may execute: `access(X_OK)` asks the kernel for this user, which mode bits alone do not say.
@@ -295,6 +353,64 @@ mod tests {
         let quiet = tmp.path().join("quiet");
         crate::test_fakes::write_fake(&quiet, "#!/bin/sh\nexit 0\n");
         assert_eq!(version(&quiet), "--version printed nothing");
+    }
+
+    /// Windows: an npm install puts `codex.cmd` on `PATH`; the `codex.exe` behind it is run, in each layout npm uses.
+    #[test]
+    fn an_npm_shim_on_windows_resolves_to_the_codex_exe_behind_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let x64 = "vendor/x86_64-pc-windows-msvc/bin";
+        let arm = "vendor/aarch64-pc-windows-msvc/bin";
+        let find = |dir: &Path| resolve_for(None, Some(dir.as_os_str()), Some(tmp.path()), true);
+        let found = |path: PathBuf| Ok(Resolved { path, source: "PATH" });
+        // The shim's folder, the folder on `PATH`, and where the exe sits under the former's `node_modules`.
+        let install = |name: &str, shim_dir: &str, exe_in: &str| {
+            let shim = exe(&tmp.path().join(name).join(shim_dir), "codex.cmd", "shim", 0o755);
+            let behind = exe(&tmp.path().join(name).join("node_modules/@openai").join(exe_in), "codex.exe", "behind", 0o755);
+            (shim.parent().unwrap().to_path_buf(), behind)
+        };
+        for (name, shim_dir, exe_in) in [
+            ("global-nested", "", format!("codex/node_modules/@openai/codex-win32-x64/{x64}")),
+            ("global-arm64", "", format!("codex/node_modules/@openai/codex-win32-arm64/{arm}")),
+            ("global-hoisted", "", format!("codex-win32-x64/{x64}")),
+            ("global-vendored", "", format!("codex/{x64}")),
+            ("local-bin", "node_modules/.bin", format!("codex-win32-x64/{x64}")),
+        ] {
+            let (dir, behind) = install(name, shim_dir, &exe_in);
+            assert_eq!(find(&dir), found(behind), "{name}");
+        }
+        // A `codex.exe` beside the shim is what Windows itself would run.
+        let (dir, _) = install("both", "", &format!("codex-win32-x64/{x64}"));
+        let beside = exe(&dir, "codex.exe", "beside", 0o755);
+        assert_eq!(find(&dir), found(beside));
+        // Elsewhere a `.cmd` is nothing.
+        let (dir, _) = install("unix", "", &format!("codex-win32-x64/{x64}"));
+        assert!(resolve_for(None, Some(dir.as_os_str()), Some(tmp.path()), false).is_err());
+    }
+
+    /// A shim with no exe behind it is never run: a later `PATH` entry is still taken, else the error names the shim.
+    #[test]
+    fn a_shim_with_no_exe_behind_it_is_never_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (broken, good) = (tmp.path().join("broken"), tmp.path().join("good"));
+        let shim = exe(&broken, "codex.cmd", "shim", 0o755);
+        let real = exe(&good, "codex.exe", "real", 0o755);
+        let cwd = Some(tmp.path());
+        let both = std::env::join_paths([&broken, &good]).unwrap();
+        assert_eq!(resolve_for(None, Some(&both), cwd, true), Ok(Resolved { path: real, source: "PATH" }));
+        let why = resolve_for(None, Some(broken.as_os_str()), cwd, true).unwrap_err();
+        assert!(why.contains("codex.cmd") && why.contains("no codex.exe behind it"), "{why}");
+        // The override, by path (either script kind, any case) or by name.
+        let bat = exe(&broken, "other.BAT", "bat", 0o755);
+        for given in [shim.clone().into_os_string(), bat.into_os_string(), broken.join("codex").into_os_string(), "codex".into()] {
+            let why = resolve_for(Some(given.clone()), Some(broken.as_os_str()), cwd, true).unwrap_err();
+            assert!(why.contains("PPM_RS_CODEX_CLI") && why.contains("no codex.exe behind it"), "{given:?}: {why}");
+        }
+        let behind = exe(&broken.join("node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin"), "codex.exe", "behind", 0o755);
+        for given in [shim.into_os_string(), "codex".into()] {
+            let got = resolve_for(Some(given), Some(broken.as_os_str()), cwd, true);
+            assert_eq!(got, Ok(Resolved { path: behind.clone(), source: "PPM_RS_CODEX_CLI" }));
+        }
     }
 }
 

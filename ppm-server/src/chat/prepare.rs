@@ -332,8 +332,12 @@ fn apply_changes(
     for (key, mut item) in changes {
         match key.as_str() {
             "codex_cli_version" => {
+                if crate::codex::managed::is_default_choice(&item) {
+                    value.as_object_mut().map(|map| map.remove(&key));
+                    continue;
+                }
                 if !item.as_str().is_some_and(crate::codex::managed::valid_pin) {
-                    return Err(api::bad("codex_cli_version must be a version >= 0.177.4 or path"));
+                    return Err(api::bad("codex_cli_version must be a version >= 0.177.4, path or default"));
                 }
             }
             "codex_media_enabled" => {
@@ -660,6 +664,32 @@ mod tests {
         }
         super::apply_changes(std::path::Path::new("/nonexistent-ppm"), &mut value, json!({"codex_cli_version":"path"}).as_object().unwrap().clone()).unwrap();
         assert_eq!(value["codex_cli_version"], "path");
+    }
+    #[test]
+    fn codex_cli_choice_is_removed_by_null_or_default() {
+        for reset in [json!(null), json!("default")] {
+            let mut value = json!({"codex_cli_version":"path","codex_media_frame_cap":20});
+            super::apply_changes(std::path::Path::new("/nonexistent-ppm"), &mut value, json!({"codex_cli_version": reset}).as_object().unwrap().clone()).unwrap();
+            assert_eq!(value, json!({"codex_media_frame_cap":20}));
+        }
+    }
+    /// Settings' "default" reaches the server as `null`: the stored choice is gone, in the row and in what is read back.
+    #[tokio::test]
+    async fn put_settings_ai_saves_the_default_codex_cli_as_no_choice() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let app = routes().with_state(server.clone());
+        let put = |body: &str| app.clone().oneshot(Request::put("/api/settings/ai").body(Body::from(body.to_owned())).unwrap());
+        for reset in [r#"{"codex_cli_version":null}"#, r#"{"codex_cli_version":"default"}"#] {
+            for (body, expected) in [(r#"{"codex_cli_version":"path"}"#, Some("path")), (reset, None)] {
+                assert_eq!(put(body).await.unwrap().status(), StatusCode::OK, "{body}");
+                let ai = crate::codex::managed::settings(&server).await.unwrap();
+                assert_eq!(ai.get("codex_cli_version").and_then(Value::as_str), expected, "{body}: {ai}");
+            }
+        }
     }
     /// The pair-limit maps are stored whole: a number is added or changed, `null` drops it, a bad one refuses the save.
     #[test]
