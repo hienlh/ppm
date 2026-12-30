@@ -335,7 +335,7 @@ function memoryWait(ctx: PpmToolContext): PpmToolSummary {
 /** `work_notes_read`: the batch, and how many notes it holds once answered. */
 function workNotesRead(ctx: PpmToolContext): PpmToolSummary {
   const notes = ctx.ok ? jsonAnswer(ctx.text)?.notes : undefined;
-  const count = Array.isArray(notes) ? ` ${notes.length === 1 ? "note" : "notes"}` : undefined;
+  const count = Array.isArray(notes) ? `${notes.length} ${notes.length === 1 ? "note" : "notes"}` : undefined;
   return { label: labelFor(ctx, "Read work notes", "Read work notes"), detail: joinParts(str(ctx.args.work_ref), count) };
 }
 
