@@ -629,6 +629,7 @@ mod tests {
         // them from Assistant sessions, matching TS `OWN_MCP_TOOLS` (`session-collab-endpoint.ts`).
         const NON_ASSISTANT_SESSIONS_TOOLS: &[&str] = &[
             "report_to_assistant",
+            "work_note_add",
             "report_withdraw",
             "report_reply",
             "report_update",

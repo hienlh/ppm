@@ -38,9 +38,9 @@ use std::{
 };
 
 /// The `ppm-sessions` tools that only read: calling one of them is not acting on what the turn got.
-pub(crate) const READ_ONLY_TOOLS: [&str; 10] = [
+pub(crate) const READ_ONLY_TOOLS: [&str; 11] = [
     "session_status", "session_schedule_list", "design_screenshot", "design_share_list", "vault_list", "vault_read",
-    "ppm_task_list", "ppm_task_get", "ppm_task_project", "manager_spec_status",
+    "ppm_task_list", "ppm_task_get", "ppm_task_project", "work_notes_read", "manager_spec_status",
 ];
 const MAX_TRACKED: usize = 2000;
 const MAX_INBOUND: usize = 5;

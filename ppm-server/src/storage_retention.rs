@@ -120,6 +120,23 @@ pub(crate) async fn prune_card_files_now(s: &Server) -> card_retention::Report {
     .unwrap_or_default()
 }
 
+/// Drops the work notes of batches closed over 30 days ago. A spec whose folder is gone closed at its last note.
+async fn prune_work_notes_now(s: &Server) {
+    let spec = s.clone();
+    let pruned = db(s.clone(), move |c| {
+        let closed = |path: &str, slug: &str| {
+            if std::path::Path::new(path).join("specs").join(slug).is_dir() { crate::specs::closed_at(&spec, path, slug) } else { Some(0) }
+        };
+        Ok(crate::work_notes::prune(c, &closed, now_ms())?)
+    })
+    .await;
+    match pruned {
+        Ok(0) => {}
+        Ok(rows) => log_info!("storage-retention", "work notes: removed {rows} old notes"),
+        Err(e) => log_warn!("storage-retention", "work notes not pruned: {}", e.1),
+    }
+}
+
 /// Prunes `session-baselines/` by the stored limits; a chat PPM has open is never pruned.
 pub(crate) async fn prune_baselines_now(s: &Server) -> baseline_retention::Report {
     let limits = match db(s.clone(), |c| Ok(read_limits(c)?.1)).await {
@@ -140,6 +157,7 @@ pub(crate) async fn prune_baselines_now(s: &Server) -> baseline_retention::Repor
 }
 
 pub(crate) async fn run_once(s: &Server) {
+    prune_work_notes_now(s).await;
     let cards = prune_card_files_now(s).await;
     if cards.removed > 0 {
         log_info!("storage-retention", "card files: removed {} ({:.1} MB freed)", cards.removed, cards.freed as f64 / 1_048_576.0);

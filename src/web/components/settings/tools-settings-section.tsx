@@ -27,6 +27,7 @@ import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
 import { CARD_TOOLS } from "../../../shared/card-withdraw";
 import { CHAT_MODE_TOOLS } from "../../../shared/chat-mode-tool";
 import { MEMORY_WAIT_TOOLS } from "../../../shared/memory-wait-tool";
+import { WORK_NOTES_TOOLS } from "../../../shared/work-notes-tools";
 import { OPEN_FOR_USER_TOOLS } from "../../../shared/open-for-user";
 import { SectionHeader, SwitchRow } from "./settings-rows";
 import { SessionCollabSettingsControls } from "./session-collab-settings-controls";
@@ -206,6 +207,14 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Wait for memory",
     note: "A chat that needs more free memory for a heavy job ends its turn and is woken once that much is free. PPM frees the chat's Claude process while it waits.",
   },
+  work_note_add: {
+    label: "Write work notes",
+    note: "A chat leaves a short note for the other chats of the same spec or parent task. Turn notes on per project in the Notes block of a spec or parent task.",
+  },
+  work_notes_read: {
+    label: "Read work notes",
+    note: "Reads the notes of one spec or parent task: announcements first.",
+  },
   open_for_user: {
     label: "Open a chat or file for you",
     note: "A manager chat opens a chat or file of its own project on the screen you last answered it from, or sends the link to Telegram if you answered there. No URLs, terminals or other projects, and it does not read your screen.",
@@ -360,6 +369,11 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
     title: "Waiting for memory",
     intro: "How a chat waits for free memory on this machine. It only ever wakes the chat that asked.",
     tools: MEMORY_WAIT_TOOLS,
+  },
+  {
+    title: "Work notes",
+    intro: "Short notes the chats of one spec or parent task share. Off until you turn notes on in that project.",
+    tools: WORK_NOTES_TOOLS,
   },
   {
     title: "Spec mode",

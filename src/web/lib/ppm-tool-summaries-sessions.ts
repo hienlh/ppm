@@ -332,6 +332,13 @@ function memoryWait(ctx: PpmToolContext): PpmToolSummary {
   }
 }
 
+/** `work_notes_read`: the batch, and how many notes it holds once answered. */
+function workNotesRead(ctx: PpmToolContext): PpmToolSummary {
+  const notes = ctx.ok ? jsonAnswer(ctx.text)?.notes : undefined;
+  const count = Array.isArray(notes) ? ` ${notes.length === 1 ? "note" : "notes"}` : undefined;
+  return { label: labelFor(ctx, "Read work notes", "Read work notes"), detail: joinParts(str(ctx.args.work_ref), count) };
+}
+
 /**
  * `open_for_user`: what a manager opened on the user's screen (a chat by its title, a file by its
  * path) and what came of it — opened, a link sent on Telegram, no device, or why it was refused.
@@ -436,6 +443,8 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "session_set_mode": return setMode(ctx);
     case "session_set_model": return setModel(ctx);
     case "memory_wait": return memoryWait(ctx);
+    case "work_note_add": return { label: labelFor(ctx, "Add work note", "Added work note"), detail: joinParts(str(ctx.args.kind), str(ctx.args.work_ref), str(ctx.args.text) && oneLine(String(ctx.args.text), 80)) };
+    case "work_notes_read": return workNotesRead(ctx);
     case "open_for_user": return openForUser(ctx);
     case "overnight_propose": return overnightPropose(ctx);
     // The tools that stand in for `ppm ext`, `ppm git worktree`, `ppm design create`, `ppm chat stop` and `delete`.

@@ -72,6 +72,7 @@ mod database;
 mod vault;
 mod proxy;
 mod web_browser;
+mod work_notes;
 mod jira;
 mod media_h264;
 mod android;
@@ -1144,6 +1145,7 @@ pub(crate) fn protected_routes(state: &Server) -> Router<Server> {
         .merge(accounts::routes())
         .merge(antigravity::routes())
         .merge(specs::routes())
+        .merge(work_notes::routes::routes())
         .merge(org::routes())
         .merge(assistant::routes())
         .merge(collab::routes())

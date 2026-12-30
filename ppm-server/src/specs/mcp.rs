@@ -292,6 +292,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         text_result(&crate::collab::set_mode::off_message(&ai, is_assistant, is_manager), true)
                     } else if sessions && tool == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
                         text_result(&crate::collab::set_model::off_message(&ai, is_assistant, is_manager), true)
+                    } else if sessions && crate::work_notes::tools::is_tool(tool) {
+                        text_result("Work notes are not available in this chat: they are off for this project, and the Assistant only reads them.", true)
                     } else if sessions && crate::collab::cli_tools::is_tool(tool) {
                         text_result(crate::collab::cli_tools::ASSISTANT_STOPS_WITH_ITS_OWN, true)
                     } else {
@@ -331,6 +333,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::overnight::tools::call(s, project, session, args).await
                         } else if crate::tasks::mcp_tools::is_task_tool(tool) {
                             crate::tasks::mcp_tools::call(s, project, session, tool, args).await
+                        } else if crate::work_notes::tools::is_tool(tool) {
+                            crate::work_notes::tools::call(s, project, session, tool, args).await
                         } else if tool == crate::memory_guard::config::MEMORY_WAIT_TOOL {
                             crate::memory_guard::waits::call_memory_wait_tool(s, project, session, args).await
                         } else if tool == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
@@ -376,6 +380,8 @@ pub(crate) struct SessionToolGate {
     /// The user's AI-message level (`ai_messages::guard`): managers may write to the Assistant, and to each other.
     ai_messages_on: bool,
     ai_messages_between_managers: bool,
+    /// Work notes are on: for this project, or for any project when the caller is the Assistant.
+    notes_on: bool,
 }
 
 impl SessionToolGate {
@@ -417,9 +423,10 @@ impl SessionToolGate {
         let level = if sessions { crate::ai_messages::guard::settings(db).0 } else { crate::ai_messages::guard::Level::Off };
         let ai_messages_on = level >= crate::ai_messages::guard::Level::Assistant;
         let ai_messages_between_managers = level >= crate::ai_messages::guard::Level::Managers;
+        let notes_on = sessions && if is_assistant { crate::work_notes::on_anywhere(db)? } else { crate::work_notes::on_for(db, project)? };
         // An Antigravity chat is offered the same tools since ppm/140, the vault's included; the flag is kept for the callers.
         let _ = antigravity;
-        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, sessions, org, ai_messages_on, ai_messages_between_managers })
+        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, sessions, org, ai_messages_on, ai_messages_between_managers, notes_on })
     }
 
     /// Whether `name` is listed and may run.
@@ -457,6 +464,8 @@ impl SessionToolGate {
             !is_assistant && crate::collab::enabled(ai, name)
         } else if crate::vault::tools::is_vault_tool(name) {
             crate::vault::tools::tool_enabled(ai, name, is_assistant, self.bound)
+        } else if crate::work_notes::tools::is_tool(name) {
+            self.notes_on && !(is_assistant && name == crate::work_notes::tools::ADD_TOOL) && ai["ppm_tools"][name] != false
         } else if name == crate::memory_guard::config::MEMORY_WAIT_TOOL {
             crate::memory_guard::config::memory_wait_tool_on(ai)
         } else if name == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
@@ -583,7 +592,9 @@ async fn call(
                     return Ok(text_result(result["message"].as_str().unwrap(),false));
                 }
                 let result=tasks::start_in_project(db,&s,&project,&slug,id,&session)?;
-                return Ok(text_result(result["message"].as_str().unwrap(),false));
+                let mut message=result["message"].as_str().unwrap().to_owned();
+                if let Some(news)=crate::work_notes::announcements(db,&project,&slug)? { message=format!("{message}\n\n{news}"); }
+                return Ok(text_result(&message,false));
             }
             if submit {
                 if task.is_some() { return Ok(text_result("A task chat does not submit documents; the spec's own chat does.",true)); }

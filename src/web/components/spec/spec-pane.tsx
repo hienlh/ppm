@@ -17,6 +17,7 @@ import { openDesignTab } from "@/lib/design/open-design-tab";
 import type { SpecView } from "../../../shared/spec-view";
 import type { SpecPhase } from "../../../shared/spec-types";
 import { SpecRunControls, SpecTasks } from "./spec-tasks";
+import { WorkNotesSection } from "@/components/work-notes/work-notes-section";
 
 const PHASE_LABEL: Record<SpecPhase, string> = { requirements: "Requirements", design: "Design", tasks: "Tasks" };
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -97,6 +98,8 @@ export function SpecPane({ projectName, slug, onClose, state }: {
           </>
         )}
       />
+      <WorkNotesSection key={spec.slug} projectName={projectName} workKind="spec" workRef={spec.slug} version={JSON.stringify(spec.tasks ?? null)}
+        className="shrink-0 border-b border-border-soft px-4" />
       {taskList
         ? <SpecTasks spec={spec} projectName={projectName} onUpdate={setSpec} />
         : <SpecDocument spec={spec} phase={shown as SpecPhase} projectName={projectName} onUpdate={setSpec} />}

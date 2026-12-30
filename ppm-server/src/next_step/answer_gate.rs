@@ -46,6 +46,7 @@ const BOOKKEEPING_TOOLS: &[&str] = &[
     // Telling other chats.
     "report_to_assistant",
     "send_to_session",
+    "work_note_add",
 ];
 
 /// The tool's own name, whatever the provider wraps around it: `mcp__ppm-tabs__journal_append` (Claude),
