@@ -10,14 +10,13 @@
 import { ArrowDown, ArrowUp, Clock, Download, Eye, FlaskConical, Gauge, Pencil, RefreshCw, Trash2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
-import type { AccountRow } from "@/lib/accounts-view/account-row-model";
+import { PROVIDER_NAME, type AccountRow } from "@/lib/accounts-view/account-row-model";
 import { daysLeft, formatDay, formatResetDateTime, formatTimeLeft } from "@/lib/accounts-view/reset-date-time";
 import { formatLastUpdated } from "./account-usage-format";
 import { UsageMeter, UsagePct } from "./account-window-cell";
 import type { AccountRowActions } from "./account-row-actions";
 
 const LABEL = "text-[10.5px] font-medium uppercase tracking-wide text-text-subtle";
-const PROVIDER_NAME = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" } as const;
 
 function Limits({ row }: { row: AccountRow }) {
   return (

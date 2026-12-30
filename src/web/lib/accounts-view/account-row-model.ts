@@ -9,6 +9,8 @@
 
 export type AccountProvider = "claude" | "codex" | "antigravity";
 
+export const PROVIDER_NAME: Record<AccountProvider, string> = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
+
 /**
  * What the account can do for a chat right now, most urgent first when several apply:
  * `off` (switched off), `relogin` (its sign-in is refused), `held` (at a limit or cap until a
@@ -80,6 +82,8 @@ export interface AccountRow {
   /** ISO time a limit or cap holds the account until, when held. */
   holdUntil?: string;
   holdReason?: string;
+  /** Set when the caps block or the credit line already says why it is held. */
+  heldBy?: "cap" | "credit";
   freeResets: FreeReset[];
   dailyGuardEnabled?: boolean;
   /** ISO time the sign-in stops working, and whether that is close enough to warn. */

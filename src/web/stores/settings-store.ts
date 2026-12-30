@@ -33,6 +33,7 @@ export type GitStatusViewMode = "flat" | "tree";
 /** Chat History: every chat on its own row, or AI-opened chats folded under their creator. */
 export type ChatHistoryViewMode = "flat" | "tree";
 export type EditorTabStyle = "default" | "boxed" | "pill";
+export type AccountsView = "table" | "cards";
 /** Where the panel dock sits relative to the main content (VS Code-style). Per-user pref. */
 export type DockPosition = "left" | "bottom" | "right";
 /**
@@ -102,6 +103,8 @@ interface SettingsState {
   voiceEngine: VoiceEngine | null;
   tabWrap: boolean;
   editorTabStyle: EditorTabStyle;
+  /** Settings → Accounts: one row per account, or one card (the look before the table). */
+  accountsView: AccountsView;
   sidebarActiveTab: SidebarActiveTab;
   /** User-customized sidebar tab order (shared mobile↔desktop). Empty = default order. */
   sidebarTabOrder: SidebarActiveTab[];
@@ -249,6 +252,7 @@ interface SettingsState {
   setVoiceEngine: (engine: VoiceEngine | null) => void;
   toggleTabWrap: () => void;
   setEditorTabStyle: (style: EditorTabStyle) => void;
+  setAccountsView: (view: AccountsView) => void;
   setSidebarActiveTab: (tab: SidebarActiveTab) => void;
   setSidebarTabOrder: (order: SidebarActiveTab[]) => void;
   /** Record that the feature behind a BETA/NEW tag was opened. Does nothing for an untagged one. */
@@ -303,6 +307,7 @@ interface PersistedSettings {
   voiceEngine?: VoiceEngine;
   tabWrap?: boolean;
   editorTabStyle?: EditorTabStyle;
+  accountsView?: AccountsView;
   sidebarActiveTab?: SidebarActiveTab;
   sidebarTabOrder?: SidebarActiveTab[];
   jiraEnabled?: boolean;
@@ -508,6 +513,7 @@ function applyServerUiPrefs(data: Record<string, unknown>) {
   if (data.editorTabStyle === "default" || data.editorTabStyle === "boxed" || data.editorTabStyle === "pill") {
     patch.editorTabStyle = data.editorTabStyle;
   }
+  if (data.accountsView === "table" || data.accountsView === "cards") patch.accountsView = data.accountsView;
   if (isValidSidebarTab(data.sidebarActiveTab)) patch.sidebarActiveTab = data.sidebarActiveTab;
   if (Array.isArray(data.sidebarTabOrder)) patch.sidebarTabOrder = sanitizeTabOrder(data.sidebarTabOrder);
   if (typeof data.jiraEnabled === "boolean") patch.jiraEnabled = data.jiraEnabled;
@@ -588,6 +594,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   voiceEngine: savedVoiceEngine(_initial.voiceEngine),
   tabWrap: _initial.tabWrap ?? false,
   editorTabStyle: (_initial.editorTabStyle === "boxed" || _initial.editorTabStyle === "pill") ? _initial.editorTabStyle : "default",
+  accountsView: _initial.accountsView === "cards" ? "cards" : "table",
   sidebarActiveTab: isValidSidebarTab(_initial.sidebarActiveTab) ? _initial.sidebarActiveTab : "history",
   sidebarTabOrder: sanitizeTabOrder(_initial.sidebarTabOrder),
   jiraEnabled: _initial.jiraEnabled ?? false,
@@ -919,6 +926,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   setEditorTabStyle: (style) => {
     persistUiPref({ editorTabStyle: style });
     set({ editorTabStyle: style });
+  },
+
+  setAccountsView: (view) => {
+    persistUiPref({ accountsView: view });
+    set({ accountsView: view });
   },
 
   setSidebarActiveTab: (tab) => {

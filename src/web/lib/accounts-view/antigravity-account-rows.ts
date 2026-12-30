@@ -83,6 +83,7 @@ export function antigravityRows(
       windows,
       holdUntil,
       holdReason: allHeld ? capBlock?.message ?? "every model group is at its limit" : undefined,
+      heldBy: allHeld && capBlock ? "cap" : undefined,
       freeResets: [],
       dailyGuardEnabled: !!a.dailyGuardEnabled,
       usageReadAt: read?.lastFetchedAt,

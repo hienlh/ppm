@@ -31,10 +31,6 @@ fn raised_or_unlimited(before: &Value, after: &Value) -> bool {
 fn lowered(before: &Value, after: &Value) -> bool {
     matches!((n(before), n(after)), (Some(b), Some(a)) if a < b)
 }
-/// A limit with no "off": raising it loosens.
-fn raised(before: &Value, after: &Value) -> bool {
-    matches!((n(before), n(after)), (Some(b), Some(a)) if a > b)
-}
 /// An optional budget: removing it (`null`) or raising it loosens.
 fn budget_loosened(before: &Value, after: &Value) -> bool {
     match (n(before), n(after)) {
@@ -79,10 +75,14 @@ pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
             .with(|db| json!(guard(db).block_free_gb), top("memory_block_free_gb"))
             .when(lowered, "when it lowers the threshold")
             .reason(GUARD_WEAKER),
-        // The machine-wide heavy-job queue (`memory_guard::heavy_queue`): 1 unless the user raised it.
-        Base::direct("ai.heavy_max_parallel", PROVIDER, "AI Provider → Heavy jobs that may run at once on this machine", Spec::Int { min: 1, max: 8, unit: Some("jobs") })
+        // The machine-wide heavy-job queue (`memory_guard::heavy_queue`): on, one job at a time, unless the user changed it.
+        Base::direct("ai.heavy_queue_enabled", PROVIDER, "AI Provider → Queue heavy jobs (tests, builds)", Spec::Boolean)
+            .with(|db| json!(crate::memory_guard::heavy_queue::heavy_queue_enabled_from_ai(&ai(db))), top("heavy_queue_enabled"))
+            .when(|_, after| after == &json!(false), "when it switches the queue off")
+            .reason(GUARD_WEAKER),
+        Base::direct("ai.heavy_max_parallel", PROVIDER, "AI Provider → Heavy jobs at once (0 = no limit)", Spec::Int { min: 0, max: 8, unit: Some("jobs") })
             .with(|db| json!(crate::memory_guard::heavy_queue::heavy_max_parallel_from_ai(&ai(db))), top("heavy_max_parallel"))
-            .when(raised, "when it raises the limit")
+            .when(raised_or_unlimited, "when it raises the limit or takes it away")
             .reason(GUARD_WEAKER),
         Base::direct("ai.idle_cli_release_minutes", PROVIDER, "AI Provider → Release a quiet chat's subprocess after (0 = never)", Spec::Int { min: 0, max: 10080, unit: Some("minutes") })
             .with(|db| json!(guard(db).idle_cli_release_minutes), top("idle_cli_release_minutes")),
@@ -340,6 +340,24 @@ mod tests {
         assert_eq!((fallback.read)(&db), json!(false), "off until someone answers");
         assert_eq!(change_tier(&entry(&db, "ai.providers.claude.system_prompt"), &json!(""), &json!("x")), Tier::Card);
         assert_eq!(change_tier(&entry(&db, "ai.resume_recovery"), &json!(true), &json!(false)), Tier::Direct);
+    }
+
+    /// 0 is no limit, the loosest value there is.
+    #[test]
+    fn taking_the_heavy_job_limit_away_asks_and_any_limit_after_none_does_not() {
+        let db = scratch(ai_fixture());
+        let parallel = entry(&db, "ai.heavy_max_parallel");
+        assert_eq!(change_tier(&parallel, &json!(1), &json!(0)), Tier::Card, "no limit asks");
+        assert_eq!(change_tier(&parallel, &json!(0), &json!(2)), Tier::Direct, "a limit after none does not");
+        let queue = entry(&db, "ai.heavy_queue_enabled");
+        assert_eq!((queue.read)(&db), json!(true), "on when never set");
+        assert_eq!((queue.write)(&db, &json!(false)).body, json!({"heavy_queue_enabled": false}));
+        assert_eq!(change_tier(&queue, &json!(true), &json!(false)), Tier::Card, "off asks");
+        assert_eq!(change_tier(&queue, &json!(false), &json!(true)), Tier::Direct);
+        assert_eq!((parallel.read)(&scratch(json!({"heavy_max_parallel": 0}))), json!(0));
+        // Keys an older build wrote are not read: the Assistant sees the defaults.
+        let legacy = scratch(json!({"heavy_jobs_max": 3, "heavy_gate_enabled": false}));
+        assert_eq!(((parallel.read)(&legacy), (queue.read)(&legacy)), (json!(1), json!(true)), "older keys are not read");
     }
 
     /// "1M context" is on unless switched off (`claude_spawn::one_m_switch`): the Assistant reads an unsaved switch as on,

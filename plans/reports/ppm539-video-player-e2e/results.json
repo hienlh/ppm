@@ -1,0 +1,72 @@
+[
+  {
+    "name": "desktop: ordinary video plays in PPM's player",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "desktop: bar icon buttons are 24px tall",
+    "ok": true,
+    "detail": "[24,24,24,24]"
+  },
+  {
+    "name": "desktop: gear menu has Playback speed, Orientation, Picture in picture, Download and Keyboard shortcuts",
+    "ok": true,
+    "detail": "Playback speed Normal Orientation Normal Picture in picture Download Keyboard shortcuts"
+  },
+  {
+    "name": "desktop: speed 1.5x applies",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "desktop: fullscreen button enters full screen",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "desktop: Exit fullscreen leaves full screen",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "phone: bar icon buttons are 22px tall",
+    "ok": true,
+    "detail": "[22,22,22,22]"
+  },
+  {
+    "name": "phone: double tap on the right third seeks +10 s",
+    "ok": true,
+    "detail": "t=30.00"
+  },
+  {
+    "name": "phone: double tap on the left third seeks −10 s",
+    "ok": true,
+    "detail": "t=10.00"
+  },
+  {
+    "name": "phone: double tap in the middle plays or pauses",
+    "ok": true,
+    "detail": "paused true → false"
+  },
+  {
+    "name": "phone: a second middle double tap flips it back",
+    "ok": true,
+    "detail": "paused false → true"
+  },
+  {
+    "name": "phone: while playing, one tap hides the control bar and the next shows it",
+    "ok": true,
+    "detail": "playing=true shown → hidden → shown"
+  },
+  {
+    "name": "phone: gear sheet has Playback speed and Download, no keyboard shortcuts",
+    "ok": true,
+    "detail": "Playback speed Normal Orientation Normal Picture in picture Download"
+  },
+  {
+    "name": "phone: fullscreen button enters full screen",
+    "ok": true,
+    "detail": ""
+  }
+]

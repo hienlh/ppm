@@ -1087,6 +1087,11 @@ mod tests {
         assert_eq!(plan_ai_setting_write("memory_block_free_gb", "6", &guarded, false).unwrap().1, json!(6));
         assert!(plan_ai_setting_write("heavy_max_parallel", "4", &guarded, true).is_err(), "no command line raises the limit");
         assert!(plan_ai_setting_write("heavy_max_parallel", "4", &guarded, false).is_err());
+        for (key, value) in [("heavy_queue_enabled", "false"), ("heavy_gate_enabled", "false"), ("heavy_jobs_max", "0")] {
+            for ai_chat in [true, false] {
+                assert!(plan_ai_setting_write(key, value, &guarded, ai_chat).is_err(), "no command line writes {key}");
+            }
+        }
 
         let (body, val) =
             plan_ai_setting_write("session_collab.maxDepth", "4", &current, false).unwrap();

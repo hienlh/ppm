@@ -15,7 +15,7 @@ import type { AccountRow } from "@/lib/accounts-view/account-row-model";
 import { AccountsPaneMessage } from "./accounts-pane-header";
 import { AccountsSummaryStrip } from "./accounts-summary-strip";
 import { AccountsToolbar } from "./accounts-toolbar";
-import { AccountsTable } from "./accounts-table";
+import { AccountsList } from "./accounts-list";
 import { AccountUsageCapsRow } from "./account-usage-caps";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
 import { DailyGuardRow } from "./daily-guard-row";
@@ -93,7 +93,7 @@ export function AntigravityAccountsSection({ focusAccountId, onCount }: {
           <p className="max-w-sm text-xs text-muted-foreground">Add one to sign in with Google, or start Antigravity Desktop to pick up your local account.</p>
         </div>
       ) : (
-        <AccountsTable provider="antigravity" rows={rows} openId={openId} onOpenChange={setOpenId} actions={actions} chatsOf={chatsOf} />
+        <AccountsList provider="antigravity" rows={rows} openId={openId} onOpenChange={setOpenId} actions={actions} chatsOf={chatsOf} />
       )}
 
       {capsFor && (

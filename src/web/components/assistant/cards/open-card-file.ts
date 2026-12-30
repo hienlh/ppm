@@ -10,6 +10,10 @@
  * Opening the same file again focuses its tab, in the grid or in a floating window. A tab of
  * another project is shown only in that project's layout, so its workspace comes up first.
  *
+ * On a desktop the card's window button opens the same tab in a floating window (`inWindow`), beside a
+ * popped-out Assistant window when there is room, so the cards stay in view. The Assistant's side
+ * panel is outside the window layer, so nothing covers it. A phone has no windows and gets the tab.
+ *
  * A plain function so a card's button and a `/card-file/<id>` address (the link on a Telegram
  * card) both reach it.
  */
@@ -22,10 +26,17 @@ import { showProjectWorkspace } from "@/lib/show-project-workspace";
 import { usePanelStore } from "@/stores/panel-store";
 import { windowIdFromPanelId } from "@/stores/panel-utils";
 import { useWindowStore } from "@/components/floating-window/window-store";
+import { cascadeSpawnRect, clampRect, type Bounds, type Rect } from "@/components/floating-window/window-geometry";
+import { ASSISTANT_DOCK_TAB_ID, isAssistantDockWindow } from "@/lib/assistant-dock-window";
 
 export interface OpenCardFileInput {
   id: string;
+  /** Desktop: open in a floating window rather than the grid. */
+  inWindow?: boolean;
 }
+
+/** Wide enough for a page of text or a sheet's first columns, small enough to keep the cards in view. */
+const CARD_FILE_WINDOW_SIZE = { w: 960, h: 720 } as const;
 
 /** What `/open` answers: the editor's name for the file, and the project that owns it (null: none). */
 export interface CardFileOpenTarget {
@@ -37,11 +48,11 @@ export interface CardFileOpenTarget {
  * Opens the file, or says why it cannot be (a file past its 30 days, a copy that failed) rather
  * than leaving the press without a sign. Resolves to the tab's id, or "" when nothing opened.
  */
-export async function openCardFile({ id }: OpenCardFileInput): Promise<string> {
+export async function openCardFile({ id, inWindow }: OpenCardFileInput): Promise<string> {
   try {
     const target = await api.post<CardFileOpenTarget>(`/api/card-files/${encodeURIComponent(id)}/open`, {});
     if (isPpmCopy(target)) return downloadInstead(id);
-    return openTarget(target);
+    return openTarget(target, inWindow);
   } catch (e) {
     toast.error(e instanceof Error ? e.message : "This file could not be opened");
     return "";
@@ -67,34 +78,76 @@ function downloadInstead(id: string): string {
   return "";
 }
 
-/** The editor tab for `target`, focused: an existing one wherever it is, else a new one. */
-export function openTarget({ filePath, projectName }: CardFileOpenTarget): string {
+/** The editor tab for `target`, focused: an existing one wherever it is, else a new one (`inWindow`: in a window). */
+export function openTarget({ filePath, projectName }: CardFileOpenTarget, inWindow = false): string {
   // Already open in a floating window: bring that window up (`openTab` only looks on the grid).
-  const inAWindow = tabInWindow(filePath, projectName);
+  const inAWindow = tabOfFile(filePath, projectName, true);
   if (inAWindow) {
     usePanelStore.getState().setActiveTab(inAWindow.tabId, inAWindow.panelId);
-    useWindowStore.getState().focus(inAWindow.windowId);
+    useWindowStore.getState().focus(windowIdFromPanelId(inAWindow.panelId)!);
     return inAWindow.tabId;
   }
-  showProjectWorkspace(projectName);
-  const tabId = usePanelStore.getState().openTab({
-    type: "editor",
+  const tab = {
+    type: "editor" as const,
     title: basename(filePath),
     projectId: projectName,
     closable: true,
     // `fromCard`: the text was written by a manager AI, so the editor previews it held (see markdown-preview.tsx).
     metadata: { filePath, ...(projectName ? { projectName } : {}), fromCard: true },
-  });
-  return tabId ?? "";
+  };
+  const onGrid = inWindow && !!tabOfFile(filePath, projectName, false);
+  if (inWindow && !onGrid) {
+    const opened = usePanelStore.getState().openTabInNewWindow(tab, { rect: windowRect() });
+    if (opened) return opened.tabId;
+    // Refused (a phone, or as many windows as there may be): the ordinary tab.
+  }
+  showProjectWorkspace(projectName);
+  const tabId = usePanelStore.getState().openTab(tab) ?? "";
+  const panelId = onGrid && tabId ? usePanelStore.getState().getPanelForTab(tabId)?.id : undefined;
+  // A tab the user already had is only lent to the window: closing the window hands it back to the
+  // grid (no `closeTabsOnClose`). Refused, it stays where it is, focused.
+  if (panelId) usePanelStore.getState().popOutTab(tabId, panelId, { rect: windowRect() });
+  return tabId;
 }
 
-/** A floating window's editor tab already showing this file. */
-function tabInWindow(filePath: string, projectName: string | null) {
+/** An editor tab already showing this file, in a floating window or outside every window. */
+function tabOfFile(filePath: string, projectName: string | null, inWindow: boolean) {
   for (const [panelId, panel] of Object.entries(usePanelStore.getState().panels)) {
     const windowId = windowIdFromPanelId(panelId);
-    if (!windowId || !useWindowStore.getState().windows[windowId]) continue;
+    if (inWindow ? !windowId || !useWindowStore.getState().windows[windowId] : !!windowId) continue;
     const tab = panel.tabs.find((t) => isTabForFile(t, filePath, projectName));
-    if (tab) return { tabId: tab.id, panelId, windowId };
+    if (tab) return { panelId, tabId: tab.id };
   }
   return null;
+}
+
+/** Where a card file's window opens: beside a floating Assistant window when it fits, else cascaded. */
+function windowRect(): Rect {
+  const { windows, bounds } = useWindowStore.getState();
+  const assistant = floatingAssistantWindow();
+  return (assistant && assistant.state !== "minimized" && beside(assistant.rect, bounds))
+    || cascadeSpawnRect(Object.values(windows).filter((w) => !isAssistantDockWindow(w)).map((w) => w.rect), bounds, CARD_FILE_WINDOW_SIZE);
+}
+
+/** The Assistant's window when the user popped it out to float; never the side panel. */
+function floatingAssistantWindow() {
+  const panelId = usePanelStore.getState().getPanelForTab(ASSISTANT_DOCK_TAB_ID)?.id;
+  const windowId = panelId ? windowIdFromPanelId(panelId) : null;
+  const win = windowId ? useWindowStore.getState().windows[windowId] : undefined;
+  return win && !isAssistantDockWindow(win) ? win : undefined;
+}
+
+const WINDOW_MARGIN = 16;
+/** The narrowest a file window is worth opening beside the Assistant rather than over it. */
+const MIN_BESIDE_WIDTH = 480;
+
+/**
+ * A window left of the Assistant's, so the card the file came from stays readable; null when
+ * there is not room for one at least {@link MIN_BESIDE_WIDTH} wide.
+ */
+export function beside(assistant: Rect, bounds: Bounds): Rect | null {
+  const w = Math.min(CARD_FILE_WINDOW_SIZE.w, assistant.x - WINDOW_MARGIN * 2);
+  if (w < MIN_BESIDE_WIDTH) return null;
+  const h = Math.min(CARD_FILE_WINDOW_SIZE.h, bounds.h - WINDOW_MARGIN * 2);
+  return clampRect({ x: assistant.x - WINDOW_MARGIN - w, y: WINDOW_MARGIN, w, h }, bounds);
 }

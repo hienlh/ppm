@@ -104,6 +104,10 @@ export interface AccountCardProps {
   onEditCaps?: () => void;
   /** Edit which account chats try first (`accountInfo.priority`). Only Settings passes it, for Claude. */
   onEditPriority?: () => void;
+  /** Replaces everything from the usage bars to the Daily guard (Settings' cards draw them from an `AccountRow`). */
+  body?: ReactNode;
+  /** Buttons placed before delete. */
+  extraActions?: ReactNode;
 }
 
 /** `usage.source` of a reading taken from a message's rate-limit headers (`claude_usage.rs`). */
@@ -119,6 +123,7 @@ export function AccountCard({
   onSelect, unselectableReason, selecting, planLabel, dailyGuard, onDailyGuardToggle, dailyGuardToggling,
   reauthHint, onReauth, onRefreshUsage, refreshingUsage, resetCredits, resetCreditAction, afterBuckets, layout = "list",
   usageSourceName = "Anthropic", staleUsageHint, bucketRows, usageCaps, capState, onEditCaps, onEditPriority,
+  body, extraActions,
 }: AccountCardProps) {
   const { usage } = entry;
   const hasBuckets = usage.session || usage.weekly || usage.weeklyOpus || usage.weeklySonnet || usage.weeklyScoped?.length;
@@ -310,6 +315,7 @@ export function AccountCard({
               className="cursor-pointer relative before:absolute before:content-[''] before:-inset-y-3 before:-inset-x-0.5"
             />
           )}
+          {extraActions}
           {onDelete && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -327,6 +333,7 @@ export function AccountCard({
         </div>
       </div>
 
+      {body ?? (<>
       {hasBuckets ? (
         <div className="space-y-2">
           {bucketRows ?? (
@@ -368,6 +375,7 @@ export function AccountCard({
       {onEditPriority && <AccountPriorityRow priority={priorityOf(accountInfo)} onEdit={onEditPriority} />}
 
       {dailyGuard && <DailyGuardRow guard={dailyGuard} onToggle={onDailyGuardToggle} toggling={dailyGuardToggling} />}
+      </>)}
 
       {(accountInfo?.email || accountInfo?.profileData?.organization?.name) && <p className="text-xs text-muted-foreground break-all">{[accountInfo?.email, accountInfo?.profileData?.organization?.name].filter(Boolean).join(" / ")}</p>}
       {accountInfo?.sameAccountAs?.map((other) => <p key={other.id} className="text-xs text-muted-foreground">Same Claude account as {other.label ?? other.id}</p>)}

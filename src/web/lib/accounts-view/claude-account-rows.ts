@@ -107,6 +107,7 @@ export function claudeRows(
       windows,
       holdUntil,
       holdReason: info.limitReason ?? blocked?.message ?? undefined,
+      heldBy: blocked && !info.limitUntil ? "cap" : undefined,
       freeResets: claudeFreeResets(entry),
       dailyGuardEnabled: !!info.dailyGuardEnabled,
       signInEndsAt: signInEnds,

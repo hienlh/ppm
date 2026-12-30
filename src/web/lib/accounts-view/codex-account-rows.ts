@@ -64,6 +64,7 @@ export function codexRows(
       windows,
       holdUntil,
       holdReason: blocked?.message ?? hold?.reason,
+      heldBy: blocked ? "cap" : hold ? "credit" : undefined,
       freeResets: codexFreeResets(u),
       dailyGuardEnabled: !!a.dailyGuardEnabled,
       usageReadAt: u?.lastFetchedAt,

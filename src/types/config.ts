@@ -283,6 +283,10 @@ export interface AIConfig {
   idle_cli_release_minutes?: number;
   /** ppm-rs: GB a chat's commands may hold at once (its systemd slice), 16 when unset, 0 = off. Linux only. */
   chat_memory_max_gb?: number;
+  /** ppm-rs: heavy jobs (tests, builds) queue behind each other; on when unset. `src/shared/memory-guard.ts`. */
+  heavy_queue_enabled?: boolean;
+  /** ppm-rs: heavy jobs that may run at once with the queue on, 1 when unset, 0 = no limit. */
+  heavy_max_parallel?: number;
   /** ppm-rs: minutes before PPM wakes a quiet chat on duty (10 when unset, 0 = off); `src/shared/chat-wakes.ts`. */
   stall_wake_minutes?: number;
   /** ppm-rs: minutes before PPM wakes a chat another chat waits on (15 when unset, 0 = off). */

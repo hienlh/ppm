@@ -1,6 +1,7 @@
 import { Maximize, Minimize, Pause, Play, Volume1, Volume2, VolumeX } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
-import { VideoSettingsMenu } from "./video-settings-menu";
+import { cn } from "@/lib/utils";
+import { VIDEO_ICON_BUTTON, VideoSettingsMenu } from "./video-settings-menu";
 import type { VideoTransform } from "./video-transform";
 
 interface Props {
@@ -25,6 +26,11 @@ interface Props {
   onFlipV: () => void;
   onResetTransform: () => void;
   onToggleFullscreen: () => void;
+  onPictureInPicture?: () => void;
+  onDownload?: () => void;
+  /** Touch layout: the bar floats over the picture so hiding it does not resize the video. */
+  overlay?: boolean;
+  hidden?: boolean;
 }
 
 const SEEK_STEPS_PER_SECOND = 10;
@@ -46,9 +52,16 @@ export function VideoPlayerControls(p: Props) {
   const commit = (e: React.SyntheticEvent<HTMLInputElement>) => p.onSeek(Number((e.target as HTMLInputElement).value));
 
   return (
-    <div className="flex items-center gap-1 px-2 py-1 bg-surface border-t border-border">
-      <Button variant="ghost" size="icon" className="size-11 shrink-0" onClick={p.onTogglePlay} aria-label={p.playing ? "Pause" : "Play"}>
-        {p.playing ? <Pause className="size-5" /> : <Play className="size-5" />}
+    <div
+      data-testid="video-controls"
+      className={cn(
+        "flex items-center gap-1 px-2 py-1 bg-surface border-t border-border",
+        p.overlay && "absolute inset-x-0 bottom-0 z-10 transition-opacity duration-200",
+        p.hidden && "opacity-0 pointer-events-none",
+      )}
+    >
+      <Button variant="ghost" size="icon-xs" className={VIDEO_ICON_BUTTON} onClick={p.onTogglePlay} aria-label={p.playing ? "Pause" : "Play"}>
+        {p.playing ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
       </Button>
 
       <span className="text-xs tabular-nums text-text-secondary shrink-0 min-w-[4.5rem] text-center">
@@ -63,7 +76,7 @@ export function VideoPlayerControls(p: Props) {
           step={1 / SEEK_STEPS_PER_SECOND}
           value={seekBarValue(p.position, p.duration)}
           aria-label="Seek"
-          className="flex-1 h-11 accent-primary cursor-pointer min-w-0"
+          className="flex-1 h-6 max-md:h-[22px] accent-primary cursor-pointer min-w-0"
           onChange={(e) => p.onScrub(Number(e.target.value))}
           onPointerUp={commit}
           onKeyUp={commit}
@@ -76,8 +89,8 @@ export function VideoPlayerControls(p: Props) {
 
       {/* Volume: icon toggles mute, slider sets level. Slider hidden on phones (hardware keys). */}
       <div className="flex items-center shrink-0">
-        <Button variant="ghost" size="icon" className="size-11" onClick={p.onToggleMute} aria-label={p.muted ? "Unmute" : "Mute"}>
-          <VolumeIcon className="size-5" />
+        <Button variant="ghost" size="icon-xs" className={VIDEO_ICON_BUTTON} onClick={p.onToggleMute} aria-label={p.muted ? "Unmute" : "Mute"}>
+          <VolumeIcon className="size-3.5" />
         </Button>
         <input
           type="range"
@@ -86,7 +99,7 @@ export function VideoPlayerControls(p: Props) {
           step={0.05}
           value={p.muted ? 0 : p.volume}
           aria-label="Volume"
-          className="hidden sm:block w-20 h-11 accent-primary cursor-pointer"
+          className="hidden sm:block w-20 h-6 accent-primary cursor-pointer"
           onChange={(e) => p.onVolume(Number(e.target.value))}
         />
       </div>
@@ -99,10 +112,14 @@ export function VideoPlayerControls(p: Props) {
         onFlipH={p.onFlipH}
         onFlipV={p.onFlipV}
         onResetTransform={p.onResetTransform}
+        onPictureInPicture={p.onPictureInPicture}
+        onDownload={p.onDownload}
+        hideShortcuts={p.overlay}
+        fullscreen={p.fullscreen}
       />
 
-      <Button variant="ghost" size="icon" className="size-11 shrink-0" onClick={p.onToggleFullscreen} aria-label={p.fullscreen ? "Exit fullscreen" : "Fullscreen"}>
-        {p.fullscreen ? <Minimize className="size-5" /> : <Maximize className="size-5" />}
+      <Button variant="ghost" size="icon-xs" className={VIDEO_ICON_BUTTON} onClick={p.onToggleFullscreen} aria-label={p.fullscreen ? "Exit fullscreen" : "Fullscreen"}>
+        {p.fullscreen ? <Minimize className="size-3.5" /> : <Maximize className="size-3.5" />}
       </Button>
     </div>
   );
