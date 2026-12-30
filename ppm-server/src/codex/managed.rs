@@ -88,13 +88,23 @@ fn npm() -> io::Result<Command> {
 
 fn binary(root: &Path) -> Option<PathBuf> {
     let arch = if cfg!(target_arch="aarch64") { "arm64" } else { "x64" };
+    let os = if cfg!(windows) { "win32" } else if cfg!(target_os="macos") { "darwin" } else { "linux" };
+    vendor_binary(&root.join("node_modules/@openai/codex"), os, arch)
+}
+
+/// The native CLI of the npm package installed at `package` (`…/node_modules/@openai/codex`), found as its `bin/codex.js`
+/// finds it: the platform package nested under it (a global install), then beside it (hoisted), then its own `vendor`.
+pub(crate) fn vendor_binary(package: &Path, os: &str, arch: &str) -> Option<PathBuf> {
     let cpu = if arch == "arm64" { "aarch64" } else { "x86_64" };
-    let (os, target) = if cfg!(windows) { ("win32", format!("{cpu}-pc-windows-msvc")) }
-        else if cfg!(target_os="macos") { ("darwin", format!("{cpu}-apple-darwin")) }
-        else { ("linux", format!("{cpu}-unknown-linux-musl")) };
-    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-    let package = root.join("node_modules/@openai");
-    [package.join(format!("codex-{os}-{arch}")), package.join("codex")].into_iter()
+    let target = match os {
+        "win32" => format!("{cpu}-pc-windows-msvc"),
+        "darwin" => format!("{cpu}-apple-darwin"),
+        _ => format!("{cpu}-unknown-linux-musl"),
+    };
+    let name = if os == "win32" { "codex.exe" } else { "codex" };
+    let platform = format!("codex-{os}-{arch}");
+    [Some(package.join("node_modules/@openai").join(&platform)), package.parent().map(|p| p.join(&platform)), Some(package.to_path_buf())]
+        .into_iter().flatten()
         .map(|p| p.join("vendor").join(&target).join("bin").join(name)).find(|p| p.is_file())
 }
 

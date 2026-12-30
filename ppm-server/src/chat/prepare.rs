@@ -674,6 +674,24 @@ mod tests {
         }
     }
     /// The pair-limit maps are stored whole: a number is added or changed, `null` drops it, a bad one refuses the save.
+    /// Settings' "default" reaches the server as `null`: the stored choice is gone, in the row and in what is read back.
+    #[tokio::test]
+    async fn put_settings_ai_saves_the_default_codex_cli_as_no_choice() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let app = routes().with_state(server.clone());
+        let put = |body: &str| app.clone().oneshot(Request::put("/api/settings/ai").body(Body::from(body.to_owned())).unwrap());
+        for reset in [r#"{"codex_cli_version":null}"#, r#"{"codex_cli_version":"default"}"#] {
+            for (body, expected) in [(r#"{"codex_cli_version":"path"}"#, Some("path")), (reset, None)] {
+                assert_eq!(put(body).await.unwrap().status(), StatusCode::OK, "{body}");
+                let ai = crate::codex::managed::settings(&server).await.unwrap();
+                assert_eq!(ai.get("codex_cli_version").and_then(Value::as_str), expected, "{body}: {ai}");
+            }
+        }
+    }
     #[test]
     fn session_collab_pair_limits_are_checked_and_stored_whole() {
         let mut value = json!({"session_collab":{"maxAutoMessagesPerPair":20,"projectPairLimits":{"web":5,"api":7}}});
