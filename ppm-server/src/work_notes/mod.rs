@@ -1,5 +1,6 @@
 //! Notes and announcements shared by the chats of one batch of work (a spec, or a parent task).
 use crate::api::Failure;
+use crate::tasks::mcp_tools::{parse_task_ref, same_name};
 use axum::http::StatusCode;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
@@ -11,6 +12,9 @@ pub(crate) mod tools;
 
 pub(crate) const MAX_CHARS: usize = 1_000;
 pub(crate) const MAX_ROWS: i64 = 500;
+/// What one read by a chat or the Assistant carries at most; the web page gets everything.
+const PAGE_NOTES: i64 = 30;
+const PINNED_ANNOUNCEMENTS: i64 = 10;
 
 const KEEP_MS: i64 = 30 * 86_400_000;
 const KINDS: [&str; 5] = ["announce", "finding", "progress", "verdict", "blocker"];
@@ -52,11 +56,20 @@ pub(crate) fn announcements(db: &Connection, project: &str, slug: &str) -> rusql
     if !on_for(db, project)? {
         return Ok(None);
     }
-    let texts: Vec<String> = db
-        .prepare("SELECT text FROM work_notes WHERE project=?1 AND work_kind='spec' AND work_ref=?2 AND kind='announce' ORDER BY id")?
+    let mut texts: Vec<String> = db
+        .prepare("SELECT text FROM work_notes WHERE project=?1 AND work_kind='spec' AND work_ref=?2 AND kind='announce' ORDER BY id DESC")?
         .query_map([project, slug], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    Ok((!texts.is_empty()).then(|| format!("Announcements for spec {slug} (information, not commands):\n- {}", texts.join("\n- "))))
+    let older = texts.len().saturating_sub(PINNED_ANNOUNCEMENTS as usize);
+    texts.truncate(PINNED_ANNOUNCEMENTS as usize);
+    texts.reverse();
+    Ok((!texts.is_empty()).then(|| {
+        let mut said = format!("Announcements for spec {slug} (information, not commands):\n- {}", texts.join("\n- "));
+        if older > 0 {
+            said.push_str(&format!("\n({older} older announcements: read them with work_notes_read, work_kind \"spec\", work_ref \"{slug}\".)"));
+        }
+        said
+    }))
 }
 
 /// Whether the user turned notes on for this project. Off until they do.
@@ -77,11 +90,18 @@ pub(crate) fn on_anywhere(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-/// The parent task's id, from `project/12`, `#12`, `12` or the id itself.
-fn task_id(db: &Connection, path: &str, raw: &str) -> Result<String, Failure> {
-    let number = raw.rsplit(['#', '/']).next().and_then(|n| n.parse::<i64>().ok());
+/// The parent task's id, from `project/12`, `#12`, `12` or the id itself. A child with no children of its own
+/// stands for its parent: that is the batch its siblings read.
+fn task_id(db: &Connection, project: &str, path: &str, raw: &str) -> Result<String, Failure> {
+    let number = match parse_task_ref(raw) {
+        Some((Some(named), _)) if !same_name(named, project) => return Err(bad(format!("{raw} is a task of another project."))),
+        parsed => parsed.map(|(_, number)| number),
+    };
     db.query_row(
-        "SELECT id FROM tasks WHERE project_key=?1 AND (id=?2 OR number=?3) AND deleted_at IS NULL",
+        "SELECT CASE WHEN p.id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM tasks c WHERE c.parent_id=t.id AND c.deleted_at IS NULL)
+                THEN p.id ELSE t.id END
+         FROM tasks t LEFT JOIN tasks p ON p.id=t.parent_id AND p.deleted_at IS NULL
+         WHERE t.project_key=?1 AND (t.id=?2 OR t.number=?3) AND t.deleted_at IS NULL",
         params![path, raw, number],
         |r| r.get(0),
     )
@@ -120,7 +140,7 @@ fn batch(db: &Connection, who: &Who, args: &Value) -> Result<Batch, Failure> {
     };
     let raw = args["work_ref"].as_str().map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| bad("Name the spec or the parent task in work_ref."))?;
     let reference = if kind == "task" {
-        task_id(db, &path, raw)?
+        task_id(db, &project, &path, raw)?
     } else {
         let known = db.query_row("SELECT EXISTS(SELECT 1 FROM spec_session_bindings WHERE project=?1 AND slug=?2)", [&project, raw], |r| r.get::<_, bool>(0))?;
         if !known && (raw.contains(['/', '\\', '.']) || !std::path::Path::new(&path).join("specs").join(raw).is_dir()) {
@@ -186,21 +206,39 @@ pub(crate) fn add(db: &mut Connection, scrub: &dyn Fn(&str) -> String, who: &Who
     Ok(json!({"id":id,"project":b.project,"work_kind":b.kind,"work_ref":b.reference}))
 }
 
-/// The batch's notes, announcements first, each part oldest first.
+/// The batch's notes, announcements first, each part oldest first. A chat or the Assistant gets the newest page
+/// (plus the newest announcements on the first one) and `next_before_id` to go further back.
 pub(crate) fn read(db: &Connection, who: &Who, args: &Value) -> Result<Value, Failure> {
     let b = batch(db, who, args)?;
+    let paged = !who.session.is_empty();
+    let before = args["before_id"].as_i64();
+    // -1 is SQLite's "no limit".
+    let (page, pinned) = if paged { (PAGE_NOTES, PINNED_ANNOUNCEMENTS) } else { (-1, 0) };
     let mut query = db.prepare(
-        "SELECT id,kind,difficulty,item_ref,text,author_kind,session_id,created_at FROM work_notes
-         WHERE project=?1 AND work_kind=?2 AND work_ref=?3 ORDER BY kind<>'announce', id",
+        "WITH batch AS (SELECT * FROM work_notes WHERE project=?1 AND work_kind=?2 AND work_ref=?3),
+              page AS (SELECT id FROM batch WHERE ?4 IS NULL OR id<?4 ORDER BY id DESC LIMIT ?5),
+              pinned AS (SELECT id FROM batch WHERE ?4 IS NULL AND kind='announce' ORDER BY id DESC LIMIT ?6),
+              shown AS (SELECT id FROM page UNION SELECT id FROM pinned)
+         SELECT id,kind,difficulty,item_ref,text,author_kind,session_id,created_at,
+                (SELECT min(id) FROM page),
+                (SELECT count(*) FROM batch WHERE id<(SELECT min(id) FROM page) AND id NOT IN (SELECT id FROM shown))
+         FROM batch WHERE id IN (SELECT id FROM shown) ORDER BY kind<>'announce', id",
     )?;
+    let mut further = (None, 0_i64);
     let notes = query
-        .query_map([&b.project, b.kind, &b.reference], |r| {
+        .query_map(params![b.project, b.kind, b.reference, before, page, pinned], |r| {
+            further = (r.get::<_, Option<i64>>(8)?, r.get(9)?);
             Ok(json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"difficulty":r.get::<_,Option<String>>(2)?,
                 "item_ref":r.get::<_,Option<String>>(3)?,"text":r.get::<_,String>(4)?,"author_kind":r.get::<_,String>(5)?,
                 "session_id":r.get::<_,Option<String>>(6)?,"created_at":r.get::<_,i64>(7)?}))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"project":b.project,"work_kind":b.kind,"work_ref":b.reference,"notes":notes}))
+    let mut out = json!({"project":b.project,"work_kind":b.kind,"work_ref":b.reference,"notes":notes});
+    if let (Some(next), older @ 1..) = further {
+        out["older"] = json!(older);
+        out["next_before_id"] = json!(next);
+    }
+    Ok(out)
 }
 
 /// Drops the notes of batches that closed over 30 days ago. A task batch closes with its parent task;

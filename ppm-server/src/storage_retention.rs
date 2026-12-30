@@ -125,7 +125,13 @@ pub(crate) async fn prune_work_notes_now(s: &Server) {
     let spec = s.clone();
     let pruned = db(s.clone(), move |c| {
         let closed = |path: &str, slug: &str| {
-            if std::path::Path::new(path).join("specs").join(slug).is_dir() { crate::specs::closed_at(&spec, path, slug) } else { Some(0) }
+            let project = std::path::Path::new(path);
+            if project.join("specs").join(slug).is_dir() {
+                crate::specs::closed_at(&spec, path, slug)
+            } else {
+                // The project folder itself being away (an unmounted drive) says nothing about the spec.
+                project.is_dir().then_some(0)
+            }
         };
         Ok(crate::work_notes::prune(c, &closed, now_ms())?)
     })

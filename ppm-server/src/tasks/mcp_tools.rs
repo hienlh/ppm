@@ -298,7 +298,7 @@ fn refuse_res(msg: &str) -> Value {
     text_result(&mcp_format::clean(msg, 2_000), true)
 }
 
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
@@ -408,7 +408,7 @@ fn resolve_scope(
     Ok(Resolve::Ok(vec![found]))
 }
 
-fn parse_task_ref(input: &str) -> Option<(Option<&str>, i64)> {
+pub(crate) fn parse_task_ref(input: &str) -> Option<(Option<&str>, i64)> {
     let caps = TASK_REF_RE.captures(input.trim())?;
     let num: i64 = caps.get(2)?.as_str().parse().ok()?;
     if num < 1 {
