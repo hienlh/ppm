@@ -85,7 +85,7 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
               .then((done) => { if (done) setText(""); });
           }}>
             <input value={text} onChange={(e) => setText(e.target.value)} maxLength={1000} aria-label="Announcement"
-              placeholder="Announce to every chat of this batch"
+              placeholder="Announce to this batch"
               className={cn("min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 text-base md:text-[13px]", TEXT_CONTROL_HEIGHT)} />
             <button type="submit" disabled={busy || !text.trim()} className={cn(BUTTON, TEXT_CONTROL_HEIGHT)}>Announce</button>
           </form>
