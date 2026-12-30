@@ -1,5 +1,5 @@
 /**
- * "Notes" on a spec page and a parent task: what the batch's chats told each other. Announcements stay on top and
+ * "Work notes" on a spec page and a parent task: what the batch's chats told each other. Announcements stay on top and
  * visible; the rest opens on demand. Off per project until the user turns it on here.
  */
 import { useCallback, useEffect, useState } from "react";
@@ -61,7 +61,7 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
         className={cn("flex w-full items-center gap-1.5 text-left font-medium", TEXT_CONTROL_HEIGHT)}>
         <Chevron className="size-3.5 shrink-0 text-text-3" />
-        Notes
+        Work notes
         <span className="text-[11px] font-normal text-text-3">{data.on ? data.notes.length : "off"}</span>
       </button>
       {loadError}
