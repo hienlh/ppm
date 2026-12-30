@@ -117,7 +117,7 @@ export function TaskDetailMobile({ detail, settings, sheet: inSheet }: TaskDetai
             onAddLink={async (link) => !!(await run(task.id, () => actions.addLink(task, link)))}
             onRemoveLink={(link) => void run(task.id, () => actions.removeLink(task, link))} />
           {children.length > 0 && (
-            <WorkNotesSection key={task.id} projectName={task.project} workKind="task" workRef={task.id} className="px-3 pb-3" />
+            <WorkNotesSection key={task.id} projectName={task.project} workKind="task" workRef={task.id} version={String(task.updatedAt)} className="px-3 pb-3" />
           )}
           </>
         ) : (

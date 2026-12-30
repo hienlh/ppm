@@ -110,7 +110,7 @@ export function TaskDetailDesktop({ detail, settings, preview }: TaskDetailViewP
             onRemove={(link) => void run(task.id, () => actions.removeLink(task, link))} />
           <TaskChildrenCard children={children} members={settings?.members} onOpen={(c) => openTask(c)} onAdd={() => setChildOpen(true)} />
           {children.length > 0 && (
-            <WorkNotesSection key={task.id} projectName={task.project} workKind="task" workRef={task.id} />
+            <WorkNotesSection key={task.id} projectName={task.project} workKind="task" workRef={task.id} version={String(task.updatedAt)} />
           )}
           <TaskHistoryTimeline taskId={task.id} names={{ statuses: settings?.statuses, members: settings?.members }}
             onUndo={async (e) => { await run(task.id, () => actions.undo(task.id, e.id)); }} />

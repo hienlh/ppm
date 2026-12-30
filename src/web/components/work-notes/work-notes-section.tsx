@@ -24,17 +24,21 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   const load = useCallback(async () => {
     try {
       setData(await workNotesApi.list(projectName, workKind, workRef));
+      setFailed(false);
     } catch {
-      setData(null);
+      // What is already shown, and what is being typed, stays.
+      setFailed(true);
     }
   }, [projectName, workKind, workRef]);
   useEffect(() => { void load(); }, [load, version, open]);
 
-  if (!data) return null;
+  const loadError = failed && <p role="alert" className="py-1 text-xs text-destructive">Could not load notes.</p>;
+  if (!data) return loadError ? <section data-work-notes="" className={cn("min-w-0", className)}>{loadError}</section> : null;
   const act = async (what: () => Promise<unknown>, failed: string) => {
     setBusy(true);
     try {
@@ -60,24 +64,25 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
         Notes
         <span className="text-[11px] font-normal text-text-3">{data.on ? data.notes.length : "off"}</span>
       </button>
+      {loadError}
       {announcements.length > 0 && (
         <ul className="max-h-32 space-y-1 overflow-y-auto pb-1">
           {announcements.map((n) => <Note key={n.id} note={n} pinned />)}
         </ul>
       )}
       {open && !data.on && (
-        <div className="flex flex-wrap items-center gap-2 pb-2">
+        <div className="flex flex-wrap items-center gap-4 pb-4">
           <p className="min-w-0 flex-1 text-text-3">Chats working on the same batch can leave short notes for each other. Off for this project.</p>
           <button type="button" disabled={busy} className={cn(BUTTON, TEXT_CONTROL_HEIGHT)}
             onClick={() => void act(() => workNotesApi.setOn(projectName, true), "Could not turn notes on")}>Turn on</button>
         </div>
       )}
       {open && data.on && (
-        <div className="space-y-2 pb-2">
+        <div className="space-y-4 pb-4">
           {others.length > 0
             ? <ul className="max-h-56 space-y-1 overflow-y-auto">{others.map((n) => <Note key={n.id} note={n} />)}</ul>
             : <p className="text-text-3">No notes from chats yet.</p>}
-          <form className="flex gap-2" onSubmit={(e) => {
+          <form className="flex gap-4" onSubmit={(e) => {
             e.preventDefault();
             const value = text.trim();
             if (!value || busy) return;
@@ -89,7 +94,7 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
               className={cn("min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 text-base md:text-[13px]", TEXT_CONTROL_HEIGHT)} />
             <button type="submit" disabled={busy || !text.trim()} className={cn(BUTTON, TEXT_CONTROL_HEIGHT)}>Announce</button>
           </form>
-          <button type="button" disabled={busy} className="text-[11px] text-text-3 underline"
+          <button type="button" disabled={busy} className={cn(BUTTON, TEXT_CONTROL_HEIGHT, "text-text-3")}
             onClick={() => void act(() => workNotesApi.setOn(projectName, false), "Could not turn notes off")}>Turn off for this project</button>
         </div>
       )}
