@@ -234,3 +234,77 @@ async fn the_ui_turns_notes_on_announces_and_reads_them() {
     assert_eq!(read["data"]["notes"][0]["text"], "freeze the schema");
     assert_eq!(read["data"]["notes"][0]["kind"], "announce");
 }
+
+fn task_note(work_ref: &str, text: &str) -> Value {
+    json!({"work_kind":"task","work_ref":work_ref,"kind":"finding","text":text})
+}
+
+#[test]
+fn a_task_ref_that_names_another_project_is_refused() {
+    let (_d, s) = rig();
+    for good in ["p/1", "P/#1", "#1", "1", "parent"] {
+        try_add(&s, "child-chat", task_note(good, good), NOW).unwrap_or_else(|e| panic!("{good}: {}", e.1));
+    }
+    for bad in ["other/1", "a/p/1", "other/#1"] {
+        assert!(try_add(&s, "child-chat", task_note(bad, bad), NOW).is_err(), "{bad} was accepted");
+    }
+}
+
+#[test]
+fn a_child_task_ref_lands_in_the_parents_batch() {
+    let (_d, s) = rig();
+    s._db_anchor.lock().unwrap().execute_batch(
+        "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,parent_id,working_session_id,created_at,updated_at) VALUES('sibling','/p',3,'Item 2','x','today','must','parent','sibling-chat',1,1);",
+    ).unwrap();
+    try_add(&s, "child-chat", task_note("#2", "from the child"), NOW).unwrap();
+    assert_eq!(texts(&s, "sibling-chat", json!({"work_kind":"task","work_ref":"#1"})), ["from the child"]);
+}
+
+#[test]
+fn a_chat_reads_a_capped_page_and_can_ask_for_the_older_notes() {
+    let (_d, s) = rig();
+    try_add(&s, "boss", note("announce", "keep the schema"), NOW).unwrap();
+    for i in 0..100 {
+        try_add(&s, "spec-chat", note("progress", &format!("n{i}")), NOW).unwrap();
+    }
+    let page = |args: Value| read(&s._db_anchor.lock().unwrap(), &who("spec-chat"), &args).unwrap();
+    let first = page(batch());
+    let notes = first["notes"].as_array().unwrap();
+    assert!(notes.len() <= 40, "{} notes in one call", notes.len());
+    assert_eq!(notes[0]["text"], "keep the schema");
+    assert_eq!(notes.last().unwrap()["text"], "n99");
+    assert!(first["older"].as_i64().unwrap() > 0);
+
+    // Paging reaches every note.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut args = batch();
+    loop {
+        let got = page(args.clone());
+        seen.extend(got["notes"].as_array().unwrap().iter().map(|n| n["id"].as_i64().unwrap()));
+        let Some(before) = got["next_before_id"].as_i64() else { break };
+        args["before_id"] = json!(before);
+    }
+    assert_eq!(seen.len(), 101);
+    // The web page still gets all of them.
+    let all = read(&s._db_anchor.lock().unwrap(), &Who::user("p"), &batch()).unwrap();
+    assert_eq!(all["notes"].as_array().unwrap().len(), 101);
+}
+
+#[test]
+fn a_claimed_task_hears_only_the_newest_announcements_and_how_many_more_there_are() {
+    let (_d, s) = rig();
+    for i in 0..25 {
+        try_add(&s, "boss", note("announce", &format!("a{i}.")), NOW).unwrap();
+    }
+    let text = announcements(&s._db_anchor.lock().unwrap(), "p", "widget").unwrap().unwrap();
+    assert!(text.contains("a24.") && !text.contains("a0."), "{text}");
+    assert!(text.contains("15 older"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_whose_folder_is_away_keeps_its_spec_notes() {
+    let (_d, s) = rig();
+    try_add(&s, "spec-chat", note("finding", "old"), 1).unwrap();
+    crate::storage_retention::prune_work_notes_now(&s).await;
+    assert_eq!(texts(&s, "spec-chat", batch()), ["old"]);
+}

@@ -121,7 +121,7 @@ pub(crate) async fn prune_card_files_now(s: &Server) -> card_retention::Report {
 }
 
 /// Drops the work notes of batches closed over 30 days ago. A spec whose folder is gone closed at its last note.
-async fn prune_work_notes_now(s: &Server) {
+pub(crate) async fn prune_work_notes_now(s: &Server) {
     let spec = s.clone();
     let pruned = db(s.clone(), move |c| {
         let closed = |path: &str, slug: &str| {
