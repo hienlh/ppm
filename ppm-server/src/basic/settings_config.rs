@@ -251,7 +251,7 @@ const DEDICATED: &[(&str, &str)] = &[
 const EXPOSURE: &[&str] = &[
     "auth", "host", "port", "tunnel", "share_host", "cloud_url", "ntfy", "assistant", "android", "ai.providers.*.cli_command",
     "ai.providers.*.base_url", "ai.providers.*.api_key_env", "ai.providers.*.permission_mode", "ai.ppm_tools", "ai.tab_tools", "web_browser",
-    "update_channel", "ai.machine_guard",
+    "update_channel", "ai.machine_guard", "ai.codex_cli_version",
 ];
 
 /// Plain preferences, with the type each holds when it is not set yet.
@@ -264,6 +264,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("session_trace.retention_days", "number"),
     ("session_trace.max_size_mb", "number"),
     ("ai.default_provider", "string"),
+    ("ai.codex_cli_version", "string"),
     ("ai.new_chat_provider_mode", "string"),
     ("ai.share_provider_context", "boolean"),
     ("ai.leftover_processes_idle_minutes", "number"),
@@ -417,6 +418,9 @@ fn checked(key: &str, value: Value, current: &Value) -> Result<Value, String> {
         "ai.new_chat_provider_mode" if !matches!(value.as_str(), Some("default" | "follow-focus")) => {
             return Err("ai.new_chat_provider_mode must be default or follow-focus".into())
         }
+        "ai.codex_cli_version" if !value.as_str().is_some_and(crate::codex::managed::valid_pin) => {
+            return Err("ai.codex_cli_version must be a version >= 0.177.4, path or default".into())
+        }
         "ai.default_provider" => {
             let providers = nested(current, "ai.providers").and_then(Value::as_object).cloned().unwrap_or_default();
             if !providers.contains_key(&text()) {
@@ -539,6 +543,13 @@ pub(crate) fn write_key_direct(
     if let Some(why) = refusal(key, ai_chat) {
         return Err(Failure(StatusCode::FORBIDDEN, why));
     }
+    // "default" is not a value to store: it removes the choice.
+    if key == "ai.codex_cli_version" && crate::codex::managed::is_default_choice(raw) {
+        let mut stored = store::get(c, "ai")?.unwrap_or_else(|| json!({}));
+        stored.as_object_mut().map(|map| map.remove("codex_cli_version"));
+        store::put(c, "ai", &stored)?;
+        return Ok((json!("default"), None));
+    }
     let top = key.split('.').next().unwrap_or_default().to_string();
     let current = current_top(c, &top)?;
     let whole = current.as_ref().map(|v| json!({ top.clone(): v }));
@@ -606,6 +617,22 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+
+    #[test]
+    fn codex_cli_is_set_and_reset_by_the_user_only() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)", []).unwrap();
+        store::put(&db, "ai", &json!({"codex_media_frame_cap": 20})).unwrap();
+        let set = |value: Value, ai_chat: bool| write_key_direct(&db, "ai.codex_cli_version", &value, ai_chat);
+        assert!(set(json!("latest"), false).is_err());
+        for reset in [json!("default"), json!(null)] {
+            set(json!("path"), false).unwrap();
+            assert_eq!(store::get(&db, "ai").unwrap().unwrap()["codex_cli_version"], "path");
+            assert!(set(reset.clone(), true).is_err() && set(json!("path"), true).is_err());
+            set(reset, false).unwrap();
+            assert_eq!(store::get(&db, "ai").unwrap().unwrap(), json!({"codex_media_frame_cap": 20}));
+        }
+    }
 
     /// `ppm config set ai.memory_block_free_gb …` from an AI chat may raise the memory guard's floor, never lower it;
     /// the user's own terminal (no AI-chat header) may do either.

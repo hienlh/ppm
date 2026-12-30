@@ -332,8 +332,12 @@ fn apply_changes(
     for (key, mut item) in changes {
         match key.as_str() {
             "codex_cli_version" => {
+                if crate::codex::managed::is_default_choice(&item) {
+                    value.as_object_mut().map(|map| map.remove(&key));
+                    continue;
+                }
                 if !item.as_str().is_some_and(crate::codex::managed::valid_pin) {
-                    return Err(api::bad("codex_cli_version must be a version >= 0.177.4 or path"));
+                    return Err(api::bad("codex_cli_version must be a version >= 0.177.4, path or default"));
                 }
             }
             "codex_media_enabled" => {
@@ -660,6 +664,14 @@ mod tests {
         }
         super::apply_changes(std::path::Path::new("/nonexistent-ppm"), &mut value, json!({"codex_cli_version":"path"}).as_object().unwrap().clone()).unwrap();
         assert_eq!(value["codex_cli_version"], "path");
+    }
+    #[test]
+    fn codex_cli_choice_is_removed_by_null_or_default() {
+        for reset in [json!(null), json!("default")] {
+            let mut value = json!({"codex_cli_version":"path","codex_media_frame_cap":20});
+            super::apply_changes(std::path::Path::new("/nonexistent-ppm"), &mut value, json!({"codex_cli_version": reset}).as_object().unwrap().clone()).unwrap();
+            assert_eq!(value, json!({"codex_media_frame_cap":20}));
+        }
     }
     /// The pair-limit maps are stored whole: a number is added or changed, `null` drops it, a bad one refuses the save.
     #[test]

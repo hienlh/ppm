@@ -17,6 +17,7 @@ import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { ProviderBadge } from "@/components/chat/provider-selector";
 import { AccountsStatusCallout } from "./accounts/accounts-status-callout";
 import { openSettings } from "./open-settings";
+import { CodexCliSettings } from "./codex-cli-settings";
 import { CodexContextSettings } from "./codex-context-settings";
 import { McpSignInList } from "@/components/mcp-auth/mcp-sign-in-list";
 import { antigravityEffortOptions, antigravityModelSupportsXhigh, effortNotice, effortOptionsForModel, nearestSupportedEffort, noticeText, shownEffort } from "@/components/chat/model-thinking-selector-helpers";
@@ -489,6 +490,11 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
               </SelectContent>
             </Select>
           </div>
+        )}
+
+        {activeTab === "codex" && (
+          <CodexCliSettings version={settings.codex_cli_version} compact={compact} saving={saving}
+            onSave={(codex_cli_version) => handleSettingsSave({ codex_cli_version })} />
         )}
 
         {activeTab === "codex" && (

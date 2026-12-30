@@ -286,6 +286,8 @@ export interface AISettings {
   wait_chain_wake_minutes?: number;
   /** The machine guard: commands PPM refuses for every chat on this machine. A PUT may send any part of it. */
   machine_guard?: MachineGuardSettings;
+  /** `path` or a version; unset is PPM's default. A PUT of `null` removes the choice. */
+  codex_cli_version?: string | null;
   providers: Record<string, AIProviderSettings>;
 }
 
