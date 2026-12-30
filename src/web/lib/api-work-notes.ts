@@ -13,12 +13,12 @@ export interface WorkNote {
   created_at: number;
 }
 
-const base = (projectName: string) => `/work-notes`;
+const base = (projectName: string) => `${projectUrl(projectName)}/work-notes`;
 
 export const workNotesApi = {
   list: (projectName: string, kind: WorkKind, ref: string) =>
-    api.get<{ on: boolean; notes: WorkNote[] }>(`?work_kind=&work_ref=`),
+    api.get<{ on: boolean; notes: WorkNote[] }>(`${base(projectName)}?work_kind=${kind}&work_ref=${encodeURIComponent(ref)}`),
   announce: (projectName: string, kind: WorkKind, ref: string, text: string) =>
     api.post(base(projectName), { work_kind: kind, work_ref: ref, text }),
-  setOn: (projectName: string, on: boolean) => api.put(`/switch`, { on }),
+  setOn: (projectName: string, on: boolean) => api.put(`${base(projectName)}/switch`, { on }),
 };
