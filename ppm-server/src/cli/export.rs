@@ -19,12 +19,14 @@ const SKILL_MD: &str = include_str!("../../assets/skills/ppm/SKILL.md");
 const CLI_REFERENCE_MD: &str = include_str!("../../assets/skills/ppm/references/cli-reference.md");
 const COMMON_TASKS_MD: &str = include_str!("../../assets/skills/ppm/references/common-tasks.md");
 const HTTP_API_MD: &str = include_str!("../../assets/skills/ppm/references/http-api.md");
+const WORK_NOTES_MD: &str = include_str!("../../assets/skills/ppm/references/work-notes.md");
 
-pub(crate) const BUNDLED_SKILL_FILES: [(&str, &str); 4] = [
+pub(crate) const BUNDLED_SKILL_FILES: [(&str, &str); 5] = [
     ("SKILL.md", SKILL_MD),
     ("references/cli-reference.md", CLI_REFERENCE_MD),
     ("references/common-tasks.md", COMMON_TASKS_MD),
     ("references/http-api.md", HTTP_API_MD),
+    ("references/work-notes.md", WORK_NOTES_MD),
 ];
 
 fn is_help_flag(args: &[String]) -> bool {
@@ -528,7 +530,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("out");
         let written = copy_bundled_skill(&target).unwrap();
-        assert_eq!(written.len(), 4);
+        assert_eq!(written.len(), 5);
         assert!(target.join("SKILL.md").is_file());
         assert!(target.join("references/cli-reference.md").is_file());
         assert!(target.join("references/common-tasks.md").is_file());

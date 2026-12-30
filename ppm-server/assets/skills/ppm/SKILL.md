@@ -74,6 +74,7 @@ Commands marked *(terminal)* go through the server and are for the user's termin
 - HTTP API routes, authentication, WebSockets → [references/http-api.md](references/http-api.md)
 - Config DB schema (written by `ppm export skill --install` from the user's own DB) → [references/db-schema.md](references/db-schema.md)
 - Worked recipes for common tasks → [references/common-tasks.md](references/common-tasks.md)
+- Notes shared by the chats of one batch of work (`work_note_add`, `work_notes_read`) → [references/work-notes.md](references/work-notes.md)
 
 ## Error Handling
 
