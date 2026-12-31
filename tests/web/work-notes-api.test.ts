@@ -8,7 +8,7 @@ const record = (method: string) => (async (path: string) => { calls.push(`${meth
 Object.assign(api, { get: record("GET"), post: record("POST"), put: record("PUT") });
 afterAll(() => { Object.assign(api, real); });
 
-test("the Notes block calls the project's work-notes routes", async () => {
+test("the Work notes block calls the project's work-notes routes", async () => {
   await workNotesApi.list("my app", "spec", "login page");
   await workNotesApi.announce("my app", "task", "t1", "hello");
   await workNotesApi.setOn("my app", true);

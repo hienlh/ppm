@@ -209,7 +209,7 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
   },
   work_note_add: {
     label: "Write work notes",
-    note: "A chat leaves a short note for the other chats of the same spec or parent task. Turn notes on per project in the Notes block of a spec or parent task.",
+    note: "A chat leaves a short note for the other chats of the same spec or parent task. Turn notes on per project in the Work notes block of a spec or parent task.",
   },
   work_notes_read: {
     label: "Read work notes",
