@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS work_notes (
     kind TEXT NOT NULL CHECK (kind IN ('announce','finding','progress','verdict','blocker')),
     difficulty TEXT CHECK (difficulty IN ('easy','hard')),
     text TEXT NOT NULL,
-    author_kind TEXT NOT NULL CHECK (author_kind IN ('user','manager','chat','server')),
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('user','manager','chat')),
     session_id TEXT,
     created_at INTEGER NOT NULL
   );

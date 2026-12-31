@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { workNotesApi, type WorkKind, type WorkNote } from "@/lib/api-work-notes";
 
-const AUTHOR: Record<WorkNote["author_kind"], string> = { user: "You", manager: "Manager", chat: "Chat", server: "PPM" };
+const AUTHOR: Record<WorkNote["author_kind"], string> = { user: "You", manager: "Manager", chat: "Chat" };
 const BUTTON = "inline-flex shrink-0 items-center rounded-md border border-border px-3 text-xs hover:bg-surface-hover disabled:opacity-50";
 
 export function WorkNotesSection({ projectName, workKind, workRef, version, className }: {

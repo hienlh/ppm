@@ -190,7 +190,7 @@ pub(crate) fn add(db: &mut Connection, scrub: &dyn Fn(&str) -> String, who: &Who
     if b.author_kind == "assistant" {
         return Err(forbidden("The Assistant only reads work notes."));
     }
-    if kind == "announce" && !matches!(b.author_kind, "user" | "manager" | "server") {
+    if kind == "announce" && !matches!(b.author_kind, "user" | "manager") {
         return Err(forbidden("Only the user or the project's manager chat announces."));
     }
     let rows: i64 = tx.query_row("SELECT count(*) FROM work_notes WHERE project=?1 AND work_kind=?2 AND work_ref=?3", [&b.project, b.kind, &b.reference], |r| r.get(0))?;

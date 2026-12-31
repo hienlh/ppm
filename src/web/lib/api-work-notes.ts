@@ -9,7 +9,7 @@ export interface WorkNote {
   difficulty: "easy" | "hard" | null;
   item_ref: string | null;
   text: string;
-  author_kind: "user" | "manager" | "chat" | "server";
+  author_kind: "user" | "manager" | "chat";
   created_at: number;
 }
 
