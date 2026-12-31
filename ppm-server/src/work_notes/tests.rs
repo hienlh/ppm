@@ -137,12 +137,12 @@ fn notes_go_thirty_days_after_their_batch_closed() {
     let db = s._db_anchor.lock().unwrap();
     let count = || db.query_row("SELECT count(*) FROM work_notes", [], |r| r.get::<_, i64>(0)).unwrap();
     // Both batches still open: nothing goes, however old.
-    prune(&db, None, NOW + 400 * DAY).unwrap();
+    prune(&db, None, NOW + 400 * DAY);
     assert_eq!(count(), 2);
     db.execute("UPDATE tasks SET closed_at=?1 WHERE id='parent'", [NOW]).unwrap();
-    prune(&db, Some(NOW), NOW + 29 * DAY).unwrap();
+    prune(&db, Some(NOW), NOW + 29 * DAY);
     assert_eq!(count(), 2);
-    prune(&db, Some(NOW), NOW + 31 * DAY).unwrap();
+    prune(&db, Some(NOW), NOW + 31 * DAY);
     assert_eq!(count(), 0);
 }
 
