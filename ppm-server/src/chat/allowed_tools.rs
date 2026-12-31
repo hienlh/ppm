@@ -85,7 +85,10 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
 /// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`), plus ppm-rs's own `overnight_propose` (ppm/162)
 /// and the signed-paper tools `paper_use` and `blind_check_submit` (ppm/482), and the seven tools that replace the `ppm`
 /// commands a chat's shell can no longer run (`collab::cli_tools`).
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 54] = [
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 56] = [
+    // The notes the chats of one batch of work share (ppm/354).
+    "mcp__ppm-sessions__work_note_add",
+    "mcp__ppm-sessions__work_notes_read",
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",

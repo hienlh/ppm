@@ -22,7 +22,8 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // 22: `antigravity_accounts.usage_caps` (per-account usage caps for Antigravity, ppm/227) and
 //     `antigravity_accounts.daily_guard_enabled` (the Daily guard for Antigravity, ppm/232).
 // 23: `assistant_cards` snooze columns and their index (ppm/468).
-pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST + 3;
+// 24: `work_notes` (ppm/354).
+pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST + 4;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -667,6 +668,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     }
     db.execute_batch(include_str!("group_chat/schema.sql"))?;
     db.execute_batch(include_str!("schedules/schema.sql"))?;
+    db.execute_batch(include_str!("work_notes/schema.sql"))?;
     // Which turn of its chat a schedule run was (`turn_started`'s id), so the Schedules window can open the run where
     // it is in the chat. Older runs keep NULL and open the chat at its end.
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('schedule_runs') WHERE name='turn_id')", [], |r| r.get::<_, bool>(0))? {

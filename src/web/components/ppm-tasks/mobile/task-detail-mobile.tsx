@@ -18,6 +18,7 @@ import { openTask } from "@/lib/ppm-tasks/open-task";
 import { revealTaskInSidebar } from "@/lib/ppm-tasks/reveal-task-in-sidebar";
 import type { TaskPatch } from "../../../../shared/ppm-tasks";
 import type { TaskDetailViewProps } from "../task-detail-desktop";
+import { WorkNotesSection } from "@/components/work-notes/work-notes-section";
 import { TaskStatusGlyph } from "../kit/task-status-glyph";
 import { TaskHistoryTimeline } from "../task-history-timeline";
 import { TaskNewDialog } from "../task-new-dialog";
@@ -108,12 +109,17 @@ export function TaskDetailMobile({ detail, settings, sheet: inSheet }: TaskDetai
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {tab === "details" ? (
+          <>
           <TaskDetailMobileDetails detail={detail} settings={settings} deciding={deciding} awayChanges={away}
             onPatch={patch} onOpenChat={openChat} onOpenWorkingChat={openWorkingChat} onStartChat={startChat} onSheet={setSheet} onShowActivity={() => setTab("activity")}
             {...(manager ? { onAskManager: askManager, managerSessionId: manager.sessionId } : {})}
             onDecide={(optionId) => { setDeciding(true); void write.decide(task, optionId).finally(() => setDeciding(false)); }}
             onAddLink={async (link) => !!(await run(task.id, () => actions.addLink(task, link)))}
             onRemoveLink={(link) => void run(task.id, () => actions.removeLink(task, link))} />
+          {children.length > 0 && (
+            <WorkNotesSection key={task.id} projectName={task.project} workKind="task" workRef={task.id} version={String(task.updatedAt)} className="px-3 pb-3" />
+          )}
+          </>
         ) : (
           <div className="px-3 py-3">
             <TaskHistoryTimeline taskId={task.id} variant="phone" names={{ statuses: settings?.statuses, members: settings?.members }}

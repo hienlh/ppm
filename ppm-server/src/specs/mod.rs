@@ -58,7 +58,7 @@ pub fn routes() -> Router<Server> {
 fn internal(e: impl std::fmt::Display) -> Failure {
     Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
-fn valid(s: &str) -> bool {
+pub(crate) fn valid(s: &str) -> bool {
     s.len() <= 63
         && s.bytes()
             .next()
@@ -458,6 +458,22 @@ fn state_dir(s: &Server, path: &str) -> PathBuf {
     s.home
         .join("specs")
         .join(&format!("{:x}", Sha256::digest(path.as_bytes()))[..16])
+}
+
+/// When a spec closed: every task it started is done and tasks.md has no required box left unticked; the time is the
+/// state's last change. `None` while it is open. The state file names only started tasks, hence the second half.
+pub(crate) fn closed_at(s: &Server, path: &str, slug: &str) -> Option<i64> {
+    let text = std::fs::read_to_string(state_dir(s, path).join(format!("{slug}.json"))).ok()?;
+    let state: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let tasks = state["tasks"].as_object().filter(|t| !t.is_empty())?;
+    if tasks.values().any(|t| t["status"] != "done") {
+        return None;
+    }
+    let doc = std::fs::read_to_string(std::path::Path::new(path).join("specs").join(slug).join("tasks.md")).ok()?;
+    if doc.lines().any(|line| line.trim_start().starts_with("- [ ] ")) {
+        return None;
+    }
+    state["updatedAt"].as_str()?.parse::<jiff::Timestamp>().ok().map(|t| t.as_millisecond())
 }
 
 /// One change of a spec's state at a time: each tool reads the state file, renders it (`read::view` runs bun, up to

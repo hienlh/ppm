@@ -155,6 +155,7 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-sessions__create_session",
         "mcp__ppm-sessions__send_to_session",
         "mcp__ppm-sessions__session_status",
+        "mcp__ppm-sessions__work_notes_read",
         "mcp__ppm-sessions__design_screenshot",
         // Review links of a design: creating one asks the user on a card inside the tool.
         "mcp__ppm-sessions__design_share_create",

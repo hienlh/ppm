@@ -9,6 +9,8 @@ import { toast } from "sonner";
 import { BookOpen, CalendarClock, ClipboardList, History, ListTodo, Loader2, Palette, Search, Send, ShieldCheck, Sparkles, Undo2, Users, Wrench } from "@/lib/icons";
 import { api } from "@/lib/api-client";
 import { openJournal } from "@/lib/journal/open-journal";
+import { specsApi } from "@/lib/api-specs";
+import { openSpecChat } from "@/lib/open-spec-chat";
 import { cn } from "@/lib/utils";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { openLinkedSession } from "@/lib/session-collab-client";
@@ -61,10 +63,11 @@ export function PpmToolLinks({ summary, projectName }: { summary: PpmToolSummary
   const journalProject = summary.journal ? summary.journal.project ?? (isAssistantProject(project) ? "" : project) : "";
   // The Undo is drawn only in the Assistant's own chat: another chat's tool of the same name is not this tool.
   const undo = summary.undo && isAssistantProject(project) ? summary.undo : undefined;
-  if (!summary.task && !summary.session && !journalProject && !undo) return null;
+  if (!summary.task && !summary.spec && !summary.session && !journalProject && !undo) return null;
   return (
     <span className="flex shrink-0 items-center gap-1 pr-1">
       {summary.task && <TaskCodeButton code={summary.task} project={project} />}
+      {summary.spec && <OpenSpecButton spec={summary.spec} project={project} />}
       {summary.journal && journalProject && <OpenJournalButton project={journalProject} day={summary.journal.day} />}
       {undo && <UndoAdminUnlockButton mode={undo.mode} expect={undo.expect} />}
       {summary.session && <OpenChatButton session={summary.session} project={project} chatProviderId={chat?.providerId} />}
@@ -152,6 +155,31 @@ function TaskCodeButton({ code, project }: { code: string; project: string }) {
       </button>
       {target && <TaskChipPeek key={target.id} target={target} anchorRef={anchorRef} onClose={() => setTarget(null)} />}
     </>
+  );
+}
+
+/** Opens a spec: its chat, with the spec beside it. */
+function OpenSpecButton({ spec, project }: { spec: NonNullable<PpmToolSummary["spec"]>; project: string }) {
+  const [busy, setBusy] = useState(false);
+  const target = spec.project ?? (isAssistantProject(project) ? null : project || null);
+  if (!target) return null;
+  const open = async () => {
+    setBusy(true);
+    try {
+      const view = await specsApi.get(target, spec.slug);
+      if (!view.sessionId) { toast.error("This spec has no chat yet"); return; }
+      await openSpecChat(target, view.sessionId, view.title, undefined, { showSpec: true });
+    } catch (e) {
+      toast.error("Could not open the spec", { description: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <button type="button" disabled={busy} onClick={(e) => { e.stopPropagation(); void open(); }} title={`Open spec ${spec.slug}`} data-ppm-tool-spec={spec.slug} className={LINK_BUTTON}>
+      {busy ? <Loader2 className="size-3.5 shrink-0 animate-spin" /> : <ClipboardList className="size-3.5 shrink-0" />}
+      <span className="truncate text-[11.5px]">Spec</span>
+    </button>
   );
 }
 

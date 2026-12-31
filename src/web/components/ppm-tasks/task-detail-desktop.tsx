@@ -22,6 +22,7 @@ import { TaskNotesCard } from "./task-notes-card";
 import { TaskDecisionCard } from "./task-decision-card";
 import { TaskLinksCard } from "./task-links-card";
 import { TaskChildrenCard } from "./task-children-card";
+import { WorkNotesSection } from "@/components/work-notes/work-notes-section";
 import { TaskHistoryTimeline } from "./task-history-timeline";
 import { TaskPropertiesPanel } from "./task-properties-panel";
 import { TaskWorkingSessionBlock } from "./task-working-session-block";
@@ -108,6 +109,9 @@ export function TaskDetailDesktop({ detail, settings, preview }: TaskDetailViewP
             onAdd={async (link) => !!(await run(task.id, () => actions.addLink(task, link)))}
             onRemove={(link) => void run(task.id, () => actions.removeLink(task, link))} />
           <TaskChildrenCard children={children} members={settings?.members} onOpen={(c) => openTask(c)} onAdd={() => setChildOpen(true)} />
+          {children.length > 0 && (
+            <WorkNotesSection key={task.id} projectName={task.project} workKind="task" workRef={task.id} version={String(task.updatedAt)} />
+          )}
           <TaskHistoryTimeline taskId={task.id} names={{ statuses: settings?.statuses, members: settings?.members }}
             onUndo={async (e) => { await run(task.id, () => actions.undo(task.id, e.id)); }} />
         </main>

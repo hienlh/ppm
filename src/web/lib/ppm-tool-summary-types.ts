@@ -54,6 +54,8 @@ export interface PpmToolSummary {
   badge?: string;
   /** The task code to open (`ppm/12`, `#12`). */
   task?: string;
+  /** The spec to open; `project` only when the call named one. */
+  spec?: { slug: string; project?: string };
   session?: PpmToolSessionLink;
   /** A journal page to open: a day, of the project named (the chat's own when absent; `all` for every project). */
   journal?: { day: string; project?: string };
