@@ -37,3 +37,7 @@ test("the Codex tool name reads the same", () => {
   expect(got.detail).toBe("login-page · 1 note");
   expect(got.spec).toEqual({ slug: "login-page" });
 });
+
+test("a parent code the card cannot read falls back to what was asked", () => {
+  expect(summary("mcp__ppm-sessions__work_note_add", { work_kind: "task", work_ref: "#2", kind: "finding", text: "x" }, JSON.stringify({ task: "my app/1" })).task).toBe("#2");
+});

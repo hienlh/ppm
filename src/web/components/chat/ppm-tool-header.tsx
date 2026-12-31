@@ -176,7 +176,7 @@ function OpenSpecButton({ spec, project }: { spec: NonNullable<PpmToolSummary["s
     }
   };
   return (
-    <button type="button" disabled={busy} onClick={(e) => { e.stopPropagation(); void open(); }} title={`Open spec `} data-ppm-tool-spec={spec.slug} className={LINK_BUTTON}>
+    <button type="button" disabled={busy} onClick={(e) => { e.stopPropagation(); void open(); }} title={`Open spec ${spec.slug}`} data-ppm-tool-spec={spec.slug} className={LINK_BUTTON}>
       {busy ? <Loader2 className="size-3.5 shrink-0 animate-spin" /> : <ClipboardList className="size-3.5 shrink-0" />}
       <span className="truncate text-[11.5px]">Spec</span>
     </button>

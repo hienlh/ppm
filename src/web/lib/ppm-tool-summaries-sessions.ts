@@ -13,6 +13,7 @@ import {
 } from "./ppm-tool-summary-types";
 import { cardRefList } from "../../shared/card-withdraw";
 import { modelDisplayName } from "./model-display-name";
+import { isValidSpecSlug } from "../../shared/spec-types";
 import { cliToolSummary } from "./ppm-tool-summaries-cli-tools";
 
 /** A search hit: `- <session id> · <provider> · …`, one per title or content match. */
@@ -338,10 +339,10 @@ function workNotesLink(ctx: PpmToolContext): Pick<PpmToolSummary, "task" | "spec
   const ref = str(ctx.args.work_ref);
   const project = str(ctx.args.project);
   if (ctx.args.work_kind === "task") {
-    const task = (ctx.ok ? str(jsonAnswer(ctx.text)?.task) : undefined) ?? taskCode(ref, project);
+    const task = (ctx.ok ? taskCode(jsonAnswer(ctx.text)?.task) : undefined) ?? taskCode(ref, project);
     return task ? { task } : {};
   }
-  return ctx.args.work_kind === "spec" && ref && /^[a-z0-9][a-z0-9-]*$/.test(ref) ? { spec: { slug: ref, ...(project ? { project } : {}) } } : {};
+  return ctx.args.work_kind === "spec" && isValidSpecSlug(ref) ? { spec: { slug: ref, ...(project ? { project } : {}) } } : {};
 }
 
 /** `work_notes_read`: the batch, and how many notes it holds once answered. */
