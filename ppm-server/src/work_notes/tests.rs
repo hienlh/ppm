@@ -110,6 +110,23 @@ fn a_spec_name_the_specs_rule_refuses_is_no_batch_even_with_a_folder() {
     assert_eq!(try_add(&s, "boss", args, NOW).unwrap_err().0, StatusCode::BAD_REQUEST);
 }
 
+fn prune(db: &rusqlite::Connection, spec_closed: Option<i64>, now: i64) {
+    for batch in stored(db).unwrap() {
+        drop_closed(db, &batch, spec_closed, now).unwrap();
+    }
+}
+
+#[test]
+fn a_note_added_while_the_prune_checks_keeps_its_batch() {
+    let (_d, s) = rig();
+    try_add(&s, "spec-chat", note("finding", "old"), NOW).unwrap();
+    let listed = stored(&s._db_anchor.lock().unwrap()).unwrap();
+    try_add(&s, "spec-chat", note("finding", "new"), NOW + 31 * DAY).unwrap();
+    let removed = drop_closed(&s._db_anchor.lock().unwrap(), &listed[0], Some(NOW), NOW + 31 * DAY).unwrap();
+    assert_eq!(removed, 0);
+    assert_eq!(texts(&s, "spec-chat", batch()), ["old", "new"]);
+}
+
 #[test]
 fn notes_go_thirty_days_after_their_batch_closed() {
     let (_d, s) = rig();
@@ -118,12 +135,12 @@ fn notes_go_thirty_days_after_their_batch_closed() {
     let db = s._db_anchor.lock().unwrap();
     let count = || db.query_row("SELECT count(*) FROM work_notes", [], |r| r.get::<_, i64>(0)).unwrap();
     // Both batches still open: nothing goes, however old.
-    prune(&db, &|_, _| None, NOW + 400 * DAY).unwrap();
+    prune(&db, None, NOW + 400 * DAY).unwrap();
     assert_eq!(count(), 2);
     db.execute("UPDATE tasks SET closed_at=?1 WHERE id='parent'", [NOW]).unwrap();
-    prune(&db, &|_, _| Some(NOW), NOW + 29 * DAY).unwrap();
+    prune(&db, Some(NOW), NOW + 29 * DAY).unwrap();
     assert_eq!(count(), 2);
-    prune(&db, &|_, _| Some(NOW), NOW + 31 * DAY).unwrap();
+    prune(&db, Some(NOW), NOW + 31 * DAY).unwrap();
     assert_eq!(count(), 0);
 }
 

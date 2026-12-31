@@ -241,29 +241,45 @@ pub(crate) fn read(db: &Connection, who: &Who, args: &Value) -> Result<Value, Fa
     Ok(out)
 }
 
-/// Drops the notes of batches that closed over 30 days ago. A task batch closes with its parent task;
-/// `spec_closed_at(project path, slug)` says when a spec did.
-pub(crate) fn prune(db: &Connection, spec_closed_at: &dyn Fn(&str, &str) -> Option<i64>, now: i64) -> rusqlite::Result<usize> {
-    let batches: Vec<(String, String, String, String, i64)> = db
-        .prepare(
-            "SELECT n.project,n.work_kind,n.work_ref,p.path,max(n.created_at) FROM work_notes n JOIN projects p ON p.name=n.project
-             GROUP BY n.project,n.work_kind,n.work_ref",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut gone = 0;
-    for (project, kind, reference, path, last) in batches {
-        let closed = if kind == "spec" {
-            spec_closed_at(&path, &reference)
-        } else {
-            // A parent task that is gone altogether counts as closed at its last note.
-            db.query_row("SELECT coalesce(deleted_at,closed_at) FROM tasks WHERE id=?1", [&reference], |r| r.get::<_, Option<i64>>(0))
-                .optional()?
-                .unwrap_or(Some(last))
-        };
-        if closed.is_some_and(|at| now - at.max(last) > KEEP_MS) {
-            gone += db.execute("DELETE FROM work_notes WHERE project=?1 AND work_kind=?2 AND work_ref=?3", [&project, &kind, &reference])?;
-        }
+/// A batch as it stood when listed for pruning.
+pub(crate) struct Stored {
+    project: String,
+    pub(crate) kind: String,
+    pub(crate) reference: String,
+    pub(crate) path: String,
+    last_at: i64,
+    last_id: i64,
+}
+
+pub(crate) fn stored(db: &Connection) -> rusqlite::Result<Vec<Stored>> {
+    db.prepare(
+        "SELECT n.project,n.work_kind,n.work_ref,p.path,max(n.created_at),max(n.id) FROM work_notes n JOIN projects p ON p.name=n.project
+         GROUP BY n.project,n.work_kind,n.work_ref",
+    )?
+    .query_map([], |r| {
+        Ok(Stored { project: r.get(0)?, kind: r.get(1)?, reference: r.get(2)?, path: r.get(3)?, last_at: r.get(4)?, last_id: r.get(5)? })
+    })?
+    .collect()
+}
+
+/// Drops a listed batch that closed over 30 days ago, unless it got a note since it was listed. A task batch closes
+/// with its parent task; `spec_closed_at` says when a spec did.
+pub(crate) fn drop_closed(db: &Connection, batch: &Stored, spec_closed_at: Option<i64>, now: i64) -> rusqlite::Result<usize> {
+    let closed = if batch.kind == "spec" {
+        spec_closed_at
+    } else {
+        // A parent task that is gone altogether counts as closed at its last note.
+        db.query_row("SELECT coalesce(deleted_at,closed_at) FROM tasks WHERE id=?1", [&batch.reference], |r| r.get::<_, Option<i64>>(0))
+            .optional()?
+            .unwrap_or(Some(batch.last_at))
+    };
+    if !closed.is_some_and(|at| now - at.max(batch.last_at) > KEEP_MS) {
+        return Ok(0);
     }
-    Ok(gone)
+    // One statement, so no note can arrive between the check and the delete.
+    db.execute(
+        "DELETE FROM work_notes WHERE project=?1 AND work_kind=?2 AND work_ref=?3
+         AND NOT EXISTS(SELECT 1 FROM work_notes WHERE project=?1 AND work_kind=?2 AND work_ref=?3 AND id>?4)",
+        params![batch.project, batch.kind, batch.reference, batch.last_id],
+    )
 }
