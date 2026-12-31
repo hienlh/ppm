@@ -66,6 +66,8 @@ fn a_child_of_the_parent_task_is_in_the_task_batch() {
     assert!(try_add(&s, "spec-chat", args, NOW).is_err());
     // Stored under the task's id, however it was named.
     assert_eq!(texts(&s, "boss", json!({"work_kind":"task","work_ref":"parent"})), ["ok"]);
+    // Named by the child, answered with the parent's code.
+    assert_eq!(read(&s._db_anchor.lock().unwrap(), &who("boss"), &json!({"work_kind":"task","work_ref":"#2"})).unwrap()["task"], "p/1");
 }
 
 #[test]

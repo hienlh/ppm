@@ -38,6 +38,8 @@ struct Batch {
     reference: String,
     author_kind: &'static str,
     author: Option<String>,
+    /// A task batch's parent as `project/12`, for the tool card to open.
+    task: Option<String>,
 }
 
 fn bad(message: impl Into<String>) -> Failure {
@@ -168,7 +170,13 @@ fn batch(db: &Connection, who: &Who, args: &Value) -> Result<Batch, Failure> {
         };
         (kind_of_author, ids.into_iter().next())
     };
-    Ok(Batch { project, kind, reference, author_kind, author })
+    let task = if kind == "task" {
+        let number: i64 = db.query_row("SELECT number FROM tasks WHERE id=?1", [&reference], |r| r.get(0))?;
+        Some(format!("{project}/{number}"))
+    } else {
+        None
+    };
+    Ok(Batch { project, kind, reference, author_kind, author, task })
 }
 
 pub(crate) fn add(db: &mut Connection, scrub: &dyn Fn(&str) -> String, who: &Who, args: &Value, now: i64) -> Result<Value, Failure> {
@@ -203,7 +211,11 @@ pub(crate) fn add(db: &mut Connection, scrub: &dyn Fn(&str) -> String, who: &Who
     )?;
     let id = tx.last_insert_rowid();
     tx.commit()?;
-    Ok(json!({"id":id,"project":b.project,"work_kind":b.kind,"work_ref":b.reference}))
+    let mut out = json!({"id":id,"project":b.project,"work_kind":b.kind,"work_ref":b.reference});
+    if let Some(task) = b.task {
+        out["task"] = json!(task);
+    }
+    Ok(out)
 }
 
 /// The batch's notes, announcements first, each part oldest first. A chat or the Assistant gets the newest page
@@ -234,6 +246,9 @@ pub(crate) fn read(db: &Connection, who: &Who, args: &Value) -> Result<Value, Fa
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = json!({"project":b.project,"work_kind":b.kind,"work_ref":b.reference,"notes":notes});
+    if let Some(task) = b.task {
+        out["task"] = json!(task);
+    }
     if let (Some(next), older @ 1..) = further {
         out["older"] = json!(older);
         out["next_before_id"] = json!(next);

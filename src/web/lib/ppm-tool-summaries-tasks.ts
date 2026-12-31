@@ -22,7 +22,7 @@ const LIST_HEAD = /^(\d+) of (\d+) tasks?\b/;
  * A code the card can open, or undefined: `ppm/12`, `#12`, or a bare number read as `#12` — in
  * the project the call named, when it named one and the code did not.
  */
-function taskCode(v: unknown, project?: string): string | undefined {
+export function taskCode(v: unknown, project?: string): string | undefined {
   const s = str(v);
   if (!s) return undefined;
   const ref = parseTaskRef(s);
