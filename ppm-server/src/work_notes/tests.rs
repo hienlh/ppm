@@ -101,6 +101,16 @@ fn length_row_cap_and_switch_are_enforced() {
 }
 
 #[test]
+fn a_spec_name_the_specs_rule_refuses_is_no_batch_even_with_a_folder() {
+    let (d, s) = rig();
+    std::fs::create_dir_all(d.path().join("specs/C:")).unwrap();
+    s._db_anchor.lock().unwrap().execute("UPDATE projects SET path=?1 WHERE name='p'", [d.path().to_str().unwrap()]).unwrap();
+    s._db_anchor.lock().unwrap().execute("UPDATE manager_chats SET project_path=?1", [d.path().to_str().unwrap()]).unwrap();
+    let args = json!({"work_kind":"spec","work_ref":"C:","kind":"finding","text":"x"});
+    assert_eq!(try_add(&s, "boss", args, NOW).unwrap_err().0, StatusCode::BAD_REQUEST);
+}
+
+#[test]
 fn notes_go_thirty_days_after_their_batch_closed() {
     let (_d, s) = rig();
     try_add(&s, "spec-chat", note("finding", "spec"), NOW).unwrap();

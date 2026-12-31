@@ -58,7 +58,7 @@ pub fn routes() -> Router<Server> {
 fn internal(e: impl std::fmt::Display) -> Failure {
     Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
-fn valid(s: &str) -> bool {
+pub(crate) fn valid(s: &str) -> bool {
     s.len() <= 63
         && s.bytes()
             .next()

@@ -143,7 +143,7 @@ fn batch(db: &Connection, who: &Who, args: &Value) -> Result<Batch, Failure> {
         task_id(db, &project, &path, raw)?
     } else {
         let known = db.query_row("SELECT EXISTS(SELECT 1 FROM spec_session_bindings WHERE project=?1 AND slug=?2)", [&project, raw], |r| r.get::<_, bool>(0))?;
-        if !known && (raw.contains(['/', '\\', '.']) || !std::path::Path::new(&path).join("specs").join(raw).is_dir()) {
+        if !crate::specs::valid(raw) || (!known && !std::path::Path::new(&path).join("specs").join(raw).is_dir()) {
             return Err(bad("No such spec in this project."));
         }
         raw.to_owned()
