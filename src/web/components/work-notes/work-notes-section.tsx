@@ -1,13 +1,13 @@
 /**
  * "Work notes" on a spec page and a parent task: what the batch's chats told each other. Announcements stay on top and
- * visible; the rest opens on demand. Off per project until the user turns it on here.
+ * visible; the rest opens on demand. Renders nothing unless the project's switch is on (project menu → Work notes).
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
-import { workNotesApi, type WorkKind, type WorkNote } from "@/lib/api-work-notes";
+import { WORK_NOTES_SWITCHED, workNotesApi, type WorkKind, type WorkNote } from "@/lib/api-work-notes";
 
 const AUTHOR: Record<WorkNote["author_kind"], string> = { user: "You", manager: "Manager", chat: "Chat" };
 const BUTTON = "inline-flex shrink-0 items-center rounded-md border border-border px-3 text-xs hover:bg-surface-hover disabled:opacity-50";
@@ -41,9 +41,15 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
     }
   }, [projectName, workKind, workRef]);
   useEffect(() => { void load(); }, [load, version, open]);
+  useEffect(() => {
+    const reload = () => void load();
+    window.addEventListener(WORK_NOTES_SWITCHED, reload);
+    return () => window.removeEventListener(WORK_NOTES_SWITCHED, reload);
+  }, [load]);
 
+  // Off, not read yet, or never read: no block, so nothing flashes in and no gap is left.
+  if (!data?.on) return null;
   const loadError = failed && <p role="alert" className="py-1 text-xs text-destructive">Could not load notes.</p>;
-  if (!data) return loadError ? <section data-work-notes="" className={cn("min-w-0", className)}>{loadError}</section> : null;
   const act = async (what: () => Promise<unknown>, failed: string) => {
     setBusy(true);
     try {
@@ -67,7 +73,7 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
         className={cn("flex w-full items-center gap-1.5 text-left font-medium", TEXT_CONTROL_HEIGHT)}>
         <Chevron className="size-3.5 shrink-0 text-text-3" />
         Work notes
-        <span className="text-[11px] font-normal text-text-3">{data.on ? data.notes.length : "off"}</span>
+        <span className="text-[11px] font-normal text-text-3">{data.notes.length}</span>
       </button>
       {loadError}
       {announcements.length > 0 && (
@@ -75,14 +81,7 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
           {announcements.map((n) => <Note key={n.id} note={n} pinned />)}
         </ul>
       )}
-      {open && !data.on && (
-        <div className="flex flex-wrap items-center gap-4 pb-4">
-          <p className="min-w-0 flex-1 text-text-3">Chats working on the same batch can leave short notes for each other. Off for this project.</p>
-          <button type="button" disabled={busy} className={cn(BUTTON, TEXT_CONTROL_HEIGHT)}
-            onClick={() => void act(() => workNotesApi.setOn(projectName, true), "Could not turn notes on")}>Turn on</button>
-        </div>
-      )}
-      {open && data.on && (
+      {open && (
         <div className="space-y-4 pb-4">
           {others.length > 0
             ? <ul className="max-h-56 space-y-1 overflow-y-auto">{others.map((n) => <Note key={n.id} note={n} />)}</ul>
@@ -99,8 +98,6 @@ export function WorkNotesSection({ projectName, workKind, workRef, version, clas
               className={cn("min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 text-base md:text-[13px]", TEXT_CONTROL_HEIGHT)} />
             <button type="submit" disabled={busy || !text.trim()} className={cn(BUTTON, TEXT_CONTROL_HEIGHT)}>Announce</button>
           </form>
-          <button type="button" disabled={busy} className={cn(BUTTON, TEXT_CONTROL_HEIGHT, "text-text-3")}
-            onClick={() => void act(() => workNotesApi.setOn(projectName, false), "Could not turn notes off")}>Turn off for this project</button>
         </div>
       )}
     </section>

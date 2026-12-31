@@ -1,6 +1,6 @@
 import { useState, useCallback, useMemo, useRef, useEffect, memo } from "react";
 import { createPortal } from "react-dom";
-import { Plus, Pencil, Trash2, Palette, Copy, Search, ChevronsUpDown, ExternalLink, Image as ImageIcon, ShieldCheck } from "@/lib/icons";
+import { Plus, Pencil, Trash2, Palette, Copy, Search, ChevronsUpDown, ExternalLink, Image as ImageIcon, ShieldCheck, ClipboardList } from "@/lib/icons";
 import { useShallow } from "zustand/react/shallow";
 import { useProjectStore, resolveOrder, loadRecentTimes, type ProjectInfo } from "@/stores/project-store";
 import { SORT_OPTIONS, applySort } from "@/components/layout/project-sort";
@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/dialog";
 import { AddProjectForm } from "@/components/layout/add-project-form";
 import { ProjectChatModeDialog } from "@/components/projects/project-chat-mode-dialog";
+import { ProjectWorkNotesDialog } from "@/components/projects/project-work-notes-dialog";
 import { cn } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
@@ -167,6 +168,7 @@ export const ProjectSwitcher = memo(function ProjectSwitcher() {
   const [addOpen, setAddOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [chatModeTarget, setChatModeTarget] = useState<string | null>(null);
+  const [workNotesTarget, setWorkNotesTarget] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState("");
   const [renameValue, setRenameValue] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -369,6 +371,9 @@ export const ProjectSwitcher = memo(function ProjectSwitcher() {
                       <ContextMenuItem onClick={() => setChatModeTarget(p.name)}>
                         <ShieldCheck className="size-3.5 mr-2" /> Permissions…
                       </ContextMenuItem>
+                      <ContextMenuItem onClick={() => setWorkNotesTarget(p.name)}>
+                        <ClipboardList className="size-3.5 mr-2" /> Work notes…
+                      </ContextMenuItem>
                       <ContextMenuItem onClick={() => void copyToClipboard(p.path)}>
                         <Copy className="size-3.5 mr-2" /> Copy Path
                       </ContextMenuItem>
@@ -406,6 +411,7 @@ export const ProjectSwitcher = memo(function ProjectSwitcher() {
       </Dialog>
 
       <ProjectChatModeDialog projectName={chatModeTarget} open={!!chatModeTarget} onClose={() => setChatModeTarget(null)} />
+      <ProjectWorkNotesDialog projectName={workNotesTarget} open={!!workNotesTarget} onClose={() => setWorkNotesTarget(null)} />
 
       {/* Rename dialog */}
       <Dialog open={renameOpen} onOpenChange={setRenameOpen}>

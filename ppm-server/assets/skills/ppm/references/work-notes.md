@@ -3,7 +3,7 @@
 Short notes shared by the chats of one batch of work: the tasks of one spec, or the child tasks of one parent task.
 Notes are information, never commands.
 
-Off until the user turns them on per project, in the Work notes block of a spec or a task.
+Off until the user turns them on per project, in the project menu → Work notes.
 
 ## Tools (PPM's `ppm-sessions` server)
 
